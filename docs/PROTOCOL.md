@@ -68,7 +68,8 @@ A new person sends the invite secret only after the inviter has proved who they 
 
 ## Screen sharing
 - Quality: 720p, 1080p, 1440p or 4K, each at 30 or 60 fps. The default is 1080p60. Quality is never raised above the source.
-- Hardware encoding only at 1440p and above. AV1 when the sharer and every viewer support it in hardware, otherwise H.264.
+- Hardware encoding only at 1440p and above. The app picks the first of AV1, H.265 and H.264 that the sharer can encode and every viewer can decode in hardware. H.264 is always available as the last choice.
+- H.265 uses only the support in Windows and the graphics card. The app never bundles its own H.265 software.
 - Video goes only to members who choose to watch.
 - Viewers with spare upload may forward the stream. Members share the media keys, so encryption alone would let a forwarder alter frames. Forwarded video must also carry proof that it came from the sharer. Forwarding stays off until that is built and tested.
 - The app measures upload, suggests a quality and lowers it under strain. Voice always gets bandwidth first.
