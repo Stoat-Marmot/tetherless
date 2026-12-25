@@ -23,6 +23,7 @@ zeroize = "1"
 [target.'cfg(windows)'.dependencies]
 # Pinned: the source of this exact version was read before use.
 windows-dpapi = "=0.2.0"
+windows-registry = "0.101"
 
 [dev-dependencies]
 tempfile = "3"

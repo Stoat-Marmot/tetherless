@@ -110,6 +110,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// If something panicked while changing the engine, undoes what it had not saved first.
+fn lock_engine(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
+    engine.lock().unwrap_or_else(|e| {
+        let mut guard = e.into_inner();
+        if guard.recover().is_ok() {
+            engine.clear_poison();
+        }
+        guard
+    })
+}
+
 impl Node {
     pub async fn start(mut engine: Engine, relays: Relays) -> Result<Self, Error> {
         let net = Net::start(engine.endpoint_secret()?, relays).await?;
@@ -137,7 +148,7 @@ impl Node {
 
     /// Reads or changes the engine, then sends out anything new.
     pub fn with<T>(&self, work: impl FnOnce(&mut Engine) -> T) -> T {
-        let result = work(&mut lock(&self.inner.engine));
+        let result = work(&mut lock_engine(&self.inner.engine));
         self.inner.pump(None);
         result
     }
@@ -183,13 +194,20 @@ impl Node {
         self.tasks.abort_all();
         self.inner.net.close().await;
         while self.tasks.join_next().await.is_some() {}
+        // Tasks those had started may take a moment longer. The profile stays locked until then.
+        let finished = async {
+            while Arc::strong_count(&self.inner) > 1 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = timeout(Duration::from_secs(5), finished).await;
     }
 }
 
 impl Inner {
     /// Sends new items to every connected peer who may have them, except where they came from.
     fn pump(&self, from: Option<u64>) {
-        let mut engine = lock(&self.engine);
+        let mut engine = lock_engine(&self.engine);
         for event in engine.take_events() {
             // Nobody listening is fine. Everything is in the database.
             let _ = self.events.send(event);
@@ -209,7 +227,7 @@ impl Inner {
     }
 
     fn channel_hello(&self, link: &Link, invite: Option<[u8; 32]>) -> Result<Frame, Error> {
-        let engine = lock(&self.engine);
+        let engine = lock_engine(&self.engine);
         Ok(Frame::Hello {
             community: engine.community().ok_or(Error::NotMember)?,
             proof: engine
@@ -229,7 +247,7 @@ impl Inner {
         else {
             return Err(Error::BadItem);
         };
-        let engine = lock(&self.engine);
+        let engine = lock_engine(&self.engine);
         let member = engine
             .verifier()
             .check_connection(&proof, Side::Dialler, &link.channel)?;
@@ -254,7 +272,7 @@ async fn share_address(inner: Arc<Inner>) {
     loop {
         let (endpoint, relay) = inner.net.address(known.as_deref()).await;
         // If this fails, the address is still kept for invites, and is shared at the next start.
-        let _ = lock(&inner.engine).set_address(endpoint, relay.clone());
+        let _ = lock_engine(&inner.engine).set_address(endpoint, relay.clone());
         inner.pump(None);
         known = Some(relay);
     }
@@ -299,7 +317,7 @@ async fn dialled(
         let Frame::Ready { proof } = decode(&link.reader.read(MAX_HELLO).await?)? else {
             return Err(Error::BadItem);
         };
-        let member = lock(&inner.engine).verifier().check_connection(
+        let member = lock_engine(&inner.engine).verifier().check_connection(
             &proof,
             Side::Listener,
             &link.channel,
@@ -348,7 +366,7 @@ async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool
 
     // Dropping the listed copy when a peer is too slow must also end the connection.
     let waiting = peer.waiting.clone();
-    let have = lock(&inner.engine).step_ids_for(member);
+    let have = lock_engine(&inner.engine).step_ids_for(member);
     if let Ok(have) = have {
         peer.send(&Frame::HaveSteps(have));
     }
@@ -388,7 +406,7 @@ async fn read_all(
         match decode(&reader.read(MAX_FRAME).await?)? {
             Frame::Join { secret, package } if invited => {
                 let (fingerprint, newcomer) =
-                    lock(&inner.engine).check_join(peer.member, &secret, &package)?;
+                    lock_engine(&inner.engine).check_join(peer.member, &secret, &package)?;
                 lock(&inner.joins).push(Waiting {
                     link,
                     fingerprint,
@@ -397,7 +415,7 @@ async fn read_all(
             }
             Frame::HaveSteps(have) => {
                 {
-                    let engine = lock(&inner.engine);
+                    let engine = lock_engine(&inner.engine);
                     for item in engine.steps_missing_from(&have)? {
                         if engine.may_send(peer.member, &item) {
                             peer.send(&Frame::Item(item));
@@ -407,23 +425,24 @@ async fn read_all(
                 peer.send(&Frame::StepsDone);
             }
             Frame::StepsDone => {
-                let engine = lock(&inner.engine);
+                let engine = lock_engine(&inner.engine);
                 // A removed member must not learn even how many messages there are.
                 if engine.may_post(peer.member) {
                     peer.send(&Frame::HavePosts(engine.post_ids()?));
                 }
             }
             Frame::HavePosts(have) => {
-                let engine = lock(&inner.engine);
+                let engine = lock_engine(&inner.engine);
                 for item in engine.posts_missing_from(&have)? {
                     if engine.may_send(peer.member, &item) {
                         peer.send(&Frame::Item(item));
                     }
                 }
             }
-            Frame::Item(Item::Post { .. }) if !lock(&inner.engine).may_post(peer.member) => {}
+            Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
+            }
             Frame::Item(item) => {
-                let result = lock(&inner.engine).receive(item);
+                let result = lock_engine(&inner.engine).receive(item);
                 inner.pump(Some(link));
                 match result {
                     Ok(Some(id)) => drop(peer.send(&Frame::Stored(id))),
@@ -434,7 +453,7 @@ async fn read_all(
                 }
             }
             Frame::Stored(id) => {
-                let mut engine = lock(&inner.engine);
+                let mut engine = lock_engine(&inner.engine);
                 if engine.is_member(peer.member) {
                     engine.mark_held(id)?;
                 }
@@ -456,7 +475,7 @@ async fn dial_loop(inner: Arc<Inner>) {
         tick.tick().await;
         while running.try_join_next().is_some() {}
         let (contacts, me) = {
-            let engine = lock(&inner.engine);
+            let engine = lock_engine(&inner.engine);
             // A person still joining talks only to their inviter, inside `Node::join`.
             let contacts = if engine.roster().is_some() {
                 engine.contacts()
@@ -513,10 +532,10 @@ async fn chores(inner: Arc<Inner>) {
                 .into_iter()
                 .map(|w| (w.fingerprint, w.newcomer))
                 .collect();
-            let _ = lock(&inner.engine).admit(people);
+            let _ = lock_engine(&inner.engine).admit(people);
             // They have none of the log yet, so send all of it, in order.
             {
-                let engine = lock(&inner.engine);
+                let engine = lock_engine(&inner.engine);
                 let mut peers = lock(&inner.links);
                 for link in links {
                     let Some(peer) = peers.get(&link).cloned() else {
@@ -539,7 +558,7 @@ async fn chores(inner: Arc<Inner>) {
 
         if count.is_multiple_of(4) {
             let (needed, turn) = {
-                let engine = lock(&inner.engine);
+                let engine = lock_engine(&inner.engine);
                 (
                     engine.needs_repair().unwrap_or(false),
                     engine.my_rank().position(),
@@ -549,11 +568,11 @@ async fn chores(inner: Arc<Inner>) {
                 broken_since = None;
             } else if broken_since.get_or_insert_with(Instant::now).elapsed() >= REPAIR_TURN * turn
             {
-                let _ = lock(&inner.engine).repair();
+                let _ = lock_engine(&inner.engine).repair();
                 inner.pump(None);
                 broken_since = None;
             }
-            let mut engine = lock(&inner.engine);
+            let mut engine = lock_engine(&inner.engine);
             let ask_all = engine.take_ask_again();
             for peer in lock(&inner.links).values() {
                 if peer.behind.swap(false, Ordering::Relaxed) || ask_all {
@@ -563,7 +582,42 @@ async fn chores(inner: Arc<Inner>) {
             }
         }
         if count.is_multiple_of(4 * 60 * 60) {
-            let _ = lock(&inner.engine).expire();
+            let _ = lock_engine(&inner.engine).expire();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Marks;
+
+    /// A panic half-way through a change must not leave later changes unsaved.
+    #[test]
+    fn a_panic_does_not_lose_later_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            Engine::open_with(dir.path(), None, marks).unwrap()
+        };
+        let mut engine = open();
+        engine.create_community().unwrap();
+        let shared = Arc::new(Mutex::new(engine));
+        let other = shared.clone();
+        std::thread::spawn(move || {
+            other.lock().unwrap().together(|e| -> Result<(), Error> {
+                e.send("never sent")?;
+                panic!("on purpose");
+            })
+        })
+        .join()
+        .unwrap_err();
+
+        lock_engine(&shared).send("kept").unwrap();
+        assert_eq!(lock_engine(&shared).take_outbox().len(), 1);
+        drop(shared);
+        let kept: Vec<_> = open().messages().unwrap();
+        assert_eq!(kept.len(), 1, "what we sent is still there after a restart");
+        assert_eq!(kept[0].text, "kept");
     }
 }

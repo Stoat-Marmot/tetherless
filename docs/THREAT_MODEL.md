@@ -30,6 +30,8 @@ One group of friends, not a public service. No independent audit has been arrang
 - Verified contacts learning your IP address. That is the trade for lower delay.
 
 ## Known weaknesses
+- An old copy of a profile is not noticed if the registry was restored along with it, as when a whole PC is rolled back to an earlier image. It could then use message keys twice.
+- An owner whose profile was replaced with an old copy needs another admin to add them back.
 - Old group keys are kept for up to 7 days so members can recover from splits. This weakens forward secrecy.
 - Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but could not forge group messages, which use ML-DSA-44.
 - The post-quantum MLS suites follow an IETF draft and may change.

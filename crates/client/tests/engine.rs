@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Event, Item};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
 use tetherless_crypto::Payload;
-use tetherless_store::rusqlite::params;
+use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
 
@@ -16,10 +16,14 @@ struct Peer {
     dir: TempDir,
 }
 
+fn open(dir: &TempDir) -> Engine {
+    Engine::open_with(dir.path(), None, Marks::Folder(dir.path().join("marks"))).unwrap()
+}
+
 impl Peer {
     fn new(n: u8) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path(), None).unwrap();
+        let mut engine = open(&dir);
         engine.set_address([n; 32], RELAY.into()).unwrap();
         Self { engine, dir }
     }
@@ -45,7 +49,7 @@ impl Peer {
         let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
         drop(self);
         Self {
-            engine: Engine::open(dir.path(), None).unwrap(),
+            engine: open(&dir),
             dir,
         }
     }
@@ -425,7 +429,12 @@ fn nothing_readable_is_passed_on_or_stored() {
     );
     for p in [&a, &b] {
         for file in std::fs::read_dir(p.dir.path()).unwrap() {
-            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let file = file.unwrap().path();
+            // The lock file is always empty, and cannot be read while the profile is open.
+            if file.is_dir() || file.metadata().unwrap().len() == 0 {
+                continue;
+            }
+            let bytes = std::fs::read(file).unwrap();
             assert!(!has(&bytes, secret.as_bytes()) && !has(&bytes, RELAY.as_bytes()));
         }
     }

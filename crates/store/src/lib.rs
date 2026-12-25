@@ -1,12 +1,14 @@
 //! The encrypted database. Everything a profile saves goes through here.
 
 mod key;
+mod mark;
 
 use std::{fs, path::Path};
 
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::Connection;
 
+pub use mark::{Mark, Marks, lock};
 pub use rusqlite;
 
 const DATABASE: &str = "profile.db";
@@ -34,6 +36,10 @@ pub enum Error {
     UnexpectedWal,
     #[error("the database library was built without encryption")]
     NotEncrypted,
+    #[error("this profile, or a copy of it, is already open")]
+    InUse,
+    #[error("could not check whether this profile is an old copy")]
+    Mark,
 }
 
 /// Encodes MLS state. JSON because OpenMLS tests its storage format with it.
@@ -57,6 +63,12 @@ pub type MlsStorage<'a> = SqliteStorageProvider<Json, &'a Connection>;
 
 pub fn mls_storage(db: &Connection) -> MlsStorage<'_> {
     SqliteStorageProvider::new(db)
+}
+
+/// Throws away unused joining keys, so nobody can add us with one that an old copy already used.
+pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
+    db.execute("DELETE FROM openmls_key_packages", [])?;
+    Ok(())
 }
 
 /// Opens a profile, creating it if the folder has none.

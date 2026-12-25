@@ -25,6 +25,7 @@ const HELP: &str = "\
 Anything else is sent as a message. WHO is a nickname or the start of an ID.";
 
 const ONLINE: &str = "Connected to a relay.";
+const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
 
 /// Runs until `/quit` or the input ends.
 pub async fn run(
@@ -42,6 +43,9 @@ pub async fn run(
         ),
     )
     .await?;
+    if node.with(|e| e.is_old_copy()) {
+        say(&mut output, OLD_COPY).await?;
+    }
     // It may have connected before we were listening.
     if node.with(|e| e.is_online()) {
         say(&mut output, ONLINE).await?;
