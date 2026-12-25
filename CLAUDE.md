@@ -12,7 +12,8 @@ Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/
 - Connections accept only the `X25519MLKEM768` key exchange. No classical fallback.
 - The relay-only endpoint has no IP transport and never shares an IP address.
 - Direct endpoint IDs go only to verified contacts.
-- Relays and mailboxes only ever hold ciphertext.
+- Relays, mailboxes and friends carrying direct messages only ever hold ciphertext.
+- No feature may depend on a mailbox node or any other always-on machine, except a relay.
 - Never log keys, plaintext, invites or IP addresses.
 - MLS groups use only the ML-DSA-44 suite in `docs/decisions/0002-mls-ciphersuite.md`.
 - Commit with `TZ=UTC` and the hook in `.githooks` enabled. Never use `--no-verify`.

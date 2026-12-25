@@ -11,11 +11,15 @@ Message, voice, file and screen content; identity and storage keys; members' IP 
 |---|---|---|---|
 | Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume |
 | Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end; anyone can run a relay | Learns who talks to whom through it |
-| Mailbox operator | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
+| Member carrying a message | Delay or drop it, or see who a direct message is for | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata |
+| Mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
 | Unverified member | Read the groups they are in | Relay-only connections hide your IP | Can copy anything sent to them |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
 | Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |
+
+## Intended use
+One group of friends, not a public service. No independent audit has been arranged, so the app stays labelled experimental.
 
 ## Not protected against
 - Malware on a member's device.
