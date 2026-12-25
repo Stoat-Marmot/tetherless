@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS posts (
     state    INTEGER NOT NULL
 ) STRICT;
 
+-- Without these, every new message means reading every stored one.
+CREATE INDEX IF NOT EXISTS posts_by_state ON posts (state);
+CREATE INDEX IF NOT EXISTS posts_carried ON posts (id) WHERE body IS NOT NULL;
+CREATE INDEX IF NOT EXISTS posts_by_age ON posts (received) WHERE body IS NOT NULL;
+
 -- Readable history. The author and message ID together stop duplicates.
 CREATE TABLE IF NOT EXISTS messages (
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,
