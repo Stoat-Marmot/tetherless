@@ -27,3 +27,7 @@ Install [gitleaks](https://github.com/gitleaks/gitleaks), then turn on the commi
     git config core.hooksPath .githooks
 
 They block commits containing likely secrets or Windows user folder paths. They also require a GitHub no-reply email address and UTC commit times. In PowerShell, run `$env:TZ = 'UTC'` before committing.
+
+## Licence
+
+[AGPL-3.0-only](LICENSE). If you distribute a modified version, or let people use one over a network, you must offer them its source code. Contributions are accepted under the same licence.

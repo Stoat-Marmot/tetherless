@@ -22,7 +22,7 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
-# Our own unpublished crates have no licence until one is chosen before public release.
+# Our own crates are AGPL-3.0-only. The list above covers dependencies.
 [licenses.private]
 ignore = true
 

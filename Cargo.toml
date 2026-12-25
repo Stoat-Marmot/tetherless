@@ -5,6 +5,7 @@ members = ["spikes"]
 [workspace.package]
 edition = "2024"
 publish = false
+license = "AGPL-3.0-only"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
