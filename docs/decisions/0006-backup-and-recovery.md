@@ -1,6 +1,6 @@
 # 0006: Backup and recovery
 
-Date: 2026-12-25. The project owner approved adding this to M2. The details below are proposed.
+Date: 2026-12-25. The project owner approved this for M2a, the simple desktop app. The details below are proposed.
 
 ## Problem
 
