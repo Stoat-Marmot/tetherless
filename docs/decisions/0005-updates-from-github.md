@@ -19,5 +19,5 @@ The signing key needs a safe offline backup. If it is lost, everyone must reinst
 ## Costs
 
 - GitHub sees the IP address of anyone who checks for updates. Checks send nothing about the user or community, and can be turned off.
-- Windows Smart App Control can block programs without a recognised publisher certificate. That is separate from our own signature and needs a choice before M6.
+- Windows Smart App Control can block programs without a recognised publisher certificate. The project owner decided not to buy one. People can choose to run the app past the unknown publisher warning, but Smart App Control offers no exception for a single app, so it may not run where that is on. Our own update signature is separate, costs nothing, and stays.
 - Protocol changes must allow for members who have not updated yet.
