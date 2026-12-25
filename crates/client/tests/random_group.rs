@@ -498,7 +498,7 @@ impl World {
     fn no_space(&mut self, p: usize, q: usize, pages: u8) {
         let items = self.waiting(q, p);
         self.see(p).limit_space(Some(pages.into())).unwrap();
-        self.at(p).undo_fails = pages % 3 == 0;
+        self.at(p).undo_fails = pages.is_multiple_of(3);
         for item in items {
             self.note_step(&item);
             match self.at(p).receive(item) {
