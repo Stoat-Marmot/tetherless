@@ -1,0 +1,28 @@
+[package]
+name = "tetherless-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+openmls_sqlite_storage = { version = "0.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+postcard.workspace = true
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl"] }
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Pinned: the source of this exact version was read before use.
+windows-dpapi = "=0.2.0"
+
+[dev-dependencies]
+tempfile = "3"

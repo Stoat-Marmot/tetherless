@@ -13,6 +13,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Git's Perl lacks modules that OpenSSL's build needs.
+  OPENSSL_SRC_PERL: C:/Strawberry/perl/bin/perl.exe
 
 jobs:
   rust:

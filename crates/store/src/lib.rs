@@ -1,0 +1,90 @@
+//! The encrypted database. Everything a profile saves goes through here.
+
+mod key;
+
+use std::{fs, path::Path};
+
+use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
+use rusqlite::Connection;
+
+pub use rusqlite;
+
+const DATABASE: &str = "profile.db";
+const KEY: &str = "profile.key";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the profile files could not be read or written")]
+    Io(#[from] std::io::Error),
+    #[error("the database failed")]
+    Database(#[from] rusqlite::Error),
+    #[error("the database could not be prepared")]
+    Migration,
+    #[error("the passphrase is wrong, or this profile belongs to another Windows account")]
+    Locked,
+    #[error("this profile needs a passphrase")]
+    PassphraseNeeded,
+    #[error("the database key is missing or damaged")]
+    BadKey,
+    #[error("the database library was built without encryption")]
+    NotEncrypted,
+}
+
+/// Encodes MLS state. JSON because OpenMLS tests its storage format with it.
+#[derive(Default)]
+pub struct Json;
+
+impl Codec for Json {
+    type Error = serde_json::Error;
+
+    fn to_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
+        serde_json::to_vec(value)
+    }
+
+    fn from_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
+        serde_json::from_slice(slice)
+    }
+}
+
+/// MLS storage inside the same database, so both change in one transaction.
+pub type MlsStorage<'a> = SqliteStorageProvider<Json, &'a Connection>;
+
+pub fn mls_storage(db: &Connection) -> MlsStorage<'_> {
+    SqliteStorageProvider::new(db)
+}
+
+/// Opens a profile, creating it if the folder has none.
+pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error> {
+    fs::create_dir_all(folder)?;
+    let (database, key_file) = (folder.join(DATABASE), folder.join(KEY));
+    let key = if key_file.exists() {
+        key::unlock(&fs::read(&key_file)?, passphrase)?
+    } else if database.exists() {
+        // Never replace a lost key. The existing database would become unreadable.
+        return Err(Error::BadKey);
+    } else {
+        let (key, sealed) = key::create(passphrase)?;
+        fs::write(&key_file, sealed)?;
+        key
+    };
+
+    let mut db = Connection::open(database)?;
+    db.pragma_update(None, "key", key.as_pragma().as_str())?;
+    // Plain SQLite ignores the key without complaint, so make sure this is SQLCipher.
+    let version: Option<String> = db.query_row("PRAGMA cipher_version", [], |r| r.get(0)).ok();
+    if version.is_none_or(|v| v.is_empty()) {
+        return Err(Error::NotEncrypted);
+    }
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|_| Error::Locked)?;
+    // Overwrite deleted rows, so used-up message keys do not linger in free pages.
+    db.pragma_update(None, "secure_delete", "ON")?;
+    db.pragma_update(None, "temp_store", "MEMORY")?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+
+    SqliteStorageProvider::<Json, _>::new(&mut db)
+        .run_migrations()
+        .map_err(|_| Error::Migration)?;
+    db.execute_batch(include_str!("schema.sql"))?;
+    Ok(db)
+}

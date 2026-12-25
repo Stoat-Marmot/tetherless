@@ -22,12 +22,20 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
+# MPL-2.0 is compatible with the AGPL. Its file-level copyleft covers only changes to these crates.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "hpke-rs" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-libcrux" },
+]
+
 # Our own crates are AGPL-3.0-only. The list above covers dependencies.
 [licenses.private]
 ignore = true
 
 [bans]
 wildcards = "deny"
+allow-wildcard-paths = true
 multiple-versions = "allow"
 
 [sources]
