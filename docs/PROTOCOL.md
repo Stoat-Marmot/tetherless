@@ -22,7 +22,7 @@ Status: draft, version 0. Nothing here is stable.
 - Messages keep the original sender's encryption and signature, so whoever passes one on cannot change it.
 - A sender shows a message as **waiting** until another member confirms storing it.
 - Carried direct messages are optional, padded to fixed sizes, limited in number and size, and deleted after 7 days.
-- Mailbox nodes are optional. No feature may depend on one.
+- Mailbox nodes are optional. No feature may depend on one. One can run on a small always-on computer and holds only sealed items.
 
 ### How two members sync
 1. The dialler proves who they are. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
