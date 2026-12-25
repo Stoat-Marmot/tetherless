@@ -34,7 +34,27 @@ Status: draft, version 0. Nothing here is stable.
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
 
+## Screen sharing
+- Quality: 720p, 1080p, 1440p or 4K, each at 30 or 60 fps. The default is 1080p60. Quality is never raised above the source.
+- Hardware encoding only at 1440p and above. AV1 when the sharer and every viewer support it in hardware, otherwise H.264.
+- Video goes only to members who choose to watch.
+- Viewers with spare upload may forward the stream. Members share the media keys, so encryption alone would let a forwarder alter frames. Forwarded video must also carry proof that it came from the sharer. Forwarding stays off until that is built and tested.
+- The app measures upload, suggests a quality and lowers it under strain. Voice always gets bandwidth first.
+- The sharer picks **smooth** (protects frame rate) or **sharp** (protects detail).
+- Viewers reached through a relay get at most 1080p30 (proposed, open to change).
+- Sharing always needs a deliberate choice of window or screen, and shows a visible indicator while active.
+
+Estimated H.264 upload per viewer, to be replaced by measurements in M5:
+
+| | 30 fps | 60 fps |
+|---|---|---|
+| 720p | 3 Mbps | 5 Mbps |
+| 1080p | 5 Mbps | 8 Mbps |
+| 1440p | 9 Mbps | 15 Mbps |
+| 4K | 20 Mbps | 35 Mbps |
+
 ## Open questions
+- How to sign forwarded video cheaply, for example one signature covering a short run of frames.
 - How long members keep readable history, and whether channels can expire it.
 - Exact winner rule for competing commits, and its resistance to manipulation.
 - Binding between a user's identity and their two endpoint IDs.

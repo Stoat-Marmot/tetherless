@@ -12,6 +12,7 @@ Message, voice, file and screen content; identity and storage keys; members' IP 
 | Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume |
 | Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end; anyone can run a relay | Learns who talks to whom through it |
 | Member carrying a message | Delay or drop it, or see who a direct message is for | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata |
+| Viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
 | Mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
 | Unverified member | Read the groups they are in | Relay-only connections hide your IP | Can copy anything sent to them |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
