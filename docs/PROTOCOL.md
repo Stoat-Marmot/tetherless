@@ -54,6 +54,7 @@ A new person sends the invite secret only after the inviter has proved who they 
 
 ## Voice
 - Opus, 48 kHz, constant bitrate, 6 to 510 kbps per channel.
+- Planned: optional noise suppression on the speaker's own PC, before encoding and encryption. Never applied to music or bots.
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
 - Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
