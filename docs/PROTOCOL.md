@@ -7,10 +7,12 @@ Status: draft, version 0. Nothing here is stable.
 - Two endpoints per user with unrelated keys: **relay-only** (given to anyone) and **direct** (given only to verified contacts, inside an encrypted message).
 - Clients connect only to relays on their trusted list, whatever an invite or member says. Otherwise a member could name their own server as a relay and learn everyone's IP address.
 - The app opens and works without a relay. It connects when one answers, and tells members if its relay changes.
+- Planned for M3: the app shows, for each person, whether the connection is direct, through a relay, or down. It reports the path in use now, not the one it hoped for, and says why when a verified contact is on a relay. It never shows or logs IP addresses.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups
 - One MLS group per community, using only `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` ([decision](decisions/0002-mls-ciphersuite.md)).
+- Planned for M2b, after voice: each restricted channel has its own MLS group, so other members cannot decrypt it ([decision](decisions/0007-restricted-channels.md)).
 - Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
 - Past epochs are kept for at most 7 days.
@@ -35,6 +37,7 @@ A new person sends the invite secret only after the inviter has proved who they 
 ## Storage
 - One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step.
+- Everything one incoming item causes is saved together. Nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
 
 ## Files (proposed defaults, open to change)
@@ -53,6 +56,7 @@ A new person sends the invite secret only after the inviter has proved who they 
 
 ## Voice
 - Opus, 48 kHz, constant bitrate, 6 to 510 kbps per channel.
+- Planned: optional noise suppression on the speaker's own PC, before encoding and encryption. Never applied to music or bots.
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
 - Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
@@ -66,7 +70,8 @@ A new person sends the invite secret only after the inviter has proved who they 
 
 ## Screen sharing
 - Quality: 720p, 1080p, 1440p or 4K, each at 30 or 60 fps. The default is 1080p60. Quality is never raised above the source.
-- Hardware encoding only at 1440p and above. AV1 when the sharer and every viewer support it in hardware, otherwise H.264.
+- Hardware encoding only at 1440p and above. The app picks the first of AV1, H.265 and H.264 that the sharer can encode and every viewer can decode in hardware. H.264 is always available as the last choice.
+- H.265 uses only the support in Windows and the graphics card. The app never bundles its own H.265 software.
 - Video goes only to members who choose to watch.
 - Viewers with spare upload may forward the stream. Members share the media keys, so encryption alone would let a forwarder alter frames. Forwarded video must also carry proof that it came from the sharer. Forwarding stays off until that is built and tested.
 - The app measures upload, suggests a quality and lowers it under strain. Voice always gets bandwidth first.
@@ -82,6 +87,15 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 | 1080p | 5 Mbps | 8 Mbps |
 | 1440p | 9 Mbps | 15 Mbps |
 | 4K | 20 Mbps | 35 Mbps |
+
+## Names and pictures
+
+Planned for M2a. There are no accounts: a person is their identity key.
+
+- Each person picks a display name and, optionally, a small picture. Both are sent encrypted, and only to their communities.
+- Names are not unique. The app warns when two members' names look alike, and always shows who is verified. A name never proves who someone is.
+- A private nickname that you set for someone replaces their chosen name on your screen.
+- The app shrinks pictures and removes hidden details such as location before sending. It treats received pictures as unsafe: a fixed size limit, still images only, and never loaded from a web address.
 
 ## Open questions
 - How to sign forwarded video cheaply, for example one signature covering a short run of frames.

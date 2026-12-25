@@ -1,0 +1,41 @@
+# Testing with a friend
+
+About 20 minutes, with both of you on different home connections and on a call in another app.
+
+This is an experimental text window, not the finished app. Send only throwaway messages. The relay company, n0, can see both your IP addresses and when you connect, but not your messages.
+
+## Start
+
+1. Put `tetherless.exe` in a new folder and double-click it.
+2. If Windows says the publisher is unknown, check with each other that the file came from the right person before choosing to run it.
+3. If **Smart App Control** blocks it, stop there. Do not turn it off for this test.
+4. Wait for `Connected to a relay.` It can take up to 30 seconds.
+
+`WHO` below means the start of the other person's ID, which `/members` shows.
+
+## Steps
+
+| | Who | Do this | What should happen |
+|---|---|---|---|
+| 1 | Host | `/create`, then `/invite` | A long code starting with `tetherless0:` |
+| 2 | Host | Send the code privately | It works once and lasts 24 hours |
+| 3 | Friend | `/join` and the code | `You are in the group.` |
+| 4 | Both | Type a few messages | They arrive within a second or two |
+| 5 | Both | `/verify WHO` | You both see the same 60 digits. Read them out on the call. If they match, both type `/verified WHO` |
+| 6 | Friend | `/quit` | The window closes |
+| 7 | Host | Send a message, then `/history` | It says `waiting` |
+| 8 | Friend | Open the program again | The message arrives, and `waiting` goes away for the host. `/members` still shows the host as `(verified)` |
+| 9 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive. Note how long it takes |
+| 10 | Host | `/remove WHO`, then send a message | The friend is told, and does not see the message |
+
+## Write down
+
+- Any step that did something else, and exactly what the window said
+- How long steps 3, 4 and 9 took
+- Any Windows warning
+
+Never post an invite code or a screenshot of one.
+
+## Afterwards
+
+Type `/quit`. To remove everything, delete the program and the `Tetherless` folder in `%LOCALAPPDATA%`. That also deletes the test identity and messages for good.

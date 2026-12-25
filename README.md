@@ -10,7 +10,7 @@ Peer-to-peer text and voice chat with post-quantum end-to-end encryption. No cen
 
 ## Status
 
-Milestone 1: encrypted text from the command line, in progress. There is no usable app yet.
+Milestone 1 is done: encrypted text from the command line. The desktop app is next, so there is no app for everyday use yet.
 
 ## Building
 
