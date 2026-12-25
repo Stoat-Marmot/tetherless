@@ -48,6 +48,10 @@ A new person sends the invite secret only after the inviter has proved who they 
 
 ## Storage
 - One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- Only one app can have a profile, or any copy of it, open at a time.
+- Message keys must never be used twice. The profile counts everything it encrypts, and the same count is kept outside its folder, in the Windows registry. That count is saved before anything is sent.
+- A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split.
+- The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Someone who reads it repeatedly could see how often the profile sends.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step.
 - Everything one incoming item causes is saved together. Nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.

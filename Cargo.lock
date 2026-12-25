@@ -4749,6 +4749,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "windows-dpapi",
+ "windows-registry",
  "zeroize",
 ]
 

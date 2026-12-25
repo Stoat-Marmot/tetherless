@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, RelayUrl, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Engine, Node};
+use tetherless_client::{Engine, Marks, Node};
 use tetherless_net::Relays;
 use tokio::{
     io::{
@@ -52,7 +52,12 @@ impl Client {
     /// Does not wait for a relay, since missed messages can arrive before ours is ready.
     /// Returns our short ID from the greeting.
     async fn open(&mut self) -> String {
-        let engine = Engine::open(self.dir.path(), None).unwrap();
+        let engine = Engine::open_with(
+            self.dir.path(),
+            None,
+            Marks::Folder(self.dir.path().join("marks")),
+        )
+        .unwrap();
         let node = Node::start(engine, Relays::Test(self.relays.clone()))
             .await
             .unwrap();
@@ -173,6 +178,36 @@ async fn opens_without_a_relay() {
     timeout(Duration::from_secs(15), work).await.unwrap();
 }
 
+/// Someone restores an old copy of their profile folder. The app notices, and repairs itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_old_copy_is_added_back() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let ((mut a, _), (mut b, _)) = tokio::join!(Client::new(&map), Client::new(&map));
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    b.type_in("before the copy").await;
+    a.see("before the copy").await;
+    b.stop().await;
+    let saved = ["profile.db", "profile.key"]
+        .map(|name| (name, std::fs::read(b.dir.path().join(name)).unwrap()));
+    b.open().await;
+    b.type_in("after the copy").await;
+    a.see("after the copy").await;
+    b.stop().await;
+    for (name, bytes) in saved {
+        std::fs::write(b.dir.path().join(name), bytes).unwrap();
+    }
+
+    b.open().await;
+    b.see("replaced with an older copy").await;
+    b.see("You are in the group").await;
+    b.type_in("back again").await;
+    a.see("back again").await;
+    a.type_in("welcome back").await;
+    b.see("welcome back").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_clients() {
     let (map, _, _relay) = run_relay_server().await.unwrap();
@@ -257,7 +292,12 @@ async fn three_clients() {
         let mut client = client;
         client.stop().await;
         for file in std::fs::read_dir(client.dir.path()).unwrap() {
-            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let file = file.unwrap().path();
+            // The lock file is always empty, and cannot be read while the profile is open.
+            if file.is_dir() || file.metadata().unwrap().len() == 0 {
+                continue;
+            }
+            let bytes = std::fs::read(file).unwrap();
             for text in ["hello from", "during the split", "must not see"] {
                 assert!(!bytes.windows(text.len()).any(|w| w == text.as_bytes()));
             }

@@ -8,6 +8,7 @@ use tetherless_store::rusqlite;
 
 pub use engine::{Contact, Engine, Event, Item, Message, PostId};
 pub use node::Node;
+pub use tetherless_store::Marks;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -37,6 +38,10 @@ pub enum Error {
     NotAdmin,
     #[error("still catching up with the group, try again shortly")]
     Behind,
+    #[error(
+        "this profile was replaced with an older copy, so an admin's app must add you back before you can send"
+    )]
+    OldCopy,
     #[error("not connected to a relay yet")]
     Offline,
     #[error("the invite is wrong, used or expired")]

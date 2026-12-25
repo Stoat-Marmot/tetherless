@@ -4,7 +4,9 @@
 //! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,7 +20,7 @@ use tetherless_core::{
 use tetherless_crypto::{
     Group, Identity, Invite, InviteSecret, Mls, Newcomer, Payload, Rejoin, Verifier, key_package,
 };
-use tetherless_store::{MlsStorage, mls_storage, rusqlite};
+use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage, rusqlite};
 
 use crate::Error;
 
@@ -108,8 +110,14 @@ pub struct Engine {
     rejoins: BTreeMap<MemberId, Rejoin>,
     outbox: Vec<Item>,
     events: Vec<Event>,
+    /// The mark outside the profile folder, and what we last wrote there.
+    mark: Mark,
+    marked: Cell<u64>,
+    /// Set while this profile is an older copy of itself, to the mark it was behind.
+    old_copy: Option<u64>,
     #[doc(hidden)]
     pub clock_offset: u64,
+    _only_one: File,
 }
 
 impl std::fmt::Debug for Engine {
@@ -134,6 +142,69 @@ fn set_meta(db: &Connection, name: &str, value: &[u8]) -> Result<(), Error> {
         params![name, value],
     )?;
     Ok(())
+}
+
+fn meta_number(db: &Connection, name: &str) -> Result<Option<u64>, Error> {
+    let bytes = meta(db, name)?.map(|b| b.try_into().map_err(|_| Error::Damaged));
+    Ok(bytes.transpose()?.map(u64::from_le_bytes))
+}
+
+/// How many things we have encrypted for the group, plus a random start that hides the number.
+const ENCRYPTED: &str = "encrypted";
+const OLD_COPY: &str = "old_copy";
+
+/// Must be in the same transaction as the encryption it counts.
+fn count_encryption(db: &Connection) -> Result<(), Error> {
+    let count = meta_number(db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+    set_meta(db, ENCRYPTED, &(count + 1).to_le_bytes())
+}
+
+/// Compares the profile with its mark. Returns the mark now, and whether this is an old copy.
+fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error> {
+    let count = meta_number(db, ENCRYPTED)?;
+    let old_copy = meta_number(db, OLD_COPY)?;
+    match (mark.read()?, count) {
+        (Some(marked), count) if count.is_none_or(|c| c < marked) => {
+            // This may be an old copy of an old copy, so compare which mark it was behind.
+            if old_copy != Some(marked) {
+                let tx = Nested::begin(db)?;
+                forget_key_packages(&tx)?;
+                set_meta(&tx, OLD_COPY, &marked.to_le_bytes())?;
+                tx.commit()?;
+            }
+            Ok((marked, Some(marked)))
+        }
+        (_, Some(count)) => {
+            mark.write(count)?;
+            Ok((count, old_copy))
+        }
+        (_, None) => {
+            let mut start = [0; 8];
+            getrandom::fill(&mut start).map_err(|_| Error::Random)?;
+            // Leaves plenty of room to count up.
+            let start = u64::from_le_bytes(start) >> 2;
+            set_meta(db, ENCRYPTED, &start.to_le_bytes())?;
+            mark.write(start)?;
+            Ok((start, None))
+        }
+    }
+}
+
+/// Saves that we now have keys no other copy of this profile has ever had.
+fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> {
+    if let Some(marked) = old_copy {
+        set_meta(db, ENCRYPTED, &marked.to_le_bytes())?;
+        db.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+    }
+    Ok(())
+}
+
+/// Names the profile's mark. Made from the secret key, so it says nothing about whose it is.
+fn mark_name(me: &Identity) -> String {
+    let hash = Sha256::new_with_prefix(b"tetherless/profile-mark/0\0")
+        .chain_update(me.to_secret_bytes())
+        .finalize();
+    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A group of changes that is saved together or not at all. These can sit inside each other, and
@@ -231,6 +302,7 @@ fn write_post(
     content: &[u8],
     now: u64,
 ) -> Result<Item, Error> {
+    count_encryption(db)?;
     let body = group.encrypt(&mls(db)?, me, step, content)?;
     let id = post_id(step, &body);
     db.execute(
@@ -245,7 +317,14 @@ fn write_post(
 }
 
 impl Engine {
+    /// Opens a profile. Fails if it, or a copy of it, is already open.
     pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Self, Error> {
+        Self::open_with(folder, passphrase, Marks::system()?)
+    }
+
+    /// Tests keep their marks in a folder, so they leave nothing behind in the registry.
+    pub fn open_with(folder: &Path, passphrase: Option<&str>, marks: Marks) -> Result<Self, Error> {
+        let only_one = tetherless_store::lock(folder, "profile.lock")?;
         let db = tetherless_store::open(folder, passphrase)?;
         let me = match meta(&db, "identity")? {
             Some(bytes) => Identity::from_secret_bytes(&bytes)?,
@@ -256,6 +335,8 @@ impl Engine {
             }
         };
         let check = Verifier::new()?;
+        let mark = marks.claim(&mark_name(&me))?;
+        let (marked, old_copy) = check_mark(&db, &mark)?;
 
         let log = load_log(&db, &check)?;
         let mut engine = Self {
@@ -270,9 +351,14 @@ impl Engine {
             rejoins: BTreeMap::new(),
             outbox: Vec::new(),
             events: Vec::new(),
+            mark,
+            marked: Cell::new(marked),
+            old_copy,
             clock_offset: 0,
+            _only_one: only_one,
         };
         engine.reload()?;
+        engine.ask_to_rejoin()?;
         Ok(engine)
     }
 
@@ -293,7 +379,7 @@ impl Engine {
     ///
     /// If saving fails, forgets it all, including what was about to be sent. Otherwise messages
     /// could go out that were encrypted with keys we would use again.
-    fn together<T>(
+    pub(crate) fn together<T>(
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -302,17 +388,61 @@ impl Engine {
         // Changes made before an error are kept. Each part undoes its own unfinished work.
         let result = work(self);
         if let Err(e) = self.db.execute_batch("RELEASE together") {
-            if !self.db.is_autocommit() {
-                self.db.execute_batch("ROLLBACK")?;
-            }
             self.outbox.truncate(outbox);
             self.events.truncate(events);
-            self.rejoins.remove(&self.me.id());
-            self.log = load_log(&self.db, &self.check)?;
-            self.reload()?;
+            self.undo()?;
             return Err(e.into());
         }
         result
+    }
+
+    /// Drops anything unsaved and reads our state back from storage.
+    fn undo(&mut self) -> Result<(), Error> {
+        if !self.db.is_autocommit() {
+            self.db.execute_batch("ROLLBACK")?;
+        }
+        self.rejoins.remove(&self.me.id());
+        self.log = load_log(&self.db, &self.check)?;
+        self.reload()
+    }
+
+    /// Makes the engine safe to use after a panic. That can leave changes unsaved, and later ones
+    /// would then look saved but be lost on exit, along with the record of which keys were used.
+    pub fn recover(&mut self) -> Result<(), Error> {
+        self.outbox.clear();
+        self.events.clear();
+        self.group = None;
+        self.undo()
+    }
+
+    /// Records outside the profile how far it has got. Must succeed before anything is sent, so
+    /// an older copy of the profile can always be recognised.
+    fn save_mark(&self) -> Result<(), Error> {
+        if !self.db.is_autocommit() {
+            return Err(Error::Damaged);
+        }
+        if self.old_copy.is_some() {
+            return Ok(());
+        }
+        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        if count != self.marked.get() {
+            self.mark.write(count)?;
+            self.marked.set(count);
+        }
+        Ok(())
+    }
+
+    /// True if the profile was replaced with an older copy. It can read but not send until an
+    /// admin adds it back, since it would use the same keys twice.
+    pub fn is_old_copy(&self) -> bool {
+        self.old_copy.is_some()
+    }
+
+    fn check_may_encrypt(&self) -> Result<(), Error> {
+        match self.old_copy {
+            Some(_) => Err(Error::OldCopy),
+            None => Ok(()),
+        }
     }
 
     /// The key for our relay-only endpoint. Kept, so invites still work after a restart.
@@ -378,7 +508,10 @@ impl Engine {
     /// True once we can read and send with the current members.
     pub fn is_current(&self) -> bool {
         let Some(log) = &self.log else { return false };
-        self.group.is_some() && self.position == Some(log.tip()) && self.is_member(self.me())
+        self.group.is_some()
+            && self.old_copy.is_none()
+            && self.position == Some(log.tip())
+            && self.is_member(self.me())
     }
 
     /// Our rank in the current member list.
@@ -386,7 +519,11 @@ impl Engine {
         self.roster().map_or(Rank::NONE, |r| r.rank(self.me()))
     }
 
+    /// Returns what to send now. Holds everything back if the mark cannot be saved.
     pub fn take_outbox(&mut self) -> Vec<Item> {
+        if self.save_mark().is_err() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.outbox)
     }
 
@@ -407,7 +544,9 @@ impl Engine {
         let id = log.community();
         save_step(&tx, id, &signed.encode(), None)?;
         save_position(&tx, id, &group)?;
+        save_fresh_keys(&tx, self.old_copy)?;
         tx.commit()?;
+        self.old_copy = None;
         (self.log, self.group, self.position) = (Some(log), Some(group), Some(id));
         self.announce()?;
         Ok(id)
@@ -416,6 +555,7 @@ impl Engine {
     /// Makes an invite and remembers only its fingerprint.
     pub fn create_invite(&mut self) -> Result<Invite, Error> {
         let community = self.community().ok_or(Error::NotMember)?;
+        self.check_may_encrypt()?;
         if !self.is_current() || self.my_rank() == Rank::NONE {
             return Err(Error::NotAdmin);
         }
@@ -527,6 +667,7 @@ impl Engine {
         newcomers: &[Newcomer],
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
+        self.check_may_encrypt()?;
         let log = self.log.as_mut().ok_or(Error::NotMember)?;
         let at = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
@@ -548,6 +689,7 @@ impl Engine {
         }
 
         let tx = Nested::begin(&self.db)?;
+        count_encryption(&tx)?;
         let payload = group
             .commit(&mls(&tx)?, &self.me, at, &changes, newcomers)?
             .encode();
@@ -584,6 +726,7 @@ impl Engine {
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err(Error::BadLength);
         }
+        self.check_may_encrypt()?;
         if !self.is_current() {
             return Err(Error::Behind);
         }
@@ -608,6 +751,7 @@ impl Engine {
         content: &[u8],
         also: impl FnOnce(&Connection) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.check_may_encrypt()?;
         let now = self.now();
         let step = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
@@ -837,6 +981,7 @@ impl Engine {
     }
 
     pub fn steps_missing_from(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<Item>, Error> {
+        self.save_mark()?;
         type Row = ([u8; 32], Vec<u8>, Option<Vec<u8>>);
         let rows: Vec<Row> = self
             .db
@@ -851,6 +996,7 @@ impl Engine {
     }
 
     pub fn posts_missing_from(&self, have: &BTreeSet<PostId>) -> Result<Vec<Item>, Error> {
+        self.save_mark()?;
         // Finds which are missing before reading any bodies, since most peers lack very few.
         // Left to choose, SQLite may read the whole table to avoid sorting.
         let ids: Vec<[u8; 32]> = self
@@ -1028,6 +1174,9 @@ impl Engine {
                 _ => Group::join(&mls, &payload, &first, &roster).map(|g| self.group = Some(g)),
             };
             let saved = result.map_err(Error::from).and_then(|()| {
+                if joins {
+                    save_fresh_keys(&tx, self.old_copy)?;
+                }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
                 group.forget_old_epochs(&mls)?;
                 save_position(&tx, next, group)?;
@@ -1051,6 +1200,7 @@ impl Engine {
             }
             self.position = Some(next);
             if joins {
+                self.old_copy = None;
                 self.events.push(Event::Joined);
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
@@ -1250,7 +1400,8 @@ impl Engine {
         let Some(log) = &self.log else {
             return Ok(false);
         };
-        if self.is_current() || self.next_move()?.is_some() || self.group.is_none() {
+        let has_keys = self.group.is_some() || self.is_old_copy();
+        if self.is_current() || self.next_move()?.is_some() || !has_keys {
             return Ok(false);
         }
         Ok(self.is_member(self.me()) || log.carry_over().add.contains(&self.me()))
