@@ -31,3 +31,13 @@ They block commits containing likely secrets or Windows user folder paths. They 
 ## Licence
 
 [AGPL-3.0-only](LICENSE). If you distribute a modified version, or let people use one over a network, you must offer them its source code. Contributions are accepted under the same licence.
+
+## Try the test client
+
+This is a plain command-line client for testing, not the app. It uses iroh's public relays, which can see your IP address and when you connect, but not your messages.
+
+```
+cargo run -p tetherless-cli -- --profile some-folder
+```
+
+Type `/help` for commands. Building on Windows needs the Visual Studio C++ tools, CMake and Strawberry Perl.

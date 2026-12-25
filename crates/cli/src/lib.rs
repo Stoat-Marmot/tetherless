@@ -1,0 +1,231 @@
+//! A plain text client for testing. Reads commands from one stream and prints to another.
+
+use std::io;
+
+use tetherless_client::{Engine, Error, Event, Message, Node};
+use tetherless_core::{MemberId, Rank};
+use tetherless_crypto::{Invite, safety_number};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    sync::broadcast::error::RecvError,
+};
+
+const HELP: &str = "\
+/create            start a community
+/invite            make a single-use invite, valid for 24 hours
+/join INVITE       join a community
+/members           list members and who is connected
+/history           show all messages, and whether yours have reached anyone
+/verify WHO        show the safety number to compare in person or on a call
+/verified WHO      record that the numbers matched
+/name WHO NAME     set a private nickname
+/admins [WHO ...]  set the admins, most senior first
+/remove WHO        remove a member
+/quit              stop
+Anything else is sent as a message. WHO is a nickname or the start of an ID.";
+
+/// Runs until `/quit` or the input ends.
+pub async fn run(
+    node: &Node,
+    input: impl AsyncBufRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let mut events = node.events();
+    let mut lines = input.lines();
+    say(
+        &mut output,
+        &format!(
+            "You are {}. Type /help for commands.",
+            node.with(|e| short(e.me()))
+        ),
+    )
+    .await?;
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else { return Ok(()) };
+                let line = line.trim();
+                if line == "/quit" {
+                    return Ok(());
+                }
+                let reply = match command(node, line).await {
+                    Ok(reply) => reply,
+                    Err(e) => format!("Error: {e}"),
+                };
+                if !reply.is_empty() {
+                    say(&mut output, &reply).await?;
+                }
+            }
+            event = events.recv() => match event {
+                Ok(event) => {
+                    if let Some(text) = node.with(|e| describe(e, &event)) {
+                        say(&mut output, &text).await?;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => say(&mut output, "Some lines were skipped. See /history.").await?,
+                Err(RecvError::Closed) => return Ok(()),
+            }
+        }
+    }
+}
+
+async fn say(output: &mut (impl AsyncWrite + Unpin), text: &str) -> io::Result<()> {
+    output.write_all(printable(text).as_bytes()).await?;
+    output.write_all(b"\n").await?;
+    output.flush().await
+}
+
+/// Other people's text could contain codes that control the terminal, so strip them.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+fn short(id: MemberId) -> String {
+    id.0[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn label(engine: &Engine, id: MemberId) -> String {
+    let name = engine.name(id).ok().flatten();
+    let mark = if engine.is_verified(id).unwrap_or(false) {
+        " (verified)"
+    } else {
+        ""
+    };
+    match name {
+        Some(name) => format!("{name} [{}]{mark}", short(id)),
+        None => format!("{}{mark}", short(id)),
+    }
+}
+
+fn describe(engine: &Engine, event: &Event) -> Option<String> {
+    match event {
+        Event::Message(m) => Some(format!(
+            "<{}> {}",
+            label(engine, m.author),
+            one_line(&m.text)
+        )),
+        Event::Joined => Some("You are in the group.".into()),
+        Event::Removed => Some("You were removed from the community.".into()),
+        Event::MembersChanged => None,
+    }
+}
+
+/// Keeps a message from faking extra lines.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+fn find(engine: &Engine, who: &str) -> Result<MemberId, Error> {
+    let roster = engine.roster().ok_or(Error::NotMember)?;
+    let mut found = roster.members().iter().copied().filter(|id| {
+        let named = engine.name(*id).ok().flatten().is_some_and(|n| n == who);
+        named || (who.len() >= 4 && short(*id).starts_with(who))
+    });
+    match (found.next(), found.next()) {
+        (Some(id), None) => Ok(id),
+        _ => Err(Error::UnknownPerson),
+    }
+}
+
+async fn command(node: &Node, line: &str) -> Result<String, Error> {
+    let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim();
+    Ok(match word {
+        "" => String::new(),
+        "/help" => HELP.into(),
+        "/create" => {
+            node.with(|e| e.create_community())?;
+            "Community created. You are the owner.".into()
+        }
+        "/invite" => {
+            let invite = node.with(|e| e.create_invite())?;
+            format!("Send this privately to one person:\n{}", invite.to_text())
+        }
+        "/join" => {
+            node.join(&Invite::from_text(rest)?).await?;
+            String::new()
+        }
+        "/members" => members(node)?,
+        "/history" => node.with(|e| {
+            let me = e.me();
+            let line = |m: &Message| {
+                let state = match (m.author == me, m.held) {
+                    (true, false) => " (waiting: nobody else has this yet)",
+                    _ => "",
+                };
+                format!("<{}> {}{state}", label(e, m.author), one_line(&m.text))
+            };
+            Ok::<_, Error>(
+                e.messages()?
+                    .iter()
+                    .map(line)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })?,
+        "/verify" => node.with(|e| {
+            let who = find(e, rest)?;
+            Ok::<_, Error>(format!(
+                "Compare this number with {}. Both of you must see the same digits:\n{}",
+                label(e, who),
+                safety_number(e.me(), who)
+            ))
+        })?,
+        "/verified" => node.with(|e| {
+            let who = find(e, rest)?;
+            e.set_verified(who, true)?;
+            Ok::<_, Error>(format!("Marked {} as verified.", short(who)))
+        })?,
+        "/name" => {
+            let (who, name) = rest.split_once(' ').ok_or(Error::UnknownPerson)?;
+            node.with(|e| {
+                let who = find(e, who)?;
+                e.set_name(who, &printable(name))
+            })?;
+            "Saved.".into()
+        }
+        "/admins" => node.with(|e| {
+            let admins = rest
+                .split_whitespace()
+                .map(|w| find(e, w))
+                .collect::<Result<Vec<_>, _>>()?;
+            e.set_admins(admins)?;
+            Ok::<_, Error>("Admins updated.".into())
+        })?,
+        "/remove" => node.with(|e| {
+            let who = find(e, rest)?;
+            e.remove(who)?;
+            Ok::<_, Error>(format!("Removed {}.", short(who)))
+        })?,
+        _ if word.starts_with('/') => "Unknown command. Type /help.".into(),
+        _ => {
+            node.with(|e| e.send(line))?;
+            String::new()
+        }
+    })
+}
+
+fn members(node: &Node) -> Result<String, Error> {
+    let online = node.connected();
+    node.with(|e| {
+        let roster = e.roster().ok_or(Error::NotMember)?;
+        let mut people: Vec<_> = roster.members().iter().copied().collect();
+        people.sort_by_key(|id| (roster.rank(*id), *id));
+        let lines = people.into_iter().map(|id| {
+            let role = match roster.rank(id) {
+                Rank::OWNER => ", owner",
+                Rank::NONE => "",
+                _ => ", admin",
+            };
+            let state = match id == e.me() {
+                true => "you",
+                false if online.contains(&id) => "connected",
+                false => "not connected",
+            };
+            format!("{}{role}, {state}", label(e, id))
+        });
+        Ok(lines.collect::<Vec<_>>().join("\n"))
+    })
+}

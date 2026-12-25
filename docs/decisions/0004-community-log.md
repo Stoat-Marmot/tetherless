@@ -56,6 +56,8 @@ The answer depends only on which headers a device has, never on the order they a
 - If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list.
 - A device that has not yet heard about a removal can briefly follow the removed admin's version.
 - A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
+- For up to 7 days, a removed member can write messages that look as if they were sent before their removal. Members refuse them from that person directly, but one passed on by someone else is accepted.
+- A current member can fill others' disks, up to 50,000 carried messages of 64 KB. The answer is to remove them.
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.

@@ -23,6 +23,18 @@ Status: draft, version 0. Nothing here is stable.
 - Carried direct messages are optional, padded to fixed sizes, limited in number and size, and deleted after 7 days.
 - Mailbox nodes are optional. No feature may depend on one.
 
+### How two members sync
+1. The dialler proves who they are. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
+2. They swap lists of community log steps and send what the other lacks, then do the same for encrypted messages.
+3. The connection stays open, and new items are passed on as they appear.
+
+A new person sends the invite secret only after the inviter has proved who they are. Lists are sent in full for now, which is fine for thousands of messages but not for millions.
+
+## Storage
+- One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- Group keys and messages change in one transaction, so a crash cannot leave them out of step.
+- Deleted rows are overwritten. An SSD may still keep old encrypted copies.
+
 ## Files (proposed defaults, open to change)
 - Up to 100 MB per file, any type. Community admins can change the limit.
 - Up to 25 MB through a relay.

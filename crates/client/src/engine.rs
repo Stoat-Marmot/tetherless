@@ -245,6 +245,17 @@ impl Engine {
         Ok(())
     }
 
+    /// The key for our relay-only endpoint. Kept, so invites still work after a restart.
+    pub fn endpoint_secret(&self) -> Result<[u8; 32], Error> {
+        if let Some(saved) = meta(&self.db, "endpoint")? {
+            return saved.try_into().map_err(|_| Error::Damaged);
+        }
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).map_err(|_| Error::Random)?;
+        set_meta(&self.db, "endpoint", &secret)?;
+        Ok(secret)
+    }
+
     pub fn now(&self) -> u64 {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -277,6 +288,10 @@ impl Engine {
 
     pub fn roster(&self) -> Option<&Roster> {
         self.log.as_ref().map(Log::roster)
+    }
+
+    pub fn log_tip(&self) -> Option<HeaderId> {
+        self.log.as_ref().map(Log::tip)
     }
 
     pub fn is_member(&self, id: MemberId) -> bool {
@@ -631,6 +646,28 @@ impl Engine {
         Ok(())
     }
 
+    /// A private nickname, never sent to anyone.
+    pub fn set_name(&mut self, member: MemberId, name: &str) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO contacts (member, name) VALUES (?1, ?2)
+             ON CONFLICT (member) DO UPDATE SET name = ?2",
+            params![member.0, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn name(&self, member: MemberId) -> Result<Option<String>, Error> {
+        let found = self
+            .db
+            .query_row(
+                "SELECT name FROM contacts WHERE member = ?1",
+                [member.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.flatten())
+    }
+
     pub fn is_verified(&self, member: MemberId) -> Result<bool, Error> {
         let found = self
             .db
@@ -663,6 +700,12 @@ impl Engine {
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         Ok(ids.into_iter().map(PostId).collect())
+    }
+
+    /// Whether we take messages from a peer. Stops removed members filling our disk.
+    pub fn may_post(&self, peer: MemberId) -> bool {
+        let lost = |l: &Log| l.carry_over().add.contains(&peer);
+        self.is_member(peer) || self.log.as_ref().is_some_and(lost)
     }
 
     /// Whether a peer may receive an item. A removed member may see their own removal, and any
@@ -767,7 +810,7 @@ impl Engine {
                 None => {
                     // The invite named the community, so nothing else can start our log.
                     if self.community() != Some(id) {
-                        return Err(Error::BadItem);
+                        return Err(Error::OutOfOrder);
                     }
                     self.log = Some(Log::new(signed, &self.check)?);
                 }
@@ -1018,8 +1061,13 @@ impl Engine {
                 params![content, self.position.ok_or(Error::NotMember)?.0],
                 |r| r.get(0),
             )?;
-            if !again {
-                self.post(&content, |_| Ok(()))?;
+            if again {
+                continue;
+            }
+            match postcard::from_bytes(&content) {
+                // An old address would replace the current one.
+                Ok(Content::Presence { .. }) => self.announce()?,
+                _ => self.post(&content, |_| Ok(()))?,
             }
         }
         Ok(())

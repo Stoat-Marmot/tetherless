@@ -17,6 +17,11 @@ impl Rank {
     pub const OWNER: Self = Self(0);
     /// Everyone without a role, including people who are not members.
     pub const NONE: Self = Self(u32::MAX);
+
+    /// How many admins and owners come before this one.
+    pub fn position(self) -> u32 {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

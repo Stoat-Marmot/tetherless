@@ -469,3 +469,47 @@ fn tampered_items_are_refused() {
             .is_err()
     );
 }
+
+/// Even with a request that is properly signed, a removed member is not let back in.
+#[test]
+fn removed_member_gets_nothing_and_cannot_rejoin() {
+    let [mut a, mut b, _c, mut d] = four();
+    a.engine.remove(d.id()).unwrap();
+    a.say("secret");
+    give(&a, &mut b);
+    let steps = a
+        .engine
+        .steps_missing_from(&d.engine.step_ids().unwrap())
+        .unwrap();
+    assert!(
+        steps.iter().all(|s| a.engine.may_send(d.id(), s)),
+        "his own removal"
+    );
+    assert!(!a.engine.may_post(d.id()) && b.engine.may_post(a.id()));
+    for post in a.engine.posts_missing_from(&Default::default()).unwrap() {
+        assert!(!a.engine.may_send(d.id(), &post));
+    }
+
+    let tip = a.engine.log_tip().unwrap();
+    let mls = {
+        let mut e = Peer::new(9);
+        e.engine
+            .start_join(&a.engine.create_invite().unwrap())
+            .unwrap()
+    };
+    let request = d.engine.identity().sign_rejoin(tip, mls).unwrap();
+    a.engine.receive(Item::Rejoin(request)).unwrap();
+    assert!(!a.engine.needs_repair().unwrap());
+
+    // Nor does he see what happens after he left.
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    let after = a
+        .engine
+        .steps_missing_from(&b.engine.step_ids().unwrap())
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert!(!a.engine.may_send(d.id(), &after[0]));
+    sync(&mut [&mut a, &mut d]);
+    assert!(!d.texts().contains(&"secret".to_string()));
+}

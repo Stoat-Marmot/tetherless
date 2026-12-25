@@ -1,11 +1,13 @@
 //! One device's view of its community. The command line and the desktop app both use this.
 
 pub mod engine;
+pub mod node;
 
 use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
 pub use engine::{Contact, Engine, Event, Item, Message, PostId};
+pub use node::Node;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -19,6 +21,12 @@ pub enum Error {
     Log(#[from] InsertError),
     #[error("not allowed: {0}")]
     Denied(#[from] Denied),
+    #[error(transparent)]
+    Net(#[from] tetherless_net::Error),
+    #[error("the inviter did not let us in, or went offline")]
+    NotAdmitted,
+    #[error("no single member matches that")]
+    UnknownPerson,
     #[error("the profile is damaged")]
     Damaged,
     #[error("this profile already belongs to a community")]
