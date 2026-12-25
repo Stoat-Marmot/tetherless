@@ -11,6 +11,7 @@ Status: draft, version 0. Nothing here is stable.
 
 ## Groups
 - One MLS group per community, using only `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` ([decision](decisions/0002-mls-ciphersuite.md)).
+- Planned for M2: each restricted channel has its own MLS group, so other members cannot decrypt it ([decision](decisions/0007-restricted-channels.md)).
 - Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
 - Past epochs are kept for at most 7 days.
