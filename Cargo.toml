@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["spikes"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package."*"]
+opt-level = 1

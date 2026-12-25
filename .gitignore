@@ -1,0 +1,10 @@
+/target
+node_modules/
+dist/
+*.db
+*.db-*
+*.key
+*.pem
+.env*
+*.log
+/.cargo/config.toml

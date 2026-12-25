@@ -1,0 +1,21 @@
+# p2p-voice
+
+Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` before changing `crypto` or `net` code.
+
+## Commands
+- `cargo test --workspace --locked`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo fmt --all --check`
+- `cargo deny check`
+
+## Invariants
+- Connections accept only the `X25519MLKEM768` key exchange. No classical fallback.
+- The relay-only endpoint has no IP transport and never shares an IP address.
+- Direct endpoint IDs go only to verified contacts.
+- Relays and mailboxes only ever hold ciphertext.
+- Never log keys, plaintext, invites or IP addresses.
+- No custom cryptographic primitives.
+- Voice uses constant bitrate with DTX off by default.
+
+## Status
+`spikes/` is throwaway proof code. Do not build product code on it.

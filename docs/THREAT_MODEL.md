@@ -1,0 +1,28 @@
+# Threat model
+
+Status: draft. Review at every milestone.
+
+## What we protect
+Message, voice, file and screen content; identity and storage keys; members' IP addresses from people they have not verified.
+
+## Adversaries
+
+| Adversary | Can do | Defence | Remaining risk |
+|---|---|---|---|
+| Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume |
+| Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end; anyone can run a relay | Learns who talks to whom through it |
+| Mailbox operator | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
+| Unverified member | Read the groups they are in | Relay-only connections hide your IP | Can copy anything sent to them |
+| Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
+| Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
+| Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |
+
+## Not protected against
+- Malware on a member's device.
+- An observer who can correlate traffic timing across the network. This is not Tor.
+- Verified contacts learning your IP address. That is the trade for lower delay.
+
+## Known weaknesses
+- Old group keys are kept for up to 7 days so members can recover from splits. This weakens forward secrecy.
+- Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer.
+- The post-quantum MLS suites follow an IETF draft and may change.
