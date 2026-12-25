@@ -547,3 +547,30 @@ fn a_failed_save_leaves_nothing_half_done() {
     sync(&mut [&mut a, &mut b]);
     assert_eq!(a.texts(), ["hello", "reply"]);
 }
+
+/// Old steps from someone who has been removed are ignored, so they cannot fill anyone's disk.
+#[test]
+fn old_dated_steps_from_a_removed_admin_are_ignored() {
+    let [mut a, b, _c, d] = four();
+    let old = a.engine.log_tip().unwrap();
+    let step = |n: u8| Item::Step {
+        signed: b
+            .engine
+            .identity()
+            .sign_header(Header::child(old, b.id(), vec![], [n; 32]))
+            .unwrap()
+            .encode(),
+        payload: None,
+    };
+    // One arrives while Bob is still an admin, so it is kept. The owner's own work wins.
+    a.engine.remove(d.id()).unwrap();
+    a.engine.receive(step(0)).unwrap();
+    a.engine.remove(b.id()).unwrap();
+    a.engine.take_outbox();
+    for n in 1..100 {
+        a.engine.receive(step(n)).unwrap();
+    }
+    assert!(a.engine.take_outbox().is_empty(), "not passed on either");
+    let a = a.restart();
+    assert!(a.engine.is_current() && !a.engine.is_member(b.id()));
+}

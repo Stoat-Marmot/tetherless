@@ -60,6 +60,11 @@ impl Roster {
         self.owner
     }
 
+    /// Highest rank first. The owner is not listed.
+    pub fn admins(&self) -> &[MemberId] {
+        &self.admins
+    }
+
     pub fn members(&self) -> &BTreeSet<MemberId> {
         &self.members
     }

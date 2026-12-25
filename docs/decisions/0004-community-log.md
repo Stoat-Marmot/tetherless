@@ -30,7 +30,17 @@ Starting at the first header, wherever a header has several valid children:
 
 Removing or demoting someone always takes a person above them. So a removed or demoted admin who signs an old-dated version loses to the version that contains that decision. Once the owner has built on a version, nobody else can replace what came before.
 
-The answer depends only on which headers a device has, never on the order they arrived.
+The answer never depends on the order headers arrived in.
+
+### Which headers are kept
+
+A former admin keeps their signing key, so they could sign old-dated headers forever. To stop them filling the log:
+
+- A device ignores new headers from anyone without authority in the winning version. These cannot change the winner: whoever removed or demoted the author was more senior, and that work already counts for more. They are also skipped when deciding what to redo.
+- Headers that arrived while their author still had authority are kept, so devices may hold different sets. They still agree on the winner and on what to redo.
+- If someone who outranks the author built on an ignored header, it is accepted the next time it arrives. Otherwise a device could never follow that person's version.
+- When the admin list changes, a device asks its peers again for anything it ignored.
+- At most 2,000 headers are kept from any one admin. The owner has no limit, so can always remove them.
 
 ### After a split
 
@@ -48,6 +58,7 @@ The answer depends only on which headers a device has, never on the order they a
 | Retry commits to win | No effect. Rank decides, and the hash matters only between one admin's own versions |
 | Removed or demoted admin signs an old-dated version | Loses to the version containing the decision, which a more senior person made |
 | Removed or demoted admin hopes honest admins will carry over their old-dated changes | Ignored, because the author no longer has the authority |
+| Removed or demoted admin signs endless old-dated headers | Ignored, and not passed on |
 | Ordinary member signs a header | Rejected as unauthorised |
 | Two admins remove each other | Impossible. Only the higher-ranked one can remove the other |
 
@@ -60,6 +71,8 @@ The answer depends only on which headers a device has, never on the order they a
 - A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
 - For up to 7 days, a removed member can write messages that look as if they were sent before their removal. Members refuse them from that person directly, but one passed on by someone else is accepted.
 - A current member can fill others' disks, up to 50,000 carried messages of 64 KB. The answer is to remove them.
+- A current admin can add up to 2,000 steps, each with up to 4 MB of data. Two admins working together can exceed that. The answer is to remove them.
+- An admin who reaches 2,000 steps can make no more changes.
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.
