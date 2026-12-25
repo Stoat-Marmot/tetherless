@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+openmls = { version = "0.10", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential.workspace = true
 openmls_libcrux_crypto.workspace = true
 openmls_traits.workspace = true
@@ -18,6 +19,7 @@ data-encoding = "2"
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 proptest.workspace = true

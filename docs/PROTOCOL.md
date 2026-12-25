@@ -12,6 +12,9 @@ Status: draft, version 0. Nothing here is stable.
 - Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
 - Past epochs are kept for at most 7 days.
+- Every commit renews its author's keys. Members refuse a commit that does anything its signed header does not say.
+- Message lengths are rounded up to a multiple of 256 bytes.
+- A removed member is sent their own removal, and nothing after it.
 
 ## Delivery
 - Members keep every encrypted community message for up to 7 days and pass on what others are missing ([decision](decisions/0003-member-carried-delivery.md)).

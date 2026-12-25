@@ -1,9 +1,11 @@
-//! Identities, invites and contact verification. MLS groups join this crate next.
+//! Identities, invites, contact verification and MLS groups.
 
+pub mod group;
 pub mod identity;
 pub mod invite;
 
-pub use identity::{ConnectionProof, Identity, Side, Verifier, safety_number};
+pub use group::{Group, Mls, Newcomer, Payload, key_package};
+pub use identity::{ConnectionProof, Identity, Rejoin, Side, Verifier, safety_number};
 pub use invite::{Invite, InviteSecret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -14,4 +16,8 @@ pub enum Error {
     BadSignature,
     #[error("this is not a valid invite")]
     BadInvite,
+    #[error("the encrypted group failed")]
+    Group,
+    #[error("the group data is wrong or does not match its signed header")]
+    BadGroupData,
 }

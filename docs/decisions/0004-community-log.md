@@ -35,7 +35,10 @@ The answer depends only on which headers a device has, never on the order they a
 
 - An admin on the winning version re-adds members who followed another version.
 - Valid removals from the losing versions are applied again, then valid additions.
-- Senders resend their own messages from a losing version, with the same message ID so nobody sees duplicates.
+- A member stuck on a losing version signs a request to be added back, naming the latest step they know. It stops counting once they are added again, so it cannot be replayed.
+- Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
+- If a winning step's encrypted half is missing or does not match its header, someone who outranks its author can replace it.
+- Admins repair in rank order, a few seconds apart, so they rarely clash.
 
 ## Attacks considered
 
@@ -52,6 +55,9 @@ The answer depends only on which headers a device has, never on the order they a
 - An owner or admin who has not been removed can undo a lower-ranked admin's recent work. They already control membership.
 - If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list.
 - A device that has not yet heard about a removal can briefly follow the removed admin's version.
+- A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
+- Repairs need someone on the winning version who is an admin and online.
+- An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.
 
 ## Bots

@@ -1,0 +1,471 @@
+//! Whole communities in one process. Items are passed by hand, so tests can cut the network
+//! wherever they like.
+
+use tempfile::TempDir;
+use tetherless_client::{Engine, Error, Event, Item};
+use tetherless_core::{Change, Header, MemberId, SignedHeader};
+use tetherless_crypto::Payload;
+
+const RELAY: &str = "https://relay.example/";
+
+struct Peer {
+    engine: Engine,
+    dir: TempDir,
+}
+
+impl Peer {
+    fn new(n: u8) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), None).unwrap();
+        engine.set_address([n; 32], RELAY.into()).unwrap();
+        Self { engine, dir }
+    }
+
+    fn id(&self) -> MemberId {
+        self.engine.me()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.engine
+            .messages()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
+    }
+
+    fn say(&mut self, text: &str) {
+        self.engine.send(text).unwrap();
+    }
+
+    fn restart(mut self) -> Self {
+        let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
+        drop(self);
+        Self {
+            engine: Engine::open(dir.path(), None).unwrap(),
+            dir,
+        }
+    }
+}
+
+/// Gives `to` everything it lacks and may have. Returns what was sent.
+fn give(from: &Peer, to: &mut Peer) -> Vec<Item> {
+    let mut sent = Vec::new();
+    for posts in [false, true] {
+        let items = if posts {
+            from.engine
+                .posts_missing_from(&to.engine.post_ids().unwrap())
+        } else {
+            from.engine
+                .steps_missing_from(&to.engine.step_ids().unwrap())
+        };
+        for item in items.unwrap() {
+            if from.engine.may_send(to.id(), &item) {
+                match to.engine.receive(item.clone()) {
+                    Ok(_) | Err(Error::OutOfOrder) => {}
+                    Err(e) => panic!("{e}"),
+                }
+                sent.push(item);
+            }
+        }
+    }
+    sent
+}
+
+fn sync(group: &mut [&mut Peer]) {
+    // Enough rounds for a request, its answer, and passing both along.
+    for _ in 0..4 {
+        for i in 0..group.len() {
+            for j in 0..group.len() {
+                if i != j {
+                    let [a, b] = group.get_disjoint_mut([i, j]).unwrap();
+                    give(a, b);
+                }
+            }
+        }
+    }
+}
+
+fn admit(inviter: &mut Peer, joiners: &mut [&mut Peer]) {
+    let mut waiting = Vec::new();
+    for joiner in joiners.iter_mut() {
+        let invite = inviter.engine.create_invite().unwrap();
+        let package = joiner.engine.start_join(&invite).unwrap();
+        waiting.push(
+            inviter
+                .engine
+                .check_join(joiner.id(), &invite.secret, &package)
+                .unwrap(),
+        );
+    }
+    inviter.engine.admit(waiting).unwrap();
+    for joiner in joiners {
+        give(inviter, joiner);
+        assert!(joiner.engine.is_current(), "joined");
+    }
+}
+
+/// Alice owns the community. Bob and Carol are admins, in that order. Dave is a member.
+fn four() -> [Peer; 4] {
+    let [mut a, mut b, mut c, mut d] = [1, 2, 3, 4].map(Peer::new);
+    a.engine.create_community().unwrap();
+    admit(&mut a, &mut [&mut b, &mut c, &mut d]);
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    [a, b, c, d]
+}
+
+fn assert_together(group: &[&Peer]) {
+    let first = group[0];
+    for p in group {
+        assert!(p.engine.is_current(), "caught up");
+        assert_eq!(p.engine.roster(), first.engine.roster());
+    }
+}
+
+fn sorted(mut texts: Vec<String>) -> Vec<String> {
+    texts.sort();
+    texts
+}
+
+#[test]
+fn chat_then_remove() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.say("hello");
+    d.say("hi");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    for p in [&a, &b, &c, &d] {
+        assert_eq!(sorted(p.texts()), ["hello", "hi"]);
+        let known = p.engine.contacts().unwrap();
+        assert_eq!(
+            known.iter().filter(|k| k.member != p.id()).count(),
+            3,
+            "knows the others"
+        );
+    }
+
+    b.engine.remove(d.id()).unwrap();
+    b.say("without dave");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c]);
+    assert_eq!(c.texts().last().unwrap(), "without dave");
+    assert!(
+        d.engine.take_events().contains(&Event::Removed),
+        "he is told"
+    );
+    assert!(matches!(d.engine.send("still here?"), Err(Error::Behind)));
+
+    // Even if someone leaks him the ciphertext, he cannot read it.
+    for item in a
+        .engine
+        .posts_missing_from(&d.engine.post_ids().unwrap())
+        .unwrap()
+    {
+        let _ = d.engine.receive(item);
+    }
+    assert!(!d.texts().contains(&"without dave".to_string()));
+}
+
+#[test]
+fn message_arrives_after_its_sender_left() {
+    let [mut a, mut b, mut c, _d] = four();
+    a.say("I am off now");
+    give(&a, &mut b);
+    drop(a);
+    give(&b, &mut c);
+    assert_eq!(c.texts(), ["I am off now"]);
+}
+
+/// Bob outranks Carol, so his version wins. Carol's removal and both sides' messages survive.
+#[test]
+fn split_heals_without_losing_anything() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    assert_together(&[&a, &b, &c, &d, &e]);
+
+    let mut f = Peer::new(6);
+    admit(&mut b, &mut [&mut f]);
+    b.say("from bob's side");
+    sync(&mut [&mut a, &mut b, &mut f]);
+    a.say("from alice's side");
+    sync(&mut [&mut a, &mut b, &mut f]);
+
+    c.engine.remove(e.id()).unwrap();
+    c.say("from carol's side");
+    sync(&mut [&mut c, &mut d, &mut e]);
+    d.say("from dave's side");
+    sync(&mut [&mut c, &mut d]);
+
+    // The two halves meet. Repeat as the running app would, admins in rank order.
+    for _ in 0..4 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e, &mut f]);
+        for admin in [&mut a, &mut b, &mut c] {
+            if admin.engine.needs_repair().unwrap() {
+                admin.engine.repair().unwrap();
+                break;
+            }
+        }
+    }
+    assert_together(&[&a, &b, &c, &d, &f]);
+    assert!(
+        !a.engine.is_member(e.id()),
+        "Carol's removal was applied again"
+    );
+    assert!(!e.engine.is_current());
+    let everything = [
+        "from alice's side",
+        "from bob's side",
+        "from carol's side",
+        "from dave's side",
+    ];
+    for p in [&a, &b, &c, &d] {
+        assert_eq!(sorted(p.texts()), everything);
+    }
+    // Frank joined on Bob's side during the split. Messages sent again go to everyone in the
+    // group now, so he reads those too. See "Accepted weaknesses" in decision 0004.
+    assert_eq!(sorted(f.texts()), everything);
+    assert!(!e.texts().contains(&"from alice's side".to_string()));
+}
+
+/// Someone who joined on the losing side is brought across.
+#[test]
+fn newcomer_on_the_losing_side_is_kept() {
+    let [mut a, mut b, mut c, d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut c, &mut [&mut e]);
+    a.engine.remove(d.id()).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut e]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &c, &e]);
+    e.say("made it");
+    sync(&mut [&mut a, &mut b, &mut c, &mut e]);
+    assert_eq!(b.texts(), ["made it"]);
+}
+
+#[test]
+fn ten_people_join_at_once_through_two_admins() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut new: Vec<Peer> = (10..20).map(Peer::new).collect();
+    let (first, second) = new.split_at_mut(5);
+    // Both admins commit without seeing each other's step.
+    admit(&mut b, &mut first.iter_mut().collect::<Vec<_>>());
+    admit(&mut c, &mut second.iter_mut().collect::<Vec<_>>());
+    for _ in 0..3 {
+        let mut all: Vec<&mut Peer> = vec![&mut a, &mut b, &mut c, &mut d];
+        all.extend(new.iter_mut());
+        sync(&mut all);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    let mut all: Vec<&Peer> = vec![&a, &b, &c, &d];
+    all.extend(new.iter());
+    assert_together(&all);
+    assert_eq!(a.engine.roster().unwrap().members().len(), 14);
+}
+
+#[test]
+fn invites_work_once_and_expire() {
+    let [mut a, ..] = four();
+    let (mut e, mut f) = (Peer::new(5), Peer::new(6));
+    let invite = a.engine.create_invite().unwrap();
+    let e_package = e.engine.start_join(&invite).unwrap();
+    let f_package = f.engine.start_join(&invite).unwrap();
+    // Frank cannot pass off Erin's key package as his own.
+    assert!(
+        a.engine
+            .check_join(f.id(), &invite.secret, &e_package)
+            .is_err()
+    );
+    // Both ask at the same moment with the same invite: only one gets in.
+    let one = a
+        .engine
+        .check_join(e.id(), &invite.secret, &e_package)
+        .unwrap();
+    let two = a
+        .engine
+        .check_join(f.id(), &invite.secret, &f_package)
+        .unwrap();
+    a.engine.admit(vec![one, two]).unwrap();
+    assert!(a.engine.is_member(e.id()) && !a.engine.is_member(f.id()));
+    assert!(
+        a.engine
+            .check_join(f.id(), &invite.secret, &f_package)
+            .is_err()
+    );
+
+    let late = a.engine.create_invite().unwrap();
+    a.engine.clock_offset = 25 * 60 * 60;
+    assert!(
+        a.engine
+            .check_join(f.id(), &late.secret, &f_package)
+            .is_err()
+    );
+}
+
+/// An admin signs a step whose encrypted half is nonsense. Someone senior can replace it.
+#[test]
+fn unusable_step_from_a_dishonest_admin_is_replaced() {
+    let [mut a, mut b, c, mut d] = four();
+    let payload = c
+        .engine
+        .steps_missing_from(&Default::default())
+        .unwrap()
+        .into_iter()
+        .find_map(|i| match i {
+            Item::Step { payload, .. } => payload,
+            _ => None,
+        })
+        .unwrap();
+    let tip = {
+        let Some(Item::Step { signed, .. }) = c
+            .engine
+            .steps_missing_from(&Default::default())
+            .unwrap()
+            .pop()
+        else {
+            panic!()
+        };
+        SignedHeader::decode(&signed).unwrap().header.id()
+    };
+    let header = Header::child(
+        tip,
+        c.id(),
+        vec![Change::Remove(d.id())],
+        Payload::hash(&payload),
+    );
+    let signed = c.engine.identity().sign_header(header).unwrap().encode();
+    let bad = Item::Step {
+        signed,
+        payload: Some(payload),
+    };
+    for p in [&mut a, &mut b, &mut d] {
+        p.engine.receive(bad.clone()).unwrap();
+        assert!(!p.engine.is_current());
+    }
+    // Bob outranks Carol and removes her, which also undoes the bad step.
+    b.engine.remove(c.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut d]);
+    b.say("sorted");
+    sync(&mut [&mut a, &mut b, &mut d]);
+    for _ in 0..2 {
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+        sync(&mut [&mut a, &mut b, &mut d]);
+    }
+    assert_together(&[&a, &b, &d]);
+    assert_eq!(d.texts(), ["sorted"]);
+}
+
+#[test]
+fn everything_survives_a_restart() {
+    let [mut a, mut b, ..] = four();
+    a.say("before");
+    sync(&mut [&mut a, &mut b]);
+    let (mut a, mut b) = (a.restart(), b.restart());
+    assert_eq!(b.texts(), ["before"]);
+    a.say("after");
+    b.say("reply");
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(sorted(a.texts()), ["after", "before", "reply"]);
+    assert_eq!(sorted(b.texts()), ["after", "before", "reply"]);
+}
+
+#[test]
+fn carried_messages_expire_and_stay_gone() {
+    let [mut a, mut b, mut c, _d] = four();
+    a.say("old news");
+    give(&a, &mut b);
+    b.engine.clock_offset = 8 * 24 * 60 * 60;
+    b.engine.expire().unwrap();
+    assert!(
+        b.engine
+            .posts_missing_from(&Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(b.texts(), ["old news"], "readable history stays");
+    // Alice still has the ciphertext, but Bob does not take it back.
+    assert!(
+        give(&a, &mut b)
+            .iter()
+            .all(|i| !matches!(i, Item::Post { .. }))
+    );
+    give(&a, &mut c);
+    assert_eq!(c.texts(), ["old news"]);
+}
+
+#[test]
+fn nothing_readable_is_passed_on_or_stored() {
+    let secret = "a very recognisable secret message";
+    let has = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+    let [mut a, mut b, ..] = four();
+    a.say(secret);
+    let sent = give(&a, &mut b);
+    assert!(b.texts().contains(&secret.to_string()));
+    for item in &sent {
+        let (Item::Post { body, .. } | Item::Step { signed: body, .. }) = item else {
+            continue;
+        };
+        assert!(!has(body, secret.as_bytes()) && !has(body, RELAY.as_bytes()));
+    }
+    assert!(
+        sent.iter().any(|i| matches!(i, Item::Post { .. })),
+        "something was checked"
+    );
+    for p in [&a, &b] {
+        for file in std::fs::read_dir(p.dir.path()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!has(&bytes, secret.as_bytes()) && !has(&bytes, RELAY.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn tampered_items_are_refused() {
+    let [mut a, mut b, _c, _d] = four();
+    a.say("original");
+    let Some(Item::Post { step, mut body }) = a
+        .engine
+        .posts_missing_from(&b.engine.post_ids().unwrap())
+        .unwrap()
+        .pop()
+    else {
+        panic!()
+    };
+    let last = body.len() - 1;
+    body[last] ^= 1;
+    b.engine.receive(Item::Post { step, body }).unwrap();
+    assert!(b.texts().is_empty());
+    // The real one still gets through afterwards.
+    give(&a, &mut b);
+    assert_eq!(b.texts(), ["original"]);
+
+    let Some(Item::Step {
+        signed,
+        payload: Some(mut p),
+    }) = a
+        .engine
+        .steps_missing_from(&Default::default())
+        .unwrap()
+        .pop()
+    else {
+        panic!()
+    };
+    p[100] ^= 1;
+    assert!(
+        b.engine
+            .receive(Item::Step {
+                signed,
+                payload: Some(p)
+            })
+            .is_err()
+    );
+}

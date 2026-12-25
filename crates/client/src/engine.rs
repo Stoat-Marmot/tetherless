@@ -1,0 +1,1200 @@
+//! Everything one device knows and decides about its community. No networking.
+//!
+//! Items arrive from anyone, in any order. The engine checks them, stores them, reads what it
+//! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tetherless_core::{
+    Change, Header, HeaderId, InsertError, Log, MemberId, Rank, Roster, SignedHeader,
+};
+use tetherless_crypto::{
+    Group, Identity, Invite, InviteSecret, Mls, Newcomer, Payload, Rejoin, Verifier, key_package,
+};
+use tetherless_store::{MlsStorage, mls_storage, rusqlite};
+
+use crate::Error;
+
+/// How long members carry each other's encrypted messages.
+pub const CARRY_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub const INVITE_SECONDS: u64 = 24 * 60 * 60;
+/// Longest text a person can send, in bytes.
+pub const MAX_TEXT: usize = 8 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+const MAX_CARRIED: u64 = 50_000;
+/// Most posts named in one request, so the request itself stays under `MAX_BODY`.
+const MAX_MISSING: usize = 500;
+
+const PENDING: i64 = 0;
+const READ: i64 = 1;
+const UNREADABLE: i64 = 2;
+const REQUESTED: i64 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PostId(pub [u8; 32]);
+
+/// Something members pass between each other. Carriers can check it but never read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Item {
+    Step {
+        signed: Vec<u8>,
+        payload: Option<Vec<u8>>,
+    },
+    Post {
+        step: HeaderId,
+        body: Vec<u8>,
+    },
+    Rejoin(Rejoin),
+}
+
+/// What is inside an encrypted post.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Content {
+    Text {
+        id: [u8; 16],
+        sent: u64,
+        text: String,
+    },
+    /// Where to reach the author: always their relay-only endpoint.
+    Presence { endpoint: [u8; 32], relay: String },
+    /// Posts the author was entitled to read but could not, because of a split.
+    Missing(Vec<PostId>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Message(Message),
+    Joined,
+    Removed,
+    MembersChanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub author: MemberId,
+    pub sent: u64,
+    pub text: String,
+    /// For our own messages: someone else has a copy, so we can go offline.
+    pub held: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contact {
+    pub member: MemberId,
+    pub endpoint: [u8; 32],
+    pub relay: String,
+}
+
+pub struct Engine {
+    db: Connection,
+    me: Identity,
+    check: Verifier,
+    log: Option<Log>,
+    group: Option<Group>,
+    /// The step our MLS group is at.
+    position: Option<HeaderId>,
+    address: Option<([u8; 32], String)>,
+    /// Steps whose encrypted half did not work. Not retried until restart.
+    broken: BTreeSet<HeaderId>,
+    rejoins: BTreeMap<MemberId, Rejoin>,
+    outbox: Vec<Item>,
+    events: Vec<Event>,
+    #[doc(hidden)]
+    pub clock_offset: u64,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
+}
+
+fn meta(db: &Connection, name: &str) -> Result<Option<Vec<u8>>, Error> {
+    Ok(db
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+fn set_meta(db: &Connection, name: &str, value: &[u8]) -> Result<(), Error> {
+    db.execute(
+        "INSERT OR REPLACE INTO meta VALUES (?1, ?2)",
+        params![name, value],
+    )?;
+    Ok(())
+}
+
+fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+    postcard::to_allocvec(value).expect("our own types always encode")
+}
+
+fn post_id(step: HeaderId, body: &[u8]) -> PostId {
+    let hash = Sha256::new_with_prefix(b"tetherless/post/0\0")
+        .chain_update(step.0)
+        .chain_update(body);
+    PostId(hash.finalize().into())
+}
+
+fn mls(db: &Connection) -> Result<Mls<MlsStorage<'_>>, Error> {
+    Ok(Mls::new(mls_storage(db))?)
+}
+
+fn save_step(
+    db: &Connection,
+    id: HeaderId,
+    signed: &[u8],
+    payload: Option<&[u8]>,
+) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO steps (id, signed, payload) VALUES (?1, ?2, ?3)",
+        params![id.0, signed, payload],
+    )?;
+    Ok(())
+}
+
+fn save_position(db: &Connection, step: HeaderId, group: &Group) -> Result<(), Error> {
+    set_meta(db, "position", &step.0)?;
+    set_meta(db, "group", group.id())
+}
+
+/// Encrypts and stores one post of our own.
+fn write_post(
+    db: &Connection,
+    me: &Identity,
+    group: &mut Group,
+    step: HeaderId,
+    content: &[u8],
+    now: u64,
+) -> Result<Item, Error> {
+    let body = group.encrypt(&mls(db)?, me, step, content)?;
+    let id = post_id(step, &body);
+    db.execute(
+        "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id.0, step.0, body, now as i64, READ],
+    )?;
+    db.execute(
+        "INSERT INTO sent VALUES (?1, ?2, ?3)",
+        params![id.0, content, step.0],
+    )?;
+    Ok(Item::Post { step, body })
+}
+
+impl Engine {
+    pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Self, Error> {
+        let db = tetherless_store::open(folder, passphrase)?;
+        let me = match meta(&db, "identity")? {
+            Some(bytes) => Identity::from_secret_bytes(&bytes)?,
+            None => {
+                let me = Identity::generate()?;
+                set_meta(&db, "identity", &me.to_secret_bytes())?;
+                me
+            }
+        };
+        let check = Verifier::new()?;
+
+        let steps: Vec<Vec<u8>> = db
+            .prepare("SELECT signed FROM steps ORDER BY seq")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut log = None;
+        for signed in steps {
+            let signed = SignedHeader::decode(&signed).ok_or(Error::Damaged)?;
+            match &mut log {
+                None => log = Some(Log::new(signed, &check).map_err(|_| Error::Damaged)?),
+                Some(l) => drop(l.insert(signed, &check).map_err(|_| Error::Damaged)?),
+            }
+        }
+        let mut engine = Self {
+            db,
+            me,
+            check,
+            log,
+            group: None,
+            position: None,
+            address: None,
+            broken: BTreeSet::new(),
+            rejoins: BTreeMap::new(),
+            outbox: Vec::new(),
+            events: Vec::new(),
+            clock_offset: 0,
+        };
+        engine.reload()?;
+        Ok(engine)
+    }
+
+    /// Reads our MLS group back from storage, after starting or a cancelled transaction.
+    fn reload(&mut self) -> Result<(), Error> {
+        self.position = match meta(&self.db, "position")? {
+            Some(p) => Some(HeaderId(p.try_into().map_err(|_| Error::Damaged)?)),
+            None => None,
+        };
+        self.group = match meta(&self.db, "group")? {
+            Some(id) => Group::load(&mls(&self.db)?, &id)?,
+            None => None,
+        };
+        Ok(())
+    }
+
+    pub fn now(&self) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        now + self.clock_offset
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.me
+    }
+
+    pub fn verifier(&self) -> &Verifier {
+        &self.check
+    }
+
+    pub fn me(&self) -> MemberId {
+        self.me.id()
+    }
+
+    pub fn community(&self) -> Option<HeaderId> {
+        match &self.log {
+            Some(log) => Some(log.community()),
+            None => meta(&self.db, "joining")
+                .ok()??
+                .try_into()
+                .ok()
+                .map(HeaderId),
+        }
+    }
+
+    pub fn roster(&self) -> Option<&Roster> {
+        self.log.as_ref().map(Log::roster)
+    }
+
+    pub fn is_member(&self, id: MemberId) -> bool {
+        self.roster().is_some_and(|r| r.members().contains(&id))
+    }
+
+    /// True for current members and anyone who ever was one, on any version of the log.
+    pub fn was_ever_member(&self, id: MemberId) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|(_, _, r)| r.members().contains(&id)))
+    }
+
+    /// True once we can read and send with the current members.
+    pub fn is_current(&self) -> bool {
+        let Some(log) = &self.log else { return false };
+        self.group.is_some() && self.position == Some(log.tip()) && self.is_member(self.me())
+    }
+
+    /// Our rank in the current member list.
+    pub fn my_rank(&self) -> Rank {
+        self.roster().map_or(Rank::NONE, |r| r.rank(self.me()))
+    }
+
+    pub fn take_outbox(&mut self) -> Vec<Item> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    // Creating and joining
+
+    pub fn create_community(&mut self) -> Result<HeaderId, Error> {
+        if self.community().is_some() {
+            return Err(Error::AlreadyInCommunity);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let (group, hash) = Group::create(&mls(&tx)?, &self.me)?;
+        let signed = self.me.sign_header(Header::first(self.me.id(), hash))?;
+        let log = Log::new(signed.clone(), &self.check)?;
+        let id = log.community();
+        save_step(&tx, id, &signed.encode(), None)?;
+        save_position(&tx, id, &group)?;
+        tx.commit()?;
+        (self.log, self.group, self.position) = (Some(log), Some(group), Some(id));
+        self.announce()?;
+        Ok(id)
+    }
+
+    /// Makes an invite and remembers only its fingerprint.
+    pub fn create_invite(&mut self) -> Result<Invite, Error> {
+        let community = self.community().ok_or(Error::NotMember)?;
+        if !self.is_current() || self.my_rank() == Rank::NONE {
+            return Err(Error::NotAdmin);
+        }
+        let (endpoint, relay) = self.address.clone().ok_or(Error::Offline)?;
+        let secret = InviteSecret::generate()?;
+        let expires = self.now() + INVITE_SECONDS;
+        self.db.execute(
+            "INSERT INTO invites VALUES (?1, ?2)",
+            params![secret.fingerprint(), expires as i64],
+        )?;
+        Ok(Invite {
+            community,
+            inviter: self.me(),
+            relay_only_endpoint: endpoint,
+            relay_url: relay,
+            expires,
+            secret,
+        })
+    }
+
+    pub fn invite_is_valid(&self, fingerprint: &[u8; 32]) -> Result<bool, Error> {
+        let expires: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT expires FROM invites WHERE fingerprint = ?1",
+                [fingerprint],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(expires.is_some_and(|e| self.now() < e as u64))
+    }
+
+    /// Prepares to join. Returns the key package to give the inviter.
+    pub fn start_join(&mut self, invite: &Invite) -> Result<Vec<u8>, Error> {
+        if self.log.is_some() {
+            return Err(Error::AlreadyInCommunity);
+        }
+        if invite.is_expired(self.now()) {
+            return Err(Error::BadInvite);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        set_meta(&tx, "joining", &invite.community.0)?;
+        let package = key_package(&mls(&tx)?, &self.me)?;
+        tx.commit()?;
+        Ok(package)
+    }
+
+    /// Checks someone's request to join. `peer` is who the connection proved they are.
+    pub fn check_join(
+        &self,
+        peer: MemberId,
+        secret: &InviteSecret,
+        package: &[u8],
+    ) -> Result<([u8; 32], Newcomer), Error> {
+        let fingerprint = secret.fingerprint();
+        let newcomer = Newcomer::parse(&mls(&self.db)?, package)?;
+        if !self.invite_is_valid(&fingerprint)? || newcomer.id != peer || self.is_member(peer) {
+            return Err(Error::BadInvite);
+        }
+        Ok((fingerprint, newcomer))
+    }
+
+    /// Adds everyone waiting in one step. Each invite is used up in the same transaction.
+    pub fn admit(&mut self, waiting: Vec<([u8; 32], Newcomer)>) -> Result<(), Error> {
+        let (mut used, mut newcomers, mut changes) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for (fingerprint, newcomer) in waiting {
+            let id = newcomer.id;
+            let fresh = !self.is_member(id) && !changes.contains(&Change::Add(id));
+            if fresh && self.invite_is_valid(&fingerprint)? && used.insert(fingerprint) {
+                changes.push(Change::Add(id));
+                newcomers.push(newcomer);
+            }
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.commit(changes, &newcomers, &used)
+    }
+
+    // Changing membership
+
+    pub fn remove(&mut self, id: MemberId) -> Result<(), Error> {
+        self.commit(vec![Change::Remove(id)], &[], &BTreeSet::new())
+    }
+
+    pub fn set_admins(&mut self, admins: Vec<MemberId>) -> Result<(), Error> {
+        self.commit(vec![Change::SetAdmins(admins)], &[], &BTreeSet::new())
+    }
+
+    fn commit(
+        &mut self,
+        changes: Vec<Change>,
+        newcomers: &[Newcomer],
+        used_invites: &BTreeSet<[u8; 32]>,
+    ) -> Result<(), Error> {
+        let result = self.try_commit(changes, newcomers, used_invites);
+        if result.is_err() {
+            self.reload()?;
+        }
+        result?;
+        self.settle()
+    }
+
+    fn try_commit(
+        &mut self,
+        changes: Vec<Change>,
+        newcomers: &[Newcomer],
+        used_invites: &BTreeSet<[u8; 32]>,
+    ) -> Result<(), Error> {
+        let log = self.log.as_mut().ok_or(Error::NotMember)?;
+        let at = self.position.ok_or(Error::NotMember)?;
+        let group = self.group.as_mut().ok_or(Error::NotMember)?;
+        let roster = log.roster_at(at).ok_or(Error::NotMember)?;
+        // Normally we build on the latest step. If that step is unusable, someone who outranks
+        // its author may replace it.
+        let path = log.winning_path();
+        let index = path.iter().position(|p| *p == at).ok_or(Error::Behind)?;
+        if let Some(next) = path.get(index + 1) {
+            let author = log.get(*next).ok_or(Error::Damaged)?.header.author;
+            if !self.broken.contains(next) || roster.rank(self.me.id()) >= roster.rank(author) {
+                return Err(Error::Behind);
+            }
+        }
+        // Check permission before touching any keys.
+        roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
+
+        let tx = self.db.unchecked_transaction()?;
+        let payload = group
+            .commit(&mls(&tx)?, &self.me, at, &changes, newcomers)?
+            .encode();
+        let header = Header::child(at, self.me.id(), changes, Payload::hash(&payload));
+        let signed = self.me.sign_header(header)?;
+        let id = signed.header.id();
+        save_step(&tx, id, &signed.encode(), Some(&payload))?;
+        save_position(&tx, id, group)?;
+        for fingerprint in used_invites {
+            tx.execute("DELETE FROM invites WHERE fingerprint = ?1", [fingerprint])?;
+        }
+        tx.commit()?;
+        self.outbox.push(Item::Step {
+            signed: signed.encode(),
+            payload: Some(payload),
+        });
+        let added = signed
+            .header
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::Add(_)));
+        log.insert(signed, &self.check)?;
+        self.position = Some(id);
+        self.events.push(Event::MembersChanged);
+        if added {
+            self.announce()?;
+        }
+        Ok(())
+    }
+
+    // Messages
+
+    pub fn send(&mut self, text: &str) -> Result<(), Error> {
+        if text.is_empty() || text.len() > MAX_TEXT {
+            return Err(Error::BadLength);
+        }
+        if !self.is_current() {
+            return Err(Error::Behind);
+        }
+        let (id, now) = (random_id()?, self.now());
+        let content = Content::Text {
+            id,
+            sent: now,
+            text: text.into(),
+        };
+        let me = self.me();
+        self.post(&encode(&content), |tx| {
+            tx.execute(
+                "INSERT INTO messages (author, id, sent, text) VALUES (?1, ?2, ?3, ?4)",
+                params![me.0, id, now as i64, text],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn post(
+        &mut self,
+        content: &[u8],
+        also: impl FnOnce(&Connection) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let now = self.now();
+        let step = self.position.ok_or(Error::NotMember)?;
+        let group = self.group.as_mut().ok_or(Error::NotMember)?;
+        let tx = self.db.unchecked_transaction()?;
+        let result = write_post(&tx, &self.me, group, step, content, now)
+            .and_then(|item| also(&tx).map(|()| item))
+            .and_then(|item| tx.commit().map(|()| item).map_err(Error::from));
+        match result {
+            Ok(item) => self.outbox.push(item),
+            Err(e) => {
+                self.reload()?;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn messages(&self) -> Result<Vec<Message>, Error> {
+        let rows = self
+            .db
+            .prepare("SELECT author, sent, text, held FROM messages ORDER BY seq")?
+            .query_map([], |r| {
+                Ok(Message {
+                    author: MemberId(r.get(0)?),
+                    sent: r.get::<_, i64>(1)? as u64,
+                    text: r.get(2)?,
+                    held: r.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Another member says they stored this post.
+    pub fn mark_held(&mut self, post: PostId) -> Result<(), Error> {
+        let content: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT message FROM sent WHERE post = ?1", [post.0], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(Ok(Content::Text { id, .. })) = content.map(|c| postcard::from_bytes(&c)) {
+            self.db.execute(
+                "UPDATE messages SET held = 1 WHERE author = ?1 AND id = ?2",
+                params![self.me().0, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    // Contacts
+
+    /// Tells the engine where this device can be reached, so it can tell other members.
+    pub fn set_address(
+        &mut self,
+        relay_only_endpoint: [u8; 32],
+        relay: String,
+    ) -> Result<(), Error> {
+        self.address = Some((relay_only_endpoint, relay));
+        if self.is_current() {
+            self.announce()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn announce(&mut self) -> Result<(), Error> {
+        let Some((endpoint, relay)) = self.address.clone() else {
+            return Ok(());
+        };
+        self.post(&encode(&Content::Presence { endpoint, relay }), |_| Ok(()))
+    }
+
+    /// Current members we know how to reach.
+    pub fn contacts(&self) -> Result<Vec<Contact>, Error> {
+        let all: Vec<Contact> = self
+            .db
+            .prepare("SELECT member, endpoint, relay FROM contacts WHERE endpoint IS NOT NULL")?
+            .query_map([], |r| {
+                Ok(Contact {
+                    member: MemberId(r.get(0)?),
+                    endpoint: r.get(1)?,
+                    relay: r.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        // While joining there is no roster yet, and the only contact is the inviter.
+        let known = self.roster().is_some();
+        Ok(all
+            .into_iter()
+            .filter(|c| !known || self.was_ever_member(c.member))
+            .collect())
+    }
+
+    pub fn save_contact(&mut self, c: &Contact) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO contacts (member, endpoint, relay) VALUES (?1, ?2, ?3)
+             ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3",
+            params![c.member.0, c.endpoint, c.relay],
+        )?;
+        Ok(())
+    }
+
+    /// Records that the safety numbers matched.
+    pub fn set_verified(&mut self, member: MemberId, verified: bool) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO contacts (member, verified) VALUES (?1, ?2)
+             ON CONFLICT (member) DO UPDATE SET verified = ?2",
+            params![member.0, verified],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_verified(&self, member: MemberId) -> Result<bool, Error> {
+        let found = self
+            .db
+            .query_row(
+                "SELECT verified FROM contacts WHERE member = ?1",
+                [member.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.unwrap_or(false))
+    }
+
+    // Passing items between members
+
+    /// Steps we hold in full.
+    pub fn step_ids(&self) -> Result<BTreeSet<HeaderId>, Error> {
+        let ids: Vec<[u8; 32]> = self
+            .db
+            .prepare("SELECT id FROM steps WHERE payload IS NOT NULL OR seq = 1")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids.into_iter().map(HeaderId).collect())
+    }
+
+    /// Every post we have seen, including expired ones, so nobody sends them again.
+    pub fn post_ids(&self) -> Result<BTreeSet<PostId>, Error> {
+        let ids: Vec<[u8; 32]> = self
+            .db
+            .prepare("SELECT id FROM posts")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids.into_iter().map(PostId).collect())
+    }
+
+    /// Whether a peer may receive an item. A removed member may see their own removal, and any
+    /// version in which they still belong, but nothing after it.
+    pub fn may_send(&self, peer: MemberId, item: &Item) -> bool {
+        if self.is_member(peer) {
+            return true;
+        }
+        let (Some(log), Item::Step { signed, .. }) = (&self.log, item) else {
+            return false;
+        };
+        // Someone added on a losing version needs the winning one before they can ask to be kept.
+        log.carry_over().add.contains(&peer)
+            || SignedHeader::decode(signed)
+                .and_then(|s| s.header.parent)
+                .and_then(|p| log.roster_at(p))
+                .is_some_and(|r| r.members().contains(&peer))
+    }
+
+    pub fn steps_missing_from(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<Item>, Error> {
+        type Row = ([u8; 32], Vec<u8>, Option<Vec<u8>>);
+        let rows: Vec<Row> = self
+            .db
+            .prepare("SELECT id, signed, payload FROM steps ORDER BY seq")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(id, ..)| !have.contains(&HeaderId(*id)))
+            .map(|(_, signed, payload)| Item::Step { signed, payload })
+            .collect())
+    }
+
+    pub fn posts_missing_from(&self, have: &BTreeSet<PostId>) -> Result<Vec<Item>, Error> {
+        let rows: Vec<([u8; 32], [u8; 32], Vec<u8>)> = self
+            .db
+            .prepare("SELECT id, step, body FROM posts WHERE body IS NOT NULL ORDER BY seq")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let posts = rows
+            .into_iter()
+            .filter(|(id, ..)| !have.contains(&PostId(*id)))
+            .map(|(_, step, body)| Item::Post {
+                step: HeaderId(step),
+                body,
+            });
+        Ok(posts
+            .chain(self.rejoins.values().cloned().map(Item::Rejoin))
+            .collect())
+    }
+
+    /// Takes in an item from anyone. New ones are queued to pass on. Returns a stored post's ID.
+    pub fn receive(&mut self, item: Item) -> Result<Option<PostId>, Error> {
+        match item {
+            Item::Step { signed, payload } => {
+                if self.receive_step(signed, payload)? {
+                    self.settle()?;
+                }
+                Ok(None)
+            }
+            Item::Post { step, body } => {
+                let id = post_id(step, &body);
+                if self.receive_post(id, step, body)? {
+                    self.settle()?;
+                }
+                Ok(Some(id))
+            }
+            Item::Rejoin(request) => {
+                if self.rejoin_is_useful(&request) {
+                    self.rejoins.insert(request.member(), request.clone());
+                    self.outbox.push(Item::Rejoin(request));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn receive_step(&mut self, bytes: Vec<u8>, payload: Option<Vec<u8>>) -> Result<bool, Error> {
+        let signed = SignedHeader::decode(&bytes).ok_or(Error::BadItem)?;
+        let id = signed.header.id();
+        if let Some(p) = &payload {
+            Payload::decode(p)?;
+            if signed.header.commit != Payload::hash(p) {
+                return Err(Error::BadItem);
+            }
+        }
+        if self.log.as_ref().is_some_and(|l| l.get(id).is_some()) {
+            let Some(p) = &payload else { return Ok(false) };
+            let filled = self.db.execute(
+                "UPDATE steps SET payload = ?2 WHERE id = ?1 AND payload IS NULL",
+                params![id.0, p],
+            )?;
+            if filled == 0 {
+                return Ok(false);
+            }
+        } else {
+            match &mut self.log {
+                Some(log) => drop(log.insert(signed, &self.check).map_err(|e| match e {
+                    InsertError::MissingParent(_) => Error::OutOfOrder,
+                    e => Error::from(e),
+                })?),
+                None => {
+                    // The invite named the community, so nothing else can start our log.
+                    if self.community() != Some(id) {
+                        return Err(Error::BadItem);
+                    }
+                    self.log = Some(Log::new(signed, &self.check)?);
+                }
+            }
+            save_step(&self.db, id, &bytes, payload.as_deref())?;
+            self.events.push(Event::MembersChanged);
+        }
+        self.outbox.push(Item::Step {
+            signed: bytes,
+            payload,
+        });
+        Ok(true)
+    }
+
+    fn receive_post(&mut self, id: PostId, step: HeaderId, body: Vec<u8>) -> Result<bool, Error> {
+        if body.len() > MAX_BODY {
+            return Err(Error::BadItem);
+        }
+        if self.log.as_ref().is_none_or(|l| l.get(step).is_none()) {
+            return Err(Error::OutOfOrder);
+        }
+        let carried: i64 = self.db.query_row(
+            "SELECT count(*) FROM posts WHERE body IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if carried as u64 >= MAX_CARRIED {
+            return Err(Error::Full);
+        }
+        let new = self.db.execute(
+            "INSERT OR IGNORE INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.0, step.0, body, self.now() as i64, PENDING],
+        )?;
+        if new == 1 {
+            self.outbox.push(Item::Post { step, body });
+        }
+        Ok(new == 1)
+    }
+
+    // Catching up
+
+    /// Moves to the latest step we can reach, reads what we can, and asks for what we cannot.
+    fn settle(&mut self) -> Result<(), Error> {
+        self.advance()?;
+        self.read_posts()?;
+        self.ask_for_missing()?;
+        self.ask_to_rejoin()
+    }
+
+    fn payload(&self, id: HeaderId) -> Result<Option<Payload>, Error> {
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT payload FROM steps WHERE id = ?1", [id.0], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(bytes.map(|b| Payload::decode(&b)).transpose()?)
+    }
+
+    fn advance(&mut self) -> Result<(), Error> {
+        let mut announce = false;
+        while let Some(next) = self.next_move()? {
+            let me = self.me();
+            let log = self.log.as_ref().ok_or(Error::NotMember)?;
+            let header = log.get(next).ok_or(Error::Damaged)?.header.clone();
+            let roster = log.roster_at(next).ok_or(Error::Damaged)?.clone();
+            let first = log
+                .get(log.community())
+                .ok_or(Error::Damaged)?
+                .header
+                .clone();
+            let payload = self.payload(next)?.ok_or(Error::Damaged)?;
+            let joins = adds(&header, me);
+            let was_member = self.is_in_group();
+
+            // Reads first anything sent before this step, while its keys are still current.
+            self.read_posts()?;
+            let tx = self.db.unchecked_transaction()?;
+            let mls = mls(&tx)?;
+            let result = match &mut self.group {
+                Some(group) if !joins => group.apply(&mls, &header, &payload),
+                _ => Group::join(&mls, &payload, &first, &roster).map(|g| self.group = Some(g)),
+            };
+            let saved = result.map_err(Error::from).and_then(|()| {
+                let group = self.group.as_mut().ok_or(Error::Damaged)?;
+                group.forget_old_epochs(&mls)?;
+                save_position(&tx, next, group)?;
+                set_meta(
+                    &tx,
+                    "joined",
+                    &if joins {
+                        next.0.to_vec()
+                    } else {
+                        meta(&tx, "joined")?.unwrap_or_default()
+                    },
+                )?;
+                Ok(())
+            });
+            drop(mls);
+            let saved = saved.and_then(|()| Ok(tx.commit()?));
+            if saved.is_err() {
+                self.broken.insert(next);
+                self.reload()?;
+                continue;
+            }
+            self.position = Some(next);
+            if joins {
+                self.events.push(Event::Joined);
+            } else if was_member && !roster.members().contains(&me) {
+                self.events.push(Event::Removed);
+            }
+            announce |= joins || header.changes.iter().any(|c| matches!(c, Change::Add(_)));
+        }
+        if announce && self.is_current() {
+            self.announce()?;
+        }
+        Ok(())
+    }
+
+    fn is_in_group(&self) -> bool {
+        let at = self.position.and_then(|p| self.log.as_ref()?.roster_at(p));
+        self.group.is_some() && at.is_some_and(|r| r.members().contains(&self.me()))
+    }
+
+    /// The next step to apply, or the latest one that welcomes us in.
+    fn next_move(&self) -> Result<Option<HeaderId>, Error> {
+        let Some(log) = &self.log else {
+            return Ok(None);
+        };
+        let path = log.winning_path();
+        let at = self
+            .position
+            .and_then(|p| path.iter().position(|x| *x == p));
+        let usable = |id: &HeaderId| -> Result<bool, Error> {
+            Ok(!self.broken.contains(id) && self.payload(*id)?.is_some())
+        };
+        if let Some(next) = at.and_then(|i| path.get(i + 1))
+            && self.is_in_group()
+            && log.get(*next).is_some_and(|s| !adds(&s.header, self.me()))
+            && usable(next)?
+        {
+            return Ok(Some(*next));
+        }
+        let after = at.map_or(0, |i| i + 1);
+        for id in path[after..].iter().rev() {
+            if log.get(*id).is_some_and(|s| adds(&s.header, self.me())) && usable(id)? {
+                return Ok(Some(*id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_posts(&mut self) -> Result<(), Error> {
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return Ok(());
+        };
+        // On a losing version we still read what was sent on the way to our own position.
+        let reach: BTreeSet<HeaderId> = log.ancestors(position).collect();
+        let pending: Vec<(i64, [u8; 32], Vec<u8>)> = self
+            .db
+            .prepare("SELECT seq, step, body FROM posts WHERE state = ?1 AND body IS NOT NULL ORDER BY seq")?
+            .query_map([PENDING], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (seq, step, body) in pending {
+            let step = HeaderId(step);
+            if reach.contains(&step) {
+                self.read_post(seq, step, &body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_post(&mut self, seq: i64, step: HeaderId, body: &[u8]) -> Result<(), Error> {
+        let (Some(log), Some(group)) = (&self.log, &mut self.group) else {
+            return Ok(());
+        };
+        let roster = log.roster_at(step).ok_or(Error::Damaged)?;
+        let tx = self.db.unchecked_transaction()?;
+        let opened = group.decrypt(&mls(&tx)?, step, roster, body);
+        let Ok((author, plain)) = opened else {
+            drop(tx);
+            self.db.execute(
+                "UPDATE posts SET state = ?2 WHERE seq = ?1",
+                params![seq, UNREADABLE],
+            )?;
+            return self.reload();
+        };
+        tx.execute(
+            "UPDATE posts SET state = ?2 WHERE seq = ?1",
+            params![seq, READ],
+        )?;
+        let content = postcard::from_bytes(&plain).ok();
+        let mut wanted = Vec::new();
+        match content {
+            Some(Content::Text { id, sent, text }) if text.len() <= MAX_TEXT => {
+                let new = tx.execute(
+                    "INSERT OR IGNORE INTO messages (author, id, sent, text) VALUES (?1, ?2, ?3, ?4)",
+                    params![author.0, id, sent as i64, text],
+                )?;
+                if new == 1 {
+                    self.events.push(Event::Message(Message {
+                        author,
+                        sent,
+                        text,
+                        held: false,
+                    }));
+                }
+            }
+            Some(Content::Presence { endpoint, relay })
+                if relay.len() <= 256 && relay.starts_with("https://") =>
+            {
+                tx.execute(
+                    "INSERT INTO contacts (member, endpoint, relay) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3",
+                    params![author.0, endpoint, relay],
+                )?;
+            }
+            Some(Content::Missing(ids)) => wanted = ids,
+            _ => {}
+        }
+        tx.commit()?;
+        self.resend(author, &wanted)
+    }
+
+    /// Sends our own posts again for a member who should have been able to read them.
+    fn resend(&mut self, to: MemberId, wanted: &[PostId]) -> Result<(), Error> {
+        for id in wanted.iter().take(MAX_MISSING) {
+            let found: Option<(Vec<u8>, [u8; 32])> = self
+                .db
+                .query_row(
+                    "SELECT message, step FROM sent WHERE post = ?1",
+                    [id.0],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (Some((content, step)), Some(log)) = (found, &self.log) else {
+                continue;
+            };
+            let entitled =
+                |s: HeaderId| log.roster_at(s).is_some_and(|r| r.members().contains(&to));
+            if !entitled(HeaderId(step)) || !self.is_member(to) || !self.is_current() {
+                continue;
+            }
+            // Once per epoch is enough, however many people ask.
+            let again: bool = self.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sent WHERE message = ?1 AND step = ?2)",
+                params![content, self.position.ok_or(Error::NotMember)?.0],
+                |r| r.get(0),
+            )?;
+            if !again {
+                self.post(&content, |_| Ok(()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ask_for_missing(&mut self) -> Result<(), Error> {
+        if !self.is_current() {
+            return Ok(());
+        }
+        let Some(log) = &self.log else { return Ok(()) };
+        let rows: Vec<([u8; 32], [u8; 32])> = self
+            .db
+            .prepare("SELECT id, step FROM posts WHERE state IN (?1, ?2) ORDER BY seq LIMIT ?3")?
+            .query_map(params![PENDING, UNREADABLE, MAX_MISSING as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut ids = Vec::new();
+        let mut hopeless = Vec::new();
+        for (id, step) in rows {
+            let step = HeaderId(step);
+            let member = log
+                .roster_at(step)
+                .is_some_and(|r| r.members().contains(&self.me.id()));
+            if member {
+                ids.push(PostId(id));
+            } else {
+                // Sent before we joined, or while we were removed. Not ours to read.
+                hopeless.push(id);
+            }
+        }
+        for id in ids.iter().map(|p| p.0).chain(hopeless) {
+            self.db.execute(
+                "UPDATE posts SET state = ?2 WHERE id = ?1",
+                params![id, REQUESTED],
+            )?;
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.post(&encode(&Content::Missing(ids)), |_| Ok(()))
+    }
+
+    // Repairing after a split
+
+    /// True when we belong to the community but our keys are on another version of it.
+    pub fn is_stranded(&self) -> Result<bool, Error> {
+        let Some(log) = &self.log else {
+            return Ok(false);
+        };
+        if self.is_current() || self.next_move()?.is_some() || self.group.is_none() {
+            return Ok(false);
+        }
+        Ok(self.is_member(self.me()) || log.carry_over().add.contains(&self.me()))
+    }
+
+    fn ask_to_rejoin(&mut self) -> Result<(), Error> {
+        if !self.is_stranded()? {
+            return Ok(());
+        }
+        let me = self.me();
+        if self
+            .rejoins
+            .get(&me)
+            .is_some_and(|r| self.rejoin_still_applies(r))
+        {
+            return Ok(());
+        }
+        let Some(tip) = self.log.as_ref().map(Log::tip) else {
+            return Ok(());
+        };
+        let tx = self.db.unchecked_transaction()?;
+        let package = key_package(&mls(&tx)?, &self.me)?;
+        tx.commit()?;
+        let request = self.me.sign_rejoin(tip, package)?;
+        self.rejoins.insert(me, request.clone());
+        self.outbox.push(Item::Rejoin(request));
+        Ok(())
+    }
+
+    /// A request counts only until the member is added again after the step it names.
+    fn rejoin_still_applies(&self, request: &Rejoin) -> bool {
+        let Some(log) = &self.log else { return false };
+        let path = log.winning_path();
+        let Some(index) = path.iter().position(|p| *p == request.tip) else {
+            return false;
+        };
+        let member = request.member();
+        let answered = path[index + 1..]
+            .iter()
+            .any(|id| log.get(*id).is_some_and(|s| adds(&s.header, member)));
+        !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
+    }
+
+    fn rejoin_is_useful(&self, request: &Rejoin) -> bool {
+        let known = self
+            .rejoins
+            .get(&request.member())
+            .is_some_and(|old| old == request || self.rejoin_still_applies(old));
+        !known && self.rejoin_still_applies(request) && self.check.check_rejoin(request)
+    }
+
+    /// Repairs an admin could make now: re-adding stranded people and redoing lost changes.
+    fn repairs(&self) -> Result<(Vec<Change>, Vec<Newcomer>), Error> {
+        let (mut changes, mut newcomers) = (Vec::new(), Vec::new());
+        let (Some(log), true) = (&self.log, self.is_current()) else {
+            return Ok((changes, newcomers));
+        };
+        let (roster, rank) = (log.roster(), self.my_rank());
+        if rank == Rank::NONE {
+            return Ok((changes, newcomers));
+        }
+        let lost = log.carry_over();
+        for id in lost.remove.iter().filter(|id| rank < roster.rank(**id)) {
+            changes.push(Change::Remove(*id));
+        }
+        for (id, request) in &self.rejoins {
+            if *id == self.me() || lost.remove.contains(id) || !self.rejoin_still_applies(request) {
+                continue;
+            }
+            let Ok(newcomer) = Newcomer::parse(&mls(&self.db)?, &request.key_package) else {
+                continue;
+            };
+            if newcomer.id != *id {
+                continue;
+            }
+            changes.push(if self.is_member(*id) {
+                Change::Readd(*id)
+            } else {
+                Change::Add(*id)
+            });
+            newcomers.push(newcomer);
+        }
+        Ok((changes, newcomers))
+    }
+
+    pub fn needs_repair(&self) -> Result<bool, Error> {
+        Ok(!self.repairs()?.0.is_empty())
+    }
+
+    /// Makes the repairs in one step. Admins should wait their turn by rank, so they rarely clash.
+    pub fn repair(&mut self) -> Result<(), Error> {
+        let (changes, newcomers) = self.repairs()?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.commit(changes, &newcomers, &BTreeSet::new())
+    }
+
+    /// Deletes carried ciphertext and old keys after 7 days. Run at start and then hourly.
+    pub fn expire(&mut self) -> Result<(), Error> {
+        let limit = self.now().saturating_sub(CARRY_SECONDS) as i64;
+        self.db
+            .execute("UPDATE posts SET body = NULL WHERE received < ?1", [limit])?;
+        self.db.execute(
+            "DELETE FROM invites WHERE expires <= ?1",
+            [self.now() as i64],
+        )?;
+        if let Some(group) = &mut self.group {
+            group.forget_old_epochs(&mls(&self.db)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a step gives this member fresh keys through a welcome.
+fn adds(header: &Header, id: MemberId) -> bool {
+    header
+        .changes
+        .iter()
+        .any(|c| *c == Change::Add(id) || *c == Change::Readd(id))
+}
+
+fn random_id() -> Result<[u8; 16], Error> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Random)?;
+    Ok(id)
+}

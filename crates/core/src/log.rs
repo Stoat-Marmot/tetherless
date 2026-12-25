@@ -85,6 +85,17 @@ impl Log {
         self.nodes.get(&id).map(|n| &n.roster)
     }
 
+    /// Every header with the member list after it, in no useful order.
+    pub fn iter(&self) -> impl Iterator<Item = (HeaderId, &SignedHeader, &Roster)> {
+        self.nodes.iter().map(|(id, n)| (*id, &n.signed, &n.roster))
+    }
+
+    /// A header and everything before it, latest first.
+    pub fn ancestors(&self, id: HeaderId) -> impl Iterator<Item = HeaderId> {
+        let known = self.nodes.contains_key(&id).then_some(id);
+        std::iter::successors(known, |at| self.nodes.get(at)?.signed.header.parent)
+    }
+
     /// Adds a header from anywhere. Adding one twice has no effect.
     pub fn insert(
         &mut self,

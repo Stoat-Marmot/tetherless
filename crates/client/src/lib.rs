@@ -1,0 +1,46 @@
+//! One device's view of its community. The command line and the desktop app both use this.
+
+pub mod engine;
+
+use tetherless_core::{Denied, InsertError};
+use tetherless_store::rusqlite;
+
+pub use engine::{Contact, Engine, Event, Item, Message, PostId};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Store(#[from] tetherless_store::Error),
+    #[error(transparent)]
+    Crypto(#[from] tetherless_crypto::Error),
+    #[error("the database failed")]
+    Database(#[from] rusqlite::Error),
+    #[error("the community log refused a step: {0}")]
+    Log(#[from] InsertError),
+    #[error("not allowed: {0}")]
+    Denied(#[from] Denied),
+    #[error("the profile is damaged")]
+    Damaged,
+    #[error("this profile already belongs to a community")]
+    AlreadyInCommunity,
+    #[error("you are not in a community")]
+    NotMember,
+    #[error("only the owner and admins can do this")]
+    NotAdmin,
+    #[error("still catching up with the group, try again shortly")]
+    Behind,
+    #[error("not connected to a relay yet")]
+    Offline,
+    #[error("the invite is wrong, used or expired")]
+    BadInvite,
+    #[error("the message is empty or too long")]
+    BadLength,
+    #[error("received something invalid")]
+    BadItem,
+    #[error("something it depends on has not arrived yet")]
+    OutOfOrder,
+    #[error("too many messages are waiting to be passed on")]
+    Full,
+    #[error("the system could not provide random numbers")]
+    Random,
+}

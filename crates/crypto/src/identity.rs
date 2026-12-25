@@ -6,12 +6,14 @@ use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use tetherless_core::{Header, MemberId, SignatureCheck, SignedHeader};
+use tetherless_core::{Header, HeaderId, MemberId, SignatureCheck, SignedHeader};
+use zeroize::Zeroizing;
 
 use crate::Error;
 
 const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
 const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
+const REJOIN_DOMAIN: &[u8] = b"tetherless/rejoin/0\0";
 const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
 
 /// A person's or bot's private identity. Never printed or logged.
@@ -35,6 +37,21 @@ impl Identity {
         Ok(Self { keys, id })
     }
 
+    /// For the encrypted database only.
+    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(postcard::to_allocvec(&self.keys).expect("keys always encode"))
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let keys: SignatureKeyPair = postcard::from_bytes(bytes).map_err(|_| Error::Crypto)?;
+        let id = MemberId::from_public_key(keys.public());
+        Ok(Self { keys, id })
+    }
+
+    pub(crate) fn signer(&self) -> &SignatureKeyPair {
+        &self.keys
+    }
+
     pub fn id(&self) -> MemberId {
         self.id
     }
@@ -51,6 +68,17 @@ impl Identity {
         let signature = self.sign(&header.signing_bytes())?;
         Ok(SignedHeader {
             header,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
+    /// Asks to be added back after ending up on a losing version of the group.
+    pub fn sign_rejoin(&self, tip: HeaderId, key_package: Vec<u8>) -> Result<Rejoin, Error> {
+        let signature = self.sign(&rejoin_bytes(tip, &key_package))?;
+        Ok(Rejoin {
+            tip,
+            key_package,
             public_key: self.public_key().to_vec(),
             signature,
         })
@@ -94,12 +122,40 @@ pub struct ConnectionProof {
     signature: Vec<u8>,
 }
 
+/// A signed request for fresh group keys. `tip` stops an old request being used again later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejoin {
+    pub tip: HeaderId,
+    pub key_package: Vec<u8>,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl Rejoin {
+    /// Who the request claims to be from. Proven only by `Verifier::check_rejoin`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+}
+
+fn rejoin_bytes(tip: HeaderId, key_package: &[u8]) -> Vec<u8> {
+    [REJOIN_DOMAIN, &tip.0, key_package].concat()
+}
+
 /// Checks ML-DSA-44 signatures.
 pub struct Verifier(CryptoProvider);
 
 impl Verifier {
     pub fn new() -> Result<Self, Error> {
         CryptoProvider::new().map(Self).map_err(|_| Error::Crypto)
+    }
+
+    pub fn check_rejoin(&self, r: &Rejoin) -> bool {
+        self.verify(
+            &r.public_key,
+            &rejoin_bytes(r.tip, &r.key_package),
+            &r.signature,
+        )
     }
 
     /// Returns who is at the other end. `side` is the end the proof should speak for.
