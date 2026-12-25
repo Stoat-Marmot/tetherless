@@ -26,6 +26,8 @@ pub enum Error {
     Locked,
     #[error("this profile needs a passphrase")]
     PassphraseNeeded,
+    #[error("this profile has no passphrase, so it cannot be opened with one")]
+    NoPassphrase,
     #[error("the database key is missing or damaged")]
     BadKey,
     #[error("an unexpected {WAL} file is next to the profile, so it may have been tampered with")]

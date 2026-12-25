@@ -32,6 +32,8 @@ fn files_hide_their_contents() {
     let dir = tempfile::tempdir().unwrap();
     write_secret(dir.path(), None);
     assert_eq!(read_secret(dir.path(), None).unwrap(), SECRET.as_bytes());
+    let unexpected = read_secret(dir.path(), Some("typed anyway"));
+    assert!(matches!(unexpected, Err(Error::NoPassphrase)));
     assert!(!contains(dir.path(), SECRET.as_bytes()));
     assert!(
         !contains(dir.path(), b"SQLite format 3"),

@@ -5,6 +5,7 @@ Status: draft, version 0. Nothing here is stable.
 ## Transport
 - iroh (QUIC, TLS 1.3), key exchange restricted to `X25519MLKEM768`.
 - Two endpoints per user with unrelated keys: **relay-only** (given to anyone) and **direct** (given only to verified contacts, inside an encrypted message).
+- Clients connect only to relays on their trusted list, whatever an invite or member says. Otherwise a member could name their own server as a relay and learn everyone's IP address.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups

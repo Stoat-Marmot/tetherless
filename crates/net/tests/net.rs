@@ -84,3 +84,19 @@ async fn classical_only_peer_is_refused() {
         dial.abort();
     }
 }
+
+/// A member could name their own server as a relay to learn everyone's IP address.
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_relays_are_never_contacted() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let net = Net::start([1; 32], Relays::Test(map)).await.unwrap();
+    let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", trap.local_addr().unwrap());
+    let (id, _) = net.address().unwrap();
+    assert!(matches!(
+        net.connect(&id, &url).await,
+        Err(Error::UntrustedRelay)
+    ));
+    let visit = tokio::time::timeout(std::time::Duration::from_secs(2), trap.accept()).await;
+    assert!(visit.is_err(), "nothing connected to it");
+}

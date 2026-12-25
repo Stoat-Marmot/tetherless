@@ -692,6 +692,16 @@ impl Engine {
         Ok(ids.into_iter().map(HeaderId).collect())
     }
 
+    /// The steps we hold, limited to those this peer may know about.
+    pub fn step_ids_for(&self, peer: MemberId) -> Result<BTreeSet<HeaderId>, Error> {
+        let mut ids = self.step_ids()?;
+        if !self.is_member(peer) {
+            let log = self.log.as_ref().ok_or(Error::NotMember)?;
+            ids.retain(|id| self.may_see_step(log, peer, log.get(*id)));
+        }
+        Ok(ids)
+    }
+
     /// Every post we have seen, including expired ones, so nobody sends them again.
     pub fn post_ids(&self) -> Result<BTreeSet<PostId>, Error> {
         let ids: Vec<[u8; 32]> = self
@@ -717,9 +727,13 @@ impl Engine {
         let (Some(log), Item::Step { signed, .. }) = (&self.log, item) else {
             return false;
         };
+        self.may_see_step(log, peer, SignedHeader::decode(signed).as_ref())
+    }
+
+    fn may_see_step(&self, log: &Log, peer: MemberId, step: Option<&SignedHeader>) -> bool {
         // Someone added on a losing version needs the winning one before they can ask to be kept.
         log.carry_over().add.contains(&peer)
-            || SignedHeader::decode(signed)
+            || step
                 .and_then(|s| s.header.parent)
                 .and_then(|p| log.roster_at(p))
                 .is_some_and(|r| r.members().contains(&peer))

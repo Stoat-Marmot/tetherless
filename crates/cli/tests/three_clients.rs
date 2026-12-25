@@ -60,7 +60,7 @@ impl Client {
         let screen = BufReader::new(screen).lines();
         self.running = Some(Running { task, keys, screen });
         let greeting = self.see("You are ").await;
-        greeting["You are ".len()..][..8].to_string()
+        greeting["You are ".len()..][..16].to_string()
     }
 
     async fn stop(&mut self) {

@@ -510,6 +510,12 @@ fn removed_member_gets_nothing_and_cannot_rejoin() {
         .unwrap();
     assert_eq!(after.len(), 1);
     assert!(!a.engine.may_send(d.id(), &after[0]));
+    let all = a.engine.step_ids().unwrap().len();
+    assert_eq!(
+        a.engine.step_ids_for(d.id()).unwrap().len(),
+        all - 3,
+        "not the first two or the last"
+    );
     sync(&mut [&mut a, &mut d]);
     assert!(!d.texts().contains(&"secret".to_string()));
 }

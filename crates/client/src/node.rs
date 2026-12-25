@@ -337,7 +337,7 @@ async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool
 
     // Dropping the listed copy when a peer is too slow must also end the connection.
     let waiting = peer.waiting.clone();
-    let have = lock(&inner.engine).step_ids();
+    let have = lock(&inner.engine).step_ids_for(member);
     if let Ok(have) = have {
         peer.send(&Frame::HaveSteps(have));
     }
@@ -542,10 +542,11 @@ async fn chores(inner: Arc<Inner>) {
                 inner.pump(None);
                 broken_since = None;
             }
-            let have = lock(&inner.engine).step_ids().unwrap_or_default();
+            let engine = lock(&inner.engine);
             for peer in lock(&inner.links).values() {
                 if peer.behind.swap(false, Ordering::Relaxed) {
-                    peer.send(&Frame::HaveSteps(have.clone()));
+                    let have = engine.step_ids_for(peer.member).unwrap_or_default();
+                    peer.send(&Frame::HaveSteps(have));
                 }
             }
         }

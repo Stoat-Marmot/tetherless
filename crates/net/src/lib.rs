@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Duration};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use rustls::{
@@ -27,6 +27,8 @@ pub enum Error {
     NoRelay,
     #[error("the address is not valid")]
     BadAddress,
+    #[error("that relay is not one we trust")]
+    UntrustedRelay,
     #[error("the connection failed or closed")]
     Closed,
     #[error("the connection was not post-quantum")]
@@ -52,7 +54,10 @@ fn post_quantum_only() -> Arc<CryptoProvider> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Net(Endpoint);
+pub struct Net {
+    endpoint: Endpoint,
+    trusted: RelayMap,
+}
 
 impl Net {
     /// Starts the relay-only endpoint and waits until a relay accepts it.
@@ -62,6 +67,11 @@ impl Net {
             .secret_key(SecretKey::from_bytes(&secret))
             .alpns(vec![ALPN.to_vec()])
             .clear_ip_transports();
+        let trusted = match &relays {
+            Relays::Public => RelayMode::Default.relay_map(),
+            #[cfg(feature = "test-relay")]
+            Relays::Test(map) => map.clone(),
+        };
         let builder = match relays {
             Relays::Public => builder.relay_mode(RelayMode::Default),
             #[cfg(feature = "test-relay")]
@@ -76,23 +86,28 @@ impl Net {
         timeout(CONNECT_WAIT, endpoint.online())
             .await
             .map_err(|_| Error::NoRelay)?;
-        Ok(Self(endpoint))
+        Ok(Self { endpoint, trusted })
     }
 
     /// Our endpoint ID and relay. Safe to give to other members: neither contains an IP address.
     pub fn address(&self) -> Result<([u8; 32], String), Error> {
-        let addr = self.0.addr();
+        let addr = self.endpoint.addr();
         let relay = addr.relay_urls().next().ok_or(Error::NoRelay)?;
         Ok((*addr.id.as_bytes(), relay.to_string()))
     }
 
+    /// Uses only relays we already trust. A relay sees our IP address, so a member who could
+    /// name any server as their relay would learn it.
     pub async fn connect(&self, endpoint: &[u8; 32], relay: &str) -> Result<Link, Error> {
         let id = EndpointId::from_bytes(endpoint).map_err(|_| Error::BadAddress)?;
         let relay: RelayUrl = relay.parse().map_err(|_| Error::BadAddress)?;
+        if !self.trusted.contains(&relay) {
+            return Err(Error::UntrustedRelay);
+        }
         let addr = EndpointAddr::new(id).with_relay_url(relay);
         let work = async {
             let conn = self
-                .0
+                .endpoint
                 .connect(addr, ALPN)
                 .await
                 .map_err(|_| Error::Closed)?;
@@ -106,11 +121,11 @@ impl Net {
 
     /// Waits for the next incoming attempt. `None` means the endpoint has closed.
     pub async fn accept(&self) -> Option<Incoming> {
-        self.0.accept().await.map(Incoming)
+        self.endpoint.accept().await.map(Incoming)
     }
 
     pub async fn close(&self) {
-        self.0.close().await;
+        self.endpoint.close().await;
     }
 }
 

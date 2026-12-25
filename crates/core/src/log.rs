@@ -157,56 +157,53 @@ impl Log {
         &self.nodes[&self.tip()].roster
     }
 
-    /// Valid removals and additions made in losing versions that the winning one lacks.
+    /// Removals and additions made in losing versions that the winning one lacks.
+    ///
+    /// Only counts work by people who could still do it now, so nobody can use an old-dated
+    /// version to have honest admins act for them.
     pub fn carry_over(&self) -> CarryOver {
         let path = self.winning_path();
         let winning: BTreeSet<_> = path.iter().copied().collect();
         let roster = self.roster();
         let mut out = CarryOver::default();
+        // A removal in any version beats an addition in another. They can be invited again.
+        let mut gone = BTreeSet::new();
         for (depth, id) in path.iter().enumerate() {
             let children = &self.nodes[id].children;
             if children.len() < 2 {
                 continue;
             }
-            let removed = self.removed_in(*id);
-            // Removals the winning version has already made. Anyone back since then was invited again.
+            // Removals the winning version has made since. Anyone back after that was invited
+            // again, and anyone still gone should stay gone.
             let settled: BTreeSet<_> = path[depth + 1..]
                 .iter()
-                .flat_map(|h| &self.nodes[h].signed.header.changes)
-                .filter_map(|c| match c {
-                    Change::Remove(m) => Some(*m),
-                    _ => None,
-                })
+                .flat_map(|h| removals(&self.nodes[h]))
                 .collect();
+            let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
             for child in children.iter().filter(|c| !winning.contains(c)) {
                 for node in self.subtree(*child) {
-                    let header = &node.signed.header;
-                    if removed.contains_key(&header.author) {
+                    let rank = roster.rank(node.signed.header.author);
+                    if rank == Rank::NONE {
                         continue;
                     }
-                    for change in &header.changes {
-                        match change {
-                            Change::Remove(m)
-                                if roster.members().contains(m) && !settled.contains(m) =>
-                            {
-                                out.remove.insert(*m);
-                            }
-                            Change::Add(m)
-                                if !roster.members().contains(m) && !removed.contains_key(m) =>
-                            {
-                                out.add.insert(*m);
-                            }
-                            _ => {}
-                        }
-                    }
+                    removed.extend(removals(node).filter(|m| rank < roster.rank(*m)));
+                    added.extend(node.signed.header.changes.iter().filter_map(|c| match c {
+                        Change::Add(m) => Some(*m),
+                        _ => None,
+                    }));
                 }
             }
+            let absent = |m: &MemberId| !roster.members().contains(m);
+            out.add.extend(added.into_iter().filter(absent));
+            gone.extend(settled.iter().chain(&removed).copied());
+            out.remove.extend(
+                removed
+                    .into_iter()
+                    .filter(|m| !absent(m) && !settled.contains(m)),
+            );
         }
+        out.add.retain(|m| !gone.contains(m));
         out
-    }
-
-    fn author(&self, id: HeaderId) -> MemberId {
-        self.nodes[&id].signed.header.author
     }
 
     fn subtree(&self, root: HeaderId) -> impl Iterator<Item = &Node> {
@@ -218,51 +215,31 @@ impl Log {
         })
     }
 
-    /// Picks between the children of a header.
+    /// Picks between the children of a header: the one whose version contains the most senior
+    /// person's work, as ranked before the split.
+    ///
+    /// Removing or demoting someone takes a person above them, so that work always outweighs
+    /// anything the removed or demoted person signs on an older header.
     fn choose(&self, parent: HeaderId) -> Option<HeaderId> {
         let node = &self.nodes[&parent];
         if node.children.len() < 2 {
             return node.children.first().copied();
         }
-        let removed = self.removed_in(parent);
-        let ruled_out = |child: &HeaderId| {
-            removed
-                .get(&self.author(*child))
-                .is_some_and(|versions| versions.iter().any(|v| v != child))
+        let most_senior = |child: HeaderId| {
+            self.subtree(child)
+                .map(|n| node.roster.rank(n.signed.header.author))
+                .min()
         };
-        let order = |child: &HeaderId| (node.roster.rank(self.author(*child)), *child);
-        let best = node
-            .children
+        node.children
             .iter()
             .copied()
-            .filter(|c| !ruled_out(c))
-            .min_by_key(order);
-        best.or_else(|| node.children.iter().copied().min_by_key(order))
+            .min_by_key(|child| (most_senior(*child), *child))
     }
+}
 
-    /// People removed after `parent`, with the versions their removal appears in.
-    ///
-    /// Works down from the highest-ranked author, skipping authors who are already removed.
-    fn removed_in(&self, parent: HeaderId) -> BTreeMap<MemberId, BTreeSet<HeaderId>> {
-        let node = &self.nodes[&parent];
-        let mut removals: BTreeSet<(Rank, MemberId, MemberId, HeaderId)> = BTreeSet::new();
-        for child in &node.children {
-            for below in self.subtree(*child) {
-                let header = &below.signed.header;
-                for change in &header.changes {
-                    if let Change::Remove(target) = change {
-                        let rank = node.roster.rank(header.author);
-                        removals.insert((rank, header.author, *target, *child));
-                    }
-                }
-            }
-        }
-        let mut removed: BTreeMap<MemberId, BTreeSet<HeaderId>> = BTreeMap::new();
-        for (_, author, target, version) in removals {
-            if !removed.contains_key(&author) {
-                removed.entry(target).or_default().insert(version);
-            }
-        }
-        removed
-    }
+fn removals(node: &Node) -> impl Iterator<Item = MemberId> {
+    node.signed.header.changes.iter().filter_map(|c| match c {
+        Change::Remove(m) => Some(*m),
+        _ => None,
+    })
 }

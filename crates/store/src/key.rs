@@ -91,6 +91,7 @@ pub fn create(passphrase: Option<&str>) -> Result<(DatabaseKey, Vec<u8>), Error>
 pub fn unlock(file: &[u8], passphrase: Option<&str>) -> Result<DatabaseKey, Error> {
     let plain = Zeroizing::new(account_unlock(file)?);
     let key = match postcard::from_bytes(&plain).map_err(|_| Error::BadKey)? {
+        Stored::Account(_) if passphrase.is_some() => return Err(Error::NoPassphrase),
         Stored::Account(key) => Zeroizing::new(key),
         Stored::Passphrase {
             salt,

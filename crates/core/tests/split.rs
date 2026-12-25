@@ -146,6 +146,119 @@ fn removal_on_the_losing_side_is_carried_over_once() {
     assert_eq!(w.log.carry_over(), Default::default());
 }
 
+/// Signs steps on every old header the attacker once had power over, and tries many hashes.
+fn attack_everywhere(w: &mut World, attacker: u8, changes: &[Vec<Change>]) {
+    let start = w.log.community();
+    let old: Vec<HeaderId> = w
+        .all
+        .iter()
+        .map(|s| s.header.id())
+        .filter(|h| *h != start)
+        .collect();
+    for parent in old {
+        for change in changes {
+            for n in 0..20 {
+                let _ = w.with_hash(attacker, parent, change.clone(), [n; 32]);
+            }
+        }
+    }
+}
+
+#[test]
+fn demoted_admin_cannot_undo_the_demotion() {
+    let (mut w, base) = World::new();
+    // His own step is on the winning path, so he can sign a second one beside it.
+    let own = w
+        .with_hash(1, base, vec![Change::Add(id(10))], [255; 32])
+        .unwrap();
+    let lower = w.by(2, own, vec![Change::Add(id(11))]).unwrap();
+    let demoted = w
+        .by(OWNER, lower, vec![Change::SetAdmins(vec![id(2)])])
+        .unwrap();
+    let evil = [
+        vec![],
+        vec![Change::Remove(id(2)), Change::Add(id(66))],
+        vec![Change::Add(id(66))],
+    ];
+    attack_everywhere(&mut w, 1, &evil);
+    assert_eq!(w.log.tip(), demoted);
+    assert_eq!(
+        w.log.carry_over(),
+        Default::default(),
+        "honest admins must not act for him"
+    );
+}
+
+#[test]
+fn reordered_admin_cannot_use_their_old_rank() {
+    let (mut w, base) = World::new();
+    let swapped = w
+        .by(OWNER, base, vec![Change::SetAdmins(vec![id(2), id(1)])])
+        .unwrap();
+    attack_everywhere(&mut w, 1, &[vec![Change::Remove(id(2))]]);
+    assert_eq!(w.log.tip(), swapped);
+    assert!(
+        w.log.carry_over().remove.is_empty(),
+        "admin 2 now outranks him"
+    );
+}
+
+#[test]
+fn removal_stands_after_the_remover_is_removed() {
+    let (mut w, base) = World::new();
+    let work = w.by(2, base, vec![Change::Add(id(10))]).unwrap();
+    let second_gone = w.by(1, work, vec![Change::Remove(id(2))]).unwrap();
+    let first_gone = w
+        .by(OWNER, second_gone, vec![Change::Remove(id(1))])
+        .unwrap();
+    attack_everywhere(
+        &mut w,
+        2,
+        &[
+            vec![],
+            vec![Change::Add(id(66))],
+            vec![Change::Remove(id(3))],
+        ],
+    );
+    attack_everywhere(
+        &mut w,
+        1,
+        &[
+            vec![],
+            vec![Change::Add(id(66))],
+            vec![Change::Remove(id(3))],
+        ],
+    );
+    assert_eq!(w.log.tip(), first_gone);
+    assert_eq!(w.log.carry_over(), Default::default());
+}
+
+/// Once someone senior has built on a version, a junior admin cannot replace what came before.
+#[test]
+fn current_admin_cannot_undo_a_senior_persons_work() {
+    let (mut w, base) = World::new();
+    let own = w.with_hash(1, base, vec![], [255; 32]).unwrap();
+    let senior = w
+        .by(
+            OWNER,
+            own,
+            vec![Change::SetAdmins(vec![id(1), id(2), id(3)])],
+        )
+        .unwrap();
+    attack_everywhere(&mut w, 1, &[vec![]]);
+    let path = w.log.winning_path();
+    assert!(path.contains(&senior));
+}
+
+#[test]
+fn person_removed_from_a_losing_version_is_not_added_back() {
+    let (mut w, base) = World::new();
+    let added = w.by(2, base, vec![Change::Add(id(10))]).unwrap();
+    w.by(1, added, vec![Change::Remove(id(10))]).unwrap();
+    w.by(OWNER, base, vec![]).unwrap();
+    assert_eq!(w.log.carry_over(), Default::default());
+}
+
 #[test]
 fn permissions() {
     let (mut w, base) = World::new();
