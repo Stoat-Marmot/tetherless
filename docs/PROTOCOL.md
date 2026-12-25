@@ -9,8 +9,8 @@ Status: draft, version 0. Nothing here is stable.
 
 ## Groups
 - One MLS group per community, using only `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` ([decision](decisions/0002-mls-ciphersuite.md)).
-- The online admin with the lowest leaf index commits membership changes.
-- If two commits exist for one epoch, all members pick the same winner by a fixed rule. Members on the losing side are re-added. Removals made on either side are applied again.
+- Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
+- Several people joining at once are added in one commit.
 - Past epochs are kept for at most 7 days.
 
 ## Delivery
@@ -29,10 +29,23 @@ Status: draft, version 0. Nothing here is stable.
 - Only images up to 10 MB from verified contacts download automatically.
 - Files never open or unpack automatically. Downloads are marked as coming from the internet so Windows can check them.
 
+## Invites and contacts
+- An invite is single-use, expires, and names the inviter's identity and relay-only endpoint.
+- Each side of a connection signs a secret exported from that connection's TLS session, which ties the person to the connection.
+- Contacts are verified by comparing a 60-digit safety number. Only then is a direct endpoint shared.
+
 ## Voice
 - Opus, 48 kHz, constant bitrate, 6 to 510 kbps per channel.
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
+- Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
+- Voice and music have separate bitrates. The suggested voice default is 96 to 128 kbps.
+
+## Bots
+- A bot is a separate program that connects to a local interface, so it can use any language.
+- An admin adds and removes it. It is always shown as a bot.
+- It never joins the MLS group. It receives only commands that start with its prefix, such as `!play`.
+- It may send audio to a voice channel. It cannot listen unless an admin allows it.
 
 ## Screen sharing
 - Quality: 720p, 1080p, 1440p or 4K, each at 30 or 60 fps. The default is 1080p60. Quality is never raised above the source.
@@ -56,5 +69,4 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 ## Open questions
 - How to sign forwarded video cheaply, for example one signature covering a short run of frames.
 - How long members keep readable history, and whether channels can expire it.
-- Exact winner rule for competing commits, and its resistance to manipulation.
-- Binding between a user's identity and their two endpoint IDs.
+- How a bot's audio is encrypted for listeners without giving it the group's media keys.

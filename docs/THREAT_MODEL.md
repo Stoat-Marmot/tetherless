@@ -15,6 +15,7 @@ Message, voice, file and screen content; identity and storage keys; members' IP 
 | Viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
 | Mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
 | Unverified member | Read the groups they are in | Relay-only connections hide your IP | Can copy anything sent to them |
+| Bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
 | Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |

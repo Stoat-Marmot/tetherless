@@ -1,0 +1,97 @@
+use proptest::prelude::*;
+use tetherless_core::{Change, Header, HeaderId, InsertError, Log};
+use tetherless_crypto::{Error, Identity, Invite, InviteSecret, Side, Verifier, safety_number};
+
+#[test]
+fn real_signatures_drive_the_community_log() {
+    let check = Verifier::new().unwrap();
+    let (owner, friend) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let first = owner
+        .sign_header(Header::first(owner.id(), [0; 32]))
+        .unwrap();
+    let mut log = Log::new(first, &check).unwrap();
+    let add = Header::child(
+        log.community(),
+        owner.id(),
+        vec![Change::Add(friend.id())],
+        [1; 32],
+    );
+
+    // Signed by the wrong person, then altered after signing.
+    let forged = friend.sign_header(add.clone()).unwrap();
+    assert_eq!(log.insert(forged, &check), Err(InsertError::BadSignature));
+    let mut altered = owner.sign_header(add.clone()).unwrap();
+    altered.header.commit = [2; 32];
+    assert_eq!(log.insert(altered, &check), Err(InsertError::BadSignature));
+
+    let good = owner.sign_header(add).unwrap();
+    println!("signed header: {} bytes", good.encode().len());
+    log.insert(good, &check).unwrap();
+    assert!(log.roster().members().contains(&friend.id()));
+}
+
+#[test]
+fn connection_proofs_cannot_be_reused() {
+    let check = Verifier::new().unwrap();
+    let alice = Identity::generate().unwrap();
+    let proof = alice.prove_connection(Side::Dialler, &[1; 32]).unwrap();
+    assert_eq!(
+        check.check_connection(&proof, Side::Dialler, &[1; 32]),
+        Ok(alice.id())
+    );
+    // Relayed onto another connection, or reflected back to its sender.
+    let bad = Err(Error::BadSignature);
+    assert_eq!(check.check_connection(&proof, Side::Dialler, &[2; 32]), bad);
+    assert_eq!(
+        check.check_connection(&proof, Side::Listener, &[1; 32]),
+        bad
+    );
+}
+
+#[test]
+fn safety_numbers_match_only_for_the_same_pair() {
+    let [a, b, c] = [(); 3].map(|()| Identity::generate().unwrap().id());
+    let number = safety_number(a, b);
+    assert_eq!(number, safety_number(b, a));
+    assert_ne!(number, safety_number(a, c));
+    assert_eq!(number.chars().filter(char::is_ascii_digit).count(), 60);
+}
+
+fn invite() -> Invite {
+    let inviter = Identity::generate().unwrap();
+    Invite {
+        community: HeaderId([7; 32]),
+        inviter: inviter.id(),
+        relay_only_endpoint: [8; 32],
+        relay_url: "https://relay.example/".into(),
+        expires: 1000,
+        secret: InviteSecret::generate().unwrap(),
+    }
+}
+
+#[test]
+fn invites_round_trip_and_hide_their_secret() {
+    let one = invite();
+    let text = one.to_text();
+    println!("invite: {} characters", text.len());
+    let back = Invite::from_text(&format!("  {text}\n")).unwrap();
+    assert_eq!(back, one);
+    assert_eq!(back.secret.fingerprint(), one.secret.fingerprint());
+    assert_ne!(invite().secret, one.secret);
+    assert!(!one.is_expired(999) && one.is_expired(1000));
+    assert!(format!("{one:?}").contains("InviteSecret(hidden)"));
+
+    let mut plain = one;
+    plain.relay_url = "http://relay.example/".into();
+    assert_eq!(Invite::from_text(&plain.to_text()), Err(Error::BadInvite));
+}
+
+proptest! {
+    #[test]
+    fn invite_parsing_never_panics(text in ".{0,300}", cut in 0usize..200) {
+        let _ = Invite::from_text(&text);
+        let _ = Invite::from_text(&format!("tetherless0:{text}"));
+        let good = invite().to_text();
+        prop_assert!(Invite::from_text(&good[..cut.min(good.len() - 1)]).is_err());
+    }
+}
