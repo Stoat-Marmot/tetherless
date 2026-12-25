@@ -588,22 +588,44 @@ fn stored_messages_do_not_slow_down_new_ones() {
     a.engine.create_community().unwrap();
     admit(&mut a, &mut [&mut b]);
     sync(&mut [&mut a, &mut b]);
-    let mut receive = |a: &mut Peer| {
-        let mut times: Vec<_> = (0..9)
-            .map(|_| {
-                b.say("hello");
-                let items = b.engine.take_outbox();
-                let start = Instant::now();
-                for item in items {
-                    a.engine.receive(item).unwrap();
-                }
-                start.elapsed()
-            })
-            .collect();
-        times.sort();
-        times[times.len() / 2]
+    for _ in 0..3 {
+        b.say("hello");
+    }
+    sync(&mut [&mut a, &mut b]);
+
+    // The fastest of several tries, since a busy machine can stall any one of them.
+    let mut measure = |a: &mut Peer| {
+        let mut fastest = [Duration::MAX; 3];
+        for _ in 0..9 {
+            b.say("hello");
+            let items = b.engine.take_outbox();
+            let mut have = a.engine.post_ids().unwrap();
+            for _ in 0..3 {
+                have.pop_first().unwrap();
+            }
+
+            let start = Instant::now();
+            let found = a.engine.posts_missing_from(&have).unwrap();
+            let finding = start.elapsed();
+            assert_eq!(found.len(), 3);
+
+            let start = Instant::now();
+            for item in items {
+                a.engine.receive(item).unwrap();
+            }
+            let receiving = start.elapsed();
+
+            let start = Instant::now();
+            a.engine.expire().unwrap();
+            let cleaning = start.elapsed();
+
+            for (best, taken) in fastest.iter_mut().zip([finding, receiving, cleaning]) {
+                *best = taken.min(*best);
+            }
+        }
+        fastest
     };
-    let empty = receive(&mut a);
+    let empty = measure(&mut a);
 
     // Written straight to the database, since sending this many would take minutes.
     let db = tetherless_store::open(a.dir.path(), None).unwrap();
@@ -621,20 +643,12 @@ fn stored_messages_do_not_slow_down_new_ones() {
     db.execute_batch("COMMIT").unwrap();
     drop(db);
 
-    // The disk's own speed is in both numbers, so only the difference matters.
-    let full = receive(&mut a);
-    assert!(full < empty + ALLOWED, "{empty:?} became {full:?}");
-
-    let mut have = a.engine.post_ids().unwrap();
-    let missing: Vec<_> = (0..3).map(|_| have.pop_first().unwrap()).collect();
-    let start = Instant::now();
-    let found = a.engine.posts_missing_from(&have).unwrap();
-    let taken = start.elapsed();
-    assert_eq!(found.len(), missing.len());
-    assert!(taken < ALLOWED, "finding three took {taken:?}");
-
-    let start = Instant::now();
-    a.engine.expire().unwrap();
-    let taken = start.elapsed();
-    assert!(taken < ALLOWED, "cleaning up nothing took {taken:?}");
+    // The machine's own speed is in both numbers, so only the difference matters.
+    let full = measure(&mut a);
+    for (job, (empty, full)) in ["finding", "receiving", "cleaning up"]
+        .iter()
+        .zip(empty.into_iter().zip(full))
+    {
+        assert!(full < empty + ALLOWED, "{job}: {empty:?} became {full:?}");
+    }
 }
