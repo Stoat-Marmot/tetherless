@@ -3,10 +3,11 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use openmls::{
+    framing::errors::{MessageDecryptionError, SecretTreeError},
     group::{
         JoinBuilder, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
         PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion, PastEpochDeletionPolicy,
-        ProcessedWelcome,
+        ProcessMessageError, ProcessedWelcome, ValidationError,
     },
     prelude::{
         BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Member,
@@ -153,6 +154,15 @@ fn owner(claimed: &[u8], key: &[u8]) -> Result<MemberId, Error> {
     }
 }
 
+fn unreadable<E>(error: &ProcessMessageError<E>) -> Error {
+    match error {
+        ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+            MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
+        )) => Error::KeyAlreadyUsed,
+        _ => Error::BadGroupData,
+    }
+}
+
 fn member_id(member: &Member) -> Result<MemberId, Error> {
     owner(
         member.credential.serialized_content(),
@@ -274,7 +284,7 @@ impl Group {
         let processed = self
             .0
             .process_message(mls, message)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| unreadable(&e))?;
         let parent = header.parent.ok_or(Error::BadGroupData)?;
         if processed.aad() != parent.0 || self.sender(processed.sender())? != header.author {
             return Err(Error::BadGroupData);
@@ -382,7 +392,7 @@ impl Group {
         let processed = self
             .0
             .process_message(mls, message)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| unreadable(&e))?;
         // The credential comes from the epoch the message was sent in, so its author may have
         // left since. Leaves are checked on entry, so this ID was already tied to their key.
         let author: [u8; 32] = processed

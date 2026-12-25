@@ -236,6 +236,46 @@ fn split_heals_without_losing_anything() {
     assert!(!e.texts().contains(&"from alice's side".to_string()));
 }
 
+/// An admin who has not heard they were demoted adds someone, then writes. The others ignore that
+/// step, so they cannot place the message either.
+#[test]
+fn a_message_from_a_demoted_admin_still_arrives() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.engine.set_admins(vec![]).unwrap();
+    admit(&mut b, &mut [&mut Peer::new(5)]);
+    b.say("unaware");
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &c, &d]);
+    for p in [&a, &b, &c, &d] {
+        assert_eq!(p.texts(), ["unaware"]);
+    }
+}
+
+/// A message that could not be saved must not stop later ones being saved.
+#[test]
+fn sending_works_again_after_a_full_disk() {
+    let [mut a, mut b, ..] = four();
+    a.engine.never_wait_for_the_disk().unwrap();
+    let reader = tetherless_store::open(a.dir.path(), None).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = "SELECT count(*) FROM posts";
+    reader.query_row(count, [], |_| Ok(())).unwrap();
+    assert!(a.engine.send("lost").is_err());
+    drop(reader);
+    a.say("saved");
+    let mut a = a.restart();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(
+        (a.texts(), b.texts()),
+        (vec!["saved".into()], vec!["saved".into()])
+    );
+}
+
 /// Someone who joined on the losing side is brought across.
 #[test]
 fn newcomer_on_the_losing_side_is_kept() {

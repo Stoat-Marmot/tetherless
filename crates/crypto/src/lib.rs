@@ -20,4 +20,6 @@ pub enum Error {
     Group,
     #[error("the group data is wrong or does not match its signed header")]
     BadGroupData,
+    #[error("this was encrypted with a key that had already been used")]
+    KeyAlreadyUsed,
 }

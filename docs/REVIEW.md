@@ -1,0 +1,40 @@
+# Review checklist
+
+Tests written by the person who wrote the code share that person's blind spots. Go through this list for every change, and write down what you found in the pull request.
+
+## What happens if it...
+
+| | Ask |
+|---|---|
+| **Runs twice** | Two windows, two copies, the same item twice, the same button pressed twice |
+| **Is old** | An old profile, an old message, an app that has been offline for weeks |
+| **Is huge** | Thousands of messages, 2,000 steps, 12 people, the largest item allowed |
+| **Arrives late** | Out of order, only partly, or never. What tells the user? |
+| **Stops halfway** | Killed, a panic, or a full disk, between any two lines. What is saved, and what was already sent? |
+| **Is hostile** | From a stranger, a member, a removed member or a demoted admin. What does one small item cost everyone else? |
+| **Has the wrong time** | A clock hours or years out, or one that moves backwards |
+| **Fails quietly** | Is any error ignored? Would the user, or a test, ever know? |
+
+Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, invite or IP address reaches a log.
+
+## Tests
+
+- Watch each new test fail without the change it is for.
+- Compare speeds with the same job on the same machine, never with a fixed time.
+- If the change adds something a person or an attacker can do, add it to `crates/client/tests/random_group.rs`.
+- Changes to encryption, networking or saving also need a reviewer who has not heard the author's reasoning.
+
+## When something slips through
+
+Fix it, add a test, and add a line here.
+
+| Problem | Question that would have found it |
+|---|---|
+| Removed admin could fill the log | Is hostile |
+| Every stored message slowed down new ones | Is huge |
+| One profile could be open twice | Runs twice |
+| An old profile reused message keys | Is old |
+| A panic lost later saves | Stops halfway |
+| A full disk while sending lost later saves | Stops halfway |
+| A demoted admin's message was never delivered | Arrives late |
+| A speed test failed on slower machines | Compared with a fixed time |

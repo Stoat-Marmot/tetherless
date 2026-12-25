@@ -117,6 +117,9 @@ pub struct Engine {
     old_copy: Option<u64>,
     #[doc(hidden)]
     pub clock_offset: u64,
+    /// Posts and steps that used a key someone had already used. Tests check it stays empty.
+    #[doc(hidden)]
+    pub reused_keys: BTreeSet<[u8; 32]>,
     _only_one: File,
 }
 
@@ -212,12 +215,18 @@ fn mark_name(me: &Identity) -> String {
 struct Nested<'a> {
     db: &'a Connection,
     open: bool,
+    outermost: bool,
 }
 
 impl<'a> Nested<'a> {
     fn begin(db: &'a Connection) -> Result<Self, Error> {
+        let outermost = db.is_autocommit();
         db.execute_batch("SAVEPOINT nested")?;
-        Ok(Self { db, open: true })
+        Ok(Self {
+            db,
+            open: true,
+            outermost,
+        })
     }
 
     fn commit(mut self) -> rusqlite::Result<()> {
@@ -238,8 +247,14 @@ impl std::ops::Deref for Nested<'_> {
 impl Drop for Nested<'_> {
     fn drop(&mut self) {
         if self.open {
+            // Releasing the outermost one is a save, which fails again if the disk is full. That
+            // would leave it open, and later saves would be lost on exit.
+            let undo = match self.outermost {
+                true => "ROLLBACK",
+                false => "ROLLBACK TO nested; RELEASE nested",
+            };
             // Fails only if SQLite has already undone everything.
-            let _ = self.db.execute_batch("ROLLBACK TO nested; RELEASE nested");
+            let _ = self.db.execute_batch(undo);
         }
     }
 }
@@ -355,6 +370,7 @@ impl Engine {
             marked: Cell::new(marked),
             old_copy,
             clock_offset: 0,
+            reused_keys: BTreeSet::new(),
             _only_one: only_one,
         };
         engine.reload()?;
@@ -413,6 +429,33 @@ impl Engine {
         self.events.clear();
         self.group = None;
         self.undo()
+    }
+
+    /// Tests use this to stop half-way through a change, as a panic would.
+    #[doc(hidden)]
+    pub fn panic_after_sending(&mut self, text: &str) {
+        let _ = self.together(|engine| -> Result<(), Error> {
+            engine.send(text)?;
+            std::panic::resume_unwind(Box::new("on purpose"))
+        });
+    }
+
+    /// Tests use this so saves are quick, and one that cannot happen fails at once. A power cut
+    /// could then damage the profile, so nothing else may call it.
+    #[doc(hidden)]
+    pub fn never_wait_for_the_disk(&self) -> Result<(), Error> {
+        self.db.pragma_update(None, "synchronous", "OFF")?;
+        Ok(self.db.busy_timeout(std::time::Duration::ZERO)?)
+    }
+
+    /// Whether our keys are for exactly the members in the log.
+    #[doc(hidden)]
+    pub fn keys_match_members(&self) -> Result<bool, Error> {
+        let roster = self.position.and_then(|p| self.log.as_ref()?.roster_at(p));
+        match (&self.group, roster) {
+            (Some(group), Some(roster)) => Ok(group.members()? == *roster.members()),
+            _ => Ok(true),
+        }
     }
 
     /// Records outside the profile how far it has got. Must succeed before anything is sent, so
@@ -1150,7 +1193,7 @@ impl Engine {
     }
 
     fn advance(&mut self) -> Result<(), Error> {
-        let mut announce = false;
+        let (mut announce, mut rejoined) = (false, false);
         while let Some(next) = self.next_move()? {
             let me = self.me();
             let log = self.log.as_ref().ok_or(Error::NotMember)?;
@@ -1173,6 +1216,9 @@ impl Engine {
                 Some(group) if !joins => group.apply(&mls, &header, &payload),
                 _ => Group::join(&mls, &payload, &first, &roster).map(|g| self.group = Some(g)),
             };
+            if matches!(result, Err(tetherless_crypto::Error::KeyAlreadyUsed)) {
+                self.reused_keys.insert(next.0);
+            }
             let saved = result.map_err(Error::from).and_then(|()| {
                 if joins {
                     save_fresh_keys(&tx, self.old_copy)?;
@@ -1205,10 +1251,44 @@ impl Engine {
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
             }
+            rejoined |= joins;
             announce |= joins || header.changes.iter().any(|c| matches!(c, Change::Add(_)));
         }
         if announce && self.is_current() {
             self.announce()?;
+        }
+        if rejoined && self.is_current() {
+            self.resend_from_losing_side()?;
+        }
+        Ok(())
+    }
+
+    /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
+    /// steps it was written after, and then they never even store it, so they cannot ask.
+    fn resend_from_losing_side(&mut self) -> Result<(), Error> {
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return Ok(());
+        };
+        let shared: BTreeSet<HeaderId> = log.ancestors(position).collect();
+        let oldest = self.now().saturating_sub(CARRY_SECONDS) as i64;
+        let rows: Vec<(Vec<u8>, [u8; 32])> = self
+            .db
+            .prepare(
+                "SELECT message, sent.step FROM sent JOIN posts ON posts.id = sent.post
+                 WHERE received >= ?1 ORDER BY seq",
+            )?
+            .query_map([oldest], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut done: BTreeSet<Vec<u8>> = rows
+            .iter()
+            .filter(|(_, step)| shared.contains(&HeaderId(*step)))
+            .map(|(message, _)| message.clone())
+            .collect();
+        for (message, _) in rows {
+            let is_text = matches!(postcard::from_bytes(&message), Ok(Content::Text { .. }));
+            if is_text && done.insert(message.clone()) {
+                self.post(&message, |_| Ok(()))?;
+            }
         }
         Ok(())
     }
@@ -1273,6 +1353,9 @@ impl Engine {
         let roster = log.roster_at(step).ok_or(Error::Damaged)?;
         let tx = Nested::begin(&self.db)?;
         let opened = group.decrypt(&mls(&tx)?, step, roster, body);
+        if matches!(opened, Err(tetherless_crypto::Error::KeyAlreadyUsed)) {
+            self.reused_keys.insert(post_id(step, body).0);
+        }
         let Ok((author, plain)) = opened else {
             drop(tx);
             self.db.execute(
