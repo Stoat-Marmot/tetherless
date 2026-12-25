@@ -57,3 +57,15 @@ pub enum Error {
     #[error("the system could not provide random numbers")]
     Random,
 }
+
+impl Error {
+    /// True if this device could not read or save, for example because the disk is full. Whatever
+    /// was being handled may be fine.
+    pub fn is_storage(&self) -> bool {
+        use tetherless_crypto::Error::Storage;
+        matches!(
+            self,
+            Self::Database(_) | Self::Store(_) | Self::Crypto(Storage)
+        )
+    }
+}

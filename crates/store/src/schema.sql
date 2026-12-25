@@ -45,6 +45,18 @@ CREATE TABLE IF NOT EXISTS sent (
     step    BLOB NOT NULL
 ) STRICT;
 
+-- When each past epoch was replaced, so its keys can be deleted 7 days later.
+CREATE TABLE IF NOT EXISTS epochs (
+    ended INTEGER NOT NULL
+) STRICT;
+
+-- Our own posts that other members could not read, until we can send them again.
+CREATE TABLE IF NOT EXISTS requests (
+    member BLOB NOT NULL,
+    post   BLOB NOT NULL,
+    PRIMARY KEY (member, post)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS invites (
     fingerprint BLOB PRIMARY KEY,
     expires     INTEGER NOT NULL

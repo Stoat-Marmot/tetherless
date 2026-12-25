@@ -1,24 +1,19 @@
 //! What happens to message keys when the app stops at the worst moment.
 
+mod common;
+
 use std::{
     collections::BTreeSet,
-    fs,
     io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
 
-use tempfile::TempDir;
+use common::Profile;
 use tetherless_client::{Engine, Error, Item, Marks};
 
 const FOLDER: &str = "TETHERLESS_CRASH_TEST";
-
-/// Marks go in a folder beside the profile, so copying the profile leaves them alone.
-fn open(folder: &Path) -> Result<Engine, Error> {
-    let marks = folder.with_extension("marks");
-    Engine::open_with(folder, None, Marks::Folder(marks))
-}
 
 /// Not a test by itself. `forced_shutdowns_never_reuse_a_key` runs it as a separate process.
 #[test]
@@ -26,7 +21,9 @@ fn child_that_sends_until_killed() {
     let Some(folder) = std::env::var_os(FOLDER) else {
         return;
     };
-    let mut engine = open(Path::new(&folder)).unwrap();
+    let folder = Path::new(&folder);
+    let marks = Marks::Folder(folder.with_file_name("marks"));
+    let mut engine = Engine::open_with(folder, None, marks).unwrap();
     let mut out = std::io::stdout();
     for n in 0..u32::MAX {
         let text = format!("{}-{n}", std::process::id());
@@ -39,34 +36,11 @@ fn child_that_sends_until_killed() {
     }
 }
 
-/// A folder holding a profile, its marks, and any copies made of it.
-struct Profile(TempDir);
-
-impl Profile {
-    fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
-    }
-
-    fn path(&self) -> PathBuf {
-        self.0.path().join("profile")
-    }
-
-    fn copy(&self, from: &str, to: &str) {
-        let (from, to) = (self.0.path().join(from), self.0.path().join(to));
-        let _ = fs::remove_dir_all(&to);
-        fs::create_dir(&to).unwrap();
-        for file in fs::read_dir(from).unwrap() {
-            let file = file.unwrap();
-            fs::copy(file.path(), to.join(file.file_name())).unwrap();
-        }
-    }
-}
-
 /// A member with one friend, whose app can read anything sent with a key that was not used before.
 fn pair() -> (Profile, Engine, Profile, Engine) {
     let (a_dir, b_dir) = (Profile::new(), Profile::new());
-    let mut a = open(&a_dir.path()).unwrap();
-    let mut b = open(&b_dir.path()).unwrap();
+    let mut a = a_dir.open().unwrap();
+    let mut b = b_dir.open().unwrap();
     a.set_address([1; 32], "https://relay.example/".into())
         .unwrap();
     a.create_community().unwrap();
@@ -133,7 +107,7 @@ fn forced_shutdowns_never_reuse_a_key() {
     );
 
     // Messages saved but not yet sent when it was killed still work too.
-    let a = open(&a_dir.path()).unwrap();
+    let a = a_dir.open().unwrap();
     for item in a.posts_missing_from(&b.post_ids().unwrap()).unwrap() {
         b.receive(item).unwrap();
     }
@@ -145,9 +119,9 @@ fn forced_shutdowns_never_reuse_a_key() {
 #[test]
 fn a_profile_opens_only_once() {
     let (a_dir, a, _b_dir, _b) = pair();
-    assert!(open(&a_dir.path()).is_err());
+    assert!(a_dir.open().is_err());
     drop(a);
-    open(&a_dir.path()).unwrap();
+    a_dir.open().unwrap();
 }
 
 fn give(from: &Engine, to: &mut Engine) {
@@ -179,7 +153,7 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     drop(b);
     b_dir.copy("profile", "old");
 
-    let mut b = open(&b_dir.path()).unwrap();
+    let mut b = b_dir.open().unwrap();
     assert!(!b.is_old_copy(), "an ordinary restart is fine");
     b.send("two").unwrap();
     meet(&mut a, &mut b);
@@ -187,14 +161,14 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     b_dir.copy("old", "profile");
 
     // The old copy can read, but cannot use a key that "two" already used.
-    let mut b = open(&b_dir.path()).unwrap();
+    let mut b = b_dir.open().unwrap();
     assert!(b.is_old_copy());
     assert_eq!(texts(&b), ["one"]);
     assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
     drop(b);
 
     // Restarting does not help. Meeting an admin does.
-    let mut b = open(&b_dir.path()).unwrap();
+    let mut b = b_dir.open().unwrap();
     assert!(b.is_old_copy());
     a.send("hello").unwrap();
     meet(&mut a, &mut b);
@@ -203,7 +177,7 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     // Taken now, this holds the private keys that the next step is about to use.
     drop(b);
     b_dir.copy("profile", "older");
-    let mut b = open(&b_dir.path()).unwrap();
+    let mut b = b_dir.open().unwrap();
     meet(&mut a, &mut b);
     a.repair().unwrap();
     meet(&mut a, &mut b);
@@ -215,7 +189,7 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
 
     // An old copy of an old copy must not come back with the keys that "three" used.
     b_dir.copy("older", "profile");
-    let mut b = open(&b_dir.path()).unwrap();
+    let mut b = b_dir.open().unwrap();
     meet(&mut a, &mut b);
     assert!(b.is_old_copy());
     assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
@@ -225,8 +199,129 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     meet(&mut a, &mut b);
     assert_eq!(texts(&a), ["one", "two", "hello", "three", "four"]);
     drop(b);
-    let b = open(&b_dir.path()).unwrap();
+    let b = b_dir.open().unwrap();
     assert!(b.is_current(), "still fine after a restart");
+}
+
+/// Being added back can fail half-way too. The app must not then think it has fresh keys.
+#[test]
+fn an_old_copy_stays_one_if_adding_it_back_fails() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    let steps = a.steps_missing_from(&b.step_ids().unwrap()).unwrap();
+
+    // First the disk refuses to save.
+    b.never_wait_for_the_disk().unwrap();
+    let reader = tetherless_store::open(&b_dir.path(), None).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = "SELECT count(*) FROM posts";
+    reader.query_row(count, [], |_| Ok(())).unwrap();
+    for step in &steps {
+        assert!(b.receive(step.clone()).is_err());
+    }
+    drop(reader);
+    assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
+
+    // Then the app panics.
+    let work = std::panic::AssertUnwindSafe(|| {
+        b.panic_after(|b| {
+            for step in &steps {
+                b.receive(step.clone()).unwrap();
+            }
+        });
+    });
+    std::panic::catch_unwind(work).unwrap_err();
+    b.recover().unwrap();
+    assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
+
+    meet(&mut a, &mut b);
+    b.send("two").unwrap();
+    meet(&mut a, &mut b);
+    assert_eq!(texts(&a), ["one", "two"]);
+}
+
+/// The request to be added back is lost in a panic, so it has to be made again.
+#[test]
+fn an_old_copy_asks_again_after_a_panic() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    let work = std::panic::AssertUnwindSafe(|| b.panic_after(|_| ()));
+    std::panic::catch_unwind(work).unwrap_err();
+    b.recover().unwrap();
+    let to_send = b.posts_missing_from(&b.post_ids().unwrap()).unwrap();
+    assert!(matches!(to_send[..], [Item::Rejoin(_)]), "asks again");
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    meet(&mut a, &mut b);
+    b.send("two").unwrap();
+}
+
+/// The step that adds Bob back needs keys he no longer has. He must still know that after a restart.
+#[test]
+fn asks_again_after_restarting_with_a_step_it_cannot_use() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+        b.receive(step).unwrap();
+    }
+    assert!(!b.is_current());
+    drop(b);
+    b = b_dir.open().unwrap();
+    let to_send = b.posts_missing_from(&b.post_ids().unwrap()).unwrap();
+    assert!(matches!(to_send[..], [Item::Rejoin(_)]), "asks again");
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    meet(&mut a, &mut b);
+    b.send("two").unwrap();
+}
+
+/// It cannot ask to be added back without space, but old messages can still be read.
+#[test]
+fn an_old_copy_opens_on_a_full_disk() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    b.send("one").unwrap();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("two").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    drop(b_dir.open().unwrap());
+    // Nobody can write while this is open.
+    let writer = tetherless_store::open(&b_dir.path(), None).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let b = b_dir.open().unwrap();
+    assert_eq!(texts(&b), ["one"]);
+    assert!(b.is_old_copy());
 }
 
 /// The owner's changes to the group use keys too, not only messages.
@@ -236,13 +331,13 @@ fn an_old_copy_cannot_change_the_group() {
     let (alice, bob) = (a.me(), b.me());
     drop(a);
     a_dir.copy("profile", "old");
-    let mut a = open(&a_dir.path()).unwrap();
+    let mut a = a_dir.open().unwrap();
     a.set_admins(vec![bob]).unwrap();
     // Even if it stopped before sending anything.
     drop(a.take_outbox());
     drop(a);
     a_dir.copy("old", "profile");
-    let mut a = open(&a_dir.path()).unwrap();
+    let mut a = a_dir.open().unwrap();
     assert_eq!(a.me(), alice);
     assert!(matches!(a.remove(bob), Err(Error::OldCopy)));
     assert!(matches!(a.create_invite(), Err(Error::OldCopy)));
@@ -254,9 +349,8 @@ fn a_copy_does_not_open_beside_the_original() {
     let (a_dir, a, _b_dir, _b) = pair();
     drop(a);
     a_dir.copy("profile", "twin");
-    let marks = || Marks::Folder(a_dir.path().with_extension("marks"));
-    let _a = open(&a_dir.path()).unwrap();
-    let twin = Engine::open_with(&a_dir.0.path().join("twin"), None, marks());
+    let _a = a_dir.open().unwrap();
+    let twin = a_dir.open_folder("twin");
     assert!(matches!(
         twin,
         Err(Error::Store(tetherless_store::Error::InUse))

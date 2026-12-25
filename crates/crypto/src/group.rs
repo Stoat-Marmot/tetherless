@@ -3,10 +3,11 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use openmls::{
+    framing::errors::{MessageDecryptionError, SecretTreeError},
     group::{
-        JoinBuilder, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
+        JoinBuilder, MergeCommitError, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
         PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion, PastEpochDeletionPolicy,
-        ProcessedWelcome,
+        ProcessMessageError, ProcessedWelcome, ValidationError, WelcomeError,
     },
     prelude::{
         BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Member,
@@ -29,7 +30,8 @@ use crate::{Error, Identity};
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 const PAYLOAD_DOMAIN: &[u8] = b"tetherless/payload/0\0";
 const GROUP_DOMAIN: &[u8] = b"tetherless/group/0\0";
-/// How long keys for older epochs are kept, so late messages can still be read.
+/// How long an epoch's keys are kept after the next one replaces it, so late messages can still
+/// be read.
 pub const KEEP_EPOCHS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Message lengths are rounded up to a multiple of this.
 const PADDING: usize = 256;
@@ -129,7 +131,8 @@ pub fn key_package<S: StorageProvider<CURRENT_VERSION>>(
 ) -> Result<Vec<u8>, Error> {
     let bundle = KeyPackage::builder()
         .build(SUITE, mls, me.signer(), credential(me))
-        .map_err(|_| Error::Group)?;
+        // Everything it uses is our own, so only storage can fail.
+        .map_err(|_| Error::Storage)?;
     bundle
         .key_package()
         .tls_serialize_detached()
@@ -150,6 +153,23 @@ fn owner(claimed: &[u8], key: &[u8]) -> Result<MemberId, Error> {
         Ok(id)
     } else {
         Err(Error::BadGroupData)
+    }
+}
+
+fn unreadable<E>(error: &ProcessMessageError<E>) -> Error {
+    match error {
+        ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+            MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
+        )) => Error::KeyAlreadyUsed,
+        ProcessMessageError::StorageError(_) => Error::Storage,
+        _ => Error::BadGroupData,
+    }
+}
+
+fn cannot_join<E>(error: &WelcomeError<E>) -> Error {
+    match error {
+        WelcomeError::StorageError(_) => Error::Storage,
+        _ => Error::BadGroupData,
     }
 }
 
@@ -196,7 +216,7 @@ impl Group {
     ) -> Result<Option<Self>, Error> {
         MlsGroup::load(&mls.storage, &GroupId::from_slice(id))
             .map(|g| g.map(Self))
-            .map_err(|_| Error::Group)
+            .map_err(|_| Error::Storage)
     }
 
     /// Identifies this group in storage.
@@ -274,7 +294,7 @@ impl Group {
         let processed = self
             .0
             .process_message(mls, message)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| unreadable(&e))?;
         let parent = header.parent.ok_or(Error::BadGroupData)?;
         if processed.aad() != parent.0 || self.sender(processed.sender())? != header.author {
             return Err(Error::BadGroupData);
@@ -318,7 +338,10 @@ impl Group {
         }
         self.0
             .merge_staged_commit(mls, *staged)
-            .map_err(|_| Error::Group)
+            .map_err(|e| match e {
+                MergeCommitError::StorageError(_) => Error::Storage,
+                _ => Error::Group,
+            })
     }
 
     /// Joins from the welcome in a payload. `first` and `roster` come from the checked log.
@@ -337,13 +360,13 @@ impl Group {
         let create = create_config();
         let config: &MlsGroupJoinConfig = create.join_config();
         let processed = ProcessedWelcome::new_from_welcome(mls, config, welcome)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| cannot_join(&e))?;
         let group = JoinBuilder::new(mls, processed)
             .replace_old_group()
             .build()
-            .map_err(|_| Error::BadGroupData)?
+            .map_err(|e| cannot_join(&e))?
             .into_group(mls)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| cannot_join(&e))?;
         let group = Self(group);
         let expected_group = hash_group_id(group.0.group_id()) == first.commit;
         if !expected_group
@@ -365,7 +388,8 @@ impl Group {
         self.0.set_aad(step.0.to_vec());
         self.0
             .create_message(mls, me.signer(), text)
-            .map_err(|_| Error::Group)?
+            // OpenMLS hides storage failures here, and nothing else should fail.
+            .map_err(|_| Error::Storage)?
             .tls_serialize_detached()
             .map_err(|_| Error::Group)
     }
@@ -382,7 +406,7 @@ impl Group {
         let processed = self
             .0
             .process_message(mls, message)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| unreadable(&e))?;
         // The credential comes from the epoch the message was sent in, so its author may have
         // left since. Leaves are checked on entry, so this ID was already tied to their key.
         let author: [u8; 32] = processed
@@ -400,13 +424,18 @@ impl Group {
         }
     }
 
-    pub fn forget_old_epochs<S: StorageProvider<CURRENT_VERSION>>(
+    /// Deletes the keys of all but the latest `keep` past epochs. OpenMLS can also go by age, but
+    /// it counts from when an epoch began, so in a quiet group it would delete them at once.
+    pub fn keep_past_epochs<S: StorageProvider<CURRENT_VERSION>>(
         &mut self,
         mls: &Mls<S>,
+        keep: usize,
     ) -> Result<(), Error> {
+        // Every epoch has a timestamp, so this deletes only by number.
+        let rule = PastEpochDeletion::delete_all_without_timestamps().max_past_epochs(keep);
         self.0
-            .delete_past_epoch_secrets(mls, PastEpochDeletion::older_than_duration(KEEP_EPOCHS))
-            .map_err(|_| Error::Group)
+            .delete_past_epoch_secrets(mls, rule)
+            .map_err(|_| Error::Storage)
     }
 
     fn sender(&self, sender: &Sender) -> Result<MemberId, Error> {

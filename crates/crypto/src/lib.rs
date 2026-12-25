@@ -4,7 +4,7 @@ pub mod group;
 pub mod identity;
 pub mod invite;
 
-pub use group::{Group, Mls, Newcomer, Payload, key_package};
+pub use group::{Group, KEEP_EPOCHS, Mls, Newcomer, Payload, key_package};
 pub use identity::{ConnectionProof, Identity, Rejoin, Side, Verifier, safety_number};
 pub use invite::{Invite, InviteSecret};
 
@@ -20,4 +20,9 @@ pub enum Error {
     Group,
     #[error("the group data is wrong or does not match its signed header")]
     BadGroupData,
+    #[error("this was encrypted with a key that had already been used")]
+    KeyAlreadyUsed,
+    /// Says nothing about the item being read. It may work later.
+    #[error("the encrypted group could not be read or saved")]
+    Storage,
 }

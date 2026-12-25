@@ -8,6 +8,11 @@ Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/
 - `cargo fmt --all --check`
 - `cargo deny check`
 
+## Review
+- Go through `docs/REVIEW.md` before opening a pull request.
+- Every bug found adds a test and a line in that file.
+- `PROPTEST_CASES=200 cargo test --workspace --locked --test random_group` tries more random groups than usual.
+
 ## Invariants
 - Connections accept only the `X25519MLKEM768` key exchange. No classical fallback.
 - The relay-only endpoint has no IP transport and never shares an IP address.
