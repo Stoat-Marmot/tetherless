@@ -11,7 +11,7 @@ async fn pair() -> (Link, Link) {
         .await
         .unwrap();
     let b = Net::start([2; 32], Relays::Test(map)).await.unwrap();
-    let (id, url) = b.address().unwrap();
+    let (id, url) = b.address(None).await;
     let (dialled, accepted) = tokio::join!(
         async {
             let mut link = a.connect(&id, &url).await.unwrap();
@@ -52,7 +52,7 @@ async fn classical_only_peer_is_refused() {
     let net = Net::start([1; 32], Relays::Test(map.clone()))
         .await
         .unwrap();
-    let (id, url) = net.address().unwrap();
+    let (id, url) = net.address(None).await;
     let addr = EndpointAddr::new(EndpointId::from_bytes(&id).unwrap())
         .with_relay_url(url.parse().unwrap());
 
@@ -92,7 +92,7 @@ async fn strangers_relays_are_never_contacted() {
     let net = Net::start([1; 32], Relays::Test(map)).await.unwrap();
     let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/", trap.local_addr().unwrap());
-    let (id, _) = net.address().unwrap();
+    let (id, _) = net.address(None).await;
     assert!(matches!(
         net.connect(&id, &url).await,
         Err(Error::UntrustedRelay)

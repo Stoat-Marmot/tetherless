@@ -24,6 +24,8 @@ const HELP: &str = "\
 /quit              stop
 Anything else is sent as a message. WHO is a nickname or the start of an ID.";
 
+const ONLINE: &str = "Connected to a relay.";
+
 /// Runs until `/quit` or the input ends.
 pub async fn run(
     node: &Node,
@@ -40,6 +42,10 @@ pub async fn run(
         ),
     )
     .await?;
+    // It may have connected before we were listening.
+    if node.with(|e| e.is_online()) {
+        say(&mut output, ONLINE).await?;
+    }
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -108,6 +114,7 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
             label(engine, m.author),
             one_line(&m.text)
         )),
+        Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some("You were removed from the community.".into()),
         Event::MembersChanged => None,

@@ -70,6 +70,8 @@ enum Content {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A relay accepted us for the first time since starting.
+    Online,
     Message(Message),
     Joined,
     Removed,
@@ -586,11 +588,18 @@ impl Engine {
     // Contacts
 
     /// Tells the engine where this device can be reached, so it can tell other members.
+    pub fn is_online(&self) -> bool {
+        self.address.is_some()
+    }
+
     pub fn set_address(
         &mut self,
         relay_only_endpoint: [u8; 32],
         relay: String,
     ) -> Result<(), Error> {
+        if self.address.is_none() {
+            self.events.push(Event::Online);
+        }
         self.address = Some((relay_only_endpoint, relay));
         if self.is_current() {
             self.announce()

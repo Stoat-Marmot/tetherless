@@ -113,9 +113,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Node {
     pub async fn start(mut engine: Engine, relays: Relays) -> Result<Self, Error> {
         let net = Net::start(engine.endpoint_secret()?, relays).await?;
-        let (endpoint, relay) = net.address()?;
         engine.expire()?;
-        engine.set_address(endpoint, relay)?;
         engine.take_outbox();
         let inner = Arc::new(Inner {
             engine: Mutex::new(engine),
@@ -126,6 +124,7 @@ impl Node {
             next: AtomicUsize::new(0),
         });
         let mut tasks = JoinSet::new();
+        tasks.spawn(share_address(inner.clone()));
         tasks.spawn(accept_loop(inner.clone()));
         tasks.spawn(dial_loop(inner.clone()));
         tasks.spawn(chores(inner.clone()));
@@ -246,6 +245,18 @@ impl Inner {
             .identity()
             .prove_connection(Side::Listener, &link.channel)?;
         Ok((member, Frame::Ready { proof }, invited))
+    }
+}
+
+/// Tells members where to reach us, once we have a relay and whenever it changes.
+async fn share_address(inner: Arc<Inner>) {
+    let mut known: Option<String> = None;
+    loop {
+        let (endpoint, relay) = inner.net.address(known.as_deref()).await;
+        // If this fails, the address is still kept for invites, and is shared at the next start.
+        let _ = lock(&inner.engine).set_address(endpoint, relay.clone());
+        inner.pump(None);
+        known = Some(relay);
     }
 }
 

@@ -54,7 +54,7 @@ async fn run(profile: PathBuf, passphrase: bool) -> Result<(), Box<dyn std::erro
     let engine = Engine::open(&profile, passphrase.as_deref())?;
     drop(passphrase);
     println!("Experimental and not audited. Do not rely on it for sensitive conversations.");
-    println!("Connecting to a relay...");
+    println!("Connecting to a relay. Until then you can read history and write messages.");
     let node = Node::start(engine, Relays::Public).await?;
     tetherless_cli::run(&node, BufReader::new(stdin()), stdout()).await?;
     node.stop().await;

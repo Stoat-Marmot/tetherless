@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Duration};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use rustls::{
@@ -23,8 +23,6 @@ const CONNECT_WAIT: Duration = Duration::from_secs(20);
 pub enum Error {
     #[error("the network could not be started")]
     Bind,
-    #[error("no relay could be reached")]
-    NoRelay,
     #[error("the address is not valid")]
     BadAddress,
     #[error("that relay is not one we trust")]
@@ -60,7 +58,7 @@ pub struct Net {
 }
 
 impl Net {
-    /// Starts the relay-only endpoint and waits until a relay accepts it.
+    /// Starts the relay-only endpoint. It works without a relay, and connects when one answers.
     pub async fn start(secret: [u8; 32], relays: Relays) -> Result<Self, Error> {
         let builder = Endpoint::builder(presets::Empty)
             .crypto_provider(post_quantum_only())
@@ -83,17 +81,28 @@ impl Net {
         if !endpoint.bound_sockets().is_empty() {
             return Err(Error::Bind);
         }
-        timeout(CONNECT_WAIT, endpoint.online())
-            .await
-            .map_err(|_| Error::NoRelay)?;
         Ok(Self { endpoint, trusted })
     }
 
     /// Our endpoint ID and relay. Safe to give to other members: neither contains an IP address.
-    pub fn address(&self) -> Result<([u8; 32], String), Error> {
-        let addr = self.endpoint.addr();
-        let relay = addr.relay_urls().next().ok_or(Error::NoRelay)?;
-        Ok((*addr.id.as_bytes(), relay.to_string()))
+    ///
+    /// Waits until a relay accepts us, and until that relay is not `known`. iroh can take 26
+    /// seconds to try again after a slow first check, so never make a user wait for this.
+    pub async fn address(&self, known: Option<&str>) -> ([u8; 32], String) {
+        self.endpoint.online().await;
+        let mut changes = self.endpoint.watch_addr();
+        let mut addr = changes.get();
+        loop {
+            if let Some(relay) = addr.relay_urls().next().map(ToString::to_string)
+                && Some(relay.as_str()) != known
+            {
+                return (*addr.id.as_bytes(), relay);
+            }
+            addr = match changes.updated().await {
+                Ok(addr) => addr,
+                Err(_) => std::future::pending().await,
+            };
+        }
     }
 
     /// Uses only relays we already trust. A relay sees our IP address, so a member who could

@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use iroh::{RelayMap, test_utils::run_relay_server};
+use iroh::{RelayMap, RelayUrl, test_utils::run_relay_server};
 use tempfile::TempDir;
 use tetherless_client::{Engine, Node};
 use tetherless_net::Relays;
@@ -15,7 +15,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const WAIT: Duration = Duration::from_secs(40);
+const WAIT: Duration = Duration::from_secs(60);
 
 /// A client that keeps its folder when stopped, like a real one.
 struct Client {
@@ -42,8 +42,16 @@ impl Client {
         (client, id)
     }
 
-    /// Returns our short ID from the greeting.
+    /// Waits for a relay, and returns our short ID.
     async fn start(&mut self) -> String {
+        let id = self.open().await;
+        self.see("Connected to a relay.").await;
+        id
+    }
+
+    /// Does not wait for a relay, since missed messages can arrive before ours is ready.
+    /// Returns our short ID from the greeting.
+    async fn open(&mut self) -> String {
         let engine = Engine::open(self.dir.path(), None).unwrap();
         let node = Node::start(engine, Relays::Test(self.relays.clone()))
             .await
@@ -140,6 +148,31 @@ fn online(answer: &str, count: usize) -> bool {
     answer.matches(", connected").count() == count
 }
 
+/// With every relay down, people can still read and write. Nothing here may wait for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_without_a_relay() {
+    let nowhere: RelayUrl = "https://127.0.0.1:1".parse().unwrap();
+    let mut client = Client {
+        dir: tempfile::tempdir().unwrap(),
+        relays: RelayMap::from(nowhere),
+        running: None,
+    };
+    let work = async {
+        client.open().await;
+        client.type_in("/create").await;
+        client.see("You are the owner").await;
+        client.type_in("written offline").await;
+        client.stop().await;
+        client.open().await;
+        client
+            .until("/history", |h| h.contains("written offline (waiting"))
+            .await;
+        let answer = client.ask("/invite").await;
+        assert!(answer.contains("not connected to a relay yet"), "{answer}");
+    };
+    timeout(Duration::from_secs(15), work).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_clients() {
     let (map, _, _relay) = run_relay_server().await.unwrap();
@@ -172,11 +205,11 @@ async fn three_clients() {
     a.type_in("sent while carol was away").await;
     b.see("sent while carol was away").await;
     a.stop().await;
-    assert_eq!(c.start().await, c_id);
+    assert_eq!(c.open().await, c_id);
     c.see("sent while carol was away").await;
 
     // Alice makes Bob an admin. Then each changes the group while the other is away.
-    a.start().await;
+    a.open().await;
     a.until("/members", |m| online(m, 2)).await;
     a.type_in(&format!("/admins {b_id}")).await;
     a.see("Admins updated").await;
@@ -192,7 +225,7 @@ async fn three_clients() {
     })
     .await;
     a.stop().await;
-    b.start().await;
+    b.open().await;
     b.type_in(&format!("/remove {c_id}")).await;
     b.see("Removed").await;
     b.type_in("bob, during the split").await;
@@ -200,7 +233,7 @@ async fn three_clients() {
         .await;
 
     // The split heals: both messages arrive, and Carol's removal is not lost.
-    a.start().await;
+    a.open().await;
     a.see("bob, during the split").await;
     b.see("alice, during the split").await;
     for client in [&mut a, &mut b] {
@@ -210,7 +243,7 @@ async fn three_clients() {
     }
 
     // Carol comes back, learns she was removed, and cannot read anything new.
-    c.start().await;
+    c.open().await;
     c.see("You were removed").await;
     a.type_in("carol must not see this").await;
     b.see("carol must not see this").await;
