@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6c311885fcd7effbc0860c134dd3cf0e9528f529cd2179e3441e0cf4adee13a0 # shrinks to steps = [(0, Index(0), [Readd(MemberId(74a89578))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Remove(MemberId(36506ac2))]), (0, Index(0), [Add(MemberId(06a9c066))]), (2, Index(0), []), (2, Index(0), []), (1, Index(9223372036854775808), [Remove(MemberId(815820a4))]), (0, Index(0), []), (0, Index(0), [])], seed = 0
+cc 39ed7901c4bbf83b60915bd85dedfd399d2841e2a66cc6d264118f793df21cd6 # shrinks to steps = [(2, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Remove(MemberId(a665cd55))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (0, Index(9223372036854775808), []), (0, Index(0), [Add(MemberId(06a9c066))]), (3, Index(0), []), (0, Index(6148914691236517206), [SetAdmins([])]), (1, Index(0), []), (0, Index(4611686018427387904), [Add(MemberId(06a9c066))]), (0, Index(0), [Add(MemberId(06a9c066))]), (1, Index(0), []), (0, Index(4611686018427387904), [Add(MemberId(a665cd55))])], seed = 4982653875452

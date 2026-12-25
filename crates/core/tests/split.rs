@@ -74,9 +74,29 @@ impl World {
         hash: [u8; 32],
     ) -> Result<HeaderId, InsertError> {
         let signed = sign(n, Header::child(parent, id(n), changes, hash));
-        let added = self.log.insert(signed.clone(), &Fake)?;
-        self.all.push(signed);
-        Ok(added)
+        let added = self.log.insert(signed.clone(), &Fake);
+        if matches!(added, Ok(_) | Err(InsertError::Ignored)) {
+            self.all.push(signed);
+        }
+        added
+    }
+
+    /// A device that heard the latest news last, so it kept steps that others ignored.
+    fn heard_backwards(&self) -> Log {
+        let mut log = Log::new(self.all[0].clone(), &Fake).unwrap();
+        for _ in 0..10 {
+            for step in self.all.iter().rev() {
+                let _ = log.insert(step.clone(), &Fake);
+            }
+        }
+        log
+    }
+
+    /// Whoever hears what first, the same version wins and leaves the same work to redo.
+    fn assert_order_does_not_matter(&self) {
+        let other = self.heard_backwards();
+        assert_eq!(other.winning_path(), self.log.winning_path());
+        assert_eq!(other.carry_over(), self.log.carry_over());
     }
 }
 
@@ -100,14 +120,19 @@ fn removed_admin_cannot_undo_their_removal() {
 
     // Admin 1 outranks admin 2, so signs a version dated before admin 2's work,
     // and removes everyone below them for good measure.
-    let fake = w
-        .by(1, base, vec![Change::Remove(id(2)), Change::Remove(id(3))])
-        .unwrap();
-    w.by(1, fake, vec![Change::Add(id(66))]).unwrap();
+    let changes = vec![Change::Remove(id(2)), Change::Remove(id(3))];
+    let fake = Header::child(base, id(1), changes.clone(), [200; 32]).id();
+    assert!(w.with_hash(1, base, changes, [200; 32]).is_err());
+    assert!(w.by(1, fake, vec![Change::Add(id(66))]).is_err());
+    assert!(
+        w.heard_backwards().get(fake).is_some(),
+        "some devices have it"
+    );
+    w.assert_order_does_not_matter();
     assert_eq!(w.log.tip(), gone);
     assert!(w.log.roster().members().contains(&id(2)));
     assert_eq!(
-        w.log.carry_over(),
+        *w.log.carry_over(),
         Default::default(),
         "their changes must not be redone"
     );
@@ -121,9 +146,10 @@ fn removed_admin_cannot_replace_their_own_earlier_commit() {
         .unwrap();
     let gone = w.by(OWNER, work, vec![Change::Remove(id(1))]).unwrap();
     for n in 0..=254 {
-        w.with_hash(1, base, vec![], [n; 32]).unwrap();
+        assert!(w.with_hash(1, base, vec![], [n; 32]).is_err());
     }
     assert_eq!(w.log.tip(), gone);
+    w.assert_order_does_not_matter();
 }
 
 #[test]
@@ -133,17 +159,17 @@ fn removal_on_the_losing_side_is_carried_over_once() {
         .unwrap();
     let won = w.by(1, base, vec![Change::Add(id(11))]).unwrap();
     assert_eq!(w.log.tip(), won);
-    let todo = w.log.carry_over();
+    let todo = w.log.carry_over().clone();
     assert_eq!(todo.remove, [id(5)].into());
     assert_eq!(todo.add, [id(10)].into());
 
     let done = w
         .by(1, won, vec![Change::Remove(id(5)), Change::Add(id(10))])
         .unwrap();
-    assert_eq!(w.log.carry_over(), Default::default());
+    assert_eq!(*w.log.carry_over(), Default::default());
     // Inviting the person back later must stick.
     w.by(1, done, vec![Change::Add(id(5))]).unwrap();
-    assert_eq!(w.log.carry_over(), Default::default());
+    assert_eq!(*w.log.carry_over(), Default::default());
 }
 
 /// Signs steps on every old header the attacker once had power over, and tries many hashes.
@@ -162,6 +188,7 @@ fn attack_everywhere(w: &mut World, attacker: u8, changes: &[Vec<Change>]) {
             }
         }
     }
+    w.assert_order_does_not_matter();
 }
 
 #[test]
@@ -183,7 +210,7 @@ fn demoted_admin_cannot_undo_the_demotion() {
     attack_everywhere(&mut w, 1, &evil);
     assert_eq!(w.log.tip(), demoted);
     assert_eq!(
-        w.log.carry_over(),
+        *w.log.carry_over(),
         Default::default(),
         "honest admins must not act for him"
     );
@@ -230,7 +257,7 @@ fn removal_stands_after_the_remover_is_removed() {
         ],
     );
     assert_eq!(w.log.tip(), first_gone);
-    assert_eq!(w.log.carry_over(), Default::default());
+    assert_eq!(*w.log.carry_over(), Default::default());
 }
 
 /// Once someone senior has built on a version, a junior admin cannot replace what came before.
@@ -246,8 +273,7 @@ fn current_admin_cannot_undo_a_senior_persons_work() {
         )
         .unwrap();
     attack_everywhere(&mut w, 1, &[vec![]]);
-    let path = w.log.winning_path();
-    assert!(path.contains(&senior));
+    assert!(w.log.winning_path().contains(&senior));
 }
 
 #[test]
@@ -256,7 +282,7 @@ fn person_removed_from_a_losing_version_is_not_added_back() {
     let added = w.by(2, base, vec![Change::Add(id(10))]).unwrap();
     w.by(1, added, vec![Change::Remove(id(10))]).unwrap();
     w.by(OWNER, base, vec![]).unwrap();
-    assert_eq!(w.log.carry_over(), Default::default());
+    assert_eq!(*w.log.carry_over(), Default::default());
 }
 
 #[test]
@@ -329,6 +355,80 @@ fn forged_or_foreign_headers_are_rejected() {
     );
 }
 
+/// The log has limited room. Someone without authority must not be able to use it up.
+#[test]
+fn removed_admin_cannot_fill_the_log() {
+    let (mut w, base) = World::new();
+    let gone = w.by(OWNER, base, vec![Change::Remove(id(1))]).unwrap();
+    for n in 0..3000u32 {
+        let mut hash = [9; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        assert!(w.with_hash(1, base, vec![], hash).is_err());
+    }
+    assert_eq!(w.log.iter().count(), 3);
+    w.by(OWNER, gone, vec![Change::Remove(id(2))]).unwrap();
+}
+
+/// An admin who is still trusted has a limit too, and using it up affects nobody else.
+#[test]
+fn one_admin_cannot_use_up_everyones_room() {
+    let (mut w, base) = World::new();
+    let mut added = 0;
+    for n in 0..3000u32 {
+        let mut hash = [9; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        added += usize::from(w.with_hash(2, base, vec![], hash).is_ok());
+    }
+    assert_eq!(added, tetherless_core::log::MAX_PER_ADMIN);
+    let next = w.by(1, base, vec![Change::Add(id(10))]).unwrap();
+    let gone = w.by(OWNER, next, vec![Change::Remove(id(2))]).unwrap();
+    assert_eq!(w.log.tip(), gone);
+    w.assert_order_does_not_matter();
+}
+
+/// Bob is removed on one side of a split. On the other, the owner has built on his work, so that
+/// side wins. A device that heard about the removal first must still end up there.
+#[test]
+fn ignored_work_is_accepted_once_someone_senior_builds_on_it() {
+    let (mut w, base) = World::new();
+    let one = w.by(2, base, vec![Change::Add(id(10))]).unwrap();
+    let two = w.by(2, one, vec![Change::Add(id(11))]).unwrap();
+    let owner = w.by(OWNER, two, vec![Change::Add(id(12))]).unwrap();
+    let removal = sign(
+        1,
+        Header::child(base, id(1), vec![Change::Remove(id(2))], [77; 32]),
+    );
+
+    let mut other = Log::new(w.all[0].clone(), &Fake).unwrap();
+    other.insert(w.all[1].clone(), &Fake).unwrap();
+    other.insert(removal, &Fake).unwrap();
+    assert!(
+        other.insert(w.all[2].clone(), &Fake).is_err(),
+        "Bob was removed"
+    );
+    for _ in 0..3 {
+        for step in &w.all[2..] {
+            let _ = other.insert(step.clone(), &Fake);
+        }
+    }
+    assert_eq!(other.tip(), owner);
+}
+
+/// Only some devices hold a removed admin's old steps, so those must not affect what gets redone.
+#[test]
+fn ignored_work_does_not_change_what_is_redone() {
+    let (mut w, base) = World::new();
+    let gone = w.by(OWNER, base, vec![Change::Remove(id(2))]).unwrap();
+    let added = w.by(OWNER, gone, vec![Change::Add(id(10))]).unwrap();
+    let removed = w.by(OWNER, added, vec![Change::Remove(id(10))]).unwrap();
+    // A split: admin 1 invites them again while the owner does something else.
+    w.by(1, removed, vec![Change::Add(id(10))]).unwrap();
+    w.by(OWNER, removed, vec![Change::Add(id(11))]).unwrap();
+    assert!(w.by(2, base, vec![]).is_err());
+    assert_eq!(w.log.carry_over().add, [id(10)].into());
+    w.assert_order_does_not_matter();
+}
+
 fn change() -> impl Strategy<Value = Change> {
     let who = (0u8..10).prop_map(id);
     prop_oneof![
@@ -357,19 +457,33 @@ proptest! {
             }
         }
 
+        // Whenever this log says so, offer it everything again, as other members would.
+        while w.log.take_ask_again() {
+            for step in &w.all {
+                let _ = w.log.insert(step.clone(), &Fake);
+            }
+        }
+
         let mut waiting: Vec<_> = w.all[1..].to_vec();
         let mut other = Log::new(w.all[0].clone(), &Fake).unwrap();
         let mut state = seed | 1;
-        while !waiting.is_empty() {
+        // Ignored steps are offered again for a while, as they are when devices reconnect.
+        let mut tries = 0;
+        while !waiting.is_empty() && tries < 3000 {
+            tries += 1;
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             let next = waiting.swap_remove(state as usize % waiting.len());
             match other.insert(next.clone(), &Fake) {
                 Ok(_) => {}
-                Err(InsertError::MissingParent(_)) => waiting.push(next),
+                Err(InsertError::MissingParent(_) | InsertError::Ignored) => waiting.push(next),
                 Err(e) => prop_assert!(false, "{e}"),
             }
+        }
+        for left in waiting {
+            let rank = w.log.roster().rank(left.header.author);
+            prop_assert_eq!(rank, Rank::NONE, "only powerless people are ignored");
         }
         prop_assert_eq!(other.winning_path(), w.log.winning_path());
         prop_assert_eq!(other.roster(), w.log.roster());

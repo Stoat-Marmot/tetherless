@@ -553,9 +553,10 @@ async fn chores(inner: Arc<Inner>) {
                 inner.pump(None);
                 broken_since = None;
             }
-            let engine = lock(&inner.engine);
+            let mut engine = lock(&inner.engine);
+            let ask_all = engine.take_ask_again();
             for peer in lock(&inner.links).values() {
-                if peer.behind.swap(false, Ordering::Relaxed) {
+                if peer.behind.swap(false, Ordering::Relaxed) || ask_all {
                     let have = engine.step_ids_for(peer.member).unwrap_or_default();
                     peer.send(&Frame::HaveSteps(have));
                 }

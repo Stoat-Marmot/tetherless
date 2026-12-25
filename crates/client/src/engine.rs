@@ -183,7 +183,7 @@ fn load_log(db: &Connection, check: &Verifier) -> Result<Option<Log>, Error> {
         let signed = SignedHeader::decode(&signed).ok_or(Error::Damaged)?;
         match &mut log {
             None => log = Some(Log::new(signed, check).map_err(|_| Error::Damaged)?),
-            Some(l) => drop(l.insert(signed, check).map_err(|_| Error::Damaged)?),
+            Some(l) => l.restore(signed, check).map_err(|_| Error::Damaged)?,
         }
     }
     Ok(log)
@@ -543,6 +543,9 @@ impl Engine {
         }
         // Check permission before touching any keys.
         roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
+        if !log.may_add(self.me.id()) {
+            return Err(InsertError::Ignored.into());
+        }
 
         let tx = Nested::begin(&self.db)?;
         let payload = group
@@ -771,6 +774,11 @@ impl Engine {
 
     // Passing items between members
 
+    /// True once after steps we ignored may have started to count, so peers should send them again.
+    pub fn take_ask_again(&mut self) -> bool {
+        self.log.as_mut().is_some_and(Log::take_ask_again)
+    }
+
     /// Steps we hold in full.
     pub fn step_ids(&self) -> Result<BTreeSet<HeaderId>, Error> {
         let ids: Vec<[u8; 32]> = self
@@ -910,10 +918,12 @@ impl Engine {
             }
         } else {
             match &mut self.log {
-                Some(log) => drop(log.insert(signed, &self.check).map_err(|e| match e {
-                    InsertError::MissingParent(_) => Error::OutOfOrder,
-                    e => Error::from(e),
-                })?),
+                Some(log) => match log.insert(signed, &self.check) {
+                    Ok(_) => {}
+                    Err(InsertError::Ignored) => return Ok(false),
+                    Err(InsertError::MissingParent(_)) => return Err(Error::OutOfOrder),
+                    Err(e) => return Err(e.into()),
+                },
                 None => {
                     // The invite named the community, so nothing else can start our log.
                     if self.community() != Some(id) {
