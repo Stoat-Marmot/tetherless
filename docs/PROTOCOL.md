@@ -86,6 +86,15 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 | 1440p | 9 Mbps | 15 Mbps |
 | 4K | 20 Mbps | 35 Mbps |
 
+## Names and pictures
+
+Planned for M2a. There are no accounts: a person is their identity key.
+
+- Each person picks a display name and, optionally, a small picture. Both are sent encrypted, and only to their communities.
+- Names are not unique. The app warns when two members' names look alike, and always shows who is verified. A name never proves who someone is.
+- A private nickname that you set for someone replaces their chosen name on your screen.
+- The app shrinks pictures and removes hidden details such as location before sending. It treats received pictures as unsafe: a fixed size limit, still images only, and never loaded from a web address.
+
 ## Open questions
 - How to sign forwarded video cheaply, for example one signature covering a short run of frames.
 - How long members keep readable history, and whether channels can expire it.

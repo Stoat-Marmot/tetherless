@@ -21,10 +21,10 @@ This is an experimental text window, not the finished app. Send only throwaway m
 | 2 | Host | Send the code privately | It works once and lasts 24 hours |
 | 3 | Friend | `/join` and the code | `You are in the group.` |
 | 4 | Both | Type a few messages | They arrive within a second or two |
-| 5 | Both | `/verify WHO` | You both see the same 60 digits. Read them out on the call |
+| 5 | Both | `/verify WHO` | You both see the same 60 digits. Read them out on the call. If they match, both type `/verified WHO` |
 | 6 | Friend | `/quit` | The window closes |
 | 7 | Host | Send a message, then `/history` | It says `waiting` |
-| 8 | Friend | Open the program again | The message arrives, and `waiting` goes away for the host |
+| 8 | Friend | Open the program again | The message arrives, and `waiting` goes away for the host. `/members` still shows the host as `(verified)` |
 | 9 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive. Note how long it takes |
 | 10 | Host | `/remove WHO`, then send a message | The friend is told, and does not see the message |
 
