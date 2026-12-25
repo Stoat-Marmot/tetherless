@@ -8,7 +8,7 @@ Status: draft, version 0. Nothing here is stable.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups
-- One MLS group per community.
+- One MLS group per community, using only `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` ([decision](decisions/0002-mls-ciphersuite.md)).
 - The online admin with the lowest leaf index commits membership changes.
 - If two commits exist for one epoch, all members pick the same winner by a fixed rule. Members on the losing side are re-added. Removals made on either side are applied again.
 - Past epochs are kept for at most 7 days.
@@ -19,6 +19,5 @@ Status: draft, version 0. Nothing here is stable.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
 
 ## Open questions
-- Choice of MLS suite: Ed25519 or ML-DSA-44 signatures.
 - Exact winner rule for competing commits, and its resistance to manipulation.
 - Binding between a user's identity and their two endpoint IDs.

@@ -27,6 +27,6 @@ Date: 2026-12-25. All runs were on one Windows 11 PC over loopback.
 | X-Wing + Ed25519 (`0x004D`) | 150 bytes | 8,115 bytes |
 | X-Wing + ML-DSA-44 (`0x0020`) | 2,506 bytes | 28,470 bytes |
 
-## Open decision
+## Decision
 
-Which suite M1 uses. ML-DSA-44 gives post-quantum authentication of group messages at the cost of larger messages and a younger implementation. Voice is unaffected, because its keys come from the group and audio packets are not signed.
+M1 uses the ML-DSA-44 suite. See [0002](0002-mls-ciphersuite.md).

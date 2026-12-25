@@ -24,5 +24,6 @@ Message, voice, file and screen content; identity and storage keys; members' IP 
 
 ## Known weaknesses
 - Old group keys are kept for up to 7 days so members can recover from splits. This weakens forward secrecy.
-- Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer.
+- Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but could not forge group messages, which use ML-DSA-44.
 - The post-quantum MLS suites follow an IETF draft and may change.
+- ML-DSA-44 is used without a classical signature beside it, and its implementation is young.

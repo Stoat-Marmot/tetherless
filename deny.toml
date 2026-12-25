@@ -20,9 +20,11 @@ allow = [
     "Zlib",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
-    "MPL-2.0",
-    "OpenSSL",
 ]
+
+# Our own unpublished crates have no licence until one is chosen before public release.
+[licenses.private]
+ignore = true
 
 [bans]
 wildcards = "deny"

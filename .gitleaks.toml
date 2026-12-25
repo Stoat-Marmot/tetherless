@@ -1,0 +1,13 @@
+[extend]
+useDefault = true
+
+# The package name "libcrux-secrets" followed by the next name looks like an API key to this rule.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "libcrux-secrets package name in Cargo.lock"
+condition = "AND"
+paths = ['''^Cargo\.lock$''']
+regexTarget = "match"
+regexes = ['''libcrux-secrets"''']
