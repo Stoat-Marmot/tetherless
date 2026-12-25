@@ -44,5 +44,8 @@ Fix it, add a test, and add a line here.
 | Someone added by a demoted admin was never told | Fails quietly |
 | An old copy stopped asking to be added back after a panic | Stops halfway |
 | An old copy stopped asking to be added back after a restart | Stops halfway |
+| If undoing a failed save failed too, the profile might not open again | Stops halfway |
+| A full disk that the encryption library hid lost a request | Fails quietly |
+| A removed member could make everyone re-read the whole log | Is hostile |
 | A new test passed without the fix it was for | Watch each new test fail |
 | A speed test failed on slower machines | Compared with a fixed time |

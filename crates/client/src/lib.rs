@@ -61,7 +61,7 @@ pub enum Error {
 impl Error {
     /// True if this device could not read or save, for example because the disk is full. Whatever
     /// was being handled may be fine.
-    pub(crate) fn is_storage(&self) -> bool {
+    pub fn is_storage(&self) -> bool {
         use tetherless_crypto::Error::Storage;
         matches!(
             self,

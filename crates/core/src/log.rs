@@ -117,6 +117,65 @@ impl Log {
         self.nodes.iter().map(|(id, n)| (*id, &n.signed, &n.roster))
     }
 
+    /// How many headers are kept.
+    pub fn size(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The headers someone who is not a member now may see.
+    ///
+    /// Those are any that were added while they belonged, including their own removal, but
+    /// nothing after it. If their version lost, they also see as far as the header that beat it,
+    /// or they would never know.
+    pub fn visible_to(&self, peer: MemberId) -> BTreeSet<HeaderId> {
+        // Someone added on a losing version needs the winning one before they can ask to be kept.
+        if self.carry_over().add.contains(&peer) {
+            return self.nodes.keys().copied().collect();
+        }
+        let belongs = |id: &HeaderId| self.nodes[id].roster.members().contains(&peer);
+        let parent = |id: &HeaderId| self.nodes[id].signed.header.parent;
+        let mut out: BTreeSet<_> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|id| parent(id).is_some_and(|p| belongs(&p)))
+            .collect();
+
+        // Everything before a version they belong to.
+        let mut theirs = BTreeSet::new();
+        for id in self.nodes.keys().filter(|id| belongs(id)) {
+            for at in self.ancestors(*id) {
+                // Stops where an earlier one already went.
+                if !theirs.insert(at) {
+                    break;
+                }
+            }
+        }
+        let path = self.winning_path();
+        let Some(fork) = path.iter().rposition(|id| theirs.contains(id)) else {
+            return out;
+        };
+        let roster = &self.nodes[&path[fork]].roster;
+        // The most senior person whose work is in their losing version, if it starts here.
+        let losing = self.nodes[&path[fork]]
+            .children
+            .iter()
+            .filter(|c| theirs.contains(c))
+            .flat_map(|c| self.subtree(*c))
+            .filter(|n| theirs.contains(&n.signed.header.id()))
+            .map(|n| roster.rank(n.signed.header.author))
+            .min();
+        if let Some(losing) = losing {
+            for id in &path[fork + 1..] {
+                out.insert(*id);
+                if roster.rank(self.nodes[id].signed.header.author) <= losing {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// A header and everything before it, latest first.
     pub fn ancestors(&self, id: HeaderId) -> impl Iterator<Item = HeaderId> {
         let known = self.nodes.contains_key(&id).then_some(id);

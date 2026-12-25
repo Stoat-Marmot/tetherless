@@ -335,6 +335,98 @@ fn someone_added_by_a_demoted_admin_is_told() {
     assert_eq!(later.len(), 2, "removing Carol, and adding Bob back");
 }
 
+/// The step that demoted Bob came after one by Carol, whose steps alone do not beat his.
+#[test]
+fn someone_added_by_a_demoted_admin_is_told_after_other_steps() {
+    let [mut a, mut b, mut c, d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    c.engine.remove(d.id()).unwrap();
+    give(&c, &mut a);
+    a.engine.set_admins(vec![c.id()]).unwrap();
+    c.say("not for erin");
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut e]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &c]);
+    assert!(!e.engine.is_current(), "she is told");
+    assert!(e.texts().is_empty());
+}
+
+/// Undoing a failed change can fail as well. The profile must still work later, and open again.
+#[test]
+fn a_disk_that_keeps_failing_does_no_lasting_harm() {
+    let [mut a, mut b, c, d] = four();
+    b.engine.remove(d.id()).unwrap();
+    a.engine.limit_space(Some(0)).unwrap();
+    a.engine.undo_fails = true;
+    let steps = b
+        .engine
+        .steps_missing_from(&a.engine.step_ids().unwrap())
+        .unwrap();
+    assert!(a.engine.receive(steps[0].clone()).is_err());
+    assert!(a.engine.send("lost").is_err());
+    a.engine.undo_fails = false;
+    a.engine.limit_space(None).unwrap();
+    a.say("works again");
+    b.engine.set_address([9; 32], RELAY.into()).unwrap();
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut a);
+    let a = a.restart();
+    assert_together(&[&a, &b]);
+}
+
+/// A request for a missed message must not be marked as made if the disk was too full to make it.
+#[test]
+fn requests_are_made_again_after_a_full_disk() {
+    let [mut a, mut b, mut c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    a.say("hi");
+    b.engine.set_address([9; 32], RELAY.into()).unwrap();
+    admit(&mut b, &mut [&mut Peer::new(5)]);
+    give(&b, &mut c);
+    give(&a, &mut c);
+    give(&c, &mut a);
+    a.engine.repair().unwrap();
+    // Fails only once Carol has noted what to ask for and is encrypting the request.
+    let disk = tetherless_store::open(c.dir.path(), None).unwrap();
+    let tip = a.engine.log_tip().unwrap().0;
+    let tip: String = tip.iter().map(|b| format!("{b:02X}")).collect();
+    let full = |event| {
+        format!(
+            "CREATE TRIGGER full_{event} BEFORE {event} ON openmls_group_data
+             WHEN EXISTS (SELECT 1 FROM posts WHERE state = 3)
+             AND (SELECT hex(value) FROM meta WHERE name = 'position') = '{tip}'
+             BEGIN SELECT RAISE(ABORT, 'full'); END;"
+        )
+    };
+    disk.execute_batch(&(full("INSERT") + &full("UPDATE")))
+        .unwrap();
+    let mut items = a
+        .engine
+        .steps_missing_from(&c.engine.step_ids().unwrap())
+        .unwrap();
+    items.extend(
+        a.engine
+            .posts_missing_from(&c.engine.post_ids().unwrap())
+            .unwrap(),
+    );
+    let failed = items
+        .into_iter()
+        .filter(|i| c.engine.receive(i.clone()).is_err());
+    assert!(failed.count() > 0, "never failed");
+    disk.execute_batch("DROP TRIGGER full_INSERT; DROP TRIGGER full_UPDATE")
+        .unwrap();
+    drop(disk);
+    give(&a, &mut c);
+    give(&c, &mut a);
+    give(&a, &mut c);
+    assert_eq!(c.texts(), ["hi"]);
+}
+
 /// Running out of space is not the fault of whatever was arriving.
 #[test]
 fn a_full_disk_does_not_split_the_group() {

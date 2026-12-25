@@ -4,7 +4,7 @@
 //! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs::File,
     path::Path,
@@ -96,6 +96,12 @@ pub struct Contact {
     pub relay: String,
 }
 
+/// Which steps each person may see, and the size and tip of the log that is true for.
+type Visible = (
+    Option<(usize, HeaderId)>,
+    BTreeMap<MemberId, BTreeSet<HeaderId>>,
+);
+
 pub struct Engine {
     db: Connection,
     me: Identity,
@@ -120,6 +126,13 @@ pub struct Engine {
     /// Posts and steps that used a key someone had already used. Tests check it stays empty.
     #[doc(hidden)]
     pub reused_keys: BTreeSet<[u8; 32]>,
+    /// Set if undoing a failed change failed too, so memory may not match the disk.
+    out_of_step: bool,
+    /// Which steps people who are not members may see, for one version of the log.
+    visible: RefCell<Visible>,
+    /// Tests set this so that undoing a failed change fails too.
+    #[doc(hidden)]
+    pub undo_fails: bool,
     _only_one: File,
 }
 
@@ -373,6 +386,9 @@ impl Engine {
             old_copy,
             clock_offset: 0,
             reused_keys: BTreeSet::new(),
+            out_of_step: false,
+            visible: RefCell::default(),
+            undo_fails: false,
             _only_one: only_one,
         };
         engine.reload()?;
@@ -386,6 +402,8 @@ impl Engine {
 
     /// Reads our MLS group back from storage, after starting or a cancelled transaction.
     fn reload(&mut self) -> Result<(), Error> {
+        self.out_of_step = true;
+        self.group = None;
         self.position = match meta(&self.db, "position")? {
             Some(p) => Some(HeaderId(p.try_into().map_err(|_| Error::Damaged)?)),
             None => None,
@@ -394,6 +412,7 @@ impl Engine {
             Some(id) => Group::load(&mls(&self.db)?, &id)?,
             None => None,
         };
+        self.out_of_step = false;
         Ok(())
     }
 
@@ -405,6 +424,7 @@ impl Engine {
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.get_in_step()?;
         let (outbox, events) = (self.outbox.len(), self.events.len());
         let rejoin = self.rejoins.get(&self.me.id()).cloned();
         self.db.execute_batch("SAVEPOINT together")?;
@@ -426,10 +446,23 @@ impl Engine {
         result
     }
 
+    /// Finishes undoing a change if that failed earlier. Call before changing anything.
+    fn get_in_step(&mut self) -> Result<(), Error> {
+        match self.out_of_step {
+            true => self.undo(),
+            false => Ok(()),
+        }
+    }
+
     /// Drops anything unsaved and reads our state back from storage.
     fn undo(&mut self) -> Result<(), Error> {
-        // Nothing can be encrypted without this, even if a line below fails.
+        // Nothing can be encrypted without the group, even if a line below fails.
+        self.out_of_step = true;
         self.group = None;
+        *self.visible.borrow_mut() = Default::default();
+        if self.undo_fails {
+            return Err(rusqlite::Error::InvalidQuery.into());
+        }
         if !self.db.is_autocommit() {
             self.db.execute_batch("ROLLBACK")?;
         }
@@ -610,7 +643,7 @@ impl Engine {
 
     /// Returns what to send now. Holds everything back if the mark cannot be saved.
     pub fn take_outbox(&mut self) -> Vec<Item> {
-        if self.save_mark().is_err() {
+        if self.get_in_step().is_err() || self.save_mark().is_err() {
             return Vec::new();
         }
         std::mem::take(&mut self.outbox)
@@ -815,6 +848,7 @@ impl Engine {
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err(Error::BadLength);
         }
+        self.get_in_step()?;
         self.check_may_encrypt()?;
         if !self.is_current() {
             return Err(Error::Behind);
@@ -913,6 +947,7 @@ impl Engine {
         relay_only_endpoint: [u8; 32],
         relay: String,
     ) -> Result<(), Error> {
+        self.get_in_step()?;
         if self.address.is_none() {
             self.events.push(Event::Online);
         }
@@ -1026,8 +1061,7 @@ impl Engine {
     pub fn step_ids_for(&self, peer: MemberId) -> Result<BTreeSet<HeaderId>, Error> {
         let mut ids = self.step_ids()?;
         if !self.is_member(peer) {
-            let log = self.log.as_ref().ok_or(Error::NotMember)?;
-            ids.retain(|id| self.may_see_step(log, peer, log.get(*id)));
+            ids.retain(|id| self.may_see_step(peer, *id));
         }
         Ok(ids)
     }
@@ -1048,42 +1082,30 @@ impl Engine {
         self.is_member(peer) || self.log.as_ref().is_some_and(lost)
     }
 
-    /// Whether a peer may receive an item. A removed member may see their own removal, and any
-    /// version in which they still belong, but nothing after it. If their version lost, they may
-    /// also see the step that beat it, or they would never know.
+    /// Whether a peer may receive an item. For anyone who is not a member now, see
+    /// `Log::visible_to`.
     pub fn may_send(&self, peer: MemberId, item: &Item) -> bool {
         if self.is_member(peer) {
             return true;
         }
-        let (Some(log), Item::Step { signed, .. }) = (&self.log, item) else {
+        let Item::Step { signed, .. } = item else {
             return false;
         };
-        self.may_see_step(log, peer, SignedHeader::decode(signed).as_ref())
+        SignedHeader::decode(signed).is_some_and(|s| self.may_see_step(peer, s.header.id()))
     }
 
-    fn may_see_step(&self, log: &Log, peer: MemberId, step: Option<&SignedHeader>) -> bool {
-        // Someone added on a losing version needs the winning one before they can ask to be kept.
-        log.carry_over().add.contains(&peer)
-            || step.is_some_and(|step| {
-                let Some(parent) = step.header.parent else {
-                    return false;
-                };
-                let mut theirs = BTreeSet::new();
-                for (id, _, roster) in log.iter() {
-                    if roster.members().contains(&peer) {
-                        // Stops where an earlier one already went.
-                        theirs.extend(
-                            log.ancestors(id)
-                                .take_while(|a| !theirs.contains(a))
-                                .collect::<Vec<_>>(),
-                        );
-                    }
-                }
-                let still_in = log
-                    .roster_at(parent)
-                    .is_some_and(|r| r.members().contains(&peer));
-                still_in || theirs.contains(&parent) && !theirs.contains(&step.header.id())
-            })
+    fn may_see_step(&self, peer: MemberId, step: HeaderId) -> bool {
+        let Some(log) = &self.log else { return false };
+        // Asked for every step in turn, and working it out reads the whole log.
+        let version = (log.size(), log.tip());
+        let mut visible = self.visible.borrow_mut();
+        if visible.0 != Some(version) {
+            *visible = (Some(version), BTreeMap::new());
+        }
+        let theirs = visible.1.entry(peer);
+        theirs
+            .or_insert_with(|| log.visible_to(peer))
+            .contains(&step)
     }
 
     pub fn steps_missing_from(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<Item>, Error> {

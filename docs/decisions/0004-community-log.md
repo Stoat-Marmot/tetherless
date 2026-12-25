@@ -50,7 +50,7 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
 - Anyone added back after a losing version also sends again what they wrote there, since others may never have stored it.
 - If the group still has someone the author had removed, because that removal lost, the message waits until they are gone. If that takes more than 7 days, it is never delivered.
-- Someone who was only ever added on a losing version may see the step that beat it, so they know they are not in the group.
+- Someone who was only ever added on a losing version may see the steps up to the one that beat it, so they know they are not in the group.
 - If a winning step's encrypted half is missing or does not match its header, someone who outranks its author can replace it.
 - Admins repair in rank order, a few seconds apart, so they rarely clash.
 

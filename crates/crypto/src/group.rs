@@ -130,7 +130,8 @@ pub fn key_package<S: StorageProvider<CURRENT_VERSION>>(
 ) -> Result<Vec<u8>, Error> {
     let bundle = KeyPackage::builder()
         .build(SUITE, mls, me.signer(), credential(me))
-        .map_err(|_| Error::Group)?;
+        // Everything it uses is our own, so only storage can fail.
+        .map_err(|_| Error::Storage)?;
     bundle
         .key_package()
         .tls_serialize_detached()
@@ -214,7 +215,7 @@ impl Group {
     ) -> Result<Option<Self>, Error> {
         MlsGroup::load(&mls.storage, &GroupId::from_slice(id))
             .map(|g| g.map(Self))
-            .map_err(|_| Error::Group)
+            .map_err(|_| Error::Storage)
     }
 
     /// Identifies this group in storage.
@@ -386,7 +387,8 @@ impl Group {
         self.0.set_aad(step.0.to_vec());
         self.0
             .create_message(mls, me.signer(), text)
-            .map_err(|_| Error::Group)?
+            // OpenMLS hides storage failures here, and nothing else should fail.
+            .map_err(|_| Error::Storage)?
             .tls_serialize_detached()
             .map_err(|_| Error::Group)
     }

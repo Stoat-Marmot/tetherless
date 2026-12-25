@@ -303,6 +303,27 @@ fn asks_again_after_restarting_with_a_step_it_cannot_use() {
     b.send("two").unwrap();
 }
 
+/// It cannot ask to be added back without space, but old messages can still be read.
+#[test]
+fn an_old_copy_opens_on_a_full_disk() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    b.send("one").unwrap();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("two").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    drop(b_dir.open().unwrap());
+    // Nobody can write while this is open.
+    let writer = tetherless_store::open(&b_dir.path(), None).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let b = b_dir.open().unwrap();
+    assert_eq!(texts(&b), ["one"]);
+    assert!(b.is_old_copy());
+}
+
 /// The owner's changes to the group use keys too, not only messages.
 #[test]
 fn an_old_copy_cannot_change_the_group() {

@@ -494,18 +494,24 @@ impl World {
         items
     }
 
-    /// Small changes may still fit, so anything can work or fail.
+    /// Small changes may still fit, so anything can work or fail. Undoing sometimes fails too.
     fn no_space(&mut self, p: usize, q: usize, pages: u8) {
         let items = self.waiting(q, p);
         self.see(p).limit_space(Some(pages.into())).unwrap();
+        self.at(p).undo_fails = pages % 3 == 0;
         for item in items {
             self.note_step(&item);
-            let _ = self.at(p).receive(item);
+            match self.at(p).receive(item) {
+                Ok(_) | Err(Error::OutOfOrder) => {}
+                Err(e) => assert!(e.is_storage(), "{e}"),
+            }
         }
         let text = format!("{p} short of space at {}", self.when);
-        if self.at(p).send(&text).is_ok() {
-            self.remember(p, text);
+        match self.at(p).send(&text) {
+            Ok(()) => self.remember(p, text),
+            Err(e) => assert!(e.is_storage() || is_refusal(&e), "{e}"),
         }
+        self.at(p).undo_fails = false;
         self.see(p).limit_space(None).unwrap();
     }
 
@@ -664,7 +670,7 @@ impl World {
                 );
             } else {
                 // If the admin who added them put back an old profile, nobody has a record of it.
-                let unknown = self.people[self.people[p].added_by].restored;
+                let unknown = everyone().all(|(q, e)| q == p || !e.was_ever_member(engine.me()));
                 let told = !engine.is_current() || unknown;
                 assert!(told, "{p} still thinks they are a member");
                 assert!(self.people[p].may_be_gone, "nobody removed {p}");
