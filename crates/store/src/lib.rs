@@ -11,6 +11,8 @@ pub use rusqlite;
 
 const DATABASE: &str = "profile.db";
 const KEY: &str = "profile.key";
+/// We never use write-ahead logging, so this file should not exist.
+const WAL: &str = "profile.db-wal";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,6 +28,8 @@ pub enum Error {
     PassphraseNeeded,
     #[error("the database key is missing or damaged")]
     BadKey,
+    #[error("an unexpected {WAL} file is next to the profile, so it may have been tampered with")]
+    UnexpectedWal,
     #[error("the database library was built without encryption")]
     NotEncrypted,
 }
@@ -68,6 +72,11 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
         key
     };
 
+    // SQLite before 3.54 can expose leftover memory through a crafted WAL file (CVE-2026-119375).
+    // No released openmls_sqlite_storage works with the fixed version yet.
+    if folder.join(WAL).try_exists()? {
+        return Err(Error::UnexpectedWal);
+    }
     let mut db = Connection::open(database)?;
     db.pragma_update(None, "key", key.as_pragma().as_str())?;
     // Plain SQLite ignores the key without complaint, so make sure this is SQLCipher.

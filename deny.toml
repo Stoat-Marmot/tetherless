@@ -27,6 +27,8 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-libcrux" },
+    # Both place no conditions on use.
+    { allow = ["blessing", "WTFPL"], crate = "sqlcipher-src" },
 ]
 
 # Our own crates are AGPL-3.0-only. The list above covers dependencies.

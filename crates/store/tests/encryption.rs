@@ -67,3 +67,16 @@ fn a_lost_key_is_never_replaced() {
     assert!(matches!(open(dir.path(), Some("p")), Err(Error::BadKey)));
     assert!(!dir.path().join("profile.key").exists());
 }
+
+#[test]
+fn a_planted_wal_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_secret(dir.path(), Some("p"));
+    let wal = dir.path().join("profile.db-wal");
+    assert!(!wal.exists(), "we never make one");
+    fs::write(&wal, b"crafted").unwrap();
+    assert!(matches!(
+        open(dir.path(), Some("p")),
+        Err(Error::UnexpectedWal)
+    ));
+}
