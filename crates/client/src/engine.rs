@@ -155,6 +155,8 @@ fn meta_number(db: &Connection, name: &str) -> Result<Option<u64>, Error> {
 /// How many things we have encrypted for the group, plus a random start that hides the number.
 const ENCRYPTED: &str = "encrypted";
 const OLD_COPY: &str = "old_copy";
+/// Present while we may have messages that only a losing version of the group was sent.
+const RESEND: &str = "resend";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -374,8 +376,12 @@ impl Engine {
             _only_one: only_one,
         };
         engine.reload()?;
-        engine.ask_to_rejoin()?;
-        Ok(engine)
+        // Finishes anything left over, such as a step whose keys turned out to be missing.
+        match engine.together(Self::settle) {
+            // Old messages can still be read. It tries again when the next item arrives.
+            Err(e) if !e.is_storage() => Err(e),
+            _ => Ok(engine),
+        }
     }
 
     /// Reads our MLS group back from storage, after starting or a cancelled transaction.
@@ -393,30 +399,41 @@ impl Engine {
 
     /// Saves everything `work` does at once. Disks are slow, and one item can cause many changes.
     ///
-    /// If saving fails, forgets it all, including what was about to be sent. Otherwise messages
-    /// could go out that were encrypted with keys we would use again.
+    /// If anything cannot be saved, forgets it all, including what was about to be sent. Otherwise
+    /// messages could go out that were encrypted with keys we would use again.
     pub(crate) fn together<T>(
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let (outbox, events) = (self.outbox.len(), self.events.len());
+        let rejoin = self.rejoins.get(&self.me.id()).cloned();
         self.db.execute_batch("SAVEPOINT together")?;
-        // Changes made before an error are kept. Each part undoes its own unfinished work.
         let result = work(self);
-        if let Err(e) = self.db.execute_batch("RELEASE together") {
+        // Changes made before any other error are kept. Each part undoes its own unfinished work.
+        let failed = matches!(&result, Err(e) if e.is_storage());
+        let saved = match failed {
+            true => Ok(()),
+            false => self.db.execute_batch("RELEASE together"),
+        };
+        if failed || saved.is_err() {
             self.outbox.truncate(outbox);
             self.events.truncate(events);
             self.undo()?;
-            return Err(e.into());
+            // Its keys were saved earlier, so it still works.
+            self.rejoins.extend(rejoin.map(|r| (r.member(), r)));
         }
+        saved?;
         result
     }
 
     /// Drops anything unsaved and reads our state back from storage.
     fn undo(&mut self) -> Result<(), Error> {
+        // Nothing can be encrypted without this, even if a line below fails.
+        self.group = None;
         if !self.db.is_autocommit() {
             self.db.execute_batch("ROLLBACK")?;
         }
+        self.old_copy = meta_number(&self.db, OLD_COPY)?;
         self.rejoins.remove(&self.me.id());
         self.log = load_log(&self.db, &self.check)?;
         self.reload()
@@ -427,17 +444,27 @@ impl Engine {
     pub fn recover(&mut self) -> Result<(), Error> {
         self.outbox.clear();
         self.events.clear();
-        self.group = None;
-        self.undo()
+        self.undo()?;
+        // Asks again to be added back, if we need to be.
+        self.together(Self::settle)
     }
 
     /// Tests use this to stop half-way through a change, as a panic would.
     #[doc(hidden)]
-    pub fn panic_after_sending(&mut self, text: &str) {
+    pub fn panic_after(&mut self, work: impl FnOnce(&mut Self)) {
         let _ = self.together(|engine| -> Result<(), Error> {
-            engine.send(text)?;
+            work(engine);
             std::panic::resume_unwind(Box::new("on purpose"))
         });
+    }
+
+    /// Tests use this to make writes fail part-way, after the profile grows by this much.
+    #[doc(hidden)]
+    pub fn limit_space(&self, pages: Option<u32>) -> Result<(), Error> {
+        let used: u32 = self.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let limit = pages.map_or(1_000_000, |more| used + more);
+        let set = format!("PRAGMA max_page_count = {limit}");
+        Ok(self.db.query_row(&set, [], |_| Ok(()))?)
     }
 
     /// Tests use this so saves are quick, and one that cannot happen fails at once. A power cut
@@ -458,6 +485,22 @@ impl Engine {
         }
     }
 
+    /// Whether we ever encrypted this text for a group that had this member.
+    #[doc(hidden)]
+    pub fn was_sent_to(&self, wanted: &str, member: MemberId) -> Result<bool, Error> {
+        let rows: Vec<(Vec<u8>, [u8; 32])> = self
+            .db
+            .prepare("SELECT message, step FROM sent")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows.into_iter().any(|(message, step)| {
+            let content = postcard::from_bytes(&message);
+            let there = self.log.as_ref().and_then(|l| l.roster_at(HeaderId(step)));
+            matches!(content, Ok(Content::Text { text, .. }) if text == wanted)
+                && there.is_some_and(|r| r.members().contains(&member))
+        }))
+    }
+
     /// Records outside the profile how far it has got. Must succeed before anything is sent, so
     /// an older copy of the profile can always be recognised.
     fn save_mark(&self) -> Result<(), Error> {
@@ -468,6 +511,9 @@ impl Engine {
             return Ok(());
         }
         let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        if count < self.marked.get() {
+            return Err(Error::OldCopy);
+        }
         if count != self.marked.get() {
             self.mark.write(count)?;
             self.marked.set(count);
@@ -1003,7 +1049,8 @@ impl Engine {
     }
 
     /// Whether a peer may receive an item. A removed member may see their own removal, and any
-    /// version in which they still belong, but nothing after it.
+    /// version in which they still belong, but nothing after it. If their version lost, they may
+    /// also see the step that beat it, or they would never know.
     pub fn may_send(&self, peer: MemberId, item: &Item) -> bool {
         if self.is_member(peer) {
             return true;
@@ -1017,10 +1064,26 @@ impl Engine {
     fn may_see_step(&self, log: &Log, peer: MemberId, step: Option<&SignedHeader>) -> bool {
         // Someone added on a losing version needs the winning one before they can ask to be kept.
         log.carry_over().add.contains(&peer)
-            || step
-                .and_then(|s| s.header.parent)
-                .and_then(|p| log.roster_at(p))
-                .is_some_and(|r| r.members().contains(&peer))
+            || step.is_some_and(|step| {
+                let Some(parent) = step.header.parent else {
+                    return false;
+                };
+                let mut theirs = BTreeSet::new();
+                for (id, _, roster) in log.iter() {
+                    if roster.members().contains(&peer) {
+                        // Stops where an earlier one already went.
+                        theirs.extend(
+                            log.ancestors(id)
+                                .take_while(|a| !theirs.contains(a))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                let still_in = log
+                    .roster_at(parent)
+                    .is_some_and(|r| r.members().contains(&peer));
+                still_in || theirs.contains(&parent) && !theirs.contains(&step.header.id())
+            })
     }
 
     pub fn steps_missing_from(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<Item>, Error> {
@@ -1178,6 +1241,7 @@ impl Engine {
         self.advance()?;
         self.read_posts()?;
         self.ask_for_missing()?;
+        self.send_again()?;
         self.ask_to_rejoin()
     }
 
@@ -1193,7 +1257,7 @@ impl Engine {
     }
 
     fn advance(&mut self) -> Result<(), Error> {
-        let (mut announce, mut rejoined) = (false, false);
+        let mut announce = false;
         while let Some(next) = self.next_move()? {
             let me = self.me();
             let log = self.log.as_ref().ok_or(Error::NotMember)?;
@@ -1222,6 +1286,12 @@ impl Engine {
             let saved = result.map_err(Error::from).and_then(|()| {
                 if joins {
                     save_fresh_keys(&tx, self.old_copy)?;
+                    set_meta(&tx, RESEND, &[])?;
+                    // Whoever we asked before may have ignored the version we asked on.
+                    tx.execute(
+                        "UPDATE posts SET state = ?2 WHERE state = ?1 AND body IS NOT NULL",
+                        params![REQUESTED, UNREADABLE],
+                    )?;
                 }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
                 group.forget_old_epochs(&mls)?;
@@ -1239,7 +1309,10 @@ impl Engine {
             });
             drop(mls);
             let saved = saved.and_then(|()| Ok(tx.commit()?));
-            if saved.is_err() {
+            if let Err(e) = saved {
+                if e.is_storage() {
+                    return Err(e);
+                }
                 self.broken.insert(next);
                 self.reload()?;
                 continue;
@@ -1251,44 +1324,10 @@ impl Engine {
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
             }
-            rejoined |= joins;
             announce |= joins || header.changes.iter().any(|c| matches!(c, Change::Add(_)));
         }
         if announce && self.is_current() {
             self.announce()?;
-        }
-        if rejoined && self.is_current() {
-            self.resend_from_losing_side()?;
-        }
-        Ok(())
-    }
-
-    /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
-    /// steps it was written after, and then they never even store it, so they cannot ask.
-    fn resend_from_losing_side(&mut self) -> Result<(), Error> {
-        let (Some(log), Some(position)) = (&self.log, self.position) else {
-            return Ok(());
-        };
-        let shared: BTreeSet<HeaderId> = log.ancestors(position).collect();
-        let oldest = self.now().saturating_sub(CARRY_SECONDS) as i64;
-        let rows: Vec<(Vec<u8>, [u8; 32])> = self
-            .db
-            .prepare(
-                "SELECT message, sent.step FROM sent JOIN posts ON posts.id = sent.post
-                 WHERE received >= ?1 ORDER BY seq",
-            )?
-            .query_map([oldest], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        let mut done: BTreeSet<Vec<u8>> = rows
-            .iter()
-            .filter(|(_, step)| shared.contains(&HeaderId(*step)))
-            .map(|(message, _)| message.clone())
-            .collect();
-        for (message, _) in rows {
-            let is_text = matches!(postcard::from_bytes(&message), Ok(Content::Text { .. }));
-            if is_text && done.insert(message.clone()) {
-                self.post(&message, |_| Ok(()))?;
-            }
         }
         Ok(())
     }
@@ -1356,6 +1395,9 @@ impl Engine {
         if matches!(opened, Err(tetherless_crypto::Error::KeyAlreadyUsed)) {
             self.reused_keys.insert(post_id(step, body).0);
         }
+        if matches!(opened, Err(tetherless_crypto::Error::Storage)) {
+            return Err(tetherless_crypto::Error::Storage.into());
+        }
         let Ok((author, plain)) = opened else {
             drop(tx);
             self.db.execute(
@@ -1369,7 +1411,6 @@ impl Engine {
             params![seq, READ],
         )?;
         let content = postcard::from_bytes(&plain).ok();
-        let mut wanted = Vec::new();
         match content {
             Some(Content::Text { id, sent, text }) if text.len() <= MAX_TEXT => {
                 let new = tx.execute(
@@ -1394,48 +1435,141 @@ impl Engine {
                     params![author.0, endpoint, relay],
                 )?;
             }
-            Some(Content::Missing(ids)) => wanted = ids,
+            Some(Content::Missing(ids)) => {
+                for id in ids.iter().take(MAX_MISSING) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO requests SELECT ?1, post FROM sent WHERE post = ?2",
+                        params![author.0, id.0],
+                    )?;
+                }
+            }
             _ => {}
         }
-        tx.commit()?;
-        self.resend(author, &wanted)
+        Ok(tx.commit()?)
     }
 
-    /// Sends our own posts again for a member who should have been able to read them.
-    fn resend(&mut self, to: MemberId, wanted: &[PostId]) -> Result<(), Error> {
-        for id in wanted.iter().take(MAX_MISSING) {
-            let found: Option<(Vec<u8>, [u8; 32])> = self
-                .db
-                .query_row(
-                    "SELECT message, step FROM sent WHERE post = ?1",
-                    [id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (Some((content, step)), Some(log)) = (found, &self.log) else {
-                continue;
-            };
-            let entitled =
-                |s: HeaderId| log.roster_at(s).is_some_and(|r| r.members().contains(&to));
-            if !entitled(HeaderId(step)) || !self.is_member(to) || !self.is_current() {
+    /// Sends our own messages again to members who should have been able to read them.
+    fn send_again(&mut self) -> Result<(), Error> {
+        if !self.is_current() {
+            return Ok(());
+        }
+        self.answer_requests()?;
+        if meta(&self.db, RESEND)?.is_some() && self.resend_from_losing_side()? {
+            self.db
+                .execute("DELETE FROM meta WHERE name = ?1", [RESEND])?;
+        }
+        Ok(())
+    }
+
+    fn answer_requests(&mut self) -> Result<(), Error> {
+        type Row = ([u8; 32], Vec<u8>, [u8; 32]);
+        let rows: Vec<Row> = self
+            .db
+            .prepare(
+                "SELECT member, message, step FROM requests JOIN sent USING (post)
+                 ORDER BY requests.rowid",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut announce = false;
+        for (to, message, step) in rows {
+            let (to, step) = (MemberId(to), HeaderId(step));
+            let log = self.log.as_ref().ok_or(Error::NotMember)?;
+            let entitled = log
+                .roster_at(step)
+                .is_some_and(|r| r.members().contains(&to));
+            if !entitled || !self.is_member(to) {
                 continue;
             }
             // Once per epoch is enough, however many people ask.
             let again: bool = self.db.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sent WHERE message = ?1 AND step = ?2)",
-                params![content, self.position.ok_or(Error::NotMember)?.0],
+                params![message, self.position.ok_or(Error::NotMember)?.0],
                 |r| r.get(0),
             )?;
-            if again {
-                continue;
-            }
-            match postcard::from_bytes(&content) {
+            match postcard::from_bytes(&message) {
+                _ if again => {}
                 // An old address would replace the current one.
-                Ok(Content::Presence { .. }) => self.announce()?,
-                _ => self.post(&content, |_| Ok(()))?,
+                Ok(Content::Presence { .. }) => announce = true,
+                // If so, `resend_from_losing_side` sends it once they are gone.
+                _ if self.would_reach_someone_removed(step) => {}
+                _ => self.post(&message, |_| Ok(()))?,
             }
         }
+        self.db.execute("DELETE FROM requests", [])?;
+        if announce {
+            self.announce()?;
+        }
         Ok(())
+    }
+
+    /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
+    /// steps it was written after, and then they never even store it, so they cannot ask.
+    ///
+    /// Returns whether everything could be sent.
+    fn resend_from_losing_side(&mut self) -> Result<bool, Error> {
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return Ok(false);
+        };
+        let shared: BTreeSet<HeaderId> = log.ancestors(position).collect();
+        let oldest = self.now().saturating_sub(CARRY_SECONDS) as i64;
+        let rows: Vec<(Vec<u8>, [u8; 32])> = self
+            .db
+            .prepare(
+                "SELECT message, sent.step FROM sent JOIN posts ON posts.id = sent.post
+                 WHERE received >= ?1 ORDER BY seq",
+            )?
+            .query_map([oldest], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut done: BTreeSet<Vec<u8>> = rows
+            .iter()
+            .filter(|(_, step)| shared.contains(&HeaderId(*step)))
+            .map(|(message, _)| message.clone())
+            .collect();
+        let mut all = true;
+        for (message, step) in rows {
+            let Ok(Content::Text { id, .. }) = postcard::from_bytes(&message) else {
+                continue;
+            };
+            if !done.insert(message.clone()) {
+                continue;
+            }
+            if self.would_reach_someone_removed(HeaderId(step)) {
+                all = false;
+                // Whoever stored it was on the losing side too, so it is still waiting.
+                self.db.execute(
+                    "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
+                    params![self.me().0, id],
+                )?;
+            } else {
+                self.post(&message, |_| Ok(()))?;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Whether the group still has someone who had been removed when we wrote at this step. That
+    /// happens if the version of the log with the removal lost.
+    fn would_reach_someone_removed(&self, step: HeaderId) -> bool {
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return true;
+        };
+        let members = |at| log.roster_at(at).map(Roster::members);
+        let ours: BTreeSet<HeaderId> = log.ancestors(step).collect();
+        // Anyone removed since and invited back counts as new, and new members may read it.
+        let mut stayed = members(position).cloned().unwrap_or_default();
+        for at in log.ancestors(position) {
+            stayed.retain(|m| members(at).is_some_and(|there| there.contains(m)));
+            if ours.contains(&at) {
+                break;
+            }
+        }
+        !stayed
+            .iter()
+            .all(|m| members(step).is_some_and(|there| there.contains(m)))
     }
 
     fn ask_for_missing(&mut self) -> Result<(), Error> {

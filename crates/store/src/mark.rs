@@ -39,7 +39,11 @@ impl Marks {
     pub fn claim(self, name: &str) -> Result<Mark, Error> {
         let folder = match &self {
             #[cfg(windows)]
-            Self::Registry => std::env::temp_dir(),
+            // Not the temporary folder, which can differ between programs and gets cleaned.
+            Self::Registry => {
+                let local = std::env::var_os("LOCALAPPDATA").ok_or(Error::Mark)?;
+                PathBuf::from(local).join("Tetherless")
+            }
             Self::Folder(folder) => folder.clone(),
         };
         Ok(Mark {
@@ -96,7 +100,13 @@ impl Mark {
                 // Written beside it and then renamed, so a crash cannot leave half a number.
                 let new = folder.join(format!("{}.new", self.name));
                 fs::write(&new, count.to_le_bytes())?;
-                Ok(fs::rename(new, folder.join(&self.name))?)
+                // Windows only uses this for tests.
+                #[cfg(not(windows))]
+                File::open(&new)?.sync_all()?;
+                fs::rename(new, folder.join(&self.name))?;
+                #[cfg(not(windows))]
+                File::open(folder)?.sync_all()?;
+                Ok(())
             }
         }
     }

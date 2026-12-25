@@ -48,6 +48,9 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - Removals and additions from the losing versions are applied again, but only those whose author still has the authority to make them.
 - A member stuck on a losing version signs a request to be added back, naming the latest step they know. It stops counting once they are added again, so it cannot be replayed.
 - Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
+- Anyone added back after a losing version also sends again what they wrote there, since others may never have stored it.
+- If the group still has someone the author had removed, because that removal lost, the message waits until they are gone. If that takes more than 7 days, it is never delivered.
+- Someone who was only ever added on a losing version may see the step that beat it, so they know they are not in the group.
 - If a winning step's encrypted half is missing or does not match its header, someone who outranks its author can replace it.
 - Admins repair in rank order, a few seconds apart, so they rarely clash.
 
@@ -66,6 +69,7 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 
 - An owner or admin can undo recent work by themselves and lower-ranked admins, until someone more senior builds on it.
 - Changes by an admin who was removed or demoted during a split are not carried over, even honest ones.
+- If a demoted admin adds someone before hearing of the demotion, then puts back an old profile, nobody has a record of the new person, so nobody can tell them they are not in the group.
 - If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list.
 - A device that has not yet heard about a removal or demotion can briefly follow that admin's version.
 - A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.

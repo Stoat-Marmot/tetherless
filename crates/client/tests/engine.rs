@@ -256,6 +256,113 @@ fn a_message_from_a_demoted_admin_still_arrives() {
     }
 }
 
+/// A demoted admin wrote something for the group without Dave. He is still in it, so it waits.
+#[test]
+fn a_late_message_does_not_reach_someone_its_author_had_removed() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.engine.set_admins(vec![]).unwrap();
+    b.engine.remove(d.id()).unwrap();
+    b.say("not for dave");
+    // Carol is on Bob's side at first, so her copy does not count for long.
+    give(&b, &mut c);
+    for post in b.engine.post_ids().unwrap() {
+        b.engine.mark_held(post).unwrap();
+    }
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &c, &d]);
+    assert!(d.texts().is_empty());
+    assert!(!b.engine.messages().unwrap()[0].held, "still says waiting");
+
+    let mut b = b.restart();
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!((a.texts(), c.texts()), (b.texts(), b.texts()));
+    assert!(d.texts().is_empty());
+}
+
+/// Dave asks for a message on a version of the log that then loses. He must ask again.
+#[test]
+fn a_request_for_a_message_survives_a_second_split() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let admins = vec![b.id(), c.id()];
+    admit(&mut c, &mut [&mut Peer::new(5)]);
+    give(&c, &mut d);
+    a.engine.set_admins(admins).unwrap();
+    a.say("hi");
+    give(&a, &mut b);
+    give(&a, &mut d);
+    give(&d, &mut b);
+    b.engine.repair().unwrap();
+    give(&b, &mut d);
+    assert!(d.engine.is_current() && d.texts().is_empty());
+    // Alice has not seen Bob add Dave back, and now never will. Nobody else needs her message.
+    a.engine.set_admins(vec![]).unwrap();
+    a.engine.remove(c.id()).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &d]);
+    assert_eq!(d.texts(), ["hi"]);
+}
+
+/// Bob adds Erin before hearing that he was demoted, so nobody else counts her.
+#[test]
+fn someone_added_by_a_demoted_admin_is_told() {
+    let [mut a, mut b, c, mut d] = four();
+    let mut e = Peer::new(5);
+    a.engine.set_admins(vec![]).unwrap();
+    admit(&mut b, &mut [&mut e]);
+    a.engine.remove(c.id()).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut d, &mut e]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &d]);
+    assert!(!e.engine.is_current() && e.engine.send("anyone?").is_err());
+    // She learns why, and nothing that happened later.
+    let known = e.engine.step_ids().unwrap();
+    let later = a.engine.steps_missing_from(&known).unwrap();
+    assert_eq!(later.len(), 2, "removing Carol, and adding Bob back");
+}
+
+/// Running out of space is not the fault of whatever was arriving.
+#[test]
+fn a_full_disk_does_not_split_the_group() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.say("before");
+    b.engine.remove(d.id()).unwrap();
+    let have = a.engine.step_ids().unwrap();
+    let removal = b.engine.steps_missing_from(&have).unwrap().remove(0);
+    // Runs out a little later each time, until it all fits.
+    let mut failures = 0;
+    for pages in 0.. {
+        a.engine.limit_space(Some(pages)).unwrap();
+        match a.engine.receive(removal.clone()) {
+            Ok(_) => break,
+            Err(_) => failures += 1,
+        }
+        assert_eq!(a.engine.step_ids().unwrap(), have);
+    }
+    assert!(failures > 0, "never ran out");
+    a.engine.limit_space(None).unwrap();
+    give(&b, &mut a);
+    a.engine.remove(c.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b]);
+    assert_eq!(a.texts(), ["before"]);
+    assert!(!a.engine.needs_repair().unwrap() && !a.engine.is_member(d.id()));
+}
+
 /// A message that could not be saved must not stop later ones being saved.
 #[test]
 fn sending_works_again_after_a_full_disk() {

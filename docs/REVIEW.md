@@ -37,4 +37,12 @@ Fix it, add a test, and add a line here.
 | A panic lost later saves | Stops halfway |
 | A full disk while sending lost later saves | Stops halfway |
 | A demoted admin's message was never delivered | Arrives late |
+| An old copy could send with used keys if adding it back failed | Stops halfway |
+| A full disk made a good step look broken, which could split the group | Stops halfway |
+| A request for a missed message was lost after a second split | Arrives late |
+| A late message reached someone its author had removed | Arrives late |
+| Someone added by a demoted admin was never told | Fails quietly |
+| An old copy stopped asking to be added back after a panic | Stops halfway |
+| An old copy stopped asking to be added back after a restart | Stops halfway |
+| A new test passed without the fix it was for | Watch each new test fail |
 | A speed test failed on slower machines | Compared with a fixed time |

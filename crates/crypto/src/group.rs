@@ -5,9 +5,9 @@ use std::{collections::BTreeSet, time::Duration};
 use openmls::{
     framing::errors::{MessageDecryptionError, SecretTreeError},
     group::{
-        JoinBuilder, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
+        JoinBuilder, MergeCommitError, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
         PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion, PastEpochDeletionPolicy,
-        ProcessMessageError, ProcessedWelcome, ValidationError,
+        ProcessMessageError, ProcessedWelcome, ValidationError, WelcomeError,
     },
     prelude::{
         BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Member,
@@ -159,6 +159,14 @@ fn unreadable<E>(error: &ProcessMessageError<E>) -> Error {
         ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
             MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
         )) => Error::KeyAlreadyUsed,
+        ProcessMessageError::StorageError(_) => Error::Storage,
+        _ => Error::BadGroupData,
+    }
+}
+
+fn cannot_join<E>(error: &WelcomeError<E>) -> Error {
+    match error {
+        WelcomeError::StorageError(_) => Error::Storage,
         _ => Error::BadGroupData,
     }
 }
@@ -328,7 +336,10 @@ impl Group {
         }
         self.0
             .merge_staged_commit(mls, *staged)
-            .map_err(|_| Error::Group)
+            .map_err(|e| match e {
+                MergeCommitError::StorageError(_) => Error::Storage,
+                _ => Error::Group,
+            })
     }
 
     /// Joins from the welcome in a payload. `first` and `roster` come from the checked log.
@@ -347,13 +358,13 @@ impl Group {
         let create = create_config();
         let config: &MlsGroupJoinConfig = create.join_config();
         let processed = ProcessedWelcome::new_from_welcome(mls, config, welcome)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| cannot_join(&e))?;
         let group = JoinBuilder::new(mls, processed)
             .replace_old_group()
             .build()
-            .map_err(|_| Error::BadGroupData)?
+            .map_err(|e| cannot_join(&e))?
             .into_group(mls)
-            .map_err(|_| Error::BadGroupData)?;
+            .map_err(|e| cannot_join(&e))?;
         let group = Self(group);
         let expected_group = hash_group_id(group.0.group_id()) == first.commit;
         if !expected_group
@@ -416,7 +427,7 @@ impl Group {
     ) -> Result<(), Error> {
         self.0
             .delete_past_epoch_secrets(mls, PastEpochDeletion::older_than_duration(KEEP_EPOCHS))
-            .map_err(|_| Error::Group)
+            .map_err(|_| Error::Storage)
     }
 
     fn sender(&self, sender: &Sender) -> Result<MemberId, Error> {

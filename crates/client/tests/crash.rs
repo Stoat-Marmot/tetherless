@@ -203,6 +203,106 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     assert!(b.is_current(), "still fine after a restart");
 }
 
+/// Being added back can fail half-way too. The app must not then think it has fresh keys.
+#[test]
+fn an_old_copy_stays_one_if_adding_it_back_fails() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    let steps = a.steps_missing_from(&b.step_ids().unwrap()).unwrap();
+
+    // First the disk refuses to save.
+    b.never_wait_for_the_disk().unwrap();
+    let reader = tetherless_store::open(&b_dir.path(), None).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = "SELECT count(*) FROM posts";
+    reader.query_row(count, [], |_| Ok(())).unwrap();
+    for step in &steps {
+        assert!(b.receive(step.clone()).is_err());
+    }
+    drop(reader);
+    assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
+
+    // Then the app panics.
+    let work = std::panic::AssertUnwindSafe(|| {
+        b.panic_after(|b| {
+            for step in &steps {
+                b.receive(step.clone()).unwrap();
+            }
+        });
+    });
+    std::panic::catch_unwind(work).unwrap_err();
+    b.recover().unwrap();
+    assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
+
+    meet(&mut a, &mut b);
+    b.send("two").unwrap();
+    meet(&mut a, &mut b);
+    assert_eq!(texts(&a), ["one", "two"]);
+}
+
+/// The request to be added back is lost in a panic, so it has to be made again.
+#[test]
+fn an_old_copy_asks_again_after_a_panic() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    let work = std::panic::AssertUnwindSafe(|| b.panic_after(|_| ()));
+    std::panic::catch_unwind(work).unwrap_err();
+    b.recover().unwrap();
+    let to_send = b.posts_missing_from(&b.post_ids().unwrap()).unwrap();
+    assert!(matches!(to_send[..], [Item::Rejoin(_)]), "asks again");
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    meet(&mut a, &mut b);
+    b.send("two").unwrap();
+}
+
+/// The step that adds Bob back needs keys he no longer has. He must still know that after a restart.
+#[test]
+fn asks_again_after_restarting_with_a_step_it_cannot_use() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    b = b_dir.open().unwrap();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    drop(b);
+    b_dir.copy("old", "profile");
+    b = b_dir.open().unwrap();
+    for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+        b.receive(step).unwrap();
+    }
+    assert!(!b.is_current());
+    drop(b);
+    b = b_dir.open().unwrap();
+    let to_send = b.posts_missing_from(&b.post_ids().unwrap()).unwrap();
+    assert!(matches!(to_send[..], [Item::Rejoin(_)]), "asks again");
+    meet(&mut a, &mut b);
+    a.repair().unwrap();
+    meet(&mut a, &mut b);
+    b.send("two").unwrap();
+}
+
 /// The owner's changes to the group use keys too, not only messages.
 #[test]
 fn an_old_copy_cannot_change_the_group() {

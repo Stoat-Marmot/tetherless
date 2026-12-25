@@ -22,4 +22,7 @@ pub enum Error {
     BadGroupData,
     #[error("this was encrypted with a key that had already been used")]
     KeyAlreadyUsed,
+    /// Says nothing about the item being read. It may work later.
+    #[error("the encrypted group could not be read or saved")]
+    Storage,
 }
