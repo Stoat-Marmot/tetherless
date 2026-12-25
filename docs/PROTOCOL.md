@@ -7,6 +7,7 @@ Status: draft, version 0. Nothing here is stable.
 - Two endpoints per user with unrelated keys: **relay-only** (given to anyone) and **direct** (given only to verified contacts, inside an encrypted message).
 - Clients connect only to relays on their trusted list, whatever an invite or member says. Otherwise a member could name their own server as a relay and learn everyone's IP address.
 - The app opens and works without a relay. It connects when one answers, and tells members if its relay changes.
+- Planned for M3: the app shows, for each person, whether the connection is direct, through a relay, or down. It reports the path in use now, not the one it hoped for, and says why when a verified contact is on a relay. It never shows or logs IP addresses.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups
