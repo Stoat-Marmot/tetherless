@@ -851,21 +851,29 @@ impl Engine {
     }
 
     pub fn posts_missing_from(&self, have: &BTreeSet<PostId>) -> Result<Vec<Item>, Error> {
-        let rows: Vec<([u8; 32], [u8; 32], Vec<u8>)> = self
+        // Finds which are missing before reading any bodies, since most peers lack very few.
+        // Left to choose, SQLite may read the whole table to avoid sorting.
+        let ids: Vec<[u8; 32]> = self
             .db
-            .prepare("SELECT id, step, body FROM posts WHERE body IS NOT NULL ORDER BY seq")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .prepare(
+                "SELECT id FROM posts INDEXED BY posts_carried WHERE body IS NOT NULL ORDER BY seq",
+            )?
+            .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let posts = rows
-            .into_iter()
-            .filter(|(id, ..)| !have.contains(&PostId(*id)))
-            .map(|(_, step, body)| Item::Post {
-                step: HeaderId(step),
-                body,
-            });
-        Ok(posts
-            .chain(self.rejoins.values().cloned().map(Item::Rejoin))
-            .collect())
+        let mut read = self
+            .db
+            .prepare("SELECT step, body FROM posts WHERE id = ?1")?;
+        let mut items = Vec::new();
+        for id in ids.into_iter().filter(|id| !have.contains(&PostId(*id))) {
+            items.push(read.query_row([id], |r| {
+                Ok(Item::Post {
+                    step: HeaderId(r.get(0)?),
+                    body: r.get(1)?,
+                })
+            })?);
+        }
+        items.extend(self.rejoins.values().cloned().map(Item::Rejoin));
+        Ok(items)
     }
 
     /// Takes in an item from anyone. New ones are queued to pass on. Returns a stored post's ID.
@@ -1344,8 +1352,10 @@ impl Engine {
     /// Deletes carried ciphertext and old keys after 7 days. Run at start and then hourly.
     pub fn expire(&mut self) -> Result<(), Error> {
         let limit = self.now().saturating_sub(CARRY_SECONDS) as i64;
-        self.db
-            .execute("UPDATE posts SET body = NULL WHERE received < ?1", [limit])?;
+        self.db.execute(
+            "UPDATE posts SET body = NULL WHERE received < ?1 AND body IS NOT NULL",
+            [limit],
+        )?;
         self.db.execute(
             "DELETE FROM invites WHERE expires <= ?1",
             [self.now() as i64],

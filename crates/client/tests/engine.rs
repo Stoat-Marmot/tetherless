@@ -1,10 +1,13 @@
 //! Whole communities in one process. Items are passed by hand, so tests can cut the network
 //! wherever they like.
 
+use std::time::{Duration, Instant};
+
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Event, Item};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
 use tetherless_crypto::Payload;
+use tetherless_store::rusqlite::params;
 
 const RELAY: &str = "https://relay.example/";
 
@@ -573,4 +576,79 @@ fn old_dated_steps_from_a_removed_admin_are_ignored() {
     assert!(a.engine.take_outbox().is_empty(), "not passed on either");
     let a = a.restart();
     assert!(a.engine.is_current() && !a.engine.is_member(b.id()));
+}
+
+/// A busy group holds thousands of messages for each other. That must not slow down new ones.
+#[test]
+fn stored_messages_do_not_slow_down_new_ones() {
+    const HELD: u32 = 8_000;
+    const ALLOWED: Duration = Duration::from_millis(100);
+
+    let [mut a, mut b] = [1, 2].map(Peer::new);
+    a.engine.create_community().unwrap();
+    admit(&mut a, &mut [&mut b]);
+    sync(&mut [&mut a, &mut b]);
+    for _ in 0..3 {
+        b.say("hello");
+    }
+    sync(&mut [&mut a, &mut b]);
+
+    // The fastest of several tries, since a busy machine can stall any one of them.
+    let mut measure = |a: &mut Peer| {
+        let mut fastest = [Duration::MAX; 3];
+        for _ in 0..9 {
+            b.say("hello");
+            let items = b.engine.take_outbox();
+            let mut have = a.engine.post_ids().unwrap();
+            for _ in 0..3 {
+                have.pop_first().unwrap();
+            }
+
+            let start = Instant::now();
+            let found = a.engine.posts_missing_from(&have).unwrap();
+            let finding = start.elapsed();
+            assert_eq!(found.len(), 3);
+
+            let start = Instant::now();
+            for item in items {
+                a.engine.receive(item).unwrap();
+            }
+            let receiving = start.elapsed();
+
+            let start = Instant::now();
+            a.engine.expire().unwrap();
+            let cleaning = start.elapsed();
+
+            for (best, taken) in fastest.iter_mut().zip([finding, receiving, cleaning]) {
+                *best = taken.min(*best);
+            }
+        }
+        fastest
+    };
+    let empty = measure(&mut a);
+
+    // Written straight to the database, since sending this many would take minutes.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    let step = a.engine.log_tip().unwrap();
+    for n in 0..HELD {
+        let mut id = [7; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        db.execute(
+            "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![id, step.0, vec![n as u8; 3000], a.engine.now() as i64],
+        )
+        .unwrap();
+    }
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+
+    // The machine's own speed is in both numbers, so only the difference matters.
+    let full = measure(&mut a);
+    for (job, (empty, full)) in ["finding", "receiving", "cleaning up"]
+        .iter()
+        .zip(empty.into_iter().zip(full))
+    {
+        assert!(full < empty + ALLOWED, "{job}: {empty:?} became {full:?}");
+    }
 }
