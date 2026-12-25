@@ -136,6 +136,59 @@ fn set_meta(db: &Connection, name: &str, value: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// A group of changes that is saved together or not at all. These can sit inside each other, and
+/// nothing reaches the disk until the outermost one is saved.
+struct Nested<'a> {
+    db: &'a Connection,
+    open: bool,
+}
+
+impl<'a> Nested<'a> {
+    fn begin(db: &'a Connection) -> Result<Self, Error> {
+        db.execute_batch("SAVEPOINT nested")?;
+        Ok(Self { db, open: true })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.db.execute_batch("RELEASE nested")?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Nested<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db
+    }
+}
+
+impl Drop for Nested<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            // Fails only if SQLite has already undone everything.
+            let _ = self.db.execute_batch("ROLLBACK TO nested; RELEASE nested");
+        }
+    }
+}
+
+fn load_log(db: &Connection, check: &Verifier) -> Result<Option<Log>, Error> {
+    let steps: Vec<Vec<u8>> = db
+        .prepare("SELECT signed FROM steps ORDER BY seq")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut log = None;
+    for signed in steps {
+        let signed = SignedHeader::decode(&signed).ok_or(Error::Damaged)?;
+        match &mut log {
+            None => log = Some(Log::new(signed, check).map_err(|_| Error::Damaged)?),
+            Some(l) => drop(l.insert(signed, check).map_err(|_| Error::Damaged)?),
+        }
+    }
+    Ok(log)
+}
+
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).expect("our own types always encode")
 }
@@ -204,18 +257,7 @@ impl Engine {
         };
         let check = Verifier::new()?;
 
-        let steps: Vec<Vec<u8>> = db
-            .prepare("SELECT signed FROM steps ORDER BY seq")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        let mut log = None;
-        for signed in steps {
-            let signed = SignedHeader::decode(&signed).ok_or(Error::Damaged)?;
-            match &mut log {
-                None => log = Some(Log::new(signed, &check).map_err(|_| Error::Damaged)?),
-                Some(l) => drop(l.insert(signed, &check).map_err(|_| Error::Damaged)?),
-            }
-        }
+        let log = load_log(&db, &check)?;
         let mut engine = Self {
             db,
             me,
@@ -245,6 +287,32 @@ impl Engine {
             None => None,
         };
         Ok(())
+    }
+
+    /// Saves everything `work` does at once. Disks are slow, and one item can cause many changes.
+    ///
+    /// If saving fails, forgets it all, including what was about to be sent. Otherwise messages
+    /// could go out that were encrypted with keys we would use again.
+    fn together<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let (outbox, events) = (self.outbox.len(), self.events.len());
+        self.db.execute_batch("SAVEPOINT together")?;
+        // Changes made before an error are kept. Each part undoes its own unfinished work.
+        let result = work(self);
+        if let Err(e) = self.db.execute_batch("RELEASE together") {
+            if !self.db.is_autocommit() {
+                self.db.execute_batch("ROLLBACK")?;
+            }
+            self.outbox.truncate(outbox);
+            self.events.truncate(events);
+            self.rejoins.remove(&self.me.id());
+            self.log = load_log(&self.db, &self.check)?;
+            self.reload()?;
+            return Err(e.into());
+        }
+        result
     }
 
     /// The key for our relay-only endpoint. Kept, so invites still work after a restart.
@@ -332,7 +400,7 @@ impl Engine {
         if self.community().is_some() {
             return Err(Error::AlreadyInCommunity);
         }
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Nested::begin(&self.db)?;
         let (group, hash) = Group::create(&mls(&tx)?, &self.me)?;
         let signed = self.me.sign_header(Header::first(self.me.id(), hash))?;
         let log = Log::new(signed.clone(), &self.check)?;
@@ -388,7 +456,7 @@ impl Engine {
         if invite.is_expired(self.now()) {
             return Err(Error::BadInvite);
         }
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Nested::begin(&self.db)?;
         set_meta(&tx, "joining", &invite.community.0)?;
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
@@ -443,12 +511,14 @@ impl Engine {
         newcomers: &[Newcomer],
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
-        let result = self.try_commit(changes, newcomers, used_invites);
-        if result.is_err() {
-            self.reload()?;
-        }
-        result?;
-        self.settle()
+        self.together(|engine| {
+            let result = engine.try_commit(changes, newcomers, used_invites);
+            if result.is_err() {
+                engine.reload()?;
+            }
+            result?;
+            engine.settle()
+        })
     }
 
     fn try_commit(
@@ -474,7 +544,7 @@ impl Engine {
         // Check permission before touching any keys.
         roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
 
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Nested::begin(&self.db)?;
         let payload = group
             .commit(&mls(&tx)?, &self.me, at, &changes, newcomers)?
             .encode();
@@ -538,7 +608,7 @@ impl Engine {
         let now = self.now();
         let step = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Nested::begin(&self.db)?;
         let result = write_post(&tx, &self.me, group, step, content, now)
             .and_then(|item| also(&tx).map(|()| item))
             .and_then(|item| tx.commit().map(|()| item).map_err(Error::from));
@@ -576,10 +646,20 @@ impl Engine {
                 r.get(0)
             })
             .optional()?;
-        if let Some(Ok(Content::Text { id, .. })) = content.map(|c| postcard::from_bytes(&c)) {
+        let Some(Ok(Content::Text { id, .. })) = content.map(|c| postcard::from_bytes(&c)) else {
+            return Ok(());
+        };
+        // Every member confirms, but only the first one changes anything.
+        let message = params![self.me().0, id];
+        let waiting: bool = self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE author = ?1 AND id = ?2 AND held = 0)",
+            message,
+            |r| r.get(0),
+        )?;
+        if waiting {
             self.db.execute(
                 "UPDATE messages SET held = 1 WHERE author = ?1 AND id = ?2",
-                params![self.me().0, id],
+                message,
             )?;
         }
         Ok(())
@@ -782,6 +862,10 @@ impl Engine {
 
     /// Takes in an item from anyone. New ones are queued to pass on. Returns a stored post's ID.
     pub fn receive(&mut self, item: Item) -> Result<Option<PostId>, Error> {
+        self.together(|engine| engine.take_in(item))
+    }
+
+    fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {
         match item {
             Item::Step { signed, payload } => {
                 if self.receive_step(signed, payload)? {
@@ -855,6 +939,15 @@ impl Engine {
         if self.log.as_ref().is_none_or(|l| l.get(step).is_none()) {
             return Err(Error::OutOfOrder);
         }
+        // Every member passes on every post, so most arrivals are repeats. Do not write for those.
+        let known: bool = self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1)",
+            [id.0],
+            |r| r.get(0),
+        )?;
+        if known {
+            return Ok(false);
+        }
         let carried: i64 = self.db.query_row(
             "SELECT count(*) FROM posts WHERE body IS NOT NULL",
             [],
@@ -863,14 +956,12 @@ impl Engine {
         if carried as u64 >= MAX_CARRIED {
             return Err(Error::Full);
         }
-        let new = self.db.execute(
-            "INSERT OR IGNORE INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+        self.db.execute(
+            "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id.0, step.0, body, self.now() as i64, PENDING],
         )?;
-        if new == 1 {
-            self.outbox.push(Item::Post { step, body });
-        }
-        Ok(new == 1)
+        self.outbox.push(Item::Post { step, body });
+        Ok(true)
     }
 
     // Catching up
@@ -912,7 +1003,7 @@ impl Engine {
 
             // Reads first anything sent before this step, while its keys are still current.
             self.read_posts()?;
-            let tx = self.db.unchecked_transaction()?;
+            let tx = Nested::begin(&self.db)?;
             let mls = mls(&tx)?;
             let result = match &mut self.group {
                 Some(group) if !joins => group.apply(&mls, &header, &payload),
@@ -1012,7 +1103,7 @@ impl Engine {
             return Ok(());
         };
         let roster = log.roster_at(step).ok_or(Error::Damaged)?;
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Nested::begin(&self.db)?;
         let opened = group.decrypt(&mls(&tx)?, step, roster, body);
         let Ok((author, plain)) = opened else {
             drop(tx);
@@ -1162,7 +1253,7 @@ impl Engine {
         let Some(tip) = self.log.as_ref().map(Log::tip) else {
             return Ok(());
         };
-        let tx = self.db.unchecked_transaction()?;
+        let tx = Nested::begin(&self.db)?;
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
         let request = self.me.sign_rejoin(tip, package)?;

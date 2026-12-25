@@ -90,6 +90,8 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
         .map_err(|_| Error::Locked)?;
     // Overwrite deleted rows, so used-up message keys do not linger in free pages.
     db.pragma_update(None, "secure_delete", "ON")?;
+    // Reuses one journal file, because creating and deleting it for every save is slow.
+    db.query_row("PRAGMA journal_mode = TRUNCATE", [], |_| Ok(()))?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
 

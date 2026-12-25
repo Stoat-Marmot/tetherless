@@ -519,3 +519,31 @@ fn removed_member_gets_nothing_and_cannot_rejoin() {
     sync(&mut [&mut a, &mut d]);
     assert!(!d.texts().contains(&"secret".to_string()));
 }
+
+/// Someone else reading the database file stops SQLite from saving, much like a full disk would.
+#[test]
+fn a_failed_save_leaves_nothing_half_done() {
+    let [mut a, mut b, ..] = four();
+    sync(&mut [&mut a, &mut b]);
+    a.engine.take_outbox();
+    a.say("hello");
+    let item = a.engine.take_outbox().remove(0);
+    let (_, _) = (b.engine.take_outbox(), b.engine.take_events());
+
+    let other = tetherless_store::open(b.dir.path(), None).unwrap();
+    other.execute_batch("BEGIN").unwrap();
+    other
+        .query_row("SELECT count(*) FROM posts", [], |_| Ok(()))
+        .unwrap();
+    assert!(b.engine.receive(item.clone()).is_err());
+    assert!(b.engine.take_outbox().is_empty() && b.engine.take_events().is_empty());
+    assert!(b.texts().is_empty());
+    drop(other);
+
+    // The same item works once saving does, and both people can carry on.
+    b.engine.receive(item).unwrap();
+    assert_eq!(b.texts(), ["hello"]);
+    b.say("reply");
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.texts(), ["hello", "reply"]);
+}
