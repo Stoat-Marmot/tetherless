@@ -15,7 +15,7 @@ Status: draft, version 0. Nothing here is stable.
 - Planned for M2b, after voice: each restricted channel has its own MLS group, so other members cannot decrypt it ([decision](decisions/0007-restricted-channels.md)).
 - Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
-- Past epochs are kept for at most 7 days.
+- A past epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed.
 - Every commit renews its author's keys. Members refuse a commit that does anything its signed header does not say.
 - Message lengths are rounded up to a multiple of 256 bytes.
 - A removed member is sent their own removal, and nothing after it.

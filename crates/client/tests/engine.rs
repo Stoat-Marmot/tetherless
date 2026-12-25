@@ -4,12 +4,13 @@
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Event, Item};
+use tetherless_client::{Engine, Error, Event, Item, PostId};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
 use tetherless_crypto::Payload;
 use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
+const DAY: u64 = 24 * 60 * 60;
 
 struct Peer {
     engine: Engine,
@@ -43,6 +44,25 @@ impl Peer {
 
     fn say(&mut self, text: &str) {
         self.engine.send(text).unwrap();
+    }
+
+    /// Sends a message, and returns the ID of the post that carries it.
+    fn say_and_find(&mut self, text: &str) -> PostId {
+        let before = self.engine.post_ids().unwrap();
+        self.say(text);
+        let after = self.engine.post_ids().unwrap();
+        *after.difference(&before).next().unwrap()
+    }
+
+    /// Restarts as if these people had asked for one of our posts, whatever their apps allow.
+    fn restart_with_requests(self, from: &[MemberId], post: PostId) -> Self {
+        let db = tetherless_store::open(self.dir.path(), None).unwrap();
+        for member in from {
+            let insert = "INSERT INTO requests (member, post) VALUES (?1, ?2)";
+            db.execute(insert, params![member.0, post.0]).unwrap();
+        }
+        drop(db);
+        self.restart()
     }
 
     fn restart(mut self) -> Self {
@@ -183,6 +203,132 @@ fn message_arrives_after_its_sender_left() {
     assert_eq!(c.texts(), ["I am off now"]);
 }
 
+/// Keys must last a week after a change replaces them, however long they were in use before it.
+#[test]
+fn a_message_sent_just_before_a_change_is_read_in_a_quiet_group() {
+    let [mut a, mut b, mut c, mut d] = four();
+    for p in [&mut a, &mut b, &mut c, &mut d] {
+        p.engine.clock_offset = 30 * DAY;
+        p.engine.expire().unwrap();
+    }
+    a.say("just before");
+    give(&a, &mut b);
+    drop(a);
+    b.engine.remove(c.id()).unwrap();
+    // Dave hears of the change first.
+    give(&b, &mut d);
+    assert_eq!(d.texts(), ["just before"]);
+}
+
+/// Whoever gets into a PC later must not be able to read old messages they recorded.
+#[test]
+fn replaced_keys_are_deleted_after_a_week() {
+    for (days, expected) in [(6, vec!["late"]), (8, vec![])] {
+        for restarts in [false, true] {
+            let [mut a, mut b, c, mut d] = four();
+            a.say("late");
+            let late = a.engine.posts_missing_from(&Default::default()).unwrap();
+            b.engine.remove(c.id()).unwrap();
+            for step in b
+                .engine
+                .steps_missing_from(&d.engine.step_ids().unwrap())
+                .unwrap()
+            {
+                d.engine.receive(step).unwrap();
+            }
+            d.engine.clock_offset = days * DAY;
+            d.engine.expire().unwrap();
+            if restarts {
+                d = d.restart();
+            }
+            for post in late {
+                d.engine.receive(post).unwrap();
+            }
+            assert_eq!(d.texts(), expected, "after {days} days");
+        }
+    }
+}
+
+/// The app may have been closed or asleep, so a change also deletes what is too old.
+#[test]
+fn a_change_deletes_old_keys_too() {
+    let [mut a, mut b, c, mut d] = four();
+    a.say("late");
+    let late = a.engine.posts_missing_from(&Default::default()).unwrap();
+    b.engine.remove(c.id()).unwrap();
+    for days in [0, 8] {
+        d.engine.clock_offset = days * DAY;
+        let have = d.engine.step_ids().unwrap();
+        for step in b.engine.steps_missing_from(&have).unwrap() {
+            d.engine.receive(step).unwrap();
+        }
+        admit(&mut b, &mut [&mut Peer::new(5 + days as u8)]);
+    }
+    for post in late {
+        d.engine.receive(post).unwrap();
+    }
+    assert!(d.engine.is_member(d.id()) && d.texts().is_empty());
+}
+
+/// Anyone can ask for any message, but only those who were there may have it.
+#[test]
+fn a_request_is_answered_once_and_only_for_those_who_could_read_it() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    let post = a.say_and_find("before erin");
+    admit(&mut a, &mut [&mut e]);
+    a.engine.remove(c.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    let mut a = a.restart();
+    let count = a.engine.post_ids().unwrap().len();
+    // Erin was not there yet, and Carol has left.
+    a = a.restart_with_requests(&[e.id(), c.id()], post);
+    assert_eq!(a.engine.post_ids().unwrap().len(), count);
+    a = a.restart_with_requests(&[b.id(), d.id()], post);
+    assert_eq!(a.engine.post_ids().unwrap().len(), count + 1);
+}
+
+/// Shows that the check for reused keys in the random tests can notice one.
+#[test]
+fn reading_with_a_used_key_is_noticed() {
+    let [mut a, mut b, ..] = four();
+    let post = a.say_and_find("once");
+    let items = give(&a, &mut b);
+    assert!(b.engine.reused_keys.is_empty());
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    db.execute("DELETE FROM posts WHERE id = ?1", [post.0])
+        .unwrap();
+    for item in items {
+        b.engine.receive(item).unwrap();
+    }
+    assert_eq!(b.engine.reused_keys.len(), 1);
+    assert_eq!(b.texts(), ["once"]);
+}
+
+/// Running out of space while joining must not make the welcome look broken.
+#[test]
+fn joining_works_after_a_full_disk() {
+    let [mut a, ..] = four();
+    let mut e = Peer::new(5);
+    let invite = a.engine.create_invite().unwrap();
+    let package = e.engine.start_join(&invite).unwrap();
+    let ready = a.engine.check_join(e.id(), &invite.secret, &package);
+    a.engine.admit(vec![ready.unwrap()]).unwrap();
+    let mut failures = 0;
+    for pages in 0.. {
+        e.engine.limit_space(Some(pages)).unwrap();
+        let steps = a.engine.steps_missing_from(&e.engine.step_ids().unwrap());
+        let failed = |step| e.engine.receive(step).is_err();
+        if !steps.unwrap().into_iter().any(failed) {
+            break;
+        }
+        failures += 1;
+    }
+    assert!(failures > 0, "never ran out");
+    e.engine.limit_space(None).unwrap();
+    assert!(e.engine.is_current(), "joined");
+}
+
 /// Bob outranks Carol, so his version wins. Carol's removal and both sides' messages survive.
 #[test]
 fn split_heals_without_losing_anything() {
@@ -262,7 +408,7 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     let [mut a, mut b, mut c, mut d] = four();
     a.engine.set_admins(vec![]).unwrap();
     b.engine.remove(d.id()).unwrap();
-    b.say("not for dave");
+    let post = b.say_and_find("not for dave");
     // Carol is on Bob's side at first, so her copy does not count for long.
     give(&b, &mut c);
     for post in b.engine.post_ids().unwrap() {
@@ -278,7 +424,11 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     assert!(d.texts().is_empty());
     assert!(!b.engine.messages().unwrap()[0].held, "still says waiting");
 
-    let mut b = b.restart();
+    // Nor if Carol, who could read it, asks for it again.
+    let mut b = b.restart_with_requests(&[c.id()], post);
+    give(&b, &mut d);
+    assert!(d.texts().is_empty());
+
     a.engine.remove(d.id()).unwrap();
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
     assert_eq!((a.texts(), c.texts()), (b.texts(), b.texts()));
@@ -311,6 +461,22 @@ fn a_request_for_a_message_survives_a_second_split() {
     }
     assert_together(&[&a, &b, &d]);
     assert_eq!(d.texts(), ["hi"]);
+}
+
+/// Carol adds Erin while Bob, who outranks her, removes Dave. Alice hears from Bob first, and must
+/// not go on thinking that Erin is a stranger.
+#[test]
+fn what_someone_may_see_is_worked_out_again() {
+    let [mut a, mut b, mut c, d] = four();
+    let mut e = Peer::new(5);
+    let have = a.engine.step_ids().unwrap();
+    b.engine.remove(d.id()).unwrap();
+    admit(&mut c, &mut [&mut e]);
+    give(&b, &mut a);
+    let step = &a.engine.steps_missing_from(&have).unwrap()[0];
+    assert!(!a.engine.may_send(e.id(), step));
+    give(&c, &mut a);
+    assert!(a.engine.may_send(e.id(), step));
 }
 
 /// Bob adds Erin before hearing that he was demoted, so nobody else counts her.

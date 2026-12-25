@@ -49,3 +49,5 @@ Fix it, add a test, and add a line here.
 | A removed member could make everyone re-read the whole log | Is hostile |
 | A new test passed without the fix it was for | Watch each new test fail |
 | A speed test failed on slower machines | Compared with a fixed time |
+| In a group unchanged for a week, the next change deleted the previous keys at once, so messages still on their way could not be read | Arrives late |
+| Nothing tested that old keys are deleted, or that only people who could read a message can have it again | Break the code and see if a test fails |

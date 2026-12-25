@@ -30,7 +30,8 @@ use crate::{Error, Identity};
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 const PAYLOAD_DOMAIN: &[u8] = b"tetherless/payload/0\0";
 const GROUP_DOMAIN: &[u8] = b"tetherless/group/0\0";
-/// How long keys for older epochs are kept, so late messages can still be read.
+/// How long an epoch's keys are kept after the next one replaces it, so late messages can still
+/// be read.
 pub const KEEP_EPOCHS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Message lengths are rounded up to a multiple of this.
 const PADDING: usize = 256;
@@ -423,12 +424,17 @@ impl Group {
         }
     }
 
-    pub fn forget_old_epochs<S: StorageProvider<CURRENT_VERSION>>(
+    /// Deletes the keys of all but the latest `keep` past epochs. OpenMLS can also go by age, but
+    /// it counts from when an epoch began, so in a quiet group it would delete them at once.
+    pub fn keep_past_epochs<S: StorageProvider<CURRENT_VERSION>>(
         &mut self,
         mls: &Mls<S>,
+        keep: usize,
     ) -> Result<(), Error> {
+        // Every epoch has a timestamp, so this deletes only by number.
+        let rule = PastEpochDeletion::delete_all_without_timestamps().max_past_epochs(keep);
         self.0
-            .delete_past_epoch_secrets(mls, PastEpochDeletion::older_than_duration(KEEP_EPOCHS))
+            .delete_past_epoch_secrets(mls, rule)
             .map_err(|_| Error::Storage)
     }
 

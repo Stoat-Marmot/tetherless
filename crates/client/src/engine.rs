@@ -18,7 +18,8 @@ use tetherless_core::{
     Change, Header, HeaderId, InsertError, Log, MemberId, Rank, Roster, SignedHeader,
 };
 use tetherless_crypto::{
-    Group, Identity, Invite, InviteSecret, Mls, Newcomer, Payload, Rejoin, Verifier, key_package,
+    Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, Mls, Newcomer, Payload, Rejoin, Verifier,
+    key_package,
 };
 use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage, rusqlite};
 
@@ -316,6 +317,20 @@ fn save_step(
         params![id.0, signed, payload],
     )?;
     Ok(())
+}
+
+/// Notes that an epoch has just been replaced.
+fn epoch_ended(db: &Connection, now: u64) -> Result<(), Error> {
+    db.execute("INSERT INTO epochs (ended) VALUES (?1)", [now as i64])?;
+    Ok(())
+}
+
+/// Deletes the keys of epochs that were replaced too long ago.
+fn forget_old_keys(db: &Connection, group: &mut Group, now: u64) -> Result<(), Error> {
+    let limit = now.saturating_sub(KEEP_EPOCHS.as_secs()) as i64;
+    db.execute("DELETE FROM epochs WHERE ended < ?1", [limit])?;
+    let keep: u32 = db.query_row("SELECT count(*) FROM epochs", [], |r| r.get(0))?;
+    Ok(group.keep_past_epochs(&mls(db)?, keep as usize)?)
 }
 
 fn save_position(db: &Connection, step: HeaderId, group: &Group) -> Result<(), Error> {
@@ -790,6 +805,7 @@ impl Engine {
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
         self.check_may_encrypt()?;
+        let now = self.now();
         let log = self.log.as_mut().ok_or(Error::NotMember)?;
         let at = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
@@ -819,6 +835,7 @@ impl Engine {
         let signed = self.me.sign_header(header)?;
         let id = signed.header.id();
         save_step(&tx, id, &signed.encode(), Some(&payload))?;
+        epoch_ended(&tx, now)?;
         save_position(&tx, id, group)?;
         for fingerprint in used_invites {
             tx.execute("DELETE FROM invites WHERE fingerprint = ?1", [fingerprint])?;
@@ -1293,6 +1310,7 @@ impl Engine {
             let payload = self.payload(next)?.ok_or(Error::Damaged)?;
             let joins = adds(&header, me);
             let was_member = self.is_in_group();
+            let now = self.now();
 
             // Reads first anything sent before this step, while its keys are still current.
             self.read_posts()?;
@@ -1309,14 +1327,18 @@ impl Engine {
                 if joins {
                     save_fresh_keys(&tx, self.old_copy)?;
                     set_meta(&tx, RESEND, &[])?;
+                    // The new group has no past epochs.
+                    tx.execute("DELETE FROM epochs", [])?;
                     // Whoever we asked before may have ignored the version we asked on.
                     tx.execute(
                         "UPDATE posts SET state = ?2 WHERE state = ?1 AND body IS NOT NULL",
                         params![REQUESTED, UNREADABLE],
                     )?;
+                } else if roster.members().contains(&me) {
+                    epoch_ended(&tx, now)?;
                 }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
-                group.forget_old_epochs(&mls)?;
+                forget_old_keys(&tx, group, now)?;
                 save_position(&tx, next, group)?;
                 set_meta(
                     &tx,
@@ -1750,8 +1772,9 @@ impl Engine {
             "DELETE FROM invites WHERE expires <= ?1",
             [self.now() as i64],
         )?;
+        let now = self.now();
         if let Some(group) = &mut self.group {
-            group.forget_old_epochs(&mls(&self.db)?)?;
+            forget_old_keys(&self.db, group, now)?;
         }
         Ok(())
     }

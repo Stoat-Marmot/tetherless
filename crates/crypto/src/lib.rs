@@ -4,7 +4,7 @@ pub mod group;
 pub mod identity;
 pub mod invite;
 
-pub use group::{Group, Mls, Newcomer, Payload, key_package};
+pub use group::{Group, KEEP_EPOCHS, Mls, Newcomer, Payload, key_package};
 pub use identity::{ConnectionProof, Identity, Rejoin, Side, Verifier, safety_number};
 pub use invite::{Invite, InviteSecret};
 
