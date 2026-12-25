@@ -8,7 +8,7 @@ use rustls::{
     crypto::{CryptoProvider, aws_lc_rs},
 };
 
-pub const ALPN: &[u8] = b"p2p-voice/spike/0";
+pub const ALPN: &[u8] = b"tetherless/spike/0";
 
 /// A provider that offers the hybrid post-quantum group and nothing else.
 pub fn pq_only() -> Arc<CryptoProvider> {

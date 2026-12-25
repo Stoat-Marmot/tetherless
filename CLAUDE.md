@@ -1,4 +1,4 @@
-# p2p-voice
+# Tetherless
 
 Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` before changing `crypto` or `net` code.
 

@@ -1,4 +1,4 @@
-# p2p-voice (working name)
+# Tetherless
 
 Peer-to-peer text and voice chat with post-quantum end-to-end encryption. No central server.
 
