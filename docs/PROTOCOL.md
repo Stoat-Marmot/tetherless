@@ -27,6 +27,18 @@ Status: draft, version 0. Nothing here is stable.
 - Carried direct messages are optional, padded to fixed sizes, limited in number and size, and deleted after 7 days.
 - Mailbox nodes are optional. No feature may depend on one. One can run on a small always-on computer and holds only sealed items.
 
+### Message order and late messages
+
+Planned for M2a. The test client shows messages in the order they arrive.
+
+- Each message names the latest messages its sender had seen. It is always shown after those, so a reply never appears above what it answers.
+- Otherwise messages are ordered by the time they were written. Clocks can be wrong or faked, so a time in the future counts as the time it arrived.
+- A message that arrives late goes where it belongs, marked with both times. A notice at the bottom of the chat points to it, so nobody misses it.
+- After being away, a person sees a divider above what they missed.
+- A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID so nobody sees it twice. People who joined in the meantime can then read it.
+
+Known gap in the test client: a waiting message is dropped after 7 days but still shows as waiting.
+
 ### How two members sync
 1. The dialler proves who they are. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
 2. They swap lists of community log steps and send what the other lacks, then do the same for encrypted messages.
