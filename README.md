@@ -19,3 +19,11 @@ Requires Rust (see `rust-toolchain.toml`), CMake and the Visual Studio 2022 C++ 
 If the checkout is in a synced folder such as OneDrive, set `CARGO_TARGET_DIR` to a folder outside it.
 
     cargo test --workspace
+
+## Before you commit
+
+Install [gitleaks](https://github.com/gitleaks/gitleaks), then turn on the commit checks once per clone:
+
+    git config core.hooksPath .githooks
+
+They block commits containing likely secrets or Windows user folder paths. They also require a GitHub no-reply email address and UTC commit times. In PowerShell, run `$env:TZ = 'UTC'` before committing.

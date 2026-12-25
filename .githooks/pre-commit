@@ -1,0 +1,25 @@
+#!/bin/sh
+# Blocks commits that would publish secrets or personal details.
+# Enable once per clone: git config core.hooksPath .githooks
+set -eu
+
+fail() {
+    echo "Commit blocked: $1" >&2
+    exit 1
+}
+
+command -v gitleaks >/dev/null 2>&1 || fail "gitleaks is not installed. See README.md."
+gitleaks git --pre-commit --staged --redact --no-banner --verbose . ||
+    fail "gitleaks found a possible secret or personal path in the staged changes."
+
+for role in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+    ident=$(git var "$role")
+    case "$ident" in
+        *"@users.noreply.github.com> "*) ;;
+        *) fail "use your GitHub no-reply email address, so your real one is not published." ;;
+    esac
+    case "$ident" in
+        *" +0000") ;;
+        *) fail "commit times would reveal your time zone. Set the TZ environment variable to UTC." ;;
+    esac
+done

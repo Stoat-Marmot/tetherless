@@ -11,3 +11,8 @@ condition = "AND"
 paths = ['''^Cargo\.lock$''']
 regexTarget = "match"
 regexes = ['''libcrux-secrets"''']
+
+[[rules]]
+id = "personal-windows-path"
+description = "A Windows user folder, which reveals a person's account name"
+regex = '''(?i)\b[a-z]:[\\/]{1,2}Users[\\/]{1,2}[a-z0-9._-]+'''

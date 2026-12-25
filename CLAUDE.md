@@ -15,6 +15,7 @@ Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/
 - Relays and mailboxes only ever hold ciphertext.
 - Never log keys, plaintext, invites or IP addresses.
 - MLS groups use only the ML-DSA-44 suite in `docs/decisions/0002-mls-ciphersuite.md`.
+- Commit with `TZ=UTC` and the hook in `.githooks` enabled. Never use `--no-verify`.
 - No custom cryptographic primitives.
 - Voice uses constant bitrate with DTX off by default.
 
