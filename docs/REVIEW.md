@@ -21,6 +21,7 @@ Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, 
 
 - Watch each new test fail without the change it is for.
 - Compare speeds with the same job on the same machine, never with a fixed time.
+- Anything that reads data from other people needs a target in `fuzz/`.
 - If the change adds something a person or an attacker can do, add it to `crates/client/tests/random_group.rs`.
 - Changes to encryption, networking or saving also need a reviewer who has not heard the author's reasoning.
 
@@ -51,3 +52,11 @@ Fix it, add a test, and add a line here.
 | A speed test failed on slower machines | Compared with a fixed time |
 | In a group unchanged for a week, the next change deleted the previous keys at once, so messages still on their way could not be read | Arrives late |
 | Nothing tested that old keys are deleted, or that only people who could read a message can have it again | Break the code and see if a test fails |
+| Each change to the group slowed down every message for a week | Is huge |
+| After about 260,000 messages, two members could no longer sync | Is huge |
+| Old keys that could not be deleted went unreported | Fails quietly |
+| A message could be lost if its author was away for over a week, because requests for it expired too | Arrives late |
+| A message that overtook many older ones made them unreadable for good | Arrives late |
+| A message showed as delivered to someone who could not read it | Fails quietly |
+| Asking for old messages again could freeze the author's app | Is huge |
+| The broken-data tests never tried several kinds of real data | Compare the targets with everything that reads other people's data |

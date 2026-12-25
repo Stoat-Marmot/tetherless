@@ -122,6 +122,9 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some("You were removed from the community.".into()),
         Event::MembersChanged => None,
+        Event::CleanupFailed => {
+            Some("Old messages and keys could not be deleted. Is the disk full?".into())
+        }
     }
 }
 
@@ -165,7 +168,7 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
             let me = e.me();
             let line = |m: &Message| {
                 let state = match (m.author == me, m.held) {
-                    (true, false) => " (waiting: nobody else has this yet)",
+                    (true, false) => " (waiting for someone's app to confirm)",
                     _ => "",
                 };
                 format!("<{}> {}{state}", label(e, m.author), one_line(&m.text))

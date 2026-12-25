@@ -24,3 +24,4 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-th
 iroh = { version = "1.7", default-features = false, features = ["test-utils"] }
 tempfile = "3"
 tetherless-net = { path = "../net", features = ["test-relay"] }
+tetherless-store = { path = "../store" }

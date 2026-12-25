@@ -91,6 +91,14 @@ impl Payload {
         }
     }
 
+    /// Lets the fuzz tests reach the MLS parsers. Everything after them needs the group's keys.
+    #[doc(hidden)]
+    pub fn parses(&self) -> bool {
+        let welcome = self.welcome.as_ref();
+        protocol_message(&self.commit).is_ok()
+            && welcome.is_none_or(|w| MlsMessageIn::tls_deserialize_exact(w).is_ok())
+    }
+
     pub fn hash(encoded: &[u8]) -> [u8; 32] {
         Sha256::new_with_prefix(PAYLOAD_DOMAIN)
             .chain_update(encoded)

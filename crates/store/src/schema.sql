@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS posts_by_state ON posts (state);
 CREATE INDEX IF NOT EXISTS posts_carried ON posts (id) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_by_age ON posts (received) WHERE body IS NOT NULL;
+CREATE INDEX IF NOT EXISTS posts_received ON posts (received, id);
 
 -- Readable history. The author and message ID together stop duplicates.
 CREATE TABLE IF NOT EXISTS messages (
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS sent (
     message BLOB NOT NULL,
     step    BLOB NOT NULL
 ) STRICT;
+
+-- A message starts with its random ID, so this finds its other copies.
+CREATE INDEX IF NOT EXISTS sent_by_start ON sent (substr(message, 1, 17));
 
 -- When each past epoch was replaced, so its keys can be deleted 7 days later.
 CREATE TABLE IF NOT EXISTS epochs (

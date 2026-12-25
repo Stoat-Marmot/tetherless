@@ -8,11 +8,14 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 use common::Profile;
 use proptest::prelude::*;
-use tetherless_client::{Engine, Error, Item, PostId};
+use tetherless_client::{Engine, Error, Item};
 use tetherless_core::{Header, HeaderId, MemberId, Rank, SignedHeader};
 use tetherless_crypto::Payload;
 use tetherless_store::Error as StoreError;
@@ -21,6 +24,11 @@ const HOUR: u64 = 60 * 60;
 const MOST_PEOPLE: usize = 6;
 /// Messages expire after 7 days, which is a fair way to lose one. Stay well inside that.
 const LONGEST: u64 = 4 * 24 * HOUR;
+
+/// How often each check really compared something, and how often it was excused.
+static KEYS_COMPARED: AtomicUsize = AtomicUsize::new(0);
+static DELIVERIES_CHECKED: AtomicUsize = AtomicUsize::new(0);
+static DELIVERIES_EXCUSED: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
 #[derive(Clone, Debug)]
@@ -556,9 +564,8 @@ impl World {
         };
         let at = n as usize * 31 % bytes.len();
         bytes[at] ^= x;
-        if let Ok(Some(PostId(id))) = self.at(q).receive(item) {
-            self.fake.insert(id);
-        }
+        self.fake.extend(item.post_id().map(|id| id.0));
+        let _ = self.at(q).receive(item);
     }
 
     fn forge(&mut self, p: usize, n: u8) {
@@ -594,6 +601,9 @@ impl World {
         for who in 0..self.people.len() {
             let engine = self.see(who);
             assert!(engine.keys_match_members().unwrap(), "keys match members");
+            if engine.is_current() {
+                KEYS_COMPARED.fetch_add(1, Relaxed);
+            }
             if engine.is_old_copy() {
                 assert!(
                     self.people[who].restored,
@@ -653,13 +663,14 @@ impl World {
         let everyone = || (0..self.people.len()).map(|p| (p, self.see(p)));
         let (_, first) = everyone().next().unwrap();
         let (tip, roster) = (first.log_tip(), first.roster().unwrap());
+        let anyone_restored = self.people.iter().any(|p| p.restored);
         let can_repair = everyone().any(|(_, e)| e.is_current() && e.my_rank() != Rank::NONE);
         if !can_repair {
             // Fair only if an admin put back an old profile. See "Known weaknesses" in the threat
             // model. Any other admins can then be stuck on the losing side of a split.
             let excused =
                 everyone().any(|(p, e)| roster.rank(e.me()) != Rank::NONE && self.people[p].stale);
-            assert!(excused, "every admin is stuck");
+            assert!(excused && anyone_restored, "every admin is stuck");
         }
         for (p, engine) in everyone() {
             if roster.members().contains(&engine.me()) {
@@ -671,7 +682,7 @@ impl World {
             } else {
                 // If the admin who added them put back an old profile, nobody has a record of it.
                 let unknown = everyone().all(|(q, e)| q == p || !e.was_ever_member(engine.me()));
-                let told = !engine.is_current() || unknown;
+                let told = !engine.is_current() || unknown && anyone_restored;
                 assert!(told, "{p} still thinks they are a member");
                 assert!(self.people[p].may_be_gone, "nobody removed {p}");
             }
@@ -697,8 +708,16 @@ impl World {
                     .iter()
                     .any(|m| m.text == said.text);
                 let entitled = said.audience.contains(&me);
-                if entitled && author_can_help && roster.members().contains(&me) {
-                    assert!(has || waits, "{p} never got {:?}", said.text);
+                if entitled && p != said.author && roster.members().contains(&me) {
+                    if has {
+                        DELIVERIES_CHECKED.fetch_add(1, Relaxed);
+                    } else {
+                        DELIVERIES_EXCUSED.fetch_add(1, Relaxed);
+                        let author_left = !roster.members().contains(&self.see(said.author).me());
+                        let excused = waits || author_left || anyone_restored;
+                        assert!(!author_can_help || waits, "{p} never got {:?}", said.text);
+                        assert!(excused, "{p} never got {:?}, for no reason", said.text);
+                    }
                 }
                 let counted = self.counted.get(&(said.author, me));
                 if has && !entitled {
@@ -730,8 +749,7 @@ fn config() -> ProptestConfig {
 proptest! {
     #![proptest_config(config())]
 
-    #[test]
-    fn the_rules_hold_whatever_happens(actions in actions()) {
+    fn the_rules_hold(actions in actions()) {
         let mut world = World::new();
         for action in actions {
             world.act(action);
@@ -739,4 +757,14 @@ proptest! {
         world.settle();
         world.check();
     }
+}
+
+#[test]
+fn the_rules_hold_whatever_happens() {
+    the_rules_hold();
+    let [keys, checked, excused] =
+        [&KEYS_COMPARED, &DELIVERIES_CHECKED, &DELIVERIES_EXCUSED].map(|n| n.load(Relaxed));
+    println!("{keys} key checks, {checked} messages delivered, {excused} excused");
+    // Otherwise a pass would say very little.
+    assert!(keys > 0 && checked > excused * 2, "too little was checked");
 }

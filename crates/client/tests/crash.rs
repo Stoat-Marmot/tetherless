@@ -203,6 +203,31 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     assert!(b.is_current(), "still fine after a restart");
 }
 
+/// Windows saves the registry a few seconds late, so a power cut can lose the newest marks. The
+/// profile itself was already saved, so it is ahead of its mark, and nothing is wrong with it.
+#[test]
+fn a_mark_that_is_behind_is_put_right() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    b.send("one").unwrap();
+    meet(&mut a, &mut b);
+    b_dir.copy("marks", "earlier marks");
+    b_dir.copy("profile", "old");
+    b.send("two").unwrap();
+    meet(&mut a, &mut b);
+    drop(b);
+    b_dir.copy("earlier marks", "marks");
+
+    let mut b = b_dir.open().unwrap();
+    assert!(!b.is_old_copy());
+    b.send("three").unwrap();
+    meet(&mut a, &mut b);
+    assert_eq!(texts(&a), ["one", "two", "three"]);
+    drop(b);
+    // The mark is right again, so a real old copy is noticed.
+    b_dir.copy("old", "profile");
+    assert!(b_dir.open().unwrap().is_old_copy());
+}
+
 /// Being added back can fail half-way too. The app must not then think it has fresh keys.
 #[test]
 fn an_old_copy_stays_one_if_adding_it_back_fails() {

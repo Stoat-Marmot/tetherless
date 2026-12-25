@@ -4673,6 +4673,7 @@ dependencies = [
  "tetherless-core",
  "tetherless-crypto",
  "tetherless-net",
+ "tetherless-store",
  "tokio",
 ]
 

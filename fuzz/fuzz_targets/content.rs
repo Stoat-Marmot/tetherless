@@ -1,0 +1,26 @@
+#![no_main]
+//! What is inside a message, once decrypted. Any member can put anything there.
+
+use std::sync::LazyLock;
+
+use libfuzzer_sys::fuzz_target;
+use tetherless_client::engine::reencode_content;
+use tetherless_fuzz::{damage, variant};
+
+static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    let real = vec![
+        variant(0, &([7u8; 16], 1_800_000_000u64, "hello")),
+        variant(1, &([7u8; 32], "https://relay.example/")),
+        variant(2, &vec![[7u8; 32]; 3]),
+    ];
+    for content in &real {
+        assert_eq!(reencode_content(content).as_ref(), Some(content));
+    }
+    real
+});
+
+fuzz_target!(|data: &[u8]| {
+    if let Some(content) = reencode_content(&damage(data, &REAL)) {
+        assert!(reencode_content(&content).is_some());
+    }
+});

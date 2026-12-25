@@ -19,13 +19,14 @@ use tokio::{
     time::{interval, sleep, timeout},
 };
 
-use crate::{Contact, Engine, Error, Event, Item, PostId};
+use crate::{Contact, Engine, Error, Event, Item, PostId, engine::MAX_LISTED};
 
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
 const JOIN_WAIT: Duration = Duration::from_secs(60);
 /// Largest frame before a peer has proved who they are.
 const MAX_HELLO: usize = 32 * 1024;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+const _: () = assert!(MAX_LISTED * size_of::<PostId>() + 16 < MAX_FRAME);
 const MAX_HANDSHAKES: usize = 32;
 /// A peer this far behind on reading is disconnected, and catches up when it returns.
 const MAX_QUEUE: usize = 60_000;
@@ -65,6 +66,12 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
         Ok((value, [])) => Ok(value),
         _ => Err(Error::BadItem),
     }
+}
+
+/// Lets the fuzz tests reach the frame parser. Returns the frame encoded again, if it was valid.
+#[doc(hidden)]
+pub fn reencode(frame: &[u8]) -> Option<Vec<u8>> {
+    decode::<Frame>(frame).ok().map(|f| encode(&f))
 }
 
 /// The sending side of one connection.
@@ -433,6 +440,10 @@ async fn read_all(
             }
             Frame::HavePosts(have) => {
                 let engine = lock_engine(&inner.engine);
+                // Reading every post for someone who may have none would be wasted work.
+                if !engine.may_post(peer.member) {
+                    continue;
+                }
                 for item in engine.posts_missing_from(&have)? {
                     if engine.may_send(peer.member, &item) {
                         peer.send(&Frame::Item(item));
@@ -582,8 +593,17 @@ async fn chores(inner: Arc<Inner>) {
             }
         }
         if count.is_multiple_of(4 * 60 * 60) {
-            let _ = lock_engine(&inner.engine).expire();
+            clean_up(&inner.engine, &inner.events);
+            // It may have asked for something again.
+            inner.pump(None);
         }
+    }
+}
+
+/// Deletes what is too old to keep, and says so if it cannot.
+fn clean_up(engine: &Mutex<Engine>, events: &broadcast::Sender<Event>) {
+    if lock_engine(engine).expire().is_err() {
+        let _ = events.send(Event::CleanupFailed);
     }
 }
 
@@ -591,6 +611,24 @@ async fn chores(inner: Arc<Inner>) {
 mod tests {
     use super::*;
     use crate::Marks;
+
+    /// Keys that should be gone but are not must never go unnoticed.
+    #[test]
+    fn a_failed_cleanup_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        engine.create_community().unwrap();
+        let engine = Mutex::new(engine);
+        let (events, mut seen) = broadcast::channel(4);
+        clean_up(&engine, &events);
+        assert!(seen.try_recv().is_err(), "nothing went wrong");
+
+        let db = tetherless_store::open(dir.path(), None).unwrap();
+        db.execute_batch("DROP TABLE epochs").unwrap();
+        clean_up(&engine, &events);
+        assert_eq!(seen.try_recv().unwrap(), Event::CleanupFailed);
+    }
 
     /// A panic half-way through a change must not leave later changes unsaved.
     #[test]

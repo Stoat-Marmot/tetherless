@@ -32,8 +32,18 @@ pub const INVITE_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_TEXT: usize = 8 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 const MAX_CARRIED: u64 = 50_000;
+/// Far longer than anyone carries a post, so a peer has no older ones left to offer us.
+const LIST_SECONDS: u64 = 4 * CARRY_SECONDS;
+/// Most post IDs to tell a peer at once. They must fit in one frame.
+pub(crate) const MAX_LISTED: usize = 200_000;
+/// Most past epochs to keep keys for. They are saved together each time any of them changes, so
+/// many of them would slow down every message.
+const MAX_PAST_EPOCHS: u32 = 30;
 /// Most posts named in one request, so the request itself stays under `MAX_BODY`.
 const MAX_MISSING: usize = 500;
+/// How many more times to ask for a post we could not read, once a week. Requests are carried for
+/// only a week, and its author may be away for longer.
+const ASK_AGAIN: i64 = 4;
 
 const PENDING: i64 = 0;
 const READ: i64 = 1;
@@ -57,6 +67,15 @@ pub enum Item {
     Rejoin(Rejoin),
 }
 
+impl Item {
+    pub fn post_id(&self) -> Option<PostId> {
+        match self {
+            Self::Post { step, body } => Some(post_id(*step, body)),
+            _ => None,
+        }
+    }
+}
+
 /// What is inside an encrypted post.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Content {
@@ -71,6 +90,15 @@ enum Content {
     Missing(Vec<PostId>),
 }
 
+/// Lets the fuzz tests reach the parser for what is inside a post. Returns it encoded again, if it
+/// was valid.
+#[doc(hidden)]
+pub fn reencode_content(bytes: &[u8]) -> Option<Vec<u8>> {
+    postcard::from_bytes::<Content>(bytes)
+        .ok()
+        .map(|c| encode(&c))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A relay accepted us for the first time since starting.
@@ -79,6 +107,8 @@ pub enum Event {
     Joined,
     Removed,
     MembersChanged,
+    /// Old messages or keys could not be deleted. It tries again within an hour.
+    CleanupFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +116,7 @@ pub struct Message {
     pub author: MemberId,
     pub sent: u64,
     pub text: String,
-    /// For our own messages: someone else has a copy, so we can go offline.
+    /// For our own messages: someone else's app says it stored a copy, so we can go offline.
     pub held: bool,
 }
 
@@ -171,6 +201,8 @@ const ENCRYPTED: &str = "encrypted";
 const OLD_COPY: &str = "old_copy";
 /// Present while we may have messages that only a losing version of the group was sent.
 const RESEND: &str = "resend";
+/// When we last looked for posts to ask for again.
+const ASKED_AGAIN: &str = "asked_again";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -325,12 +357,12 @@ fn epoch_ended(db: &Connection, now: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Deletes the keys of epochs that were replaced too long ago.
+/// Deletes the keys of epochs that were replaced too long ago, or too many epochs ago.
 fn forget_old_keys(db: &Connection, group: &mut Group, now: u64) -> Result<(), Error> {
     let limit = now.saturating_sub(KEEP_EPOCHS.as_secs()) as i64;
     db.execute("DELETE FROM epochs WHERE ended < ?1", [limit])?;
     let keep: u32 = db.query_row("SELECT count(*) FROM epochs", [], |r| r.get(0))?;
-    Ok(group.keep_past_epochs(&mls(db)?, keep as usize)?)
+    Ok(group.keep_past_epochs(&mls(db)?, keep.min(MAX_PAST_EPOCHS) as usize)?)
 }
 
 fn save_position(db: &Connection, step: HeaderId, group: &Group) -> Result<(), Error> {
@@ -836,6 +868,7 @@ impl Engine {
         let id = signed.header.id();
         save_step(&tx, id, &signed.encode(), Some(&payload))?;
         epoch_ended(&tx, now)?;
+        forget_old_keys(&tx, group, now)?;
         save_position(&tx, id, group)?;
         for fingerprint in used_invites {
             tx.execute("DELETE FROM invites WHERE fingerprint = ?1", [fingerprint])?;
@@ -1083,12 +1116,16 @@ impl Engine {
         Ok(ids)
     }
 
-    /// Every post we have seen, including expired ones, so nobody sends them again.
+    /// The posts to tell a peer we have, including expired ones, so it does not send them again.
+    ///
+    /// Leaves out old ones, or the list would grow for as long as the community lasts. We still
+    /// recognise those if they arrive.
     pub fn post_ids(&self) -> Result<BTreeSet<PostId>, Error> {
+        let since = self.now().saturating_sub(LIST_SECONDS) as i64;
         let ids: Vec<[u8; 32]> = self
             .db
-            .prepare("SELECT id FROM posts")?
-            .query_map([], |r| r.get(0))?
+            .prepare("SELECT id FROM posts WHERE received >= ?1 ORDER BY received DESC LIMIT ?2")?
+            .query_map(params![since, MAX_LISTED as i64], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         Ok(ids.into_iter().map(PostId).collect())
     }
@@ -1167,7 +1204,8 @@ impl Engine {
         Ok(items)
     }
 
-    /// Takes in an item from anyone. New ones are queued to pass on. Returns a stored post's ID.
+    /// Takes in an item from anyone. New ones are queued to pass on. Returns a post's ID if we
+    /// have it, unless we could not read it.
     pub fn receive(&mut self, item: Item) -> Result<Option<PostId>, Error> {
         self.together(|engine| engine.take_in(item))
     }
@@ -1185,7 +1223,13 @@ impl Engine {
                 if self.receive_post(id, step, body)? {
                     self.settle()?;
                 }
-                Ok(Some(id))
+                // Its author must not think that we have it.
+                let unreadable: bool = self.db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3))",
+                    params![id.0, UNREADABLE, REQUESTED],
+                    |r| r.get(0),
+                )?;
+                Ok((!unreadable).then_some(id))
             }
             Item::Rejoin(request) => {
                 if self.rejoin_is_useful(&request) {
@@ -1528,12 +1572,8 @@ impl Engine {
             if !entitled || !self.is_member(to) {
                 continue;
             }
-            // Once per epoch is enough, however many people ask.
-            let again: bool = self.db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sent WHERE message = ?1 AND step = ?2)",
-                params![message, self.position.ok_or(Error::NotMember)?.0],
-                |r| r.get(0),
-            )?;
+            let again =
+                self.already_sent_again(&message, self.position.ok_or(Error::NotMember)?)?;
             match postcard::from_bytes(&message) {
                 _ if again => {}
                 // An old address would replace the current one.
@@ -1548,6 +1588,21 @@ impl Engine {
             self.announce()?;
         }
         Ok(())
+    }
+
+    /// Whether a message was already sent again at this step. Once per epoch is enough, however many
+    /// people ask. The first copy does not count, since that may be the one they could not read.
+    fn already_sent_again(&self, message: &[u8], step: HeaderId) -> Result<bool, Error> {
+        // The start has the message's random ID, and there is an index on it.
+        let steps: Vec<[u8; 32]> = self
+            .db
+            .prepare(
+                "SELECT step FROM sent
+                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1 ORDER BY rowid",
+            )?
+            .query_map([message], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(steps.iter().skip(1).any(|s| *s == step.0))
     }
 
     /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
@@ -1776,7 +1831,29 @@ impl Engine {
         if let Some(group) = &mut self.group {
             forget_old_keys(&self.db, group, now)?;
         }
-        Ok(())
+        self.together(Self::ask_again)
+    }
+
+    /// Asks once more for posts we still cannot read, a week after each request.
+    fn ask_again(&mut self) -> Result<(), Error> {
+        let now = self.now();
+        let last = meta_number(&self.db, ASKED_AGAIN)?.unwrap_or(0);
+        // Asks if a whole number of weeks has passed since the last time we looked.
+        self.db.execute(
+            "UPDATE posts SET state = ?1 WHERE state = ?2
+             AND (?3 - received) / ?5 > max(0, ?4 - received) / ?5
+             AND max(0, ?4 - received) / ?5 < ?6",
+            params![
+                UNREADABLE,
+                REQUESTED,
+                now as i64,
+                last as i64,
+                CARRY_SECONDS as i64,
+                ASK_AGAIN
+            ],
+        )?;
+        set_meta(&self.db, ASKED_AGAIN, &now.to_le_bytes())?;
+        self.ask_for_missing()
     }
 }
 
