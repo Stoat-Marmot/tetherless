@@ -14,6 +14,17 @@ The app is for one group of friends and will not be distributed more widely. Nob
 - The app can keep running in the Windows tray, so members overlap more often.
 - Mailbox nodes are an optional extra after M5. No feature may depend on one.
 
+### Planned mailbox node
+
+The project owner expects to host one, probably on a Raspberry Pi.
+
+- A small program with no window, for 64-bit ARM Linux as well as Windows.
+- An admin adds it to the community. It is always shown as a mailbox, and can be removed.
+- It never joins the encrypted group. It stores the same sealed items that members already carry, for the same 7 days, with a disk limit.
+- It connects out through a relay like everyone else, so the host opens no ports at home.
+- If it is off, members carry messages for each other as before.
+- Its host can see who connects, when, and message sizes, but not messages.
+
 ## Costs
 
 - If nobody else is online before the sender leaves, the message waits on the sender's device.

@@ -1,11 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["spikes"]
+members = ["crates/core", "crates/cli", "crates/client", "crates/crypto", "crates/net", "crates/store", "spikes"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 publish = false
 license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+proptest = "1.12"
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+sha2 = "0.11"
+thiserror = "2"
+openmls_basic_credential = { version = "0.7", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "0.5", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "0.7", features = ["draft-ietf-mls-pq-ciphersuites"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

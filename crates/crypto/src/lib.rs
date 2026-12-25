@@ -1,0 +1,23 @@
+//! Identities, invites, contact verification and MLS groups.
+
+pub mod group;
+pub mod identity;
+pub mod invite;
+
+pub use group::{Group, Mls, Newcomer, Payload, key_package};
+pub use identity::{ConnectionProof, Identity, Rejoin, Side, Verifier, safety_number};
+pub use invite::{Invite, InviteSecret};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("the cryptography library failed")]
+    Crypto,
+    #[error("the signature or key is wrong")]
+    BadSignature,
+    #[error("this is not a valid invite")]
+    BadInvite,
+    #[error("the encrypted group failed")]
+    Group,
+    #[error("the group data is wrong or does not match its signed header")]
+    BadGroupData,
+}

@@ -5,20 +5,37 @@ Status: draft, version 0. Nothing here is stable.
 ## Transport
 - iroh (QUIC, TLS 1.3), key exchange restricted to `X25519MLKEM768`.
 - Two endpoints per user with unrelated keys: **relay-only** (given to anyone) and **direct** (given only to verified contacts, inside an encrypted message).
+- Clients connect only to relays on their trusted list, whatever an invite or member says. Otherwise a member could name their own server as a relay and learn everyone's IP address.
+- The app opens and works without a relay. It connects when one answers, and tells members if its relay changes.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups
 - One MLS group per community, using only `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` ([decision](decisions/0002-mls-ciphersuite.md)).
-- The online admin with the lowest leaf index commits membership changes.
-- If two commits exist for one epoch, all members pick the same winner by a fixed rule. Members on the losing side are re-added. Removals made on either side are applied again.
+- Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
+- Several people joining at once are added in one commit.
 - Past epochs are kept for at most 7 days.
+- Every commit renews its author's keys. Members refuse a commit that does anything its signed header does not say.
+- Message lengths are rounded up to a multiple of 256 bytes.
+- A removed member is sent their own removal, and nothing after it.
 
 ## Delivery
 - Members keep every encrypted community message for up to 7 days and pass on what others are missing ([decision](decisions/0003-member-carried-delivery.md)).
 - Messages keep the original sender's encryption and signature, so whoever passes one on cannot change it.
 - A sender shows a message as **waiting** until another member confirms storing it.
 - Carried direct messages are optional, padded to fixed sizes, limited in number and size, and deleted after 7 days.
-- Mailbox nodes are optional. No feature may depend on one.
+- Mailbox nodes are optional. No feature may depend on one. One can run on a small always-on computer and holds only sealed items.
+
+### How two members sync
+1. The dialler proves who they are. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
+2. They swap lists of community log steps and send what the other lacks, then do the same for encrypted messages.
+3. The connection stays open, and new items are passed on as they appear.
+
+A new person sends the invite secret only after the inviter has proved who they are. Lists are sent in full for now, which is fine for thousands of messages but not for millions.
+
+## Storage
+- One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- Group keys and messages change in one transaction, so a crash cannot leave them out of step.
+- Deleted rows are overwritten. An SSD may still keep old encrypted copies.
 
 ## Files (proposed defaults, open to change)
 - Up to 100 MB per file, any type. Community admins can change the limit.
@@ -29,10 +46,23 @@ Status: draft, version 0. Nothing here is stable.
 - Only images up to 10 MB from verified contacts download automatically.
 - Files never open or unpack automatically. Downloads are marked as coming from the internet so Windows can check them.
 
+## Invites and contacts
+- An invite is single-use, expires, and names the inviter's identity and relay-only endpoint.
+- Each side of a connection signs a secret exported from that connection's TLS session, which ties the person to the connection.
+- Contacts are verified by comparing a 60-digit safety number. Only then is a direct endpoint shared.
+
 ## Voice
 - Opus, 48 kHz, constant bitrate, 6 to 510 kbps per channel.
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
+- Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
+- Voice and music have separate bitrates. The suggested voice default is 96 to 128 kbps.
+
+## Bots
+- A bot is a separate program that connects to a local interface, so it can use any language.
+- An admin adds and removes it. It is always shown as a bot.
+- It never joins the MLS group. It receives only commands that start with its prefix, such as `!play`.
+- It may send audio to a voice channel. It cannot listen unless an admin allows it.
 
 ## Screen sharing
 - Quality: 720p, 1080p, 1440p or 4K, each at 30 or 60 fps. The default is 1080p60. Quality is never raised above the source.
@@ -56,5 +86,4 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 ## Open questions
 - How to sign forwarded video cheaply, for example one signature covering a short run of frames.
 - How long members keep readable history, and whether channels can expire it.
-- Exact winner rule for competing commits, and its resistance to manipulation.
-- Binding between a user's identity and their two endpoint IDs.
+- How a bot's audio is encrypted for listeners without giving it the group's media keys.

@@ -1,0 +1,202 @@
+//! ML-DSA-44 identity keys. The same key signs MLS messages, community headers and connections.
+//! Each use signs a different prefix, so a signature for one can never pass as another.
+
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_libcrux_crypto::CryptoProvider;
+use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
+use tetherless_core::{Header, HeaderId, MemberId, SignatureCheck, SignedHeader};
+use zeroize::Zeroizing;
+
+use crate::Error;
+
+const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
+const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
+const REJOIN_DOMAIN: &[u8] = b"tetherless/rejoin/0\0";
+const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
+
+/// A person's or bot's private identity. Never printed or logged.
+pub struct Identity {
+    keys: SignatureKeyPair,
+    id: MemberId,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Identity {
+    pub fn generate() -> Result<Self, Error> {
+        let keys = SignatureKeyPair::new(SCHEME).map_err(|_| Error::Crypto)?;
+        let id = MemberId::from_public_key(keys.public());
+        Ok(Self { keys, id })
+    }
+
+    /// For the encrypted database only.
+    pub fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(postcard::to_allocvec(&self.keys).expect("keys always encode"))
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let keys: SignatureKeyPair = postcard::from_bytes(bytes).map_err(|_| Error::Crypto)?;
+        let id = MemberId::from_public_key(keys.public());
+        Ok(Self { keys, id })
+    }
+
+    pub(crate) fn signer(&self) -> &SignatureKeyPair {
+        &self.keys
+    }
+
+    pub fn id(&self) -> MemberId {
+        self.id
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        self.keys.public()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        self.keys.sign(message).map_err(|_| Error::Crypto)
+    }
+
+    pub fn sign_header(&self, header: Header) -> Result<SignedHeader, Error> {
+        let signature = self.sign(&header.signing_bytes())?;
+        Ok(SignedHeader {
+            header,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
+    /// Asks to be added back after ending up on a losing version of the group.
+    pub fn sign_rejoin(&self, tip: HeaderId, key_package: Vec<u8>) -> Result<Rejoin, Error> {
+        let signature = self.sign(&rejoin_bytes(tip, &key_package))?;
+        Ok(Rejoin {
+            tip,
+            key_package,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
+    /// Proves who is at this end of one particular connection.
+    ///
+    /// `channel` is a secret exported from that connection's TLS session, so the proof is useless
+    /// on any other connection.
+    pub fn prove_connection(
+        &self,
+        side: Side,
+        channel: &[u8; 32],
+    ) -> Result<ConnectionProof, Error> {
+        let signature = self.sign(&connection_bytes(side, channel))?;
+        Ok(ConnectionProof {
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+}
+
+/// Which end of a connection a proof speaks for. Stops a proof being reflected back at its sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Dialler,
+    Listener,
+}
+
+fn connection_bytes(side: Side, channel: &[u8; 32]) -> Vec<u8> {
+    let side = match side {
+        Side::Dialler => 0u8,
+        Side::Listener => 1,
+    };
+    [CONNECTION_DOMAIN, &[side], channel].concat()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionProof {
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+/// A signed request for fresh group keys. `tip` stops an old request being used again later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejoin {
+    pub tip: HeaderId,
+    pub key_package: Vec<u8>,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl Rejoin {
+    /// Who the request claims to be from. Proven only by `Verifier::check_rejoin`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+}
+
+fn rejoin_bytes(tip: HeaderId, key_package: &[u8]) -> Vec<u8> {
+    [REJOIN_DOMAIN, &tip.0, key_package].concat()
+}
+
+/// Checks ML-DSA-44 signatures.
+pub struct Verifier(CryptoProvider);
+
+impl Verifier {
+    pub fn new() -> Result<Self, Error> {
+        CryptoProvider::new().map(Self).map_err(|_| Error::Crypto)
+    }
+
+    pub fn check_rejoin(&self, r: &Rejoin) -> bool {
+        self.verify(
+            &r.public_key,
+            &rejoin_bytes(r.tip, &r.key_package),
+            &r.signature,
+        )
+    }
+
+    /// Returns who is at the other end. `side` is the end the proof should speak for.
+    pub fn check_connection(
+        &self,
+        proof: &ConnectionProof,
+        side: Side,
+        channel: &[u8; 32],
+    ) -> Result<MemberId, Error> {
+        self.verify(
+            &proof.public_key,
+            &connection_bytes(side, channel),
+            &proof.signature,
+        )
+        .then(|| MemberId::from_public_key(&proof.public_key))
+        .ok_or(Error::BadSignature)
+    }
+}
+
+impl SignatureCheck for Verifier {
+    fn verify(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        self.0
+            .verify_signature(SCHEME, message, public_key, signature)
+            .is_ok()
+    }
+}
+
+/// Sixty digits two people compare to confirm nobody is between them. Both see the same number.
+pub fn safety_number(a: MemberId, b: MemberId) -> String {
+    let (low, high) = if a <= b { (a, b) } else { (b, a) };
+    let hash = Sha512::new_with_prefix(SAFETY_DOMAIN)
+        .chain_update(low.0)
+        .chain_update(high.0)
+        .finalize();
+    let groups: Vec<String> = hash
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .take(12)
+        .map(|c| c.iter().fold(0u64, |n, b| n << 8 | u64::from(*b)) % 100_000)
+        .map(|n| format!("{n:05}"))
+        .collect();
+    groups.join(" ")
+}

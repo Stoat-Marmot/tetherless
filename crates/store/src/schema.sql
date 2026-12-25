@@ -1,0 +1,54 @@
+CREATE TABLE IF NOT EXISTS meta (
+    name  TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+) STRICT;
+
+-- Community log entries. `payload` is the encrypted MLS commit and welcome.
+CREATE TABLE IF NOT EXISTS steps (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    id      BLOB NOT NULL UNIQUE,
+    signed  BLOB NOT NULL,
+    payload BLOB
+) STRICT;
+
+-- Encrypted messages carried for others. `body` is cleared after 7 days; the ID stays so an
+-- expired message is not accepted again.
+CREATE TABLE IF NOT EXISTS posts (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    id       BLOB NOT NULL UNIQUE,
+    step     BLOB NOT NULL,
+    body     BLOB,
+    received INTEGER NOT NULL,
+    state    INTEGER NOT NULL
+) STRICT;
+
+-- Readable history. The author and message ID together stop duplicates.
+CREATE TABLE IF NOT EXISTS messages (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    author  BLOB NOT NULL,
+    id      BLOB NOT NULL,
+    sent    INTEGER NOT NULL,
+    text    TEXT NOT NULL,
+    held    INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (author, id)
+) STRICT;
+
+-- Which of our own messages each encrypted post carried, so it can be sent again after a split.
+CREATE TABLE IF NOT EXISTS sent (
+    post    BLOB PRIMARY KEY,
+    message BLOB NOT NULL,
+    step    BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS invites (
+    fingerprint BLOB PRIMARY KEY,
+    expires     INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS contacts (
+    member   BLOB PRIMARY KEY,
+    name     TEXT,
+    endpoint BLOB,
+    relay    TEXT,
+    verified INTEGER NOT NULL DEFAULT 0
+) STRICT;

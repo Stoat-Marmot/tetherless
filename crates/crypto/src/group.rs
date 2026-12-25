@@ -1,0 +1,449 @@
+//! The community's MLS group. Every commit is checked against its signed header before use.
+
+use std::{collections::BTreeSet, time::Duration};
+
+use openmls::{
+    group::{
+        JoinBuilder, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
+        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion, PastEpochDeletionPolicy,
+        ProcessedWelcome,
+    },
+    prelude::{
+        BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Member,
+        MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, Proposal, ProtocolMessage,
+        ProtocolVersion, Sender, SenderRatchetConfiguration,
+        tls_codec::{Deserialize as _, Serialize as _},
+    },
+};
+use openmls_libcrux_crypto::CryptoProvider;
+use openmls_traits::{
+    OpenMlsProvider,
+    storage::{CURRENT_VERSION, StorageProvider},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tetherless_core::{Change, Header, HeaderId, MemberId, Roster};
+
+use crate::{Error, Identity};
+
+const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+const PAYLOAD_DOMAIN: &[u8] = b"tetherless/payload/0\0";
+const GROUP_DOMAIN: &[u8] = b"tetherless/group/0\0";
+/// How long keys for older epochs are kept, so late messages can still be read.
+pub const KEEP_EPOCHS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Message lengths are rounded up to a multiple of this.
+const PADDING: usize = 256;
+/// Largest encoded payload accepted from the network.
+pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
+
+/// Cryptography plus wherever this device keeps its MLS state.
+pub struct Mls<S> {
+    crypto: CryptoProvider,
+    storage: S,
+}
+
+impl<S> Mls<S> {
+    pub fn new(storage: S) -> Result<Self, Error> {
+        let crypto = CryptoProvider::new().map_err(|_| Error::Crypto)?;
+        Ok(Self { crypto, storage })
+    }
+}
+
+impl<S: StorageProvider<CURRENT_VERSION>> OpenMlsProvider for Mls<S> {
+    type CryptoProvider = CryptoProvider;
+    type RandProvider = CryptoProvider;
+    type StorageProvider = S;
+
+    fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &CryptoProvider {
+        &self.crypto
+    }
+
+    fn rand(&self) -> &CryptoProvider {
+        &self.crypto
+    }
+}
+
+/// The encrypted half of a membership change. Its hash goes in the signed header.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Payload {
+    commit: Vec<u8>,
+    welcome: Option<Vec<u8>>,
+}
+
+impl Payload {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("a payload always encodes")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_PAYLOAD {
+            return Err(Error::BadGroupData);
+        }
+        match postcard::take_from_bytes(bytes) {
+            Ok((payload, [])) => Ok(payload),
+            _ => Err(Error::BadGroupData),
+        }
+    }
+
+    pub fn hash(encoded: &[u8]) -> [u8; 32] {
+        Sha256::new_with_prefix(PAYLOAD_DOMAIN)
+            .chain_update(encoded)
+            .finalize()
+            .into()
+    }
+}
+
+/// A key package whose signature and owner have been checked.
+#[derive(Clone, Debug)]
+pub struct Newcomer {
+    pub id: MemberId,
+    package: KeyPackage,
+}
+
+impl Newcomer {
+    pub fn parse<S>(mls: &Mls<S>, bytes: &[u8]) -> Result<Self, Error> {
+        let package = KeyPackageIn::tls_deserialize_exact(bytes)
+            .map_err(|_| Error::BadGroupData)?
+            .validate(&mls.crypto, ProtocolVersion::Mls10)
+            .map_err(|_| Error::BadGroupData)?;
+        if package.ciphersuite() != SUITE {
+            return Err(Error::BadGroupData);
+        }
+        let leaf = package.leaf_node();
+        let id = owner(
+            leaf.credential().serialized_content(),
+            leaf.signature_key().as_slice(),
+        )?;
+        Ok(Self { id, package })
+    }
+}
+
+/// Keys this person needs to be added by someone else. The private half stays in storage.
+pub fn key_package<S: StorageProvider<CURRENT_VERSION>>(
+    mls: &Mls<S>,
+    me: &Identity,
+) -> Result<Vec<u8>, Error> {
+    let bundle = KeyPackage::builder()
+        .build(SUITE, mls, me.signer(), credential(me))
+        .map_err(|_| Error::Group)?;
+    bundle
+        .key_package()
+        .tls_serialize_detached()
+        .map_err(|_| Error::Group)
+}
+
+fn credential(me: &Identity) -> CredentialWithKey {
+    CredentialWithKey {
+        credential: BasicCredential::new(me.id().0.to_vec()).into(),
+        signature_key: me.public_key().into(),
+    }
+}
+
+/// A leaf may only claim the member ID that its signature key hashes to.
+fn owner(claimed: &[u8], key: &[u8]) -> Result<MemberId, Error> {
+    let id = MemberId::from_public_key(key);
+    if claimed == id.0 {
+        Ok(id)
+    } else {
+        Err(Error::BadGroupData)
+    }
+}
+
+fn member_id(member: &Member) -> Result<MemberId, Error> {
+    owner(
+        member.credential.serialized_content(),
+        &member.signature_key,
+    )
+}
+
+fn ratchets() -> SenderRatchetConfiguration {
+    // Messages can be carried by different people, so they may arrive far out of order.
+    SenderRatchetConfiguration::new(256, 2000)
+}
+
+fn create_config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(SUITE)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(PADDING)
+        .set_past_epoch_deletion_policy(PastEpochDeletionPolicy::KeepAll)
+        .sender_ratchet_configuration(ratchets())
+        .use_ratchet_tree_extension(true)
+        .build()
+}
+
+pub struct Group(MlsGroup);
+
+impl Group {
+    /// Starts a group with one member. Also returns the hash for the community's first header.
+    pub fn create<S: StorageProvider<CURRENT_VERSION>>(
+        mls: &Mls<S>,
+        me: &Identity,
+    ) -> Result<(Self, [u8; 32]), Error> {
+        let group = MlsGroup::new(mls, me.signer(), &create_config(), credential(me))
+            .map_err(|_| Error::Group)?;
+        let hash = hash_group_id(group.group_id());
+        Ok((Self(group), hash))
+    }
+
+    pub fn load<S: StorageProvider<CURRENT_VERSION>>(
+        mls: &Mls<S>,
+        id: &[u8],
+    ) -> Result<Option<Self>, Error> {
+        MlsGroup::load(&mls.storage, &GroupId::from_slice(id))
+            .map(|g| g.map(Self))
+            .map_err(|_| Error::Group)
+    }
+
+    /// Identifies this group in storage.
+    pub fn id(&self) -> &[u8] {
+        self.0.group_id().as_slice()
+    }
+
+    pub fn members(&self) -> Result<BTreeSet<MemberId>, Error> {
+        self.0.members().map(|m| member_id(&m)).collect()
+    }
+
+    /// Carries out changes that `parent`'s roster already allows, and moves to the new epoch.
+    pub fn commit<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+        me: &Identity,
+        parent: HeaderId,
+        changes: &[Change],
+        newcomers: &[Newcomer],
+    ) -> Result<Payload, Error> {
+        let (adds, removes) = expected(changes);
+        let mut packages = Vec::new();
+        for id in &adds {
+            let found = newcomers
+                .iter()
+                .find(|n| n.id == *id)
+                .ok_or(Error::BadGroupData)?;
+            packages.push(found.package.clone());
+        }
+        let mut leaves = Vec::new();
+        for member in self.0.members() {
+            if removes.contains(&member_id(&member)?) {
+                leaves.push(member.index);
+            }
+        }
+        if leaves.len() != removes.len() {
+            return Err(Error::BadGroupData);
+        }
+
+        let bundle = self
+            .0
+            .commit_builder()
+            // Always renew our own keys, even when only adding people, so stolen ones stop working.
+            .force_self_update(true)
+            .with_aad(parent.0.to_vec())
+            .propose_removals(leaves)
+            .propose_adds(packages)
+            .load_psks(&mls.storage)
+            .map_err(|_| Error::Group)?
+            .build(&mls.crypto, &mls.crypto, me.signer(), |_| true)
+            .map_err(|_| Error::Group)?
+            .stage_commit(mls)
+            .map_err(|_| Error::Group)?;
+        self.0.merge_pending_commit(mls).map_err(|_| Error::Group)?;
+        let (commit, welcome, _) = bundle.into_messages();
+        let bytes = |m: openmls::prelude::MlsMessageOut| {
+            m.tls_serialize_detached().map_err(|_| Error::Group)
+        };
+        Ok(Payload {
+            commit: bytes(commit)?,
+            welcome: welcome.map(bytes).transpose()?,
+        })
+    }
+
+    /// Applies someone else's commit, only if it does exactly what its header says.
+    ///
+    /// After an error, reload the group from storage and discard the transaction.
+    pub fn apply<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+        header: &Header,
+        payload: &Payload,
+    ) -> Result<(), Error> {
+        let message = protocol_message(&payload.commit)?;
+        let processed = self
+            .0
+            .process_message(mls, message)
+            .map_err(|_| Error::BadGroupData)?;
+        let parent = header.parent.ok_or(Error::BadGroupData)?;
+        if processed.aad() != parent.0 || self.sender(processed.sender())? != header.author {
+            return Err(Error::BadGroupData);
+        }
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Err(Error::BadGroupData);
+        };
+
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        for queued in staged.queued_proposals() {
+            match queued.proposal() {
+                Proposal::Add(add) => {
+                    let leaf = add.key_package().leaf_node();
+                    added.push(owner(
+                        leaf.credential().serialized_content(),
+                        leaf.signature_key().as_slice(),
+                    )?);
+                }
+                Proposal::Remove(remove) => {
+                    let gone = self
+                        .0
+                        .member_at(remove.removed())
+                        .ok_or(Error::BadGroupData)?;
+                    removed.push(member_id(&gone)?);
+                }
+                _ => return Err(Error::BadGroupData),
+            }
+        }
+        let (adds, removes) = expected(&header.changes);
+        let same = |found: Vec<MemberId>, wanted: BTreeSet<MemberId>| {
+            found.len() == wanted.len() && found.into_iter().collect::<BTreeSet<_>>() == wanted
+        };
+        // The author's own keys are renewed in each commit, but their identity must not change.
+        let path = staged.update_path_leaf_node().ok_or(Error::BadGroupData)?;
+        let author = owner(
+            path.credential().serialized_content(),
+            path.signature_key().as_slice(),
+        )?;
+        if author != header.author || !same(added, adds) || !same(removed, removes) {
+            return Err(Error::BadGroupData);
+        }
+        self.0
+            .merge_staged_commit(mls, *staged)
+            .map_err(|_| Error::Group)
+    }
+
+    /// Joins from the welcome in a payload. `first` and `roster` come from the checked log.
+    pub fn join<S: StorageProvider<CURRENT_VERSION>>(
+        mls: &Mls<S>,
+        payload: &Payload,
+        first: &Header,
+        roster: &Roster,
+    ) -> Result<Self, Error> {
+        let bytes = payload.welcome.as_ref().ok_or(Error::BadGroupData)?;
+        let message =
+            MlsMessageIn::tls_deserialize_exact(bytes).map_err(|_| Error::BadGroupData)?;
+        let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
+            return Err(Error::BadGroupData);
+        };
+        let create = create_config();
+        let config: &MlsGroupJoinConfig = create.join_config();
+        let processed = ProcessedWelcome::new_from_welcome(mls, config, welcome)
+            .map_err(|_| Error::BadGroupData)?;
+        let group = JoinBuilder::new(mls, processed)
+            .replace_old_group()
+            .build()
+            .map_err(|_| Error::BadGroupData)?
+            .into_group(mls)
+            .map_err(|_| Error::BadGroupData)?;
+        let group = Self(group);
+        let expected_group = hash_group_id(group.0.group_id()) == first.commit;
+        if !expected_group
+            || group.0.ciphersuite() != SUITE
+            || group.members()? != *roster.members()
+        {
+            return Err(Error::BadGroupData);
+        }
+        Ok(group)
+    }
+
+    pub fn encrypt<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+        me: &Identity,
+        step: HeaderId,
+        text: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        self.0.set_aad(step.0.to_vec());
+        self.0
+            .create_message(mls, me.signer(), text)
+            .map_err(|_| Error::Group)?
+            .tls_serialize_detached()
+            .map_err(|_| Error::Group)
+    }
+
+    /// Returns the proven author and the text.
+    pub fn decrypt<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+        step: HeaderId,
+        roster: &Roster,
+        body: &[u8],
+    ) -> Result<(MemberId, Vec<u8>), Error> {
+        let message = protocol_message(body)?;
+        let processed = self
+            .0
+            .process_message(mls, message)
+            .map_err(|_| Error::BadGroupData)?;
+        // The credential comes from the epoch the message was sent in, so its author may have
+        // left since. Leaves are checked on entry, so this ID was already tied to their key.
+        let author: [u8; 32] = processed
+            .credential()
+            .serialized_content()
+            .try_into()
+            .map_err(|_| Error::BadGroupData)?;
+        let author = MemberId(author);
+        if processed.aad() != step.0 || !roster.members().contains(&author) {
+            return Err(Error::BadGroupData);
+        }
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(m) => Ok((author, m.into_bytes())),
+            _ => Err(Error::BadGroupData),
+        }
+    }
+
+    pub fn forget_old_epochs<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+    ) -> Result<(), Error> {
+        self.0
+            .delete_past_epoch_secrets(mls, PastEpochDeletion::older_than_duration(KEEP_EPOCHS))
+            .map_err(|_| Error::Group)
+    }
+
+    fn sender(&self, sender: &Sender) -> Result<MemberId, Error> {
+        let Sender::Member(leaf) = sender else {
+            return Err(Error::BadGroupData);
+        };
+        member_id(&self.0.member_at(*leaf).ok_or(Error::BadGroupData)?)
+    }
+}
+
+/// Who a set of changes adds to and removes from the MLS group. Re-adding does both.
+fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
+    let (mut adds, mut removes) = (BTreeSet::new(), BTreeSet::new());
+    for change in changes {
+        match change {
+            Change::Add(id) => drop(adds.insert(*id)),
+            Change::Remove(id) => drop(removes.insert(*id)),
+            Change::Readd(id) => {
+                adds.insert(*id);
+                removes.insert(*id);
+            }
+            Change::SetAdmins(_) | Change::AddBot(_) | Change::RemoveBot(_) => {}
+        }
+    }
+    (adds, removes)
+}
+
+fn hash_group_id(id: &GroupId) -> [u8; 32] {
+    Sha256::new_with_prefix(GROUP_DOMAIN)
+        .chain_update(id.as_slice())
+        .finalize()
+        .into()
+}
+
+fn protocol_message(bytes: &[u8]) -> Result<ProtocolMessage, Error> {
+    MlsMessageIn::tls_deserialize_exact(bytes)
+        .map_err(|_| Error::BadGroupData)?
+        .try_into_protocol_message()
+        .map_err(|_| Error::BadGroupData)
+}

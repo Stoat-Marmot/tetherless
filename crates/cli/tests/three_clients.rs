@@ -1,0 +1,292 @@
+//! The M1 finish line, driven by typed commands over a real local relay.
+
+use std::time::{Duration, Instant};
+
+use iroh::{RelayMap, RelayUrl, test_utils::run_relay_server};
+use tempfile::TempDir;
+use tetherless_client::{Engine, Node};
+use tetherless_net::Relays;
+use tokio::{
+    io::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+        duplex, split,
+    },
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A client that keeps its folder when stopped, like a real one.
+struct Client {
+    dir: TempDir,
+    relays: RelayMap,
+    running: Option<Running>,
+}
+
+struct Running {
+    task: JoinHandle<()>,
+    keys: WriteHalf<DuplexStream>,
+    screen: Lines<BufReader<ReadHalf<DuplexStream>>>,
+}
+
+impl Client {
+    async fn new(relays: &RelayMap) -> (Self, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = Self {
+            dir,
+            relays: relays.clone(),
+            running: None,
+        };
+        let id = client.start().await;
+        (client, id)
+    }
+
+    /// Waits for a relay, and returns our short ID.
+    async fn start(&mut self) -> String {
+        let id = self.open().await;
+        self.see("Connected to a relay.").await;
+        id
+    }
+
+    /// Does not wait for a relay, since missed messages can arrive before ours is ready.
+    /// Returns our short ID from the greeting.
+    async fn open(&mut self) -> String {
+        let engine = Engine::open(self.dir.path(), None).unwrap();
+        let node = Node::start(engine, Relays::Test(self.relays.clone()))
+            .await
+            .unwrap();
+        let (ours, theirs) = duplex(1 << 20);
+        let task = tokio::spawn(async move {
+            let (input, output) = split(theirs);
+            tetherless_cli::run(&node, BufReader::new(input), output)
+                .await
+                .unwrap();
+            node.stop().await;
+        });
+        let (screen, keys) = split(ours);
+        let screen = BufReader::new(screen).lines();
+        self.running = Some(Running { task, keys, screen });
+        let greeting = self.see("You are ").await;
+        greeting["You are ".len()..][..16].to_string()
+    }
+
+    async fn stop(&mut self) {
+        self.type_in("/quit").await;
+        self.running.take().unwrap().task.await.unwrap();
+    }
+
+    async fn type_in(&mut self, text: &str) {
+        let keys = &mut self.running.as_mut().unwrap().keys;
+        keys.write_all(format!("{text}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    /// Reads the screen until a line contains `text`.
+    async fn see(&mut self, text: &str) -> String {
+        let screen = &mut self.running.as_mut().unwrap().screen;
+        timeout(WAIT, async {
+            loop {
+                let line = screen
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("client is running");
+                if line.contains(text) {
+                    return line;
+                }
+                assert!(!line.starts_with("Error"), "{line}");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never saw {text:?}"))
+    }
+
+    /// Repeats a command until its answer satisfies `done`.
+    async fn until(&mut self, command: &str, done: impl Fn(&str) -> bool) -> String {
+        let started = Instant::now();
+        loop {
+            let answer = self.ask(command).await;
+            if done(&answer) {
+                return answer;
+            }
+            assert!(started.elapsed() < WAIT, "{command} still says:\n{answer}");
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Everything printed by one command. An unknown command marks where it ends.
+    async fn ask(&mut self, command: &str) -> String {
+        self.type_in(command).await;
+        self.type_in("/end").await;
+        let screen = &mut self.running.as_mut().unwrap().screen;
+        let mut all = String::new();
+        loop {
+            let line = timeout(WAIT, screen.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if line.starts_with("Unknown command") {
+                return all;
+            }
+            all += &line;
+            all.push('\n');
+        }
+    }
+}
+
+async fn invite(from: &mut Client, to: &mut Client) {
+    from.type_in("/invite").await;
+    let text = from.see("tetherless0:").await;
+    to.type_in(&format!("/join {text}")).await;
+    to.see("You are in the group").await;
+}
+
+fn online(answer: &str, count: usize) -> bool {
+    answer.matches(", connected").count() == count
+}
+
+/// With every relay down, people can still read and write. Nothing here may wait for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_without_a_relay() {
+    let nowhere: RelayUrl = "https://127.0.0.1:1".parse().unwrap();
+    let mut client = Client {
+        dir: tempfile::tempdir().unwrap(),
+        relays: RelayMap::from(nowhere),
+        running: None,
+    };
+    let work = async {
+        client.open().await;
+        client.type_in("/create").await;
+        client.see("You are the owner").await;
+        client.type_in("written offline").await;
+        client.stop().await;
+        client.open().await;
+        client
+            .until("/history", |h| h.contains("written offline (waiting"))
+            .await;
+        let answer = client.ask("/invite").await;
+        assert!(answer.contains("not connected to a relay yet"), "{answer}");
+    };
+    timeout(Duration::from_secs(15), work).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_clients() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let ((mut a, a_id), (mut b, b_id), (mut c, c_id)) =
+        tokio::join!(Client::new(&map), Client::new(&map), Client::new(&map));
+
+    // Join and chat.
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    invite(&mut a, &mut c).await;
+    for client in [&mut a, &mut b, &mut c] {
+        client.until("/members", |m| online(m, 2)).await;
+    }
+    a.type_in("hello from alice").await;
+    b.see("hello from alice").await;
+    c.see("hello from alice").await;
+    c.type_in("hello from carol").await;
+    a.see("hello from carol").await;
+    b.see("hello from carol").await;
+    a.until("/history", |h| !h.contains("waiting")).await;
+
+    // Both people see the same safety number.
+    let ours = a.ask(&format!("/verify {b_id}")).await;
+    let theirs = b.ask(&format!("/verify {a_id}")).await;
+    assert_eq!(ours.lines().last().unwrap(), theirs.lines().last().unwrap());
+
+    // Alice's message reaches Carol through Bob, after Alice has gone.
+    c.stop().await;
+    a.type_in("sent while carol was away").await;
+    b.see("sent while carol was away").await;
+    a.stop().await;
+    assert_eq!(c.open().await, c_id);
+    c.see("sent while carol was away").await;
+
+    // Alice makes Bob an admin. Then each changes the group while the other is away.
+    a.open().await;
+    a.until("/members", |m| online(m, 2)).await;
+    a.type_in(&format!("/admins {b_id}")).await;
+    a.see("Admins updated").await;
+    b.until("/members", |m| m.contains(", admin")).await;
+    c.until("/members", |m| m.contains(", admin")).await;
+    c.stop().await;
+    b.stop().await;
+    a.type_in(&format!("/admins {b_id}")).await;
+    a.see("Admins updated").await;
+    a.type_in("alice, during the split").await;
+    a.until("/history", |h| {
+        h.contains("alice, during the split (waiting")
+    })
+    .await;
+    a.stop().await;
+    b.open().await;
+    b.type_in(&format!("/remove {c_id}")).await;
+    b.see("Removed").await;
+    b.type_in("bob, during the split").await;
+    b.until("/history", |h| h.contains("bob, during the split"))
+        .await;
+
+    // The split heals: both messages arrive, and Carol's removal is not lost.
+    a.open().await;
+    a.see("bob, during the split").await;
+    b.see("alice, during the split").await;
+    for client in [&mut a, &mut b] {
+        client
+            .until("/members", |m| online(m, 1) && !m.contains(&c_id))
+            .await;
+    }
+
+    // Carol comes back, learns she was removed, and cannot read anything new.
+    c.open().await;
+    c.see("You were removed").await;
+    a.type_in("carol must not see this").await;
+    b.see("carol must not see this").await;
+    sleep(Duration::from_secs(3)).await;
+    let history = c.ask("/history").await;
+    assert!(history.contains("hello from alice"));
+    assert!(!history.contains("carol must not see this") && !history.contains("during the split"));
+
+    // Nothing readable was left on disk.
+    for client in [a, b, c] {
+        let mut client = client;
+        client.stop().await;
+        for file in std::fs::read_dir(client.dir.path()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            for text in ["hello from", "during the split", "must not see"] {
+                assert!(!bytes.windows(text.len()).any(|w| w == text.as_bytes()));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_people_join_at_once() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let (mut owner, _) = Client::new(&map).await;
+    owner.type_in("/create").await;
+    owner.see("You are the owner").await;
+    let mut joining = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        owner.type_in("/invite").await;
+        let text = owner.see("tetherless0:").await;
+        let map = map.clone();
+        joining.spawn(async move {
+            let (mut client, _) = Client::new(&map).await;
+            client.type_in(&format!("/join {text}")).await;
+            client.see("You are in the group").await;
+            client
+        });
+    }
+    let mut people = joining.join_all().await;
+    owner.until("/members", |m| online(m, 10)).await;
+    owner.type_in("welcome everyone").await;
+    for person in &mut people {
+        person.see("welcome everyone").await;
+    }
+}

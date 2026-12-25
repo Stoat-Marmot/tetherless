@@ -13,8 +13,10 @@ Message, voice, file and screen content; identity and storage keys; members' IP 
 | Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end; anyone can run a relay | Learns who talks to whom through it |
 | Member carrying a message | Delay or drop it, or see who a direct message is for | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata |
 | Viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
+| Someone who takes over the GitHub account | Publish a harmful update | Releases need a signature from a key kept off GitHub (planned, M6) | Whoever holds that key can ship anything |
 | Mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
 | Unverified member | Read the groups they are in | Relay-only connections hide your IP | Can copy anything sent to them |
+| Bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
 | Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |
