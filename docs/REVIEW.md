@@ -60,3 +60,4 @@ Fix it, add a test, and add a line here.
 | A message showed as delivered to someone who could not read it | Fails quietly |
 | Asking for old messages again could freeze the author's app | Is huge |
 | The broken-data tests never tried several kinds of real data | Compare the targets with everything that reads other people's data |
+| A broken-data test could fail at random, because its slow setup counted towards the time limit | Compared with a fixed time |

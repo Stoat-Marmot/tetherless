@@ -39,9 +39,12 @@ kind() {
 targets=$(cargo "+$toolchain" fuzz list)
 for target in $targets; do
     (
-        # The memory and time limits are part of the test.
+        # The memory and time limits are part of the test. `engine` has its own time limit, since it
+        # also has slow work to do between tries.
+        limit=10
+        if [ "$target" = engine ]; then limit=60; fi
         if cargo "+$toolchain" fuzz run ${FUZZ_FLAGS:-} "$target" -- -max_total_time="$seconds" \
-            -seed="$seed" -max_len=4096 -timeout=10 -rss_limit_mb=2048 >"$logs/$target" 2>&1; then
+            -seed="$seed" -max_len=4096 -timeout="$limit" -rss_limit_mb=2048 >"$logs/$target" 2>&1; then
             echo "$target: passed, $(grep -oE '^Done [0-9]+ runs' "$logs/$target" || echo 'no count')"
         else
             echo "$target: FAILED with seed $seed: $(kind "$logs/$target")"

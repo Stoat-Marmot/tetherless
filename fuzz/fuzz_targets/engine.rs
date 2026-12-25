@@ -1,7 +1,11 @@
 #![no_main]
 //! Damaged steps and messages, given to a member's app.
 
-use std::{cell::RefCell, mem::ManuallyDrop};
+use std::{
+    cell::RefCell,
+    mem::ManuallyDrop,
+    time::{Duration, Instant},
+};
 
 use libfuzzer_sys::fuzz_target;
 use tetherless_client::Item;
@@ -9,6 +13,9 @@ use tetherless_fuzz::{Community, damage};
 
 /// Start again after this many, since every damaged message is stored.
 const EACH: usize = 1_000;
+/// Longest one item may take. Building a community can take nearly as long on GitHub, so
+/// `run.sh` allows more for the whole try.
+const LIMIT: Duration = Duration::from_secs(10);
 
 thread_local! {
     // The last one is never closed. That would happen after OpenSSL has shut down, and crash.
@@ -47,9 +54,11 @@ fuzz_target!(|data: &[u8]| {
         };
         let member = &mut community.member;
         let (tip, texts) = (member.log_tip(), member.messages().unwrap().len());
+        let start = Instant::now();
         if let Err(e) = member.receive(item) {
             assert!(!e.is_storage(), "{e}");
         }
+        assert!(start.elapsed() < LIMIT, "one item took too long");
         member.take_outbox();
         member.take_events();
         // Nobody can change the group, or write a message, by damaging what others wrote.
