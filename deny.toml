@@ -7,6 +7,10 @@ targets = [
 
 [advisories]
 yanked = "deny"
+# Remove once openmls_sqlite_storage works with a rusqlite that bundles SQLCipher 4.20 or later.
+ignore = [
+    { id = "RUSTSEC-2026-0502", reason = "CVE-2026-119375 needs a planted -wal file. crates/store refuses to open a profile that has one." },
+]
 
 [licenses]
 allow = [
