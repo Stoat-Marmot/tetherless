@@ -1,7 +1,7 @@
 #![no_main]
 //! Damaged steps and messages, given to a member's app.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, mem::ManuallyDrop};
 
 use libfuzzer_sys::fuzz_target;
 use tetherless_client::Item;
@@ -11,7 +11,9 @@ use tetherless_fuzz::{Community, damage};
 const EACH: usize = 1_000;
 
 thread_local! {
-    static NOW: RefCell<(usize, Option<Community>)> = const { RefCell::new((0, None)) };
+    // The last one is never closed. That would happen after OpenSSL has shut down, and crash.
+    static NOW: RefCell<(usize, Option<ManuallyDrop<Community>>)> =
+        const { RefCell::new((0, None)) };
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -20,10 +22,10 @@ fuzz_target!(|data: &[u8]| {
     };
     NOW.with_borrow_mut(|(count, community)| {
         if count.is_multiple_of(EACH) {
-            *community = None;
+            drop(community.take().map(ManuallyDrop::into_inner));
         }
         *count += 1;
-        let community = community.get_or_insert_default();
+        let community = community.get_or_insert_with(|| ManuallyDrop::new(Community::new()));
         let real = &community.items[usize::from(*which) % community.items.len()];
         let item = match real.clone() {
             Item::Step { signed, payload } if half % 2 == 0 => Item::Step {
