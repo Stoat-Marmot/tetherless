@@ -1991,13 +1991,14 @@ fn a_message_everyone_has_is_not_sent_again_when_someone_is_added() {
 /// Asking for a copy means it could not be read, so having it is no reason to refuse.
 #[test]
 fn a_copy_that_could_not_be_read_is_sent_again() {
-    let [mut a, _b, c, _d] = four();
+    let [mut a, mut b, mut c, mut d] = four();
     let first = a.say_and_find("hi");
+    let carol = c.id();
     // Restarting answers a request, at a new step each time.
     let ask = |mut a: Peer, n: u8, post: PostId| {
         admit(&mut a, &mut [&mut Peer::new(n)]);
         let before = a.engine.post_ids().unwrap();
-        let mut a = a.restart_with_requests(&[c.id()], post);
+        let mut a = a.restart_with_requests(&[carol], post);
         a.engine.set_address([1; 32], RELAY.into()).unwrap();
         a.engine.catch_up().unwrap();
         a.engine.expire().unwrap();
@@ -2012,8 +2013,34 @@ fn a_copy_that_could_not_be_read_is_sent_again() {
     let second = second.expect("sent again");
     let (a, none) = ask(a, 12, first);
     assert_eq!(none, None, "Carol can read the second copy");
-    let (_, third) = ask(a, 13, second);
-    assert!(third.is_some(), "but not if she asks for that one");
+    let (mut a, third) = ask(a, 13, second);
+    let third = third.expect("she cannot, if she asks for that one");
+
+    // Her keys are replaced after a split, so she cannot read anything sent before that.
+    let everyone = &mut [&mut a, &mut b, &mut c, &mut d];
+    sync(everyone);
+    c.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![c.id(), b.id()]).unwrap();
+    for _ in 0..3 {
+        later(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert!(c.engine.is_current());
+    let (a, fourth) = ask(a, 14, first);
+    let fourth = fourth.expect("sent with her new keys");
+    let (a, none) = ask(a, 15, first);
+    assert_eq!(none, None);
+
+    // Nobody can pass on a copy that has expired.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    for copy in [second, third, fourth] {
+        let expire = "UPDATE posts SET body = NULL WHERE id = ?1";
+        db.execute(expire, [copy.0]).unwrap();
+    }
+    drop(db);
+    assert!(ask(a, 16, first).1.is_some(), "the newer copies expired");
 }
 
 /// Old junk must not hold up a request for a message someone really missed.
@@ -2056,7 +2083,11 @@ fn when_someone_is_back_new_requests_go_first_and_very_old_ones_are_left() {
     };
 
     admit(&mut a, &mut [&mut Peer::new(9)]);
-    assert_eq!((state(1), state(601)), (3, 3), "a stranger answers nothing");
+    assert_eq!(
+        (state(600), state(601)),
+        (3, 3),
+        "a stranger answers nothing"
+    );
     db.execute(
         "UPDATE posts SET state = 2 WHERE id = ?1",
         [format!("{:032}", 601).into_bytes()],
