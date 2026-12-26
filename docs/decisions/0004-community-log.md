@@ -1,6 +1,6 @@
 # 0004: Community log and group split rule
 
-Date: 2026-12-25. Status: proposed, for review with M1.
+Date: 2026-12-25. Status: accepted, and built in M1. Bots are planned.
 
 ## Problem
 
@@ -70,7 +70,7 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - An owner or admin can undo recent work by themselves and lower-ranked admins, until someone more senior builds on it.
 - Changes by an admin who was removed or demoted during a split are not carried over, even honest ones.
 - If a demoted admin adds someone before hearing of the demotion, then puts back an old profile, nobody has a record of the new person, so nobody can tell them they are not in the group.
-- If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list.
+- If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list. A named successor is planned ([0008](0008-named-successor.md)).
 - A device that has not yet heard about a removal or demotion can briefly follow that admin's version.
 - A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
 - For up to 7 days, a removed member can write messages that look as if they were sent before their removal. Members refuse them from that person directly, but one passed on by someone else is accepted.
@@ -87,4 +87,4 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 
 ## Bots
 
-Bots are listed in the log but never join the MLS group, so they never hold message keys. They receive only commands addressed to them. Letting bots play audio is designed in M3.
+Bots are listed in the log but never join the MLS group, so they never hold message keys. They receive only commands addressed to them. They are planned for after M6.

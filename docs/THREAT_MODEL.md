@@ -3,20 +3,33 @@
 Status: draft. Review at every milestone.
 
 ## What we protect
-Message, voice, file and screen content; identity and storage keys; members' IP addresses from people they have not verified.
+Message content, identity and storage keys, and members' IP addresses from other members.
+
+Voice, files, screen sharing and direct connections are planned, not built. Rows marked **planned** describe how they should be protected.
+
+## Who can see what today
+
+| | Messages | Your IP address | Who talks to whom, and when |
+|---|---|---|---|
+| **Members of the group** | Yes, those sent while they were in it, and some sent again later | No | Yes |
+| **The relay** (run by n0) | No | Yes | It sees which apps connect, when, and roughly how much they send. Not names or group names |
+| **Your internet provider** | No | Yes | It sees that you use the relay, when, and roughly how much |
+| **GitHub** | No | Only if you visit or download from it | No |
+
+From M3, verified contacts you connect to directly will see your IP address too.
 
 ## Adversaries
 
 | Adversary | Can do | Defence | Remaining risk |
 |---|---|---|---|
 | Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume |
-| Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end; anyone can run a relay | Learns who talks to whom through it |
-| Member carrying a message | Delay or drop it, or see who a direct message is for | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata |
-| Viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
-| Someone who takes over the GitHub account | Publish a harmful update | Releases need a signature from a key kept off GitHub (planned, M6) | Whoever holds that key can ship anything |
-| Mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
-| Unverified member | Read the groups they are in | Relay-only connections hide your IP | Can copy anything sent to them |
-| Bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
+| Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end | Learns who talks to whom through it |
+| Member carrying a message | Delay or drop it | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata. Carried direct messages (**planned**) would also show who they are for |
+| **Planned:** viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
+| Someone who takes over the GitHub account | Publish a harmful update | None yet. **Planned (M6):** releases need a signature from a key kept off GitHub | Until then, whoever controls the account can change the code. After that, whoever holds the key can ship anything |
+| **Planned:** mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
+| Unverified member | Read the groups they are in | Everyone is on relay-only connections today, which hide your IP | Can copy anything sent to them |
+| **Planned:** bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
 | Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |
@@ -27,11 +40,14 @@ One group of friends, not a public service. No independent audit has been arrang
 ## Not protected against
 - Malware on a member's device.
 - An observer who can correlate traffic timing across the network. This is not Tor.
-- Verified contacts learning your IP address. That is the trade for lower delay.
+- From M3, verified contacts learning your IP address. That is the trade for lower delay. A setting to always use a relay will avoid it.
 
 ## Known weaknesses
 - An old copy of a profile is not noticed if the registry was restored along with it, as when a whole PC is rolled back to an earlier image, or if its registry entry was deleted. It could then use message keys twice.
-- Windows saves the registry a few seconds late, so a power cut can lose the newest marks. That alone is harmless: the profile is ahead of its mark, and the mark is corrected. But an old copy made in those seconds would not be noticed if it were restored.
+- Windows saves the registry a few seconds late, so a power cut can lose the newest marks. If nothing is restored, that is harmless: the profile is ahead of its mark, and the mark is corrected. An old copy made in those seconds would not be noticed if it were restored.
+- If someone copies a whole profile and can unlock it, nobody is warned that it is in use in two places. Warnings and a way to replace a stolen profile are planned ([decision](decisions/0009-stolen-profiles-and-moving.md)).
+- There is no backup. Losing a profile loses the identity, and if it was the owner's, nobody can change the admin list again. A backup and a named successor are planned ([backup](decisions/0006-backup-and-recovery.md), [successor](decisions/0008-named-successor.md)).
+- Every connection depends on the public relays of one company. If they stopped, nobody could connect ([decision](decisions/0010-relays-and-ip-addresses.md)).
 - An owner whose profile was replaced with an old copy needs another admin to add them back. If the group was split at the time, that admin may be on the losing side and need adding back too. Then neither can return, and nobody can add or remove anyone. Someone that admin had just added is left out too.
 - A PC clock that is far ahead can delete undelivered messages and old keys early. One that stays far behind for over a day can too, once it is corrected.
 - Old group keys are kept for 7 days after they are replaced, or longer if the app is closed, up to the last 30 epochs, so members can recover from splits. This weakens forward secrecy.

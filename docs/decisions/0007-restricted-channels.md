@@ -1,6 +1,6 @@
 # 0007: Restricted channels have their own keys
 
-Date: 2026-12-25. The project owner decided that people outside a restricted channel must not be able to read it, rather than the app only hiding it. The details below are proposed, to be built in M2b, after voice.
+Date: 2026-12-25. Status: approved, not built. The project owner decided that people outside a restricted channel must not be able to read it, rather than the app only hiding it. The details below are proposed, to be built in M2b, after voice.
 
 M2a must allow for this: a channel records which MLS group protects it, even while every channel uses the community's.
 

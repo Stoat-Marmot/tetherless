@@ -1,6 +1,6 @@
 # 0003: Members carry messages; mailbox nodes are optional
 
-Date: 2026-12-25. Status: accepted by the project owner.
+Date: 2026-12-25. Status: accepted by the project owner. Carrying community messages is built. Files, carried direct messages, tray mode and the mailbox node are planned.
 
 ## Context
 
@@ -8,11 +8,11 @@ The app is for one group of friends and will not be distributed more widely. Nob
 
 ## Decision
 
-- Members store and pass on each other's encrypted community messages and files. A sender can leave once one other member has a copy.
+- Members store and pass on each other's encrypted community messages and files. A sender can leave once another member's app has confirmed a copy.
 - Direct messages may be carried, still sealed, by a mutual friend. This is optional.
 - The app shows whether a message is still waiting or is safely held by someone else.
 - The app can keep running in the Windows tray, so members overlap more often.
-- Mailbox nodes are an optional extra after M5. No feature may depend on one.
+- Mailbox nodes are an optional extra after M6. No feature may depend on one.
 
 ### Planned mailbox node
 
@@ -33,4 +33,4 @@ The project owner expects to host one, probably on a Raspberry Pi.
 
 ## Still needed
 
-Relays must be always on. They help devices find a direct path, carry traffic when none exists, and hide IP addresses from unverified members. The project uses iroh's public relays during development. A choice for everyday use is needed before M6.
+Relays are the one always-on service the app needs. Today every connection goes through one. From M3 they also help devices find a direct path, carry traffic when none exists, and hide IP addresses from unverified members. A goal is for verified friends to reconnect without one. See [0010](0010-relays-and-ip-addresses.md).
