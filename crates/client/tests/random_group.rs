@@ -344,8 +344,11 @@ impl World {
                 self.people[who].added_by = by;
                 self.people[who].may_be_gone |= self.people[by].lost_authority;
                 self.pass(by, who, None);
-                assert!(self.see(who).is_current(), "back in the group");
-                INVITED_BACK.fetch_add(1, Relaxed);
+                // If the inviter has not heard about a change that outranks theirs, the invite is on
+                // the losing side of a split, and does not count.
+                let same = self.see(who).log_tip() == self.see(by).log_tip();
+                assert!(self.see(who).is_current() || !same, "back in the group");
+                INVITED_BACK.fetch_add(self.see(who).is_current().into(), Relaxed);
             }
             Err(e) => assert!(is_refusal(&e), "{e}"),
         }
@@ -796,7 +799,8 @@ impl World {
                     } else {
                         DELIVERIES_EXCUSED.fetch_add(1, Relaxed);
                         let author_left = !roster.members().contains(&self.see(said.author).me());
-                        let excused = waits || author_left || anyone_restored;
+                        let lost = restored && !has_own;
+                        let excused = waits || author_left || lost || !can_repair;
                         assert!(!author_can_help || waits, "{p} never got {:?}", said.text);
                         assert!(excused, "{p} never got {:?}, for no reason", said.text);
                     }
@@ -875,4 +879,29 @@ fn a_newcomer_waits_if_every_admin_is_stuck() {
     assert!(!world.see(0).is_current() && !world.see(1).is_current());
     assert!(!world.see(4).is_current(), "the newcomer knows");
     world.check();
+}
+
+/// The owner and an admin both remove someone, and the admin invites them back before hearing from
+/// the owner. The owner's change wins, so they stay out until they are invited again.
+#[test]
+fn an_invite_does_not_undo_a_removal_by_someone_who_outranks_the_inviter() {
+    let calm = Trouble {
+        lose_one_in: 0,
+        shuffle: false,
+        seed: 0,
+    };
+    let mut world = World::new();
+    world.act(Action::Remove(0, 2));
+    world.act(Action::Remove(1, 2));
+    world.act(Action::Meet(0, 2, calm));
+    world.act(Action::InviteBack(1, 0));
+    let id = world.see(2).me();
+    assert!(!world.see(2).is_current());
+    world.settle();
+    world.check();
+    assert!((0..3).all(|p| !world.see(p).is_member(id)));
+    world.act(Action::InviteBack(0, 0));
+    world.settle();
+    world.check();
+    assert!((0..3).all(|p| world.see(p).is_member(id) && world.see(p).is_current()));
 }

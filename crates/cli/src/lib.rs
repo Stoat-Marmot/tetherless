@@ -167,8 +167,9 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
         "/history" => node.with(|e| {
             let me = e.me();
             let line = |m: &Message| {
-                let state = match (m.author == me, m.held) {
-                    (true, false) => " (waiting for someone's app to confirm)",
+                let state = match (m.author == me && !m.held, m.carried) {
+                    (true, true) => " (waiting for someone's app to confirm)",
+                    (true, false) => " (nobody confirmed it, and it is no longer being sent)",
                     _ => "",
                 };
                 format!("<{}> {}{state}", label(e, m.author), one_line(&m.text))

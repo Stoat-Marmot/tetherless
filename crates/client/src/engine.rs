@@ -134,7 +134,7 @@ pub enum Event {
     Joined,
     Removed,
     MembersChanged,
-    /// Old messages or keys could not be deleted. It tries again within an hour.
+    /// Old messages or keys could not be deleted. Reported once, and it keeps trying.
     CleanupFailed,
 }
 
@@ -145,6 +145,8 @@ pub struct Message {
     pub text: String,
     /// For our own messages: someone else's app says it stored a copy, so we can go offline.
     pub held: bool,
+    /// For our own messages: we still have a copy to pass on.
+    pub carried: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -987,11 +989,15 @@ impl Engine {
         let payload = group
             .commit(&mls(&tx)?, &self.me, at, &changes, newcomers)?
             .encode();
-        let header = Header::child(at, self.me.id(), changes, Payload::hash(&payload));
+        let header = Header::child(at, self.me.id(), changes.clone(), Payload::hash(&payload));
         let signed = self.me.sign_header(header)?;
         let id = signed.header.id();
         save_step(&tx, id, &signed.encode(), Some(&payload))?;
+        let added = changes.iter().any(|c| matches!(c, Change::Add(_)));
         epoch_ended(&tx, date)?;
+        if added {
+            ask_whoever_is_back(&tx, date)?;
+        }
         forget_old_keys(&tx, group, now)?;
         save_position(&tx, id, group)?;
         for fingerprint in used_invites {
@@ -1002,11 +1008,6 @@ impl Engine {
             signed: signed.encode(),
             payload: Some(payload),
         });
-        let added = signed
-            .header
-            .changes
-            .iter()
-            .any(|c| matches!(c, Change::Add(_)));
         log.insert(signed, &self.check)?;
         self.position = Some(id);
         self.events.push(Event::MembersChanged);
@@ -1067,15 +1068,20 @@ impl Engine {
     }
 
     pub fn messages(&self) -> Result<Vec<Message>, Error> {
+        let me = self.me();
+        let copies = self.waiting_copies()?;
+        let carried: BTreeSet<_> = copies.into_iter().map(|(id, ..)| id).collect();
         let rows = self
             .db
-            .prepare("SELECT author, sent, text, held FROM messages ORDER BY seq")?
+            .prepare("SELECT author, sent, text, held, id FROM messages ORDER BY seq")?
             .query_map([], |r| {
+                let author = MemberId(r.get(0)?);
                 Ok(Message {
-                    author: MemberId(r.get(0)?),
+                    author,
                     sent: r.get::<_, i64>(1)? as u64,
                     text: r.get(2)?,
                     held: r.get(3)?,
+                    carried: author == me && carried.contains(&r.get::<_, [u8; 16]>(4)?),
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1146,7 +1152,8 @@ impl Engine {
         self.post(&encode(&Content::Presence { endpoint, relay }), |_| Ok(()))
     }
 
-    /// Current members we know how to reach.
+    /// Everyone we know how to reach who is or was a member. Past members are included so they can
+    /// learn that they were removed.
     pub fn contacts(&self) -> Result<Vec<Contact>, Error> {
         let all: Vec<Contact> = self
             .db
@@ -1365,6 +1372,14 @@ impl Engine {
     /// Our own posts that nobody has confirmed. A peer who already has one may have read it since,
     /// and confirms it if we send it again.
     pub fn unconfirmed_posts(&self) -> Result<Vec<PostId>, Error> {
+        let reach = self.reach();
+        let mut copies = self.waiting_copies()?;
+        copies.retain(|(_, _, step)| reach.contains(step));
+        Ok(copies.into_iter().map(|(_, post, _)| post).collect())
+    }
+
+    /// The copies we carry of our own unconfirmed messages: message ID, post and step.
+    fn waiting_copies(&self) -> Result<Vec<([u8; 16], PostId, HeaderId)>, Error> {
         let me = self.me();
         let waiting: Vec<[u8; 16]> = self
             .db
@@ -1375,19 +1390,16 @@ impl Engine {
             "SELECT post, sent.step FROM sent JOIN posts ON posts.id = sent.post
              WHERE substr(message, 1, 17) = ?1 AND body IS NOT NULL",
         )?;
-        let reach = self.reach();
-        let mut posts = Vec::new();
+        let mut copies = Vec::new();
         for id in waiting {
             // How the message starts: which kind it is, then its ID.
             let start = [&[0][..], &id].concat();
             for found in find.query_map([start], |r| Ok((r.get(0)?, r.get(1)?)))? {
                 let (post, step) = found?;
-                if reach.contains(&HeaderId(step)) {
-                    posts.push(PostId(post));
-                }
+                copies.push((id, PostId(post), HeaderId(step)));
             }
         }
-        Ok(posts)
+        Ok(copies)
     }
 
     /// Nothing if we no longer carry it.
@@ -1622,6 +1634,7 @@ impl Engine {
                 .clone();
             let payload = self.payload(next)?.ok_or(Error::Damaged)?;
             let joins = adds(&header, me);
+            let added = header.changes.iter().any(|c| matches!(c, Change::Add(_)));
             let was_member = self.is_in_group();
             let (now, date) = (self.now(), self.date()?);
 
@@ -1649,6 +1662,9 @@ impl Engine {
                     )?;
                 } else if roster.members().contains(&me) {
                     epoch_ended(&tx, date)?;
+                    if added {
+                        ask_whoever_is_back(&tx, date)?;
+                    }
                 }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
                 forget_old_keys(&tx, group, now)?;
@@ -1681,7 +1697,7 @@ impl Engine {
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
             }
-            announce |= joins || header.changes.iter().any(|c| matches!(c, Change::Add(_)));
+            announce |= joins || added;
         }
         if announce && self.is_current() {
             self.announce()?;
@@ -1851,6 +1867,7 @@ impl Engine {
                         sent,
                         text,
                         held: false,
+                        carried: false,
                     }));
                 }
             }
@@ -2337,6 +2354,17 @@ impl Engine {
         set_meta(&self.db, ASKED_AGAIN, &now.to_le_bytes())?;
         self.ask_for_missing()
     }
+}
+
+/// Someone was added. They may be the author of posts we asked for while they were out, and nobody
+/// else could answer. Posts we have given up on stay that way.
+fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
+    let oldest = now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 1));
+    db.execute(
+        "UPDATE posts SET state = ?1 WHERE state = ?2 AND received >= ?3",
+        params![UNREADABLE, REQUESTED, oldest as i64],
+    )?;
+    Ok(())
 }
 
 /// Whether a step gives this member fresh keys through a welcome.

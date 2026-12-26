@@ -15,7 +15,7 @@ Status: draft, version 0. Nothing here is stable.
 - Planned for M2b, after voice: each restricted channel has its own MLS group, so other members cannot decrypt it ([decision](decisions/0007-restricted-channels.md)).
 - Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
-- A past epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed. At most 30 past epochs are kept, however recent. Someone who missed more changes than that asks for older messages again. Requests are carried for 7 days and repeated weekly, up to four times. If the sender stays away for longer than about five weeks, the message is lost to them.
+- A past epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed. If deleting them fails, the app says so and tries again after a minute, then less often, up to an hour. At most 30 past epochs are kept, however recent. Someone who missed more changes than that asks for older messages again. Requests are carried for 7 days and repeated weekly, up to four times, and whenever someone is added, since they may be the author coming back. If the sender stays away for longer than about five weeks, the message is lost to them.
 - A newer message can be read after missing up to 100,000 from the same person in one epoch. Beyond 2,000 this is slow and a fake message can cause it, so after a failure the app waits before trying again: 30 seconds at first, then longer, up to an hour.
 - Every commit renews its author's keys. Members refuse a commit that does anything its signed header does not say.
 - Message lengths are rounded up to a multiple of 256 bytes.
@@ -42,16 +42,16 @@ Planned for M2a. The test client shows messages in the order they arrive.
 - After being away, a person sees a divider above what they missed.
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID so nobody sees it twice. People who joined in the meantime can then read it.
 
-Known gap in the test client: a waiting message is dropped after 7 days but still shows as waiting.
+Known gap in the test client: a waiting message is dropped after 7 days. `/history` then says that nobody confirmed it and it is no longer being sent. The sender keeps the text, and the message can still arrive if someone else has a copy.
 
 ### How two members sync
 1. The dialler proves who they are. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
 2. They swap lists of community log steps and send what the other lacks, then do the same for encrypted messages.
 3. The connection stays open, and new items are passed on as they appear.
 
-A new person sends the invite secret only after the inviter has proved who they are. The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now. Each side answers one list at a time, and sends what is missing in small amounts.
+A new person sends the invite secret only after the inviter has proved who they are. The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now. Each side answers one list at a time, and sends what is missing in small amounts. If more than 32 MB is waiting to go to one peer, the connection ends, and they catch up when they reconnect.
 
-Someone who was removed can be invited back with the same profile. They keep their history and safety number. They cannot read what was sent while they were out, unless a member missed one of those messages and its author sends it again.
+Someone who was removed can be invited back with the same profile. If the inviter has not heard about a change that outranks theirs, the invite is on the losing side of a split and does not count, so they need a new one. They keep their history and safety number. They cannot read what was sent while they were out, unless a member missed one of those messages and its author sends it again.
 
 ## Storage
 - One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).

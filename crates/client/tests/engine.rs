@@ -1856,3 +1856,95 @@ fn a_long_history_does_not_count_while_the_clock_is_behind() {
     }
     assert_eq!(d.texts(), ["0", "2"]);
 }
+
+/// A virus scanner or a failing disk can stop a read for a moment. That must not make a good step
+/// look broken, since the person could then not chat until they restarted.
+#[test]
+fn a_failed_read_does_not_break_a_good_step() {
+    let tables: Vec<String> = {
+        let [a, ..] = four();
+        let disk = tetherless_store::open(a.dir.path(), None).unwrap();
+        let mut find = disk
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'openmls_%'",
+            )
+            .unwrap();
+        let names = find.query_map([], |r| r.get(0)).unwrap();
+        names.collect::<Result<_, _>>().unwrap()
+    };
+    let mut failures = 0;
+    for table in tables {
+        let [mut a, mut b, _c, d] = four();
+        b.engine.remove(d.id()).unwrap();
+        let have = a.engine.step_ids().unwrap();
+        let removal = b.engine.steps_missing_from(&have).unwrap().remove(0);
+        let disk = tetherless_store::open(a.dir.path(), None).unwrap();
+        let rename = |from: &str, to: &str| {
+            disk.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        rename(&table, "hidden");
+        if let Err(e) = a.engine.receive(removal) {
+            assert!(e.is_storage(), "{table}: {e}");
+            failures += 1;
+        }
+        rename("hidden", &table);
+        drop(disk);
+        give(&b, &mut a);
+        b.say("after");
+        give(&b, &mut a);
+        assert_eq!(a.texts(), ["after"], "{table}");
+    }
+    assert!(failures >= 3, "only {failures} reads failed");
+}
+
+/// It is dropped after a week, so saying that it is still waiting would be wrong.
+#[test]
+fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
+    let [mut a, mut b, ..] = four();
+    a.say("nobody was online");
+    let state = |p: &Peer| {
+        let message = p.engine.messages().unwrap().remove(0);
+        (message.held, message.carried)
+    };
+    let old = std::mem::take(&mut a.engine.clock_offset);
+    a.engine.clock_offset = old + 7 * DAY;
+    a.engine.expire().unwrap();
+    assert_eq!(state(&a), (false, true), "waiting");
+    a.engine.clock_offset = old + 7 * DAY + 60;
+    a.engine.expire().unwrap();
+    assert_eq!(state(&a), (false, false), "no longer sent");
+
+    b.say("read by Alice");
+    let post = give(&b, &mut a).remove(0).post_id().unwrap();
+    b.engine.mark_held(post).unwrap();
+    assert_eq!(state(&b), (true, false), "delivered");
+}
+
+/// Nobody hears a request while its author is out of the group, and someone invited back does not
+/// ask for what was sent while they were out.
+#[test]
+fn an_author_who_is_invited_back_is_asked_again() {
+    for carol_invites in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        d.say("hi");
+        a.engine.remove(c.id()).unwrap();
+        give(&a, &mut c);
+        admit(&mut a, &mut [&mut c]);
+        a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+        give(&d, &mut a);
+        a.engine.remove(d.id()).unwrap();
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(c.texts().is_empty(), "sent before Carol was back");
+        assert!(!d.engine.is_current());
+
+        let inviter = if carol_invites { &mut c } else { &mut a };
+        admit(inviter, &mut [&mut d]);
+        for p in [&mut a, &mut b, &mut c, &mut d] {
+            p.engine.clock_offset += 60;
+            p.engine.catch_up().unwrap();
+        }
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_eq!(c.texts(), ["hi"], "Carol invites: {carol_invites}");
+    }
+}

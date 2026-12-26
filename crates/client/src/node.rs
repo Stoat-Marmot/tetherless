@@ -38,6 +38,9 @@ const MAX_LINKS_EACH: usize = 3;
 /// up takes three.
 const ANSWER_PAUSE: Duration = Duration::from_secs(1);
 const QUICK_ANSWERS: u32 = 4;
+/// How often old data is deleted, in seconds, and how soon to try again if that fails.
+const CLEAN_EVERY: u64 = 60 * 60;
+const CLEAN_AGAIN: u64 = 60;
 /// How often to ask one peer for what we lack, in seconds.
 const ASKING_AGAIN: Backoff = Backoff::new(1, 60);
 /// How long each admin leaves the ones ranked above to make a repair first.
@@ -105,6 +108,7 @@ struct Peer {
     asking: Arc<Mutex<Backoff>>,
     asked: Arc<Mutex<Asked>>,
     wake: Arc<Notify>,
+    too_slow: Arc<Notify>,
 }
 
 impl Peer {
@@ -117,14 +121,23 @@ impl Peer {
             asking: Arc::new(Mutex::new(ASKING_AGAIN)),
             asked: Arc::default(),
             wake: Arc::default(),
+            too_slow: Arc::default(),
         }
     }
 
-    /// False when the connection is gone or hopelessly slow.
-    fn send(&self, frame: &Frame) -> bool {
-        let bytes = encode(frame);
-        self.waiting.fetch_add(bytes.len(), Ordering::Relaxed) < MAX_QUEUE
-            && self.queue.send(bytes).is_ok()
+    /// Ends the connection if there is no room, since the peer would otherwise miss something.
+    fn send(&self, frame: &Frame) {
+        self.send_bytes(encode(frame));
+    }
+
+    fn send_bytes(&self, bytes: Vec<u8>) {
+        let more = |waiting: usize| Some(waiting + bytes.len()).filter(|total| *total <= MAX_QUEUE);
+        let order = Ordering::Relaxed;
+        match self.waiting.try_update(order, order, more) {
+            // This only fails if the connection has already ended.
+            Ok(_) => drop(self.queue.send(bytes)),
+            Err(_) => self.too_slow.notify_one(),
+        }
     }
 
     async fn room(&self) {
@@ -270,16 +283,12 @@ impl Inner {
             // Nobody listening is fine. Everything is in the database.
             let _ = self.events.send(event);
         }
-        let mut links = lock(&self.links);
+        let links = lock(&self.links);
         for item in engine.take_outbox() {
-            let mut lost = Vec::new();
-            for (id, peer) in links.iter().filter(|(id, _)| Some(**id) != from) {
-                if engine.may_send(peer.member, &item) && !peer.send(&Frame::Item(item.clone())) {
-                    lost.push(*id);
+            for (_, peer) in links.iter().filter(|(id, _)| Some(**id) != from) {
+                if engine.may_send(peer.member, &item) {
+                    peer.send(&Frame::Item(item.clone()));
                 }
-            }
-            for id in lost {
-                links.remove(&id);
             }
         }
     }
@@ -429,7 +438,6 @@ async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool
         id,
     };
 
-    // Dropping the listed copy when a peer is too slow must also end the connection.
     let waiting = peer.waiting.clone();
     let have = lock_engine(&inner.engine).step_ids_for(member);
     if let Ok(have) = have {
@@ -439,13 +447,19 @@ async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool
         _ = write_all(link.writer, outgoing, waiting) => {}
         _ = read_all(&inner, link.reader, &peer, id, invited) => {}
         _ = answer(&inner.engine, &peer) => {}
-        () = until_dropped(&inner, id) => {}
+        () = until_dropped(&inner.links, id, &peer) => {}
     }
 }
 
-async fn until_dropped(inner: &Inner, id: u64) {
-    while lock(&inner.links).contains_key(&id) {
-        sleep(Duration::from_secs(1)).await;
+/// Waits until the peer is too slow, or its connection was taken off the list.
+async fn until_dropped(links: &Mutex<HashMap<u64, Peer>>, id: u64, peer: &Peer) {
+    while lock(links).contains_key(&id) {
+        if timeout(Duration::from_secs(1), peer.too_slow.notified())
+            .await
+            .is_ok()
+        {
+            return;
+        }
     }
 }
 
@@ -559,7 +573,7 @@ async fn read_all(
                 let result = lock_engine(&inner.engine).receive(item);
                 inner.pump(Some(link));
                 match result {
-                    Ok(Some(id)) => drop(peer.send(&Frame::Stored(id))),
+                    Ok(Some(id)) => peer.send(&Frame::Stored(id)),
                     Ok(None) => {}
                     Err(Error::OutOfOrder) => peer.behind.store(true, Ordering::Relaxed),
                     Err(Error::Full) => {}
@@ -630,7 +644,8 @@ async fn dial_loop(inner: Arc<Inner>) {
 }
 
 /// Admits people, repairs splits, and deletes old data.
-async fn chores(inner: Arc<Inner>, mut clean: bool) {
+async fn chores(inner: Arc<Inner>, clean: bool) {
+    let mut cleaning = Cleaning::new(clean);
     let mut tick = interval(Duration::from_millis(250));
     let mut count = 0u64;
     let mut broken_since: Option<Instant> = None;
@@ -699,21 +714,43 @@ async fn chores(inner: Arc<Inner>, mut clean: bool) {
                 // If this fails, it tries again next time.
                 let _ = engine.catch_up();
             }
-            let hourly = count.is_multiple_of(4 * 60 * 60);
-            if hourly || !clean {
-                clean_up(&inner.engine, &inner.events);
-                clean = true;
-            }
+            let now = inner.started.elapsed().as_secs();
+            cleaning.run(now, &inner.engine, &inner.events);
             // It may have asked for something again.
             inner.pump(None);
         }
     }
 }
 
-/// Deletes what is too old to keep, and says so if it cannot.
-fn clean_up(engine: &Mutex<Engine>, events: &broadcast::Sender<Event>) {
-    if lock_engine(engine).expire().is_err() {
-        let _ = events.send(Event::CleanupFailed);
+/// When to delete what is too old to keep. Times are in seconds since the start.
+struct Cleaning {
+    next: u64,
+    /// How long to wait after another failure.
+    wait: u64,
+}
+
+impl Cleaning {
+    fn new(clean: bool) -> Self {
+        Self {
+            next: if clean { CLEAN_EVERY } else { 0 },
+            wait: CLEAN_AGAIN,
+        }
+    }
+
+    /// Cleans up if it is time to. Says so if it cannot, but not again until it has worked.
+    fn run(&mut self, now: u64, engine: &Mutex<Engine>, events: &broadcast::Sender<Event>) {
+        if now < self.next {
+            return;
+        }
+        if lock_engine(engine).expire().is_ok() {
+            (self.next, self.wait) = (now + CLEAN_EVERY, CLEAN_AGAIN);
+            return;
+        }
+        if self.wait == CLEAN_AGAIN {
+            let _ = events.send(Event::CleanupFailed);
+        }
+        self.next = now + self.wait;
+        self.wait = (2 * self.wait).min(CLEAN_EVERY);
     }
 }
 
@@ -738,8 +775,8 @@ mod tests {
         assert_eq!(left, [0, 7, 8, 9].into(), "keeps the newest");
     }
 
-    #[test]
-    fn asking_often_costs_no_more_and_the_queue_has_a_limit() {
+    #[tokio::test]
+    async fn asking_often_costs_no_more_and_the_queue_has_an_exact_limit() {
         let (queue, mut sent) = mpsc::unbounded_channel();
         let peer = Peer { queue, ..peer(1) };
         for n in 0..100 {
@@ -752,14 +789,22 @@ mod tests {
             "only the last"
         );
 
-        let item = Frame::Item(Item::Post {
-            step: HeaderId([0; 32]),
-            body: vec![0; 1024 * 1024],
-        });
-        let accepted = (0..100).take_while(|_| peer.send(&item)).count();
-        assert_eq!(accepted, MAX_QUEUE / (1024 * 1024));
-        assert_eq!(sent.len(), accepted);
-        assert!(sent.try_recv().is_ok());
+        let waiting = || peer.waiting.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            peer.send_bytes(vec![0; MAX_QUEUE / 4]);
+        }
+        assert_eq!((sent.len(), waiting()), (4, MAX_QUEUE), "it fits exactly");
+        let links = Mutex::new(HashMap::from([(1, peer.clone())]));
+        let ends = || timeout(Duration::from_millis(100), until_dropped(&links, 1, &peer));
+        assert!(ends().await.is_err());
+        peer.send_bytes(vec![0]);
+        assert_eq!((sent.len(), waiting()), (4, MAX_QUEUE), "one byte too many");
+        assert!(ends().await.is_ok(), "the connection ends");
+        // Written, so there is room again.
+        let written = sent.try_recv().unwrap().len();
+        peer.waiting.fetch_sub(written, Ordering::Relaxed);
+        peer.send_bytes(vec![0; written]);
+        assert_eq!((sent.len(), waiting()), (4, MAX_QUEUE));
     }
 
     /// Someone who was removed may still connect, and could ask without pause for what they may
@@ -843,13 +888,36 @@ mod tests {
         engine.create_community().unwrap();
         let engine = Mutex::new(engine);
         let (events, mut seen) = broadcast::channel(4);
-        clean_up(&engine, &events);
-        assert!(seen.try_recv().is_err(), "nothing went wrong");
-
         let db = tetherless_store::open(dir.path(), None).unwrap();
-        db.execute_batch("DROP TABLE epochs").unwrap();
-        clean_up(&engine, &events);
-        assert_eq!(seen.try_recv().unwrap(), Event::CleanupFailed);
+        let set = |sql: &str| db.execute_batch(sql).unwrap();
+        let mut cleaning = Cleaning::new(true);
+        let mut failures = |from: u64, to: u64| {
+            for now in from..to {
+                cleaning.run(now, &engine, &events);
+            }
+            std::iter::from_fn(|| seen.try_recv().ok()).count()
+        };
+        let old = "INSERT INTO invites VALUES (randomblob(32), 0)";
+        let left = || -> i64 {
+            db.query_row("SELECT count(*) FROM invites", [], |r| r.get(0))
+                .unwrap()
+        };
+        set("CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END");
+        set(old);
+        assert_eq!(failures(0, CLEAN_EVERY), 0, "not due yet");
+        assert_eq!(failures(CLEAN_EVERY, CLEAN_EVERY + 100), 1, "said once");
+        set("DROP TRIGGER full");
+        assert_eq!(
+            (failures(CLEAN_EVERY + 100, CLEAN_EVERY + 200), left()),
+            (0, 0)
+        );
+
+        // Back to once an hour, and a new problem is reported again.
+        set(old);
+        failures(CLEAN_EVERY + 200, 2 * CLEAN_EVERY);
+        assert_eq!(left(), 1);
+        set("CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END");
+        assert_eq!(failures(2 * CLEAN_EVERY, 3 * CLEAN_EVERY), 1);
     }
 
     /// A panic half-way through a change must not leave later changes unsaved.

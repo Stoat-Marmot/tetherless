@@ -7,7 +7,7 @@ use openmls::{
     group::{
         JoinBuilder, MergeCommitError, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
         PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion, PastEpochDeletionPolicy,
-        ProcessMessageError, ProcessedWelcome, ValidationError, WelcomeError,
+        ProcessMessageError, ProcessedWelcome, StageCommitError, ValidationError, WelcomeError,
     },
     prelude::{
         BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Member,
@@ -178,6 +178,11 @@ fn unreadable<E>(error: &ProcessMessageError<E>) -> Error {
             MessageDecryptionError::SecretTreeError(e),
         )) if *e == SecretTreeError::TooDistantInTheFuture => Error::TooFarAhead,
         ProcessMessageError::StorageError(_) => Error::Storage,
+        // OpenMLS says this when it could not read our keys. Bad data cannot cause it, since we
+        // never send update proposals.
+        ProcessMessageError::InvalidCommit(StageCommitError::MissingDecryptionKey) => {
+            Error::Storage
+        }
         _ => Error::BadGroupData,
     }
 }

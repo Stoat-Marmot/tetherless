@@ -86,3 +86,9 @@ Fix it, add a test, and add a line here.
 | Messages written while the clock was far behind were deleted once it was right | Has the wrong time |
 | With the clock behind, years of history counted as this week's | Has the wrong time |
 | A new action in the random group test almost never happened, so it proved nothing | Count how often a random test reaches the thing it is for |
+| After one refused item, a slow connection could stop catching up until it was replaced | Is huge |
+| Old data and keys that could not be deleted were left for an hour, even if the problem lasted a second | Stops halfway |
+| A read that failed for a moment made a good step look broken, so the person could not chat until they restarted | Fails quietly |
+| A message still said "waiting" after the app had stopped sending it | Arrives late |
+| A random test failed because it did not expect an invite to lose to someone who outranks the inviter | Arrives late |
+| If an author was removed and invited back, a message someone had asked for arrived up to a week late | Arrives late |
