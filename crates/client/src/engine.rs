@@ -48,6 +48,8 @@ const MAX_MISSING: usize = 500;
 const MAX_ANSWERED: usize = 400;
 /// Most earlier copies that a message sent again may name.
 const MAX_COPIES: usize = 64;
+/// Most posts that we note as answered by one person. They may be made up.
+const MAX_CLAIMS: u64 = MAX_SHARE;
 /// How many more times to ask for a post we could not read, once a week. Requests are carried for
 /// only a week, and its author may be away for longer.
 const ASK_AGAIN: i64 = 4;
@@ -1959,7 +1961,13 @@ impl Engine {
             replaces,
         }) = content
         {
-            for post in replaces.iter().take(MAX_COPIES) {
+            let noted: i64 = tx.query_row(
+                "SELECT count(*) FROM answered WHERE author = ?1",
+                [author.0],
+                |r| r.get(0),
+            )?;
+            let room = MAX_CLAIMS.saturating_sub(noted as u64) as usize;
+            for post in replaces.iter().take(MAX_COPIES.min(room)) {
                 tx.execute(
                     "INSERT OR IGNORE INTO answered SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
                          SELECT 1 FROM posts WHERE id = ?1 AND state = ?4
@@ -2270,6 +2278,8 @@ impl Engine {
             .all(|m| members(step).is_some_and(|there| there.contains(m)))
     }
 
+    /// Repeated requests come after new ones and in a random order, so junk that is repeated again
+    /// and again cannot keep a real message out.
     fn ask_for_missing(&mut self) -> Result<(), Error> {
         // Until then they can wait, and are asked for together.
         let now = self.now();
@@ -2280,7 +2290,7 @@ impl Engine {
             .db
             .prepare(
                 "SELECT id FROM posts WHERE state IN (?1, ?2, ?3)
-                 ORDER BY state = ?3, seq LIMIT ?4",
+                 ORDER BY state = ?3, iif(state = ?3, random(), seq) LIMIT ?4",
             )?
             .query_map(
                 params![PENDING, UNREADABLE, ASK_ONCE_MORE, MAX_MISSING as i64],

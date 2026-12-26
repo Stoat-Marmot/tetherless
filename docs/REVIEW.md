@@ -100,3 +100,6 @@ Fix it, add a test, and add a line here.
 | A message written on the losing side of a split was lost if its author was away for weeks and then added again | Arrives late |
 | Thousands of identical address announcements made answering requests about 100 times slower | Is huge |
 | The random group test allowed old messages to reach new people, so it could not notice that | Break the code and see if a test fails |
+| A member who kept asking for someone's old requests could stop them repeating a request for a message they missed | Is hostile |
+| A member could fill storage with made-up posts that their message claimed to replace | Is hostile |
+| A test could fail at random, because it checked the exact second that something expired | Compared with a fixed time |

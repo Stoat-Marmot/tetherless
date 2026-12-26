@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS answered (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS answered_by_age ON answered (received);
+CREATE INDEX IF NOT EXISTS answered_by_author ON answered (author);
 
 -- Which of our own messages each encrypted post carried, so it can be sent again after a split.
 CREATE TABLE IF NOT EXISTS sent (

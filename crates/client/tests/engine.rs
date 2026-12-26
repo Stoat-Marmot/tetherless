@@ -1918,7 +1918,7 @@ fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
         (message.held, message.carried)
     };
     let old = std::mem::take(&mut a.engine.clock_offset);
-    a.engine.clock_offset = old + 7 * DAY;
+    a.engine.clock_offset = old + 7 * DAY - 60;
     a.engine.expire().unwrap();
     assert_eq!(state(&a), (false, true), "waiting");
     a.engine.clock_offset = old + 7 * DAY + 60;
@@ -2319,4 +2319,114 @@ fn a_request_its_author_could_not_read_is_made_again_soon() {
     give(&a, &mut d);
     later(&mut [&mut a, &mut b, &mut c, &mut d], 8000);
     assert_eq!(d.texts(), ["early"]);
+}
+
+/// Someone who keeps asking for our old requests makes us repeat them all, junk included.
+#[test]
+fn repeated_junk_does_not_keep_out_a_message_someone_missed() {
+    let [mut a, ..] = four();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = a.engine.now() as i64;
+    db.execute_batch("BEGIN").unwrap();
+    for n in 0..=1000 {
+        let id = format!("{n:032}").into_bytes();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 6)";
+        db.execute(post, params![id, now]).unwrap();
+    }
+    db.execute_batch("COMMIT").unwrap();
+    let missed = format!("{:032}", 1000).into_bytes();
+    let state = "SELECT state FROM posts WHERE id = ?1";
+    // About half fit in each request, so this fails by chance once in a billion runs.
+    let asked = (0..30).any(|_| {
+        a.engine.clock_offset += 60 * 60;
+        a.engine.catch_up().unwrap();
+        let again = "UPDATE posts SET state = 6 WHERE state = 3 AND id != ?1";
+        db.execute(again, [&missed]).unwrap();
+        db.query_row(state, [&missed], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 3
+    });
+    assert!(asked);
+}
+
+/// The most posts and the most answers that fit in one request.
+#[test]
+fn the_largest_request_is_small_enough() {
+    let [mut a, mut b, ..] = four();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = a.engine.now() as i64;
+    db.execute_batch("BEGIN").unwrap();
+    for n in 0..500u32 {
+        let id = [n.to_be_bytes().to_vec(), vec![255; 28]].concat();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 2)";
+        db.execute(post, params![id, now]).unwrap();
+        // On the last ones, since a larger position takes more space.
+        for who in 0..if n < 400 { 0 } else { 4u8 } {
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+            db.execute(claim, params![id, [who; 32], now]).unwrap();
+        }
+    }
+    db.execute_batch("COMMIT").unwrap();
+    a.engine.take_outbox();
+    a.engine.catch_up().unwrap();
+    let left = "SELECT count(*) FROM posts WHERE state = 2";
+    let left: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0, "all in one request");
+    let mut sent = a.engine.take_outbox();
+    assert_eq!(sent.len(), 1);
+    b.engine.receive(sent.remove(0)).unwrap();
+}
+
+/// Bob names posts that his message replaces, and could make them up.
+#[test]
+fn one_person_can_only_claim_so_many_answers() {
+    for (noted, expected) in [(9_999, 10_000), (10_000, 10_000)] {
+        let [mut a, mut b, c, _d] = four();
+        let first = b.say_and_find("hi");
+        let db = tetherless_store::open(a.dir.path(), None).unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        for n in 0..noted {
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+            let id = format!("{n:032}").into_bytes();
+            db.execute(claim, params![id, b.id().0, a.engine.now() as i64])
+                .unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        // Alice only sees the copy that Bob sends when he is asked for the first one.
+        let b = b.restart_with_requests(&[c.id()], first);
+        let have = std::iter::once(first).chain(a.engine.post_ids().unwrap());
+        for item in b.engine.posts_missing_from(&have.collect()).unwrap() {
+            a.engine.receive(item).unwrap();
+        }
+        assert_eq!(a.texts(), ["hi"]);
+        let count = "SELECT count(*) FROM answered WHERE author = ?1";
+        let count: i64 = db.query_row(count, [b.id().0], |r| r.get(0)).unwrap();
+        assert_eq!(count, expected);
+    }
+}
+
+/// Someone else asks for our old request long after we stopped asking for what it named.
+#[test]
+fn asking_for_an_old_request_does_not_bring_back_what_we_gave_up_on() {
+    for (days, expected) in [(34, 1), (36, 0)] {
+        let [mut a, b, ..] = four();
+        let id = [9u8; 32];
+        let db = tetherless_store::open(a.dir.path(), None).unwrap();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 2)";
+        let received = a.engine.now() as i64 - days * DAY as i64;
+        db.execute(post, params![id, received]).unwrap();
+        let before = a.engine.post_ids().unwrap();
+        a.engine.catch_up().unwrap();
+        let after = a.engine.post_ids().unwrap();
+        let request = *after.difference(&before).next().expect("asked once");
+        db.execute("UPDATE posts SET state = 3 WHERE id = ?1", [id])
+            .unwrap();
+        drop(db);
+
+        let mut a = a.restart_with_requests(&[b.id()], request);
+        a.engine.catch_up().unwrap();
+        let sent = a.engine.post_ids().unwrap();
+        let requests = sent.difference(&after).count();
+        assert_eq!(requests, expected, "after {days} days");
+    }
 }
