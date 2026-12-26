@@ -220,6 +220,8 @@ async fn a_removed_person_is_invited_back() {
     a.see("before leaving").await;
     a.type_in(&format!("/remove {b_id}")).await;
     b.see("You were removed").await;
+    b.type_in("still here?").await;
+    b.see("no longer in this group").await;
     invite(&mut a, &mut b).await;
     a.type_in("welcome back").await;
     b.see("welcome back").await;

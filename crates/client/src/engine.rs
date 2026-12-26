@@ -1251,7 +1251,7 @@ impl Engine {
         self.get_in_step()?;
         self.check_may_encrypt()?;
         if !self.is_current() {
-            return Err(Error::Behind);
+            return Err(self.why_not_current());
         }
         let (id, now) = (random_id()?, self.now());
         let content = Content::Text {
@@ -1269,6 +1269,16 @@ impl Engine {
         })?;
         self.timings.sent(id, started);
         Ok(())
+    }
+
+    /// Trying again only helps if we are still in the group, or an admin's app will add us back.
+    fn why_not_current(&self) -> Error {
+        let me = self.me();
+        match &self.log {
+            None => Error::NotMember,
+            Some(log) if self.is_member(me) || log.carry_over().add.contains(&me) => Error::Behind,
+            Some(_) => Error::Removed,
+        }
     }
 
     fn post(

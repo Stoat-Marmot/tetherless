@@ -37,6 +37,10 @@ pub enum Error {
     AlreadyInCommunity,
     #[error("you are not in a community")]
     NotMember,
+    #[error(
+        "you are no longer in this group, so you cannot send messages. You need a new invite to come back"
+    )]
+    Removed,
     #[error("only the owner and admins can do this")]
     NotAdmin,
     #[error("still catching up with the group, try again shortly")]

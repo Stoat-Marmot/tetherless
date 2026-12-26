@@ -128,3 +128,4 @@ Fix it, add a test, and add a line here.
 | After putting back an old profile, others could keep an address its owner had left | Is old |
 | A power cut just after the first start could lose the key to the profile | Stops halfway |
 | Messages that nobody ever confirmed slowed down every connection a little more each year | Is huge |
+| Someone who had been removed was told to "try again shortly" when they typed | Fails quietly |

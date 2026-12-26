@@ -220,7 +220,7 @@ fn chat_then_remove() {
         d.engine.take_events().contains(&Event::Removed),
         "he is told"
     );
-    assert!(matches!(d.engine.send("still here?"), Err(Error::Behind)));
+    assert!(matches!(d.engine.send("still here?"), Err(Error::Removed)));
 
     // Even if someone leaks him the ciphertext, he cannot read it.
     for item in a
@@ -3299,6 +3299,31 @@ fn four_in_order() -> [Peer; 4] {
     a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
     [a, b, c, d]
+}
+
+/// "Try again shortly" is only true for someone who will get back in by themselves.
+#[test]
+fn we_are_told_why_a_message_cannot_be_sent() {
+    let mut nobody = Peer::new(9);
+    assert!(matches!(nobody.engine.send("hi"), Err(Error::NotMember)));
+
+    // Carol is stranded by a split, so an admin's app will add her back.
+    let [mut a, _b, mut c, d] = four();
+    a.engine.set_admins(vec![]).unwrap();
+    c.engine.remove(d.id()).unwrap();
+    give_steps(&a, &mut c);
+    assert!(c.engine.is_stranded().unwrap());
+    assert!(matches!(c.engine.send("hi"), Err(Error::Behind)));
+
+    a.engine
+        .receive(c.engine.rejoin_requests().remove(0))
+        .unwrap();
+    a.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut c]);
+    c.say("back");
+    a.engine.remove(c.id()).unwrap();
+    give(&a, &mut c);
+    assert!(matches!(c.engine.send("hi"), Err(Error::Removed)));
 }
 
 /// Eve, an ordinary member, asks to be added back with a key copied from inside the tree.

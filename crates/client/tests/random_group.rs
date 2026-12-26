@@ -213,6 +213,7 @@ fn is_refusal(e: &Error) -> bool {
     matches!(
         e,
         Error::Behind
+            | Error::Removed
             | Error::OldCopy
             | Error::NotAdmin
             | Error::NotMember
