@@ -12,6 +12,11 @@ static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         variant(0, &([7u8; 16], 1_800_000_000u64, "hello")),
         variant(1, &([7u8; 32], "https://relay.example/")),
         variant(2, &vec![[7u8; 32]; 3]),
+        variant(
+            3,
+            &([7u8; 16], 1_800_000_000u64, "hello", vec![[7u8; 32]; 2]),
+        ),
+        variant(4, &(vec![[7u8; 32]; 3], vec![(1u16, [8u8; 32])])),
     ];
     for content in &real {
         assert_eq!(reencode_content(content).as_ref(), Some(content));

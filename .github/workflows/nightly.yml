@@ -36,7 +36,11 @@ jobs:
 
   random-groups:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 3, 5, 7]
     defaults:
       run:
         shell: bash
@@ -48,20 +52,36 @@ jobs:
         with:
           key: test
       - run: cargo test -p tetherless-client --locked --no-run
-      - name: Try 2,000 random groups
+      - name: Try 500 of 2,000 random groups
+        env:
+          PART: ${{ matrix.part }}
         run: |
+          failed=0
           pids=()
-          for part in 1 2 3 4; do
-            PROPTEST_CASES=500 PROPTEST_RNG_SEED=$((GITHUB_RUN_NUMBER * 10 + part)) \
+          for part in "$PART" "$((PART + 1))"; do
+            PROPTEST_CASES=250 PROPTEST_RNG_SEED=$((GITHUB_RUN_NUMBER * 10 + part)) \
               cargo test -p tetherless-client --locked --test random_group > "$RUNNER_TEMP/$part" 2>&1 &
             pids+=($!)
           done
-          failed=0
-          for i in 0 1 2 3; do
-            wait "${pids[$i]}" || { echo "Failed with seed $((GITHUB_RUN_NUMBER * 10 + i + 1))"; failed=1; }
+          for i in 0 1; do
+            wait "${pids[$i]}" || { echo "Failed with seed $((GITHUB_RUN_NUMBER * 10 + PART + i))"; failed=1; }
           done
           exit "$failed"
-      # On its own, since it measures time.
+
+  speed:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+      - run: cargo test -p tetherless-client --locked --no-run
       - name: Largest speed tests
         env:
           GROWTH: full

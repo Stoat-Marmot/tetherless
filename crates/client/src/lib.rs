@@ -47,7 +47,7 @@ pub enum Error {
     Offline,
     #[error("the invite is wrong, used or expired")]
     BadInvite,
-    #[error("the message is empty or too long")]
+    #[error("the message is empty or longer than 8 KB (8,192 bytes)")]
     BadLength,
     #[error("received something invalid")]
     BadItem,

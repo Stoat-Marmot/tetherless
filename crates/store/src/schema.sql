@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS messages_waiting ON messages (author) WHERE held = 0;
 
+-- Members who say that a message we have read replaces this post, which we could not read. They may
+-- be lying, so we still ask for it, but tell its author.
+CREATE TABLE IF NOT EXISTS answered (
+    post     BLOB NOT NULL,
+    author   BLOB NOT NULL,
+    received INTEGER NOT NULL,
+    PRIMARY KEY (post, author)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS answered_by_age ON answered (received);
+CREATE INDEX IF NOT EXISTS answered_by_author ON answered (author);
+
 -- Which of our own messages each encrypted post carried, so it can be sent again after a split.
 CREATE TABLE IF NOT EXISTS sent (
     post    BLOB PRIMARY KEY,

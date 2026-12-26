@@ -1,6 +1,8 @@
 //! Whole communities in one process. Items are passed by hand, so tests can cut the network
 //! wherever they like.
 
+use std::collections::BTreeSet;
+
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Event, Item, PostId};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
@@ -1803,14 +1805,22 @@ fn an_older_profile_does_not_ask_for_messages_from_before_it_joined() {
     let mut e = Peer::new(5);
     admit(&mut a, &mut [&mut e]);
     e.engine.receive(before).unwrap();
-    let db = tetherless_store::open(e.dir.path(), None).unwrap();
-    let old = "UPDATE posts SET state = 3 WHERE state = 5";
-    assert!(db.execute(old, []).unwrap() > 0);
-    drop(db);
-    let mut e = e.restart();
-    e.engine.take_outbox();
-    e.wait(8 * DAY);
-    assert!(e.engine.take_outbox().is_empty());
+    // Asked for, and about to be asked for again.
+    for state in [3, 6] {
+        let db = tetherless_store::open(e.dir.path(), None).unwrap();
+        let old = "UPDATE posts SET state = ?1 WHERE state = 5";
+        assert!(db.execute(old, [state]).unwrap() > 0);
+        drop(db);
+        e = e.restart();
+        let db = tetherless_store::open(e.dir.path(), None).unwrap();
+        let left = "SELECT count(*) FROM posts WHERE state IN (3, 6)";
+        let left: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "state {state}");
+        drop(db);
+        e.engine.take_outbox();
+        e.wait(8 * DAY);
+        assert!(e.engine.take_outbox().is_empty(), "state {state}");
+    }
 }
 
 #[test]
@@ -1855,4 +1865,568 @@ fn a_long_history_does_not_count_while_the_clock_is_behind() {
         d.engine.receive(c.write(&days.to_string())).unwrap();
     }
     assert_eq!(d.texts(), ["0", "2"]);
+}
+
+/// A virus scanner or a failing disk can stop a read for a moment. That must not make a good step
+/// look broken, since the person could then not chat until they restarted.
+#[test]
+fn a_failed_read_does_not_break_a_good_step() {
+    let tables: Vec<String> = {
+        let [a, ..] = four();
+        let disk = tetherless_store::open(a.dir.path(), None).unwrap();
+        let mut find = disk
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'openmls_%'",
+            )
+            .unwrap();
+        let names = find.query_map([], |r| r.get(0)).unwrap();
+        names.collect::<Result<_, _>>().unwrap()
+    };
+    let mut failures = 0;
+    for table in tables {
+        let [mut a, mut b, _c, d] = four();
+        b.engine.remove(d.id()).unwrap();
+        let have = a.engine.step_ids().unwrap();
+        let removal = b.engine.steps_missing_from(&have).unwrap().remove(0);
+        let disk = tetherless_store::open(a.dir.path(), None).unwrap();
+        let rename = |from: &str, to: &str| {
+            disk.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        rename(&table, "hidden");
+        if let Err(e) = a.engine.receive(removal) {
+            assert!(e.is_storage(), "{table}: {e}");
+            failures += 1;
+        }
+        rename("hidden", &table);
+        drop(disk);
+        give(&b, &mut a);
+        b.say("after");
+        give(&b, &mut a);
+        assert_eq!(a.texts(), ["after"], "{table}");
+    }
+    assert!(failures >= 3, "only {failures} reads failed");
+}
+
+/// It is dropped after a week, so saying that it is still waiting would be wrong.
+#[test]
+fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
+    let [mut a, mut b, ..] = four();
+    a.say("nobody was online");
+    let state = |p: &Peer| {
+        let message = p.engine.messages().unwrap().remove(0);
+        (message.held, message.carried)
+    };
+    let old = std::mem::take(&mut a.engine.clock_offset);
+    a.engine.clock_offset = old + 7 * DAY - 60;
+    a.engine.expire().unwrap();
+    assert_eq!(state(&a), (false, true), "waiting");
+    a.engine.clock_offset = old + 7 * DAY + 60;
+    a.engine.expire().unwrap();
+    assert_eq!(state(&a), (false, false), "no longer sent");
+
+    b.say("read by Alice");
+    let post = give(&b, &mut a).remove(0).post_id().unwrap();
+    b.engine.mark_held(post).unwrap();
+    assert_eq!(state(&b), (true, false), "delivered");
+}
+
+/// Nobody hears a request while its author is out of the group, and someone invited back does not
+/// ask for what was sent while they were out.
+#[test]
+fn an_author_who_is_invited_back_is_asked_again() {
+    for carol_invites in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        d.say("hi");
+        a.engine.remove(c.id()).unwrap();
+        give(&a, &mut c);
+        admit(&mut a, &mut [&mut c]);
+        a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+        give(&d, &mut a);
+        a.engine.remove(d.id()).unwrap();
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(c.texts().is_empty(), "sent before Carol was back");
+        assert!(!d.engine.is_current());
+
+        let inviter = if carol_invites { &mut c } else { &mut a };
+        admit(inviter, &mut [&mut d]);
+        for p in [&mut a, &mut b, &mut c, &mut d] {
+            p.engine.clock_offset += 60;
+            p.engine.catch_up().unwrap();
+        }
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_eq!(c.texts(), ["hi"], "Carol invites: {carol_invites}");
+    }
+}
+
+/// Their app then calls `catch_up` a few times, as it would over this many seconds.
+fn later(group: &mut [&mut Peer], seconds: u64) {
+    for _ in 0..4 {
+        for p in group.iter_mut() {
+            p.engine.clock_offset += seconds / 4;
+            p.engine.catch_up().unwrap();
+        }
+        sync(group);
+    }
+}
+
+/// Sending it again would let whoever was added read it, though nobody needs it.
+#[test]
+fn a_message_everyone_has_is_not_sent_again_when_someone_is_added() {
+    for returning in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        // At the same moment, so Bob's change loses, and Dave has to ask for what he said.
+        b.engine.remove(c.id()).unwrap();
+        b.say("about Carol");
+        for _ in 0..3 {
+            later(&mut [&mut a, &mut b, &mut d], 240);
+            if a.engine.needs_repair().unwrap() {
+                a.engine.repair().unwrap();
+            }
+        }
+        later(&mut [&mut a, &mut b, &mut d], 4000);
+        assert_eq!((a.texts(), d.texts()), (b.texts(), b.texts()));
+        assert!(!a.engine.is_member(c.id()));
+
+        give(&a, &mut c);
+        let mut stranger = Peer::new(9);
+        let added = if returning { &mut c } else { &mut stranger };
+        admit(&mut a, &mut [&mut *added]);
+        later(&mut [&mut a, &mut b, &mut d, &mut *added], 4000);
+        let needless = b.engine.sent_again_needlessly().unwrap();
+        assert!(needless.is_empty(), "back: {returning}");
+        assert_eq!(added.texts(), Vec::<String>::new(), "back: {returning}");
+    }
+}
+
+/// Asking for a copy means it could not be read, so having it is no reason to refuse.
+#[test]
+fn a_copy_that_could_not_be_read_is_sent_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let first = a.say_and_find("hi");
+    let carol = c.id();
+    // Restarting answers a request, at a new step each time.
+    let ask = |mut a: Peer, n: u8, post: PostId| {
+        admit(&mut a, &mut [&mut Peer::new(n)]);
+        let before = a.engine.post_ids().unwrap();
+        let mut a = a.restart_with_requests(&[carol], post);
+        a.engine.set_address([1; 32], RELAY.into()).unwrap();
+        a.engine.catch_up().unwrap();
+        a.engine.expire().unwrap();
+        let after = a.engine.post_ids().unwrap();
+        // The address is sent too, in a post of its own.
+        let new: Vec<PostId> = after.difference(&before).copied().collect();
+        let waiting = a.engine.unconfirmed_posts().unwrap();
+        let copy = new.into_iter().find(|id| waiting.contains(id));
+        (a, copy)
+    };
+    let (a, second) = ask(a, 11, first);
+    let second = second.expect("sent again");
+    let (a, none) = ask(a, 12, first);
+    assert_eq!(none, None, "Carol can read the second copy");
+    let (mut a, third) = ask(a, 13, second);
+    let third = third.expect("she cannot, if she asks for that one");
+
+    // Her keys are replaced after a split, so she cannot read anything sent before that.
+    let everyone = &mut [&mut a, &mut b, &mut c, &mut d];
+    sync(everyone);
+    c.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![c.id(), b.id()]).unwrap();
+    for _ in 0..3 {
+        later(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert!(c.engine.is_current());
+    let (a, fourth) = ask(a, 14, first);
+    let fourth = fourth.expect("sent with her new keys");
+    let (a, none) = ask(a, 15, first);
+    assert_eq!(none, None);
+
+    // Nobody can pass on a copy that has expired.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    for copy in [second, third, fourth] {
+        let expire = "UPDATE posts SET body = NULL WHERE id = ?1";
+        db.execute(expire, [copy.0]).unwrap();
+    }
+    drop(db);
+    assert!(ask(a, 16, first).1.is_some(), "the newer copies expired");
+}
+
+/// Old junk must not hold up a request for a message someone really missed.
+#[test]
+fn when_someone_is_back_new_requests_go_first_and_very_old_ones_are_left() {
+    let [mut a, _b, _c, mut d] = four();
+    a.engine.clock_offset = 100 * DAY;
+    a.engine.remove(d.id()).unwrap();
+    give(&a, &mut d);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let now = now + 100 * DAY as i64;
+    // Asked for before: 3. Could not be read: 2.
+    let add = |n: i64, days: i64, state: i64| {
+        db.execute(
+            "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, ?3)",
+            params![
+                format!("{n:032}").into_bytes(),
+                now - days * DAY as i64,
+                state
+            ],
+        )
+        .unwrap();
+    };
+    db.execute_batch("BEGIN").unwrap();
+    add(0, 36, 3);
+    (1..=600).for_each(|n| add(n, 34, 3));
+    add(601, 0, 2);
+    db.execute_batch("COMMIT").unwrap();
+    let state = |n: i64| -> i64 {
+        db.query_row(
+            "SELECT state FROM posts WHERE id = ?1",
+            [format!("{n:032}").into_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    admit(&mut a, &mut [&mut Peer::new(9)]);
+    assert_eq!(
+        (state(600), state(601)),
+        (3, 3),
+        "a stranger answers nothing"
+    );
+    db.execute(
+        "UPDATE posts SET state = 2 WHERE id = ?1",
+        [format!("{:032}", 601).into_bytes()],
+    )
+    .unwrap();
+    a.engine.clock_offset += 60;
+    admit(&mut a, &mut [&mut d]);
+    assert_eq!(state(601), 3, "asked for first");
+    let waiting: i64 = db
+        .query_row("SELECT count(*) FROM posts WHERE state = 6", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(waiting, 101, "the rest of the 600");
+    assert_eq!(state(0), 3, "given up on");
+    a.engine.clock_offset += 60 * 60;
+    a.engine.catch_up().unwrap();
+    assert_eq!(state(600), 3, "asked for without waiting for a new one");
+}
+
+/// Everyone's app stays open until this many days after the start.
+fn stay_open(group: &mut [&mut Peer], until: u64) {
+    let start = group.iter().map(|p| p.engine.clock_offset).max().unwrap();
+    for time in (start..=until * DAY).step_by(6 * 60 * 60) {
+        for p in group.iter_mut() {
+            p.engine.clock_offset = time;
+            p.engine.expire().unwrap();
+            p.engine.catch_up().unwrap();
+        }
+        sync(group);
+    }
+}
+
+/// Lets a split heal, with the owner adding back whoever needs it.
+fn heal(group: &mut [&mut Peer], seconds: u64) {
+    for _ in 0..4 {
+        later(group, seconds);
+        if group[0].engine.needs_repair().unwrap() {
+            group[0].engine.repair().unwrap();
+        }
+    }
+    later(group, seconds);
+}
+
+/// Dave was away while a message was sent again for Carol, and that copy has expired too.
+#[test]
+fn a_copy_that_expired_is_no_reason_to_refuse_another() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.say("early");
+    give(&b, &mut a);
+    // Too many changes for the keys of the first copy to be kept.
+    for n in 0..32 {
+        let admins = [b.id(), c.id()][..1 + n % 2].to_vec();
+        a.engine.set_admins(admins).unwrap();
+    }
+    give(&a, &mut c);
+    give(&a, &mut d);
+    later(&mut [&mut a, &mut b, &mut c], 4000);
+    assert_eq!(c.texts(), ["early"]);
+    stay_open(&mut [&mut a, &mut b, &mut c], 9);
+    assert!(d.texts().is_empty());
+    d.engine.clock_offset = 9 * DAY;
+    stay_open(&mut [&mut a, &mut b, &mut c, &mut d], 30);
+    assert_eq!(d.texts(), ["early"]);
+}
+
+#[test]
+fn someone_invited_back_much_later_is_not_sent_what_everyone_has() {
+    for days in [1, 8, 20, 33] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        b.engine.remove(c.id()).unwrap();
+        b.say("about Carol");
+        heal(&mut [&mut a, &mut b, &mut d], 240);
+        later(&mut [&mut a, &mut b, &mut d], 4000);
+        assert_eq!(d.texts(), ["about Carol"]);
+        stay_open(&mut [&mut a, &mut b, &mut d], days);
+
+        c.engine.clock_offset = a.engine.clock_offset;
+        give(&a, &mut c);
+        admit(&mut a, &mut [&mut c]);
+        // Long enough for another weekly request, once the newer copy has expired.
+        stay_open(&mut [&mut a, &mut b, &mut c, &mut d], days + 9);
+        assert_eq!(c.texts(), Vec::<String>::new(), "after {days} days");
+    }
+}
+
+/// Erin was only ever a member on the losing side of a split, but still wrote something there.
+#[test]
+fn an_author_from_the_losing_side_is_asked_when_they_are_added_again() {
+    for days in [2, 29] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let mut e = Peer::new(9);
+        admit(&mut c, &mut [&mut e]);
+        give(&c, &mut d);
+        e.say("hi from Erin");
+        give(&e, &mut d);
+        a.engine.set_admins(vec![c.id(), b.id()]).unwrap();
+        // Erin is away. Carol is repaired before she hears of the message from Dave.
+        heal(&mut [&mut a, &mut b, &mut c], 240);
+        assert!(c.engine.is_current());
+        heal(&mut [&mut a, &mut b, &mut c, &mut d], 4000);
+        assert!(c.texts().is_empty() && !a.engine.is_member(e.id()));
+        stay_open(&mut [&mut a, &mut b, &mut c, &mut d], days);
+
+        e.engine.clock_offset = a.engine.clock_offset;
+        e.engine.expire().unwrap();
+        heal(&mut [&mut a, &mut b, &mut c, &mut d, &mut e], 4000);
+        assert!(a.engine.is_member(e.id()));
+        assert_eq!(c.texts(), ["hi from Erin"], "after {days} days");
+    }
+}
+
+/// Someone who keeps asking for the newest copy would otherwise get another each time.
+#[test]
+fn asking_for_the_newest_copy_gives_one_answer_until_the_group_changes() {
+    let [mut a, b, ..] = four();
+    let first = a.say_and_find("hi");
+    let copies = |a: &Peer| -> BTreeSet<PostId> {
+        a.engine.unconfirmed_posts().unwrap().into_iter().collect()
+    };
+    let before = copies(&a);
+    let a = a.restart_with_requests(&[b.id()], first);
+    let second = *copies(&a).difference(&before).next().expect("sent again");
+    let after = copies(&a);
+    let a = a.restart_with_requests(&[b.id()], second);
+    assert_eq!(copies(&a), after);
+}
+
+/// Otherwise anyone could stop us asking for someone else's message.
+#[test]
+fn only_the_author_can_say_that_a_request_was_answered() {
+    for (liar, expected) in [(true, vec!["hi"]), (false, vec![])] {
+        let [mut a, mut b, c, mut d] = four();
+        let post = a.say_and_find("hi");
+        give(&a, &mut b);
+        // Too many changes for the keys to be kept.
+        for n in 0..32 {
+            let admins = [b.id(), c.id()][..1 + n % 2].to_vec();
+            a.engine.set_admins(admins).unwrap();
+        }
+        let author = if liar { b.id() } else { a.id() };
+        let db = tetherless_store::open(d.dir.path(), None).unwrap();
+        let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+        let now = d.engine.now() as i64;
+        db.execute(claim, params![post.0, author.0, now]).unwrap();
+        drop(db);
+        give(&a, &mut d);
+        later(&mut [&mut a, &mut b, &mut d], 4000);
+        assert_eq!(d.texts(), expected, "claimed by someone else: {liar}");
+    }
+}
+
+/// Every member could claim to have answered everything, and a request has to stay small enough.
+#[test]
+fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
+    let [mut a, mut b, ..] = four();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = a.engine.now() as i64;
+    db.execute_batch("BEGIN").unwrap();
+    for n in 0..500 {
+        let id = format!("{n:032}").into_bytes();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 2)";
+        db.execute(post, params![id, now]).unwrap();
+        for who in 0..3u8 {
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+            db.execute(claim, params![id, [who; 32], now]).unwrap();
+        }
+    }
+    db.execute_batch("COMMIT").unwrap();
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let left = || count("SELECT count(*) FROM posts WHERE state = 2");
+    let mut before = left();
+    for _ in 0..4 {
+        a.engine.clock_offset += 60 * 60;
+        a.engine.catch_up().unwrap();
+        assert!(left() < before, "{before} left");
+        before = left();
+    }
+    assert_eq!(before, 0);
+    // Bob takes them all, so none is too large.
+    let requests = a.engine.take_outbox();
+    assert!(requests.len() >= 4);
+    for item in requests {
+        b.engine.receive(item).unwrap();
+    }
+
+    a.engine.clock_offset = 48 * DAY;
+    a.engine.expire().unwrap();
+    assert_eq!(count("SELECT count(*) FROM answered"), 1500);
+    a.engine.clock_offset = 50 * DAY;
+    a.engine.expire().unwrap();
+    assert_eq!(count("SELECT count(*) FROM answered"), 0);
+}
+
+/// Bob cannot read Dave's request either, and Dave should not wait a week to repeat it.
+#[test]
+fn a_request_its_author_could_not_read_is_made_again_soon() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.say("early");
+    give(&b, &mut a);
+    give(&b, &mut c);
+    let mut change = |to: &mut Peer| {
+        // Too many for the keys of what came before to be kept.
+        for n in 0..32 {
+            let admins = [to.id(), c.id()][..1 + n % 2].to_vec();
+            a.engine.set_admins(admins).unwrap();
+        }
+        give(&a, to);
+    };
+    change(&mut d);
+    assert!(d.texts().is_empty());
+    d.engine.clock_offset += 60;
+    d.engine.catch_up().unwrap();
+    change(&mut b);
+    later(&mut [&mut b, &mut d], 4000);
+    give(&a, &mut d);
+    later(&mut [&mut a, &mut b, &mut c, &mut d], 8000);
+    assert_eq!(d.texts(), ["early"]);
+}
+
+/// Someone who keeps asking for our old requests makes us repeat them all, junk included.
+#[test]
+fn repeated_junk_does_not_keep_out_a_message_someone_missed() {
+    let [mut a, ..] = four();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = a.engine.now() as i64;
+    db.execute_batch("BEGIN").unwrap();
+    for n in 0..=1000 {
+        let id = format!("{n:032}").into_bytes();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 6)";
+        db.execute(post, params![id, now]).unwrap();
+    }
+    db.execute_batch("COMMIT").unwrap();
+    let missed = format!("{:032}", 1000).into_bytes();
+    let state = "SELECT state FROM posts WHERE id = ?1";
+    // About half fit in each request, so this fails by chance once in a billion runs.
+    let asked = (0..30).any(|_| {
+        a.engine.clock_offset += 60 * 60;
+        a.engine.catch_up().unwrap();
+        let again = "UPDATE posts SET state = 6 WHERE state = 3 AND id != ?1";
+        db.execute(again, [&missed]).unwrap();
+        db.query_row(state, [&missed], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 3
+    });
+    assert!(asked);
+}
+
+/// The most posts and the most answers that fit in one request.
+#[test]
+fn the_largest_request_is_small_enough() {
+    let [mut a, mut b, ..] = four();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = a.engine.now() as i64;
+    db.execute_batch("BEGIN").unwrap();
+    for n in 0..500u32 {
+        let id = [n.to_be_bytes().to_vec(), vec![255; 28]].concat();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 2)";
+        db.execute(post, params![id, now]).unwrap();
+        // On the last ones, since a larger position takes more space.
+        for who in 0..if n < 400 { 0 } else { 4u8 } {
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+            db.execute(claim, params![id, [who; 32], now]).unwrap();
+        }
+    }
+    db.execute_batch("COMMIT").unwrap();
+    a.engine.take_outbox();
+    a.engine.catch_up().unwrap();
+    let left = "SELECT count(*) FROM posts WHERE state = 2";
+    let left: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0, "all in one request");
+    let mut sent = a.engine.take_outbox();
+    assert_eq!(sent.len(), 1);
+    b.engine.receive(sent.remove(0)).unwrap();
+}
+
+/// Bob names posts that his message replaces, and could make them up.
+#[test]
+fn one_person_can_only_claim_so_many_answers() {
+    for (noted, expected) in [(9_999, 10_000), (10_000, 10_000)] {
+        let [mut a, mut b, c, _d] = four();
+        let first = b.say_and_find("hi");
+        let db = tetherless_store::open(a.dir.path(), None).unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        for n in 0..noted {
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+            let id = format!("{n:032}").into_bytes();
+            db.execute(claim, params![id, b.id().0, a.engine.now() as i64])
+                .unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        // Alice only sees the copy that Bob sends when he is asked for the first one.
+        let b = b.restart_with_requests(&[c.id()], first);
+        let have = std::iter::once(first).chain(a.engine.post_ids().unwrap());
+        for item in b.engine.posts_missing_from(&have.collect()).unwrap() {
+            a.engine.receive(item).unwrap();
+        }
+        assert_eq!(a.texts(), ["hi"]);
+        let count = "SELECT count(*) FROM answered WHERE author = ?1";
+        let count: i64 = db.query_row(count, [b.id().0], |r| r.get(0)).unwrap();
+        assert_eq!(count, expected);
+    }
+}
+
+/// Someone else asks for our old request long after we stopped asking for what it named.
+#[test]
+fn asking_for_an_old_request_does_not_bring_back_what_we_gave_up_on() {
+    for (days, expected) in [(34, 1), (36, 0)] {
+        let [mut a, b, ..] = four();
+        let id = [9u8; 32];
+        let db = tetherless_store::open(a.dir.path(), None).unwrap();
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 2)";
+        let received = a.engine.now() as i64 - days * DAY as i64;
+        db.execute(post, params![id, received]).unwrap();
+        let before = a.engine.post_ids().unwrap();
+        a.engine.catch_up().unwrap();
+        let after = a.engine.post_ids().unwrap();
+        let request = *after.difference(&before).next().expect("asked once");
+        db.execute("UPDATE posts SET state = 3 WHERE id = ?1", [id])
+            .unwrap();
+        drop(db);
+
+        let mut a = a.restart_with_requests(&[b.id()], request);
+        a.engine.catch_up().unwrap();
+        let sent = a.engine.post_ids().unwrap();
+        let requests = sent.difference(&after).count();
+        assert_eq!(requests, expected, "after {days} days");
+    }
 }

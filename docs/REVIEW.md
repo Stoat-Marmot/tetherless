@@ -86,3 +86,20 @@ Fix it, add a test, and add a line here.
 | Messages written while the clock was far behind were deleted once it was right | Has the wrong time |
 | With the clock behind, years of history counted as this week's | Has the wrong time |
 | A new action in the random group test almost never happened, so it proved nothing | Count how often a random test reaches the thing it is for |
+| After one refused item, a slow connection could stop catching up until it was replaced | Is huge |
+| Old data and keys that could not be deleted were left for an hour, even if the problem lasted a second | Stops halfway |
+| A read that failed for a moment made a good step look broken, so the person could not chat until they restarted | Fails quietly |
+| A message still said "waiting" after the app had stopped sending it | Arrives late |
+| A random test failed because it did not expect an invite to lose to someone who outranks the inviter | Arrives late |
+| If an author was removed and invited back, a message someone had asked for arrived up to a week late | Arrives late |
+| Asking again when someone was added made authors send old messages that everyone already had, and the new person could read them | Runs twice |
+| Repeated requests for old junk held up a request for a message someone really missed | Is hostile |
+| A check in the random group test could never fail | Watch each new test fail |
+| Someone who was away while a message was sent again never got it, because the author counted a copy that had expired | Arrives late |
+| Someone invited back was sent old messages about a week later, because apps kept asking for messages they already had | Is old |
+| A message written on the losing side of a split was lost if its author was away for weeks and then added again | Arrives late |
+| Thousands of identical address announcements made answering requests about 100 times slower | Is huge |
+| The random group test allowed old messages to reach new people, so it could not notice that | Break the code and see if a test fails |
+| A member who kept asking for someone's old requests could stop them repeating a request for a message they missed | Is hostile |
+| A member could fill storage with made-up posts that their message claimed to replace | Is hostile |
+| A test could fail at random, because it checked the exact second that something expired | Compared with a fixed time |
