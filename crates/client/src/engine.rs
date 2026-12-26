@@ -52,7 +52,8 @@ const MAX_MISSING: usize = 500;
 const MAX_ANSWERED: usize = 400;
 /// Most earlier copies that a message sent again may name.
 const MAX_COPIES: usize = 64;
-/// Most posts that we note as answered by one person. They may be made up.
+/// Most posts that we note as answered by one person, and as many again that they told us about and
+/// we still lack. They may be made up.
 const MAX_CLAIMS: u64 = MAX_SHARE;
 /// How many more times to ask for a post we could not read, once a week. Requests are carried for
 /// only a week, and its author may be away for longer.
@@ -488,21 +489,23 @@ fn note_copies(
     all: &[PostId],
     now: u64,
 ) -> Result<(), Error> {
-    // It may arrive before the post itself.
-    let needed = "SELECT NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3))
-                 AND (SELECT count(*) FROM answered WHERE author = ?4) < ?5";
-    let limit = MAX_CLAIMS as i64;
-    if !db.query_row(
-        needed,
-        params![post.0, READ, NOT_OURS, author.0, limit],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Ok(());
-    }
     let mut have = false;
     for copy in all.iter().take(MAX_COPIES) {
         let read = "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?2)";
         have |= db.query_row(read, params![copy.0, READ], |r| r.get::<_, bool>(0))?;
+    }
+    // It may arrive before the post itself. The two kinds have separate limits, so answers cannot
+    // crowd out what we still lack.
+    let needed = "SELECT NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3))
+                 AND (EXISTS (SELECT 1 FROM answered WHERE post = ?1 AND author = ?4)
+                 OR (SELECT count(*) FROM answered WHERE author = ?4 AND lacking = ?5) < ?6)";
+    let limit = MAX_CLAIMS as i64;
+    if !db.query_row(
+        needed,
+        params![post.0, READ, NOT_OURS, author.0, !have, limit],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
     }
     if !have {
         // Say so soon, but only once, so nobody can keep us asking.
@@ -2042,8 +2045,15 @@ impl Engine {
             replaces,
         }) = content
         {
+            // Even with no room for more. Otherwise we would go on asking for what we have just read.
+            for post in replaces.iter().take(MAX_COPIES) {
+                tx.execute(
+                    "UPDATE answered SET lacking = 0 WHERE post = ?1 AND author = ?2",
+                    params![post.0, author.0],
+                )?;
+            }
             let noted: i64 = tx.query_row(
-                "SELECT count(*) FROM answered WHERE author = ?1",
+                "SELECT count(*) FROM answered WHERE author = ?1 AND lacking = 0",
                 [author.0],
                 |r| r.get(0),
             )?;
@@ -2052,7 +2062,7 @@ impl Engine {
                 tx.execute(
                     "INSERT INTO answered (post, author, received) SELECT ?1, ?2, ?3
                      WHERE NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?4)
-                     ON CONFLICT DO UPDATE SET lacking = 0",
+                     ON CONFLICT DO NOTHING",
                     params![post.0, author.0, now as i64, READ],
                 )?;
             }
@@ -2244,8 +2254,9 @@ impl Engine {
                 let oldest = oldest_to_ask_for(self.now());
                 for post in posts {
                     self.db.execute(
-                        "UPDATE posts SET state = ?1
-                         WHERE id = ?2 AND state = ?3 AND received >= ?4",
+                        "UPDATE posts SET state = ?1 WHERE id = ?2 AND state = ?3
+                         AND (received >= ?4
+                         OR id IN (SELECT post FROM answered WHERE lacking = 1))",
                         params![ASK_ONCE_MORE, post.0, REQUESTED, oldest],
                     )?;
                 }
@@ -2623,16 +2634,19 @@ impl Engine {
         )?;
         self.db
             .execute("DELETE FROM invites WHERE expires <= ?1", [now as i64])?;
-        // By then we no longer ask for what these replace.
-        let forget = now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 3));
-        self.db
-            .execute("DELETE FROM answered WHERE received < ?1", [forget as i64])?;
         if let Some(group) = &mut self.group {
             forget_old_keys(&self.db, group, now)?;
         }
         self.retry_refused()?;
         self.together(|engine| {
             engine.ask_again()?;
+            // We may have been away all that time, so ask once more before forgetting these.
+            let forget = now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 3));
+            engine.db.execute(
+                "DELETE FROM answered WHERE received < ?1
+                 AND post NOT IN (SELECT id FROM posts WHERE state = ?2)",
+                [forget as i64, ASK_ONCE_MORE],
+            )?;
             engine.send_again()
         })
     }
@@ -2690,6 +2704,10 @@ impl Engine {
         self.db
             .execute("UPDATE epochs SET ended = ?1 WHERE ended > ?1", [now])?;
         self.db.execute(
+            "UPDATE answered SET received = ?1 WHERE received > ?1",
+            [now],
+        )?;
+        self.db.execute(
             "UPDATE invites SET expires = ?1 WHERE expires > ?1",
             [invites],
         )?;
@@ -2740,10 +2758,12 @@ fn oldest_to_ask_for(now: u64) -> i64 {
 }
 
 /// Someone came back. They may be the author of posts we asked for while they were out, and nobody
-/// else could answer. Posts we have given up on stay that way.
+/// else could answer. Posts we have given up on stay that way, unless their author has told us what
+/// carried the message and we still lack it.
 fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
     db.execute(
-        "UPDATE posts SET state = ?1 WHERE state = ?2 AND received >= ?3",
+        "UPDATE posts SET state = ?1 WHERE state = ?2
+         AND (received >= ?3 OR id IN (SELECT post FROM answered WHERE lacking = 1))",
         params![ASK_ONCE_MORE, REQUESTED, oldest_to_ask_for(now)],
     )?;
     Ok(())

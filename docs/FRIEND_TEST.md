@@ -42,7 +42,7 @@ Times count from pressing Enter until the other person's app confirms the messag
 
 - Any step that did something else, and exactly what the window said
 - How long steps 3, 4 and 9 took
-- What `/stats` said for each of you, and which version you used
+- What `/stats` said for each of you
 - Any Windows warning
 
 Never post an invite code or a screenshot of one.

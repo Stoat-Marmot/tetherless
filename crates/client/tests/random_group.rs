@@ -180,6 +180,8 @@ struct Said {
     when: usize,
     /// Who was in the group, as far as the author knew.
     audience: BTreeSet<MemberId>,
+    /// Who had been removed, as far as the author knew. Perhaps before the author joined.
+    gone: BTreeSet<MemberId>,
 }
 
 struct World {
@@ -422,12 +424,18 @@ impl World {
     }
 
     fn remember(&mut self, who: usize, text: String) {
-        let audience = self.see(who).roster().unwrap().members().clone();
+        let engine = self.see(who);
+        let audience = engine.roster().unwrap().members().clone();
+        let everyone = self.people.iter().flat_map(|p| &p.engine).map(Engine::me);
+        let gone = everyone
+            .filter(|id| engine.was_ever_member(*id) && !audience.contains(id))
+            .collect();
         self.said.push(Said {
             text,
             author: who,
             when: self.when,
             audience,
+            gone,
         });
     }
 
@@ -790,7 +798,8 @@ impl World {
             // It waits while the group has someone the author thought was gone.
             let waits = roster.members().iter().any(|m| {
                 let met = self.met.get(&(said.author, *m));
-                !said.audience.contains(m) && met.is_some_and(|when| *when < said.when)
+                let met = met.is_some_and(|when| *when < said.when);
+                !said.audience.contains(m) && (met || said.gone.contains(m))
             });
             for (p, engine) in everyone() {
                 let me = engine.me();
@@ -882,6 +891,30 @@ fn a_newcomer_waits_if_every_admin_is_stuck() {
     assert!(!world.see(0).is_current() && !world.see(1).is_current());
     assert!(!world.see(4).is_current(), "the newcomer knows");
     world.check();
+}
+
+/// An admin removes someone and adds a newcomer, while the owner makes the removed person an admin.
+/// The owner's change wins, so what the newcomer wrote waits until that person is really gone.
+#[test]
+fn a_newcomers_message_waits_for_someone_removed_before_they_joined() {
+    let mut world = World::new();
+    world.act(Action::Remove(1, 2));
+    world.act(Action::Invite(1));
+    world.act(Action::SetAdmins(vec![2, 1]));
+    world.act(Action::Say(3));
+    let has = |world: &World, p| {
+        let messages = world.see(p).messages().unwrap();
+        messages.iter().any(|m| m.text == "3 at 4")
+    };
+    world.settle();
+    world.check();
+    assert!(world.see(2).is_current());
+    assert!(!has(&world, 0) && !has(&world, 2));
+    world.act(Action::Remove(0, 2));
+    world.settle();
+    world.check();
+    assert!(has(&world, 0), "it is late, not lost");
+    assert!(!has(&world, 2));
 }
 
 /// The owner and an admin both remove someone, and the admin invites them back before hearing from
