@@ -135,7 +135,12 @@ enum Content {
     MissingAgain {
         posts: Vec<PostId>,
         answered: Vec<(u16, MemberId)>,
+        /// Whose `Copies` we have seen for a post without having read any of them.
+        lacking: Vec<(u16, MemberId)>,
     },
+    /// Which posts carried the same message as `post`. Whoever has read one of them does not need
+    /// it again. Sent first if someone who joined since would be able to read another copy.
+    Copies { post: PostId, all: Vec<PostId> },
 }
 
 /// Lets the fuzz tests reach the parser for what is inside a post. Returns it encoded again, if it
@@ -190,6 +195,7 @@ struct Request {
     to: MemberId,
     message: Vec<u8>,
     step: HeaderId,
+    lacking: bool,
 }
 
 pub struct Engine {
@@ -468,22 +474,69 @@ fn save_position(db: &Connection, step: HeaderId, group: &Group) -> Result<(), E
     set_meta(db, "group", group.id())
 }
 
+/// Notes whether we still need a post, now that its author says what else carried its message.
+/// Anyone could claim to be the author, so this only changes what we tell that person.
+fn note_copies(
+    db: &Connection,
+    author: MemberId,
+    post: PostId,
+    all: &[PostId],
+    now: u64,
+) -> Result<(), Error> {
+    // It may arrive before the post itself.
+    let needed = "SELECT NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3))
+                 AND (SELECT count(*) FROM answered WHERE author = ?4) < ?5";
+    let limit = MAX_CLAIMS as i64;
+    if !db.query_row(
+        needed,
+        params![post.0, READ, NOT_OURS, author.0, limit],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let mut have = false;
+    for copy in all.iter().take(MAX_COPIES) {
+        let read = "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?2)";
+        have |= db.query_row(read, params![copy.0, READ], |r| r.get::<_, bool>(0))?;
+    }
+    if !have {
+        // Say so soon, but only once, so nobody can keep us asking.
+        db.execute(
+            "UPDATE posts SET state = ?1 WHERE id = ?2 AND state = ?3
+             AND NOT EXISTS (SELECT 1 FROM answered WHERE post = ?2 AND author = ?4)",
+            params![ASK_ONCE_MORE, post.0, REQUESTED, author.0],
+        )?;
+    }
+    db.execute(
+        "INSERT INTO answered (post, author, received, lacking) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT DO UPDATE SET lacking = min(lacking, excluded.lacking)",
+        params![post.0, author.0, now as i64, !have],
+    )?;
+    Ok(())
+}
+
+/// The posts that carried one of our messages, oldest first.
+fn copies_of(db: &Connection, message: &[u8]) -> Result<Vec<PostId>, Error> {
+    let posts = db
+        .prepare_cached(
+            "SELECT post FROM sent
+             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+             ORDER BY rowid LIMIT ?2",
+        )?
+        .query_map(params![message, MAX_COPIES as i64], |r| {
+            r.get(0).map(PostId)
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(posts)
+}
+
 /// Adds which posts already carried this text, so whoever could not read those can tell that this
 /// answers their request.
 fn naming_copies(db: &Connection, content: &[u8]) -> Result<Vec<u8>, Error> {
     let Ok(Content::Text { id, sent, text }) = postcard::from_bytes(content) else {
         return Ok(content.to_vec());
     };
-    let replaces: Vec<PostId> = db
-        .prepare_cached(
-            "SELECT post FROM sent
-             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
-             ORDER BY rowid LIMIT ?2",
-        )?
-        .query_map(params![content, MAX_COPIES as i64], |r| {
-            r.get(0).map(PostId)
-        })?
-        .collect::<Result<_, _>>()?;
+    let replaces = copies_of(db, content)?;
     if replaces.is_empty() {
         return Ok(content.to_vec());
     }
@@ -1969,9 +2022,9 @@ impl Engine {
             let room = MAX_CLAIMS.saturating_sub(noted as u64) as usize;
             for post in replaces.iter().take(MAX_COPIES.min(room)) {
                 tx.execute(
-                    "INSERT OR IGNORE INTO answered SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
-                         SELECT 1 FROM posts WHERE id = ?1 AND state = ?4
-                     )",
+                    "INSERT INTO answered (post, author, received) SELECT ?1, ?2, ?3
+                     WHERE NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?4)
+                     ON CONFLICT DO UPDATE SET lacking = 0",
                     params![post.0, author.0, now as i64, READ],
                 )?;
             }
@@ -1981,6 +2034,7 @@ impl Engine {
             Some(Content::Missing(posts)) => Some(Content::MissingAgain {
                 posts,
                 answered: Vec::new(),
+                lacking: Vec::new(),
             }),
             other => other,
         };
@@ -2009,7 +2063,14 @@ impl Engine {
                     params![author.0, endpoint, relay],
                 )?;
             }
-            Some(Content::MissingAgain { posts, answered }) => {
+            Some(Content::Copies { post, all }) => {
+                note_copies(&tx, author, post, &all, now)?;
+            }
+            Some(Content::MissingAgain {
+                posts,
+                answered,
+                lacking,
+            }) => {
                 let waiting: i64 = tx.query_row(
                     "SELECT count(*) FROM requests WHERE member = ?1",
                     [author.0],
@@ -2018,17 +2079,18 @@ impl Engine {
                 // Whoever needs more than that asks again later.
                 let room = (MAX_AGAIN as usize).saturating_sub(waiting as usize);
                 let me = self.me.id();
-                let by_us: BTreeSet<usize> = answered
-                    .iter()
-                    .filter(|(_, who)| *who == me)
-                    .map(|(at, _)| *at as usize)
-                    .collect();
+                let ours = |list: Vec<(u16, MemberId)>| -> BTreeSet<usize> {
+                    let ours = list.into_iter().filter(|(_, who)| *who == me);
+                    ours.map(|(at, _)| at as usize).collect()
+                };
+                let (by_us, lacking) = (ours(answered), ours(lacking));
                 let posts = posts.iter().enumerate().take(MAX_MISSING);
                 let unanswered = posts.filter(|(at, _)| !by_us.contains(at));
-                for (_, id) in unanswered.take(room) {
+                for (at, id) in unanswered.take(room) {
                     tx.execute(
-                        "INSERT OR IGNORE INTO requests SELECT ?1, post FROM sent WHERE post = ?2",
-                        params![author.0, id.0],
+                        "INSERT INTO requests SELECT ?1, post, ?3 FROM sent WHERE post = ?2
+                         ON CONFLICT DO UPDATE SET lacking = max(lacking, excluded.lacking)",
+                        params![author.0, id.0, lacking.contains(&at)],
                     )?;
                 }
             }
@@ -2105,7 +2167,7 @@ impl Engine {
             let rows = self
                 .db
                 .prepare_cached(
-                    "SELECT requests.rowid, message, step, post
+                    "SELECT requests.rowid, message, step, post, lacking
                      FROM requests JOIN sent USING (post)
                      WHERE member = ?1 ORDER BY requests.rowid LIMIT ?2",
                 )?
@@ -2116,6 +2178,7 @@ impl Engine {
                         message: r.get(1)?,
                         step: HeaderId(r.get(2)?),
                         post: PostId(r.get(3)?),
+                        lacking: r.get(4)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2132,7 +2195,8 @@ impl Engine {
             to,
             message,
             step,
-            ..
+            post,
+            lacking,
         } = request;
         self.db
             .execute("DELETE FROM requests WHERE rowid = ?1", [row])?;
@@ -2160,9 +2224,59 @@ impl Engine {
             }
             // If so, `resend_from_losing_side` sends it once they are gone.
             _ if self.would_reach_someone_removed(step) => {}
+            Ok(Content::Text { .. }) if !lacking && self.someone_new_would_read(&message)? => {
+                if !self.told_about_copies(post, to)? {
+                    let all = copies_of(&self.db, &message)?;
+                    self.post(&encode(&Content::Copies { post, all }), |_| Ok(()))?;
+                }
+            }
             _ => self.post(&message, |_| Ok(()))?,
         }
         Ok(())
+    }
+
+    /// Whether another copy of a message could be read by someone who joined after all the others.
+    fn someone_new_would_read(&self, message: &[u8]) -> Result<bool, Error> {
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return Err(Error::NotMember);
+        };
+        let steps: Vec<[u8; 32]> = self
+            .db
+            .prepare_cached(
+                "SELECT DISTINCT step FROM sent
+                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1",
+            )?
+            .query_map([message], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let rosters: Vec<_> = steps
+            .into_iter()
+            .filter_map(|step| log.roster_at(HeaderId(step)))
+            .collect();
+        let now = log.roster_at(position).ok_or(Error::Damaged)?;
+        let mut members = now.members().iter();
+        Ok(!members.all(|m| rosters.iter().any(|r| r.members().contains(m))))
+    }
+
+    /// Whether this person can still get a `Copies` that we sent about this post.
+    fn told_about_copies(&self, post: PostId, to: MemberId) -> Result<bool, Error> {
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return Err(Error::NotMember);
+        };
+        // It starts with its kind and the post, and there is an index on that.
+        let start = encode(&Content::Copies {
+            post,
+            all: Vec::new(),
+        });
+        let steps: Vec<[u8; 32]> = self
+            .db
+            .prepare_cached(
+                "SELECT sent.step FROM sent JOIN posts ON id = sent.post
+                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND body IS NOT NULL",
+            )?
+            .query_map([start], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let readable = readable_steps(log, position, to);
+        Ok(steps.into_iter().any(|s| readable.contains(&HeaderId(s))))
     }
 
     /// Whether a message was already sent again so that this person can read it. They may ask again
@@ -2300,18 +2414,23 @@ impl Engine {
         if ids.is_empty() {
             return Ok(());
         }
-        let (mut posts, mut answered) = (Vec::new(), Vec::new());
+        let (mut posts, mut answered, mut lacking) = (Vec::new(), Vec::new(), Vec::new());
         for (at, id) in ids.into_iter().enumerate() {
-            let who: Vec<MemberId> = self
+            let who: Vec<(MemberId, bool)> = self
                 .db
-                .prepare_cached("SELECT author FROM answered WHERE post = ?1 LIMIT ?2")?
-                .query_map(params![id, MAX_COPIES as i64], |r| r.get(0).map(MemberId))?
+                .prepare_cached("SELECT author, lacking FROM answered WHERE post = ?1 LIMIT ?2")?
+                .query_map(params![id, MAX_COPIES as i64], |r| {
+                    Ok((MemberId(r.get(0)?), r.get(1)?))
+                })?
                 .collect::<Result<_, _>>()?;
             // The rest can go in the next request.
-            if answered.len() + who.len() > MAX_ANSWERED {
+            if answered.len() + lacking.len() + who.len() > MAX_ANSWERED {
                 break;
             }
-            answered.extend(who.into_iter().map(|who| (at as u16, who)));
+            for (who, lacks) in who {
+                let list = if lacks { &mut lacking } else { &mut answered };
+                list.push((at as u16, who));
+            }
             posts.push(PostId(id));
             self.db.execute(
                 "UPDATE posts SET state = ?2 WHERE id = ?1",
@@ -2319,9 +2438,13 @@ impl Engine {
             )?;
         }
         self.asking.used(now);
-        let content = match answered.is_empty() {
+        let content = match answered.is_empty() && lacking.is_empty() {
             true => Content::Missing(posts),
-            false => Content::MissingAgain { posts, answered },
+            false => Content::MissingAgain {
+                posts,
+                answered,
+                lacking,
+            },
         };
         self.post(&encode(&content), |_| Ok(()))
     }
@@ -2556,6 +2679,21 @@ impl Engine {
                 last as i64,
                 CARRY_SECONDS as i64,
                 ASK_AGAIN
+            ],
+        )?;
+        // Someone who has told us what carried a message may have gone before they heard that we
+        // still need it. So that is repeated too, until `expire` forgets what they told us.
+        self.db.execute(
+            "UPDATE posts SET state = ?1 WHERE state = ?2 AND id IN (
+                 SELECT post FROM answered WHERE lacking = 1
+                 AND (?3 - received) / ?5 > max(0, ?4 - received) / ?5
+             )",
+            params![
+                ASK_ONCE_MORE,
+                REQUESTED,
+                now as i64,
+                last as i64,
+                CARRY_SECONDS as i64
             ],
         )?;
         set_meta(&self.db, ASKED_AGAIN, &now.to_le_bytes())?;

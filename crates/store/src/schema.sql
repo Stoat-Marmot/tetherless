@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS answered (
     post     BLOB NOT NULL,
     author   BLOB NOT NULL,
     received INTEGER NOT NULL,
+    -- 1 if they only said which posts carried the same message, and we have read none of them.
+    lacking  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (post, author)
 ) STRICT;
 
@@ -73,8 +75,10 @@ CREATE TABLE IF NOT EXISTS epochs (
 
 -- Our own posts that other members could not read, until we can send them again.
 CREATE TABLE IF NOT EXISTS requests (
-    member BLOB NOT NULL,
-    post   BLOB NOT NULL,
+    member  BLOB NOT NULL,
+    post    BLOB NOT NULL,
+    -- 1 if they know which posts carried the same message, and have read none of them.
+    lacking INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (member, post)
 ) STRICT;
 

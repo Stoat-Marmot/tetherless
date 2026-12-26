@@ -73,14 +73,20 @@ pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
 
 /// Adds what profiles made by older versions lack.
 fn add_columns(db: &Connection) -> Result<(), Error> {
-    let lacks_author: bool = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('posts'))
-         AND NOT EXISTS (SELECT 1 FROM pragma_table_info('posts') WHERE name = 'author')",
-        [],
-        |r| r.get(0),
-    )?;
-    if lacks_author {
-        db.execute_batch("ALTER TABLE posts ADD COLUMN author BLOB")?;
+    for (table, column, kind) in [
+        ("posts", "author", "BLOB"),
+        ("answered", "lacking", "INTEGER NOT NULL DEFAULT 0"),
+        ("requests", "lacking", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let missing: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1))
+             AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if missing {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
     }
     Ok(())
 }
