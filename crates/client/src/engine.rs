@@ -44,6 +44,10 @@ pub(crate) const MAX_LISTED: usize = 200_000;
 const MAX_PAST_EPOCHS: u32 = 30;
 /// Most posts named in one request, so the request itself stays under `MAX_BODY`.
 const MAX_MISSING: usize = 500;
+/// Most answers named in one request, for the same reason.
+const MAX_ANSWERED: usize = 400;
+/// Most earlier copies that a message sent again may name.
+const MAX_COPIES: usize = 64;
 /// How many more times to ask for a post we could not read, once a week. Requests are carried for
 /// only a week, and its author may be away for longer.
 const ASK_AGAIN: i64 = 4;
@@ -117,6 +121,19 @@ enum Content {
     Presence { endpoint: [u8; 32], relay: String },
     /// Posts the author was entitled to read but could not, because of a split.
     Missing(Vec<PostId>),
+    /// Text that was sent before, and the posts that carried it then.
+    TextAgain {
+        id: [u8; 16],
+        sent: u64,
+        text: String,
+        replaces: Vec<PostId>,
+    },
+    /// Like `Missing`, with who says they have already answered, by position in the list. Anyone
+    /// can claim that about someone else's post, so only that person may take it as answered.
+    MissingAgain {
+        posts: Vec<PostId>,
+        answered: Vec<(u16, MemberId)>,
+    },
 }
 
 /// Lets the fuzz tests reach the parser for what is inside a post. Returns it encoded again, if it
@@ -449,6 +466,33 @@ fn save_position(db: &Connection, step: HeaderId, group: &Group) -> Result<(), E
     set_meta(db, "group", group.id())
 }
 
+/// Adds which posts already carried this text, so whoever could not read those can tell that this
+/// answers their request.
+fn naming_copies(db: &Connection, content: &[u8]) -> Result<Vec<u8>, Error> {
+    let Ok(Content::Text { id, sent, text }) = postcard::from_bytes(content) else {
+        return Ok(content.to_vec());
+    };
+    let replaces: Vec<PostId> = db
+        .prepare_cached(
+            "SELECT post FROM sent
+             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+             ORDER BY rowid LIMIT ?2",
+        )?
+        .query_map(params![content, MAX_COPIES as i64], |r| {
+            r.get(0).map(PostId)
+        })?
+        .collect::<Result<_, _>>()?;
+    if replaces.is_empty() {
+        return Ok(content.to_vec());
+    }
+    Ok(encode(&Content::TextAgain {
+        id,
+        sent,
+        text,
+        replaces,
+    }))
+}
+
 /// Encrypts and stores one post of our own.
 fn write_post(
     db: &Connection,
@@ -459,7 +503,7 @@ fn write_post(
     now: u64,
 ) -> Result<Item, Error> {
     count_encryption(db)?;
-    let body = group.encrypt(&mls(db)?, me, step, content)?;
+    let body = group.encrypt(&mls(db)?, me, step, &naming_copies(db, content)?)?;
     let id = post_id(step, &body);
     db.execute(
         "INSERT INTO posts (id, step, body, received, state, author)
@@ -695,6 +739,54 @@ impl Engine {
             matches!(content, Ok(Content::Text { text, .. }) if text == wanted)
                 && there.is_some_and(|r| r.members().contains(&member))
         }))
+    }
+
+    /// Texts we sent again to a group with someone new, though everyone they were for could read a
+    /// copy that is still carried.
+    #[doc(hidden)]
+    pub fn sent_again_needlessly(&self) -> Result<Vec<String>, Error> {
+        let Some(log) = &self.log else {
+            return Ok(Vec::new());
+        };
+        let rows: Vec<(Vec<u8>, [u8; 32], bool)> = self
+            .db
+            .prepare(
+                "SELECT message, sent.step, body IS NOT NULL FROM sent JOIN posts ON id = post
+                 ORDER BY sent.rowid",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut copies: BTreeMap<Vec<u8>, Vec<(HeaderId, bool)>> = BTreeMap::new();
+        for (message, step, carried) in rows {
+            let of_this = copies.entry(message).or_default();
+            of_this.push((HeaderId(step), carried));
+        }
+        let members = |step| {
+            log.roster_at(step)
+                .map(|r| r.members())
+                .ok_or(Error::Damaged)
+        };
+        let mut found = Vec::new();
+        for (message, copies) in copies {
+            let Ok(Content::Text { text, .. }) = postcard::from_bytes(&message) else {
+                continue;
+            };
+            let first = members(copies[0].0)?;
+            for (n, (step, _)) in copies.iter().enumerate().skip(1) {
+                let now = members(*step)?;
+                let could_read = |who: &&MemberId| {
+                    let steps = readable_steps(log, *step, **who);
+                    let mut earlier = copies[..n].iter();
+                    earlier.any(|(at, carried)| *carried && steps.contains(at))
+                };
+                let me = self.me();
+                let mut others = first.intersection(now).filter(|who| **who != me);
+                if !now.is_subset(first) && others.all(|who| could_read(&who)) {
+                    found.push(text.clone());
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Records outside the profile how far it has got. Must succeed before anything is sent, so
@@ -1819,7 +1911,8 @@ impl Engine {
         body: &[u8],
         far: bool,
     ) -> Result<Option<MemberId>, Error> {
-        let since = self.date()?.saturating_sub(CARRY_SECONDS);
+        let now = self.date()?;
+        let since = now.saturating_sub(CARRY_SECONDS);
         let (Some(log), Some(group)) = (&self.log, &mut self.group) else {
             return Ok(None);
         };
@@ -1858,7 +1951,31 @@ impl Engine {
             "UPDATE posts SET state = ?2, author = ?3 WHERE seq = ?1",
             params![seq, READ, author.0],
         )?;
-        let content = postcard::from_bytes(&plain).ok();
+        let mut content = postcard::from_bytes(&plain).ok();
+        if let Some(Content::TextAgain {
+            id,
+            sent,
+            text,
+            replaces,
+        }) = content
+        {
+            for post in replaces.iter().take(MAX_COPIES) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO answered SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                         SELECT 1 FROM posts WHERE id = ?1 AND state = ?4
+                     )",
+                    params![post.0, author.0, now as i64, READ],
+                )?;
+            }
+            content = Some(Content::Text { id, sent, text });
+        }
+        let content = match content {
+            Some(Content::Missing(posts)) => Some(Content::MissingAgain {
+                posts,
+                answered: Vec::new(),
+            }),
+            other => other,
+        };
         match content {
             Some(Content::Text { id, sent, text }) if text.len() <= MAX_TEXT => {
                 let new = tx.execute(
@@ -1884,7 +2001,7 @@ impl Engine {
                     params![author.0, endpoint, relay],
                 )?;
             }
-            Some(Content::Missing(ids)) => {
+            Some(Content::MissingAgain { posts, answered }) => {
                 let waiting: i64 = tx.query_row(
                     "SELECT count(*) FROM requests WHERE member = ?1",
                     [author.0],
@@ -1892,7 +2009,15 @@ impl Engine {
                 )?;
                 // Whoever needs more than that asks again later.
                 let room = (MAX_AGAIN as usize).saturating_sub(waiting as usize);
-                for id in ids.iter().take(MAX_MISSING.min(room)) {
+                let me = self.me.id();
+                let by_us: BTreeSet<usize> = answered
+                    .iter()
+                    .filter(|(_, who)| *who == me)
+                    .map(|(at, _)| *at as usize)
+                    .collect();
+                let posts = posts.iter().enumerate().take(MAX_MISSING);
+                let unanswered = posts.filter(|(at, _)| !by_us.contains(at));
+                for (_, id) in unanswered.take(room) {
                     tx.execute(
                         "INSERT OR IGNORE INTO requests SELECT ?1, post FROM sent WHERE post = ?2",
                         params![author.0, id.0],
@@ -2014,6 +2139,17 @@ impl Engine {
             _ if again => {}
             // An old address would replace the current one.
             Ok(Content::Presence { .. }) => *announce = true,
+            // An old request would not say what has been answered since, so make a new one.
+            Ok(Content::Missing(posts) | Content::MissingAgain { posts, .. }) => {
+                let oldest = oldest_to_ask_for(self.now());
+                for post in posts {
+                    self.db.execute(
+                        "UPDATE posts SET state = ?1
+                         WHERE id = ?2 AND state = ?3 AND received >= ?4",
+                        params![ASK_ONCE_MORE, post.0, REQUESTED, oldest],
+                    )?;
+                }
+            }
             // If so, `resend_from_losing_side` sends it once they are gone.
             _ if self.would_reach_someone_removed(step) => {}
             _ => self.post(&message, |_| Ok(()))?,
@@ -2031,36 +2167,41 @@ impl Engine {
         let (Some(log), Some(position)) = (&self.log, self.position) else {
             return Err(Error::NotMember);
         };
-        // The steps since they last got fresh keys. They can read what was sent at any of these.
-        let mut readable = BTreeSet::new();
-        for at in log.ancestors(position) {
-            if !log.roster_at(at).is_some_and(|r| r.members().contains(to)) {
+        // Newest first, and only until one settles it, since there can be thousands of the same
+        // address. The first copy does not count, as it may be the one they could not read. The
+        // start has the message's random ID, and there is an index on it.
+        let mut find = self.db.prepare_cached(
+            "SELECT step, post = ?2, EXISTS (
+                 SELECT 1 FROM posts INDEXED BY posts_carried
+                 WHERE id = post AND body IS NOT NULL
+             ) FROM sent
+             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+             AND rowid > (
+                 SELECT rowid FROM sent
+                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+                 ORDER BY rowid LIMIT 1
+             ) ORDER BY rowid DESC",
+        )?;
+        let mut copies = find.query(params![message, post.0])?;
+        let mut readable = None;
+        while let Some(copy) = copies.next()? {
+            let (step, asked, carried): ([u8; 32], bool, bool) =
+                (copy.get(0)?, copy.get(1)?, copy.get(2)?);
+            // Once per epoch is enough, even if they ask for that very copy. But nobody can get
+            // one that has expired.
+            if carried && step == position.0 {
+                return Ok(true);
+            }
+            // If they could not read this one, they could not read those before it either.
+            if asked {
                 break;
             }
-            readable.insert(at.0);
-            if log.get(at).is_some_and(|s| adds(&s.header, *to)) {
-                break;
+            let readable = readable.get_or_insert_with(|| readable_steps(log, position, *to));
+            if carried && readable.contains(&HeaderId(step)) {
+                return Ok(true);
             }
         }
-        // The start has the message's random ID, and there is an index on it.
-        let mut find = self.db.prepare(
-            "SELECT sent.step, body IS NOT NULL, post = ?2 FROM sent LEFT JOIN posts ON id = post
-             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
-             ORDER BY sent.rowid",
-        )?;
-        let copies: Vec<([u8; 32], bool, bool)> = find
-            .query_map(params![message, post.0], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<Result<_, _>>()?;
-        // Once per epoch is enough, however many people ask. The first copy does not count, since
-        // that may be the one they could not read.
-        let now = copies.iter().skip(1).any(|(step, ..)| *step == position.0);
-        // Nor does the one they ask for, or any before it.
-        let later = copies.iter().skip_while(|(_, _, asked)| !asked).skip(1);
-        let carried =
-            |(step, carried, _): &([u8; 32], bool, bool)| *carried && readable.contains(step);
-        Ok(now || later.into_iter().any(carried))
+        Ok(false)
     }
 
     /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
@@ -2149,15 +2290,30 @@ impl Engine {
         if ids.is_empty() {
             return Ok(());
         }
-        for id in &ids {
+        let (mut posts, mut answered) = (Vec::new(), Vec::new());
+        for (at, id) in ids.into_iter().enumerate() {
+            let who: Vec<MemberId> = self
+                .db
+                .prepare_cached("SELECT author FROM answered WHERE post = ?1 LIMIT ?2")?
+                .query_map(params![id, MAX_COPIES as i64], |r| r.get(0).map(MemberId))?
+                .collect::<Result<_, _>>()?;
+            // The rest can go in the next request.
+            if answered.len() + who.len() > MAX_ANSWERED {
+                break;
+            }
+            answered.extend(who.into_iter().map(|who| (at as u16, who)));
+            posts.push(PostId(id));
             self.db.execute(
                 "UPDATE posts SET state = ?2 WHERE id = ?1",
                 params![id, REQUESTED],
             )?;
         }
-        let ids = ids.into_iter().map(PostId).collect();
         self.asking.used(now);
-        self.post(&encode(&Content::Missing(ids)), |_| Ok(()))
+        let content = match answered.is_empty() {
+            true => Content::Missing(posts),
+            false => Content::MissingAgain { posts, answered },
+        };
+        self.post(&encode(&content), |_| Ok(()))
     }
 
     // Repairing after a split
@@ -2301,6 +2457,10 @@ impl Engine {
         )?;
         self.db
             .execute("DELETE FROM invites WHERE expires <= ?1", [now as i64])?;
+        // By then we no longer ask for what these replace.
+        let forget = now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 3));
+        self.db
+            .execute("DELETE FROM answered WHERE received < ?1", [forget as i64])?;
         if let Some(group) = &mut self.group {
             forget_old_keys(&self.db, group, now)?;
         }
@@ -2393,25 +2553,52 @@ impl Engine {
     }
 }
 
+/// We have given up on posts that arrived before this.
+fn oldest_to_ask_for(now: u64) -> i64 {
+    now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 1)) as i64
+}
+
 /// Someone came back. They may be the author of posts we asked for while they were out, and nobody
 /// else could answer. Posts we have given up on stay that way.
 fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
-    let oldest = now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 1));
     db.execute(
         "UPDATE posts SET state = ?1 WHERE state = ?2 AND received >= ?3",
-        params![ASK_ONCE_MORE, REQUESTED, oldest as i64],
+        params![ASK_ONCE_MORE, REQUESTED, oldest_to_ask_for(now)],
     )?;
     Ok(())
 }
 
-/// Whether a step adds someone who was a member before.
+/// Whether a step adds someone who was added before, on any version of the log. They may have
+/// written something on one that lost.
 fn brings_back(log: &Log, header: &Header) -> bool {
-    let was_member = |id| {
-        let mut before = header.parent.into_iter().flat_map(|p| log.ancestors(p));
-        before.any(|at| log.roster_at(at).is_some_and(|r| r.members().contains(id)))
-    };
-    let mut changes = header.changes.iter();
-    changes.any(|c| matches!(c, Change::Add(id) if was_member(id)))
+    let this = header.id();
+    let mut added = header
+        .changes
+        .iter()
+        .filter(|c| matches!(c, Change::Add(_)));
+    added.any(|c| {
+        let mut others = log.iter().filter(|(id, ..)| *id != this);
+        others.any(|(_, signed, _)| signed.header.changes.contains(c))
+    })
+}
+
+/// The steps up to this one since a member last got fresh keys. They can read what was sent at any
+/// of these.
+fn readable_steps(log: &Log, position: HeaderId, member: MemberId) -> BTreeSet<HeaderId> {
+    let mut steps = BTreeSet::new();
+    for at in log.ancestors(position) {
+        if !log
+            .roster_at(at)
+            .is_some_and(|r| r.members().contains(&member))
+        {
+            break;
+        }
+        steps.insert(at);
+        if log.get(at).is_some_and(|s| adds(&s.header, member)) {
+            break;
+        }
+    }
+    steps
 }
 
 /// Whether a step gives this member fresh keys through a welcome.

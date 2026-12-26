@@ -772,6 +772,13 @@ impl World {
                 );
             }
         }
+        for (p, engine) in everyone() {
+            let needless = engine.sent_again_needlessly().unwrap();
+            assert!(
+                needless.is_empty(),
+                "{p} sent {needless:?} again for nobody"
+            );
+        }
         for said in &self.said {
             let kept = self.see(said.author).messages().unwrap();
             let restored = self.people[said.author].restored;

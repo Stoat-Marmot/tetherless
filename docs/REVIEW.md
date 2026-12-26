@@ -95,3 +95,8 @@ Fix it, add a test, and add a line here.
 | Asking again when someone was added made authors send old messages that everyone already had, and the new person could read them | Runs twice |
 | Repeated requests for old junk held up a request for a message someone really missed | Is hostile |
 | A check in the random group test could never fail | Watch each new test fail |
+| Someone who was away while a message was sent again never got it, because the author counted a copy that had expired | Arrives late |
+| Someone invited back was sent old messages about a week later, because apps kept asking for messages they already had | Is old |
+| A message written on the losing side of a split was lost if its author was away for weeks and then added again | Arrives late |
+| Thousands of identical address announcements made answering requests about 100 times slower | Is huge |
+| The random group test allowed old messages to reach new people, so it could not notice that | Break the code and see if a test fails |

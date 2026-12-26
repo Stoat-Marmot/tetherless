@@ -323,3 +323,45 @@ fn messages_waiting_to_be_asked_for_do_not_slow_down_new_ones() {
     }
     compare("waiting messages", &before, &after, 5);
 }
+
+/// Everyone announces their address now and then, and all of those say the same.
+#[test]
+fn old_announcements_do_not_slow_down_answering() {
+    let mut group = community(2);
+    let [a, b] = &mut group[..] else {
+        unreachable!()
+    };
+    let mut measure = |ids: std::ops::Range<u32>| {
+        let db = tetherless_store::open(&a.profile.path(), None).unwrap();
+        let step = a.engine.log_tip().unwrap();
+        let announcement: Vec<u8> = db
+            .query_row("SELECT message FROM sent LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        for n in ids {
+            let mut id = [7; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            db.execute(
+                "INSERT INTO posts (id, step, body, received, state, author)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![id, step.0, vec![7u8; 3000], a.engine.now() as i64, a.id().0],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sent (post, message, step) VALUES (?1, ?2, ?3)",
+                params![id, announcement, step.0],
+            )
+            .unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        let mut times = Times::new();
+        time(&mut times, "answering requests", || {
+            ask_for_history(a, b.id(), 0..100);
+            take(a, b.say());
+        });
+        times
+    };
+    let before = measure(0..100);
+    let after = measure(100..if full() { 5_000 } else { 1_000 });
+    compare("old announcements", &before, &after, 4);
+}
