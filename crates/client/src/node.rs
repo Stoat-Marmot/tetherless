@@ -799,6 +799,41 @@ mod tests {
         assert!((4..=8).contains(&answers), "gave {answers} answers");
     }
 
+    /// They may have read it since they last said what they have.
+    #[tokio::test]
+    async fn unconfirmed_messages_are_offered_to_those_who_have_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        engine.create_community().unwrap();
+        engine.send("hello").unwrap();
+        let (queue, mut sent) = mpsc::unbounded_channel();
+        let peer = Peer {
+            queue,
+            member: engine.me(),
+            ..peer(1)
+        };
+        let have = engine.post_ids().unwrap();
+        let post = engine.unconfirmed_posts().unwrap()[0];
+        let engine = Mutex::new(engine);
+        for expected in [1, 0] {
+            peer.ask(|a| a.posts = Some(have.clone()));
+            tokio::select! {
+                _ = answer(&engine, &peer) => {}
+                () = sleep(ANSWER_PAUSE / 2) => {}
+            }
+            let mut offered = 0;
+            while let Ok(frame) = sent.try_recv() {
+                if let Ok(Frame::Item(item)) = decode(&frame) {
+                    assert_eq!(item.post_id(), Some(post));
+                    offered += 1;
+                }
+            }
+            assert_eq!(offered, expected);
+            lock_engine(&engine).mark_held(post).unwrap();
+        }
+    }
+
     /// Keys that should be gone but are not must never go unnoticed.
     #[test]
     fn a_failed_cleanup_is_reported() {

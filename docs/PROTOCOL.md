@@ -24,10 +24,10 @@ Status: draft, version 0. Nothing here is stable.
 ## Delivery
 - Members keep every encrypted community message for up to 7 days and pass on what others are missing ([decision](decisions/0003-member-carried-delivery.md)).
 - Messages keep the original sender's encryption and signature, so whoever passes one on cannot change it.
-- A sender shows a message as **waiting** until another member confirms having it. A member confirms only once they have read it. The sender offers unconfirmed messages again when two apps compare lists, in case they were read later.
-- Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that. Messages a device cannot read have no known author, so they share one limit of 10,000. Messages from before someone joined, or while they were out, have a separate limit of the same size. Refused messages are asked for again within about an hour, once there is room.
-- Messages sent again on request may use at most half of their author's 10,000, so asking for many cannot stop the author's new ones. The rest waits.
-- If the clock goes back, stored dates are corrected only after it has stayed back for a day, since it may be the clock that is wrong now.
+- A sender shows a message as **waiting** until another member confirms having it. A member confirms only once they have read it. After a split, confirmations of a copy on the losing side do not count, since the others ignore that copy. The sender offers unconfirmed messages again when two apps compare lists, in case they were read later.
+- Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that. Messages a device cannot read have no known author, so they share one limit of 10,000. Messages from before someone joined, or while they were out, have a separate limit of the same size. Refused messages are asked for again once a tenth of that limit is free, since peers then send all of them.
+- Messages sent again on request may use at most half of their author's 10,000, so asking for many cannot stop the author's new ones. The rest waits, up to 5,000 for each member, and members take turns.
+- If the clock goes back, it may be the clock that is wrong now. New items are dated by the latest time seen so far, and stored dates are corrected only after the clock has stayed back for a day.
 - Messages that cannot be read are asked for together, up to 500 at a time. The first request goes out at once, and later ones wait from 10 seconds up to an hour.
 - Carried direct messages are optional, padded to fixed sizes, limited in number and size, and deleted after 7 days.
 - Mailbox nodes are optional. No feature may depend on one. One can run on a small always-on computer and holds only sealed items.

@@ -79,4 +79,10 @@ Fix it, add a test, and add a line here.
 | A removed member could keep an app busy by asking for steps they may not have | Is hostile |
 | Messages from before someone joined used up their limit for unreadable ones | Is huge |
 | Refused messages were not asked for again when there was room | Fails quietly |
+| A message from the losing side of a split showed as delivered because someone from that side still had it | Arrives late |
+| A full limit made every peer send all refused messages again each hour | Is huge |
+| One member's requests could hold up everyone else's for weeks, and froze the app while they were answered | Is hostile |
+| Older profiles asked for messages from before they joined | Is old |
+| Messages written while the clock was far behind were deleted once it was right | Has the wrong time |
+| With the clock behind, years of history counted as this week's | Has the wrong time |
 | A new action in the random group test almost never happened, so it proved nothing | Count how often a random test reaches the thing it is for |

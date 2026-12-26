@@ -631,6 +631,10 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     assert_together(&[&a, &b, &c, &d]);
     assert!(d.texts().is_empty());
     assert!(!b.engine.messages().unwrap()[0].held, "still says waiting");
+    // Carol still has it, but that does not help Alice.
+    assert!(!b.engine.unconfirmed_posts().unwrap().contains(&post));
+    b.engine.mark_held(post).unwrap();
+    assert!(!b.engine.messages().unwrap()[0].held, "Alice needs it too");
 
     // Nor if Carol, who could read it, asks for it again.
     let mut b = b.restart_with_requests(&[c.id()], post);
@@ -1537,6 +1541,8 @@ fn asking_for_old_messages_cannot_silence_their_author() {
         a.engine.take_outbox().is_empty(),
         "no room to send it again"
     );
+    a.engine.catch_up().unwrap();
+    assert!(a.engine.take_outbox().is_empty(), "still no room");
     let new = a.write("new");
     d.engine.receive(new).unwrap();
     assert_eq!(d.texts(), ["new"]);
@@ -1638,4 +1644,215 @@ fn a_message_from_far_ahead_is_asked_for_if_it_expires() {
         d.engine.receive(item).unwrap();
     }
     assert_eq!(d.texts(), ["real"]);
+}
+
+/// Each comparison makes peers send everything we lack, so it must be worth it.
+#[test]
+fn a_full_limit_does_not_make_peers_send_it_all_again_every_hour() {
+    let [mut a, _b, _c, d] = four();
+    let mut d = d.restart_with_posts(SHARE, None);
+    assert!(matches!(
+        d.engine.receive(damaged(&a.write("junk"))),
+        Err(Error::Full)
+    ));
+    d.engine.take_ask_again();
+    for _ in 0..24 {
+        d.wait(60 * 60);
+        assert!(!d.engine.take_ask_again(), "there is no room yet");
+    }
+    d.wait(7 * DAY);
+    assert!(d.engine.take_ask_again());
+    d.wait(60 * 60);
+    assert!(!d.engine.take_ask_again(), "once is enough");
+}
+
+/// Adds messages that `who` asked us to send again.
+fn restart_with_many_requests(a: Peer, count: u32, who: MemberId) -> Peer {
+    let mut db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let step = a.engine.log_tip().unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..count {
+        let mut id = [8; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        // A text message: its kind, ID, time and text.
+        let message = [&[0][..], &id[..16], &[1, 2, b'h', b'i']].concat();
+        let insert = "INSERT INTO sent VALUES (?1, ?2, ?3)";
+        tx.execute(insert, params![id, message, step.0]).unwrap();
+        let insert = "INSERT INTO requests VALUES (?1, ?2)";
+        tx.execute(insert, params![who.0, id]).unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+    a.restart()
+}
+
+#[test]
+fn someone_who_asks_for_thousands_does_not_hold_up_others() {
+    let [mut a, _b, c, mut d] = four();
+    let wanted = a.say_and_find("wanted by dave");
+    let mut a = restart_with_many_requests(a, 1_000, c.id());
+    assert!(a.engine.take_outbox().len() <= 201, "a few at a time");
+    let mut a = a.restart_with_requests(&[d.id()], wanted);
+    for item in a.engine.take_outbox() {
+        d.engine.receive(item).unwrap();
+    }
+    assert!(d.texts().contains(&"wanted by dave".into()));
+    // The rest follows without anything else happening.
+    let mut rest = 0;
+    for _ in 0..10 {
+        a.engine.catch_up().unwrap();
+        rest += a.engine.take_outbox().len();
+    }
+    assert!(rest >= 600, "sent only {rest} more");
+}
+
+/// If there is only ever room for one, it must not always be the same person's.
+#[test]
+fn everyone_gets_a_turn_when_there_is_little_room() {
+    let [mut a, b, c, d] = four();
+    let wanted = a.say_and_find("wanted by all but carol");
+    let a = restart_with_many_requests(a, 1_000, c.id());
+    let a = a.restart_with_posts(SHARE / 2, None);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute(
+        "UPDATE posts SET author = ?1, state = 1 WHERE author IS NULL",
+        [a.id().0],
+    )
+    .unwrap();
+    let mut a = a.restart_with_requests(&[b.id(), d.id()], wanted);
+    let left = |who: &Peer| -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM requests WHERE member = ?1",
+            [who.id().0],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((left(&b), left(&d)), (1, 1));
+    for _ in 0..3 {
+        // Makes room for one.
+        let used: i64 = db
+            .query_row(
+                "SELECT count(*) FROM posts WHERE author = ?1 AND received > 0",
+                [a.id().0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE posts SET received = 0 WHERE seq IN
+             (SELECT seq FROM posts WHERE author = ?1 AND received > 0 ORDER BY seq LIMIT ?2)",
+            params![a.id().0, used - i64::from(SHARE / 2) + 1],
+        )
+        .unwrap();
+        a.engine.expire().unwrap();
+        assert!(a.engine.take_outbox().len() <= 1);
+    }
+    assert_eq!((left(&b), left(&d)), (0, 0));
+}
+
+/// Nobody can make our list of requests grow without end.
+#[test]
+fn requests_from_one_person_are_limited() {
+    let [a, _b, _c, d] = four();
+    let a = restart_with_many_requests(a, 1, d.id());
+    let a = a.restart_with_posts(SHARE / 2, None);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute(
+        "UPDATE posts SET author = ?1, state = 1 WHERE author IS NULL",
+        [a.id().0],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO requests SELECT ?1, id FROM posts WHERE author = ?2 LIMIT ?3",
+        params![d.id().0, a.id().0, SHARE / 2],
+    )
+    .unwrap();
+    let count = || -> i64 {
+        db.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = count();
+    let mut a = a.restart();
+    // Dave has this one, but could not read it.
+    let lost = a.write("lost").post_id().unwrap();
+    let store = tetherless_store::open(d.dir.path(), None).unwrap();
+    store
+        .execute(
+            "INSERT INTO posts (id, step, received, state) VALUES (?1, ?2, ?3, 2)",
+            params![lost.0, d.engine.log_tip().unwrap().0, d.engine.now() as i64],
+        )
+        .unwrap();
+    drop(store);
+    let mut d = d.restart();
+    let asked = d.engine.take_outbox();
+    assert_eq!(asked.len(), 1);
+    a.engine.receive(asked[0].clone()).unwrap();
+    assert_eq!(count(), before);
+    // With room in the list, it is added.
+    db.execute("DELETE FROM requests", []).unwrap();
+    d.wait(8 * DAY);
+    a.engine.receive(d.engine.take_outbox().remove(0)).unwrap();
+    assert_eq!(count(), 1);
+}
+
+/// Versions before this one stored these like any other post they could not read.
+#[test]
+fn an_older_profile_does_not_ask_for_messages_from_before_it_joined() {
+    let [mut a, mut b, _c, _d] = four();
+    let before = b.write("before");
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    e.engine.receive(before).unwrap();
+    let db = tetherless_store::open(e.dir.path(), None).unwrap();
+    let old = "UPDATE posts SET state = 3 WHERE state = 5";
+    assert!(db.execute(old, []).unwrap() > 0);
+    drop(db);
+    let mut e = e.restart();
+    e.engine.take_outbox();
+    e.wait(8 * DAY);
+    assert!(e.engine.take_outbox().is_empty());
+}
+
+#[test]
+fn a_message_written_while_the_clock_is_behind_is_kept() {
+    let [mut a, b, _c, mut d] = four();
+    for p in [&mut a, &mut d] {
+        p.engine.clock_offset = 400 * DAY;
+        p.engine.expire().unwrap();
+    }
+    a.engine.clock_offset = 0;
+    a.engine.expire().unwrap();
+    a.say("written while behind");
+    let late = d.write("sent before the change");
+    a.engine.remove(b.id()).unwrap();
+    a.engine.take_outbox();
+    a.engine.clock_offset = 400 * DAY + 60 * 60;
+    a.engine.expire().unwrap();
+    a.engine.receive(late).unwrap();
+    assert_eq!(a.texts().len(), 2, "the old keys are still here");
+    give(&a, &mut d);
+    assert!(d.texts().contains(&"written while behind".into()));
+}
+
+/// Then years of history would look like this week's, and use up everyone's limit.
+#[test]
+fn a_long_history_does_not_count_while_the_clock_is_behind() {
+    let [_a, _b, mut c, mut d] = four();
+    d.engine.clock_offset = 400 * DAY;
+    d.engine.expire().unwrap();
+    let d = d.restart_with_posts(SHARE, Some(c.id()));
+    let db = tetherless_store::open(d.dir.path(), None).unwrap();
+    db.execute(
+        "UPDATE posts SET received = ?1 + seq * 3000, body = NULL",
+        [d.engine.now() as i64],
+    )
+    .unwrap();
+    drop(db);
+    let mut d = d.restart();
+    for days in [0, 2] {
+        d.engine.clock_offset = days * DAY;
+        d.engine.expire().unwrap();
+        d.engine.receive(c.write(&days.to_string())).unwrap();
+    }
+    assert_eq!(d.texts(), ["0", "2"]);
 }

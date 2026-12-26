@@ -59,6 +59,13 @@ const NOT_OURS: i64 = 5;
 /// Most of our own share that sending messages again may use. Otherwise someone who keeps asking
 /// could use all of it, and nobody would take our new messages.
 const MAX_AGAIN: u64 = MAX_SHARE / 2;
+
+/// How many of those to send at once, so that thousands do not freeze the app.
+const AGAIN_AT_ONCE: usize = 200;
+
+/// How much of a limit must be free before we ask again for what it made us refuse. Peers then
+/// send all of that, so asking for every free place would cost far too much.
+const WORTH_ASKING: u64 = MAX_SHARE / 10;
 /// How long the clock must stay back before we believe that it was ahead earlier. It may be wrong
 /// now instead, and then dates would be right again once it is corrected.
 const CLOCK_SETTLES: u64 = 24 * 60 * 60;
@@ -178,8 +185,12 @@ pub struct Engine {
     /// Whose messages we have found by looking far ahead since starting.
     found_far: BTreeSet<MemberId>,
     adding_back: BTreeMap<MemberId, Backoff>,
-    /// Set after turning a post away because its limit was full.
-    refused: bool,
+    /// Whose limits made us turn posts away. `None` is the one for posts we cannot read.
+    refused: BTreeSet<Option<MemberId>>,
+    /// Who we last sent something again for, so that everyone gets a turn.
+    last_answered: MemberId,
+    /// Set if there is more to send again now.
+    answering: bool,
     /// Set when peers should compare lists with us again.
     compare_again: bool,
     outbox: Vec<Item>,
@@ -242,6 +253,8 @@ const RESEND: &str = "resend";
 const ASKED_AGAIN: &str = "asked_again";
 /// When we first noticed dates later than now.
 const CLOCK_BACK: &str = "clock_back";
+/// The latest time we have seen, unless the clock turned out to be ahead.
+const LATEST: &str = "latest";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -492,7 +505,9 @@ impl Engine {
             looking_far: LOOKING_FAR,
             found_far: BTreeSet::new(),
             adding_back: BTreeMap::new(),
-            refused: false,
+            refused: BTreeSet::new(),
+            last_answered: MemberId([0; 32]),
+            answering: false,
             compare_again: false,
             outbox: Vec::new(),
             events: Vec::new(),
@@ -508,11 +523,37 @@ impl Engine {
         };
         engine.reload()?;
         // Finishes anything left over, such as a step whose keys turned out to be missing.
-        match engine.together(Self::settle) {
+        let start = |engine: &mut Self| {
+            engine.sort_out_old_posts()?;
+            engine.settle()
+        };
+        match engine.together(start) {
             // Old messages can still be read. It tries again when the next item arrives.
             Err(e) if !e.is_storage() => Err(e),
             _ => Ok(engine),
         }
+    }
+
+    /// Older versions did not mark posts that were never meant for us, and would ask for them.
+    fn sort_out_old_posts(&mut self) -> Result<(), Error> {
+        let Some(log) = &self.log else { return Ok(()) };
+        for state in [UNREADABLE, REQUESTED] {
+            let steps: Vec<[u8; 32]> = self
+                .db
+                .prepare("SELECT DISTINCT step FROM posts WHERE state = ?1")?
+                .query_map([state], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for step in steps {
+                let roster = log.roster_at(HeaderId(step));
+                if roster.is_some_and(|r| !r.members().contains(&self.me())) {
+                    self.db.execute(
+                        "UPDATE posts SET state = ?1 WHERE state = ?2 AND step = ?3",
+                        params![NOT_OURS, state, step],
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads our MLS group back from storage, after starting or a cancelled transaction.
@@ -700,6 +741,12 @@ impl Engine {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         now + self.clock_offset
+    }
+
+    /// The date to store things under. If the clock went back, it is probably wrong now, and
+    /// anything dated by it would be deleted as soon as it is put right.
+    fn date(&self) -> Result<u64, Error> {
+        Ok(self.now().max(meta_number(&self.db, LATEST)?.unwrap_or(0)))
     }
 
     pub fn identity(&self) -> &Identity {
@@ -914,7 +961,7 @@ impl Engine {
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
         self.check_may_encrypt()?;
-        let now = self.now();
+        let (now, date) = (self.now(), self.date()?);
         let log = self.log.as_mut().ok_or(Error::NotMember)?;
         let at = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
@@ -944,7 +991,7 @@ impl Engine {
         let signed = self.me.sign_header(header)?;
         let id = signed.header.id();
         save_step(&tx, id, &signed.encode(), Some(&payload))?;
-        epoch_ended(&tx, now)?;
+        epoch_ended(&tx, date)?;
         forget_old_keys(&tx, group, now)?;
         save_position(&tx, id, group)?;
         for fingerprint in used_invites {
@@ -1002,7 +1049,7 @@ impl Engine {
         also: impl FnOnce(&Connection) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.check_may_encrypt()?;
-        let now = self.now();
+        let now = self.date()?;
         let step = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
         let tx = Nested::begin(&self.db)?;
@@ -1037,13 +1084,18 @@ impl Engine {
 
     /// Another member says they stored this post.
     pub fn mark_held(&mut self, post: PostId) -> Result<(), Error> {
-        let content: Option<Vec<u8>> = self
+        let found: Option<(Vec<u8>, [u8; 32])> = self
             .db
-            .query_row("SELECT message FROM sent WHERE post = ?1", [post.0], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT message, step FROM sent WHERE post = ?1",
+                [post.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        let Some(Ok(Content::Text { id, .. })) = content.map(|c| postcard::from_bytes(&c)) else {
+        let Some((content, step)) = found else {
+            return Ok(());
+        };
+        let Ok(Content::Text { id, .. }) = postcard::from_bytes(&content) else {
             return Ok(());
         };
         // Every member confirms, but only the first one changes anything.
@@ -1053,7 +1105,8 @@ impl Engine {
             message,
             |r| r.get(0),
         )?;
-        if waiting {
+        // Whoever read it on a losing version may be the only one who ever will.
+        if waiting && self.reach().contains(&HeaderId(step)) {
             self.db.execute(
                 "UPDATE messages SET held = 1 WHERE author = ?1 AND id = ?2",
                 message,
@@ -1301,6 +1354,14 @@ impl Engine {
         Ok(ids.filter(|id| !have.contains(id)).collect())
     }
 
+    /// The steps up to our position.
+    fn reach(&self) -> BTreeSet<HeaderId> {
+        match (&self.log, self.position) {
+            (Some(log), Some(position)) => log.ancestors(position).collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+
     /// Our own posts that nobody has confirmed. A peer who already has one may have read it since,
     /// and confirms it if we send it again.
     pub fn unconfirmed_posts(&self) -> Result<Vec<PostId>, Error> {
@@ -1311,15 +1372,19 @@ impl Engine {
             .query_map([me.0], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let mut find = self.db.prepare(
-            "SELECT post FROM sent JOIN posts ON posts.id = sent.post
+            "SELECT post, sent.step FROM sent JOIN posts ON posts.id = sent.post
              WHERE substr(message, 1, 17) = ?1 AND body IS NOT NULL",
         )?;
+        let reach = self.reach();
         let mut posts = Vec::new();
         for id in waiting {
             // How the message starts: which kind it is, then its ID.
             let start = [&[0][..], &id].concat();
-            for post in find.query_map([start], |r| r.get(0))? {
-                posts.push(PostId(post?));
+            for found in find.query_map([start], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (post, step) = found?;
+                if reach.contains(&HeaderId(step)) {
+                    posts.push(PostId(post));
+                }
             }
         }
         Ok(posts)
@@ -1377,10 +1442,7 @@ impl Engine {
                 match self.receive_post(id, step, body) {
                     Ok(true) => self.settle()?,
                     Ok(false) => {}
-                    Err(e) => {
-                        self.refused |= matches!(e, Error::Full);
-                        return Err(e);
-                    }
+                    Err(e) => return Err(e),
                 }
                 // Otherwise its author must not think that we have it.
                 let read: bool = self.db.query_row(
@@ -1464,7 +1526,7 @@ impl Engine {
         let state = if ours { PENDING } else { NOT_OURS };
         self.db.execute(
             "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id.0, step.0, body, self.now() as i64, state],
+            params![id.0, step.0, body, self.date()? as i64, state],
         )?;
         // Only reading it tells us whose share it counts towards. We confirm this one ourselves.
         let compare_again = self.compare_again;
@@ -1479,19 +1541,23 @@ impl Engine {
 
     /// Forgets a post that nobody we know wrote if there are too many of those. `read_post` has
     /// already done the same for one that somebody did write.
-    fn has_room_for(&self, id: PostId) -> Result<bool, Error> {
+    fn has_room_for(&mut self, id: PostId) -> Result<bool, Error> {
         let state: Option<i64> = self
             .db
             .query_row("SELECT state FROM posts WHERE id = ?1", [id.0], |r| {
                 r.get(0)
             })
             .optional()?;
-        let since = self.now().saturating_sub(CARRY_SECONDS);
+        let since = self.date()?.saturating_sub(CARRY_SECONDS);
         match state {
             None => Ok(false),
             Some(READ) => Ok(true),
             Some(state) if count_unknown(&self.db, state != NOT_OURS, since)? > MAX_SHARE => {
                 self.db.execute("DELETE FROM posts WHERE id = ?1", [id.0])?;
+                // Those we could never read are only carried for others, who have it.
+                if state != NOT_OURS {
+                    self.refused.insert(None);
+                }
                 Ok(false)
             }
             Some(_) => Ok(true),
@@ -1512,6 +1578,9 @@ impl Engine {
 
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
+        if self.answering && self.is_current() {
+            self.together(Self::answer_requests)?;
+        }
         let waiting: bool = self.db.query_row(
             "SELECT EXISTS (SELECT 1 FROM posts WHERE state IN (?1, ?2, ?3))",
             params![PENDING, UNREADABLE, FAR],
@@ -1554,7 +1623,7 @@ impl Engine {
             let payload = self.payload(next)?.ok_or(Error::Damaged)?;
             let joins = adds(&header, me);
             let was_member = self.is_in_group();
-            let now = self.now();
+            let (now, date) = (self.now(), self.date()?);
 
             // Reads first anything sent before this step, while its keys are still current.
             self.read_posts()?;
@@ -1579,7 +1648,7 @@ impl Engine {
                         params![REQUESTED, UNREADABLE],
                     )?;
                 } else if roster.members().contains(&me) {
-                    epoch_ended(&tx, now)?;
+                    epoch_ended(&tx, date)?;
                 }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
                 forget_old_keys(&tx, group, now)?;
@@ -1730,7 +1799,7 @@ impl Engine {
         body: &[u8],
         far: bool,
     ) -> Result<Option<MemberId>, Error> {
-        let since = self.now().saturating_sub(CARRY_SECONDS);
+        let since = self.date()?.saturating_sub(CARRY_SECONDS);
         let (Some(log), Some(group)) = (&self.log, &mut self.group) else {
             return Ok(None);
         };
@@ -1762,7 +1831,7 @@ impl Engine {
             drop(tx);
             self.db.execute("DELETE FROM posts WHERE seq = ?1", [seq])?;
             self.reload()?;
-            self.refused = true;
+            self.refused.insert(Some(author));
             return Ok(None);
         }
         tx.execute(
@@ -1795,7 +1864,14 @@ impl Engine {
                 )?;
             }
             Some(Content::Missing(ids)) => {
-                for id in ids.iter().take(MAX_MISSING) {
+                let waiting: i64 = tx.query_row(
+                    "SELECT count(*) FROM requests WHERE member = ?1",
+                    [author.0],
+                    |r| r.get(0),
+                )?;
+                // Whoever needs more than that asks again later.
+                let room = (MAX_AGAIN as usize).saturating_sub(waiting as usize);
+                for id in ids.iter().take(MAX_MISSING.min(room)) {
                     tx.execute(
                         "INSERT OR IGNORE INTO requests SELECT ?1, post FROM sent WHERE post = ?2",
                         params![author.0, id.0],
@@ -1822,53 +1898,76 @@ impl Engine {
         Ok(())
     }
 
-    /// Sends what members asked for, up to `MAX_AGAIN`. The rest waits until there is room.
+    /// Sends what members asked for, up to `MAX_AGAIN` in a week. The rest waits until there is
+    /// room, or for `catch_up` if there is more than we should do at once.
     fn answer_requests(&mut self) -> Result<(), Error> {
+        self.answering = false;
         let waiting = "SELECT EXISTS (SELECT 1 FROM requests)";
         if !self.db.query_row(waiting, [], |r| r.get(0))? {
             return Ok(());
         }
-        let since = self.now().saturating_sub(CARRY_SECONDS);
+        let since = self.date()?.saturating_sub(CARRY_SECONDS);
         let mut room = MAX_AGAIN.saturating_sub(count_from(&self.db, self.me(), since)?);
+        if room == 0 {
+            return Ok(());
+        }
+        let requests = self.next_requests()?;
         let mut announce = false;
-        while room > 0 {
-            let rows = self.next_requests()?;
-            if rows.is_empty() {
+        for request in requests {
+            if room == 0 {
                 break;
             }
-            for request in rows {
-                if room == 0 {
-                    break;
-                }
-                let sent = self.outbox.len();
-                self.answer_request(request, &mut announce)?;
-                room -= (self.outbox.len() - sent) as u64;
-            }
+            let (to, sent) = (request.to, self.outbox.len());
+            self.answer_request(request, &mut announce)?;
+            self.last_answered = to;
+            room -= (self.outbox.len() - sent) as u64;
         }
         if announce {
             self.announce()?;
         }
+        self.answering = room > 0 && self.db.query_row(waiting, [], |r| r.get(0))?;
         Ok(())
     }
 
+    /// The next requests to answer, one from each member in turn. Otherwise someone who asks for
+    /// thousands would keep everyone else waiting.
     fn next_requests(&self) -> Result<Vec<Request>, Error> {
-        // Someone who asks for thousands must not make us load them all at once.
-        let rows = self
+        // Listing them this way skips over what each of them asked for.
+        let mut find = self
             .db
-            .prepare(
-                "SELECT requests.rowid, member, message, step
-                 FROM requests JOIN sent USING (post) ORDER BY requests.rowid LIMIT ?1",
-            )?
-            .query_map([MAX_MISSING as i64], |r| {
-                Ok(Request {
-                    row: r.get(0)?,
-                    to: MemberId(r.get(1)?),
-                    message: r.get(2)?,
-                    step: HeaderId(r.get(3)?),
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(rows)
+            .prepare_cached("SELECT min(member) FROM requests WHERE member > ?1")?;
+        let mut members: Vec<[u8; 32]> = Vec::new();
+        let mut last: Vec<u8> = Vec::new();
+        while let Some(member) = find.query_row([&last], |r| r.get::<_, Option<[u8; 32]>>(0))? {
+            members.push(member);
+            last = member.to_vec();
+        }
+        let next = members.partition_point(|m| *m <= self.last_answered.0);
+        members.rotate_left(next);
+
+        let each = (AGAIN_AT_ONCE / members.len().max(1)).max(1);
+        let mut requests = Vec::new();
+        for member in members {
+            let rows = self
+                .db
+                .prepare_cached(
+                    "SELECT requests.rowid, message, step
+                     FROM requests JOIN sent USING (post)
+                     WHERE member = ?1 ORDER BY requests.rowid LIMIT ?2",
+                )?
+                .query_map(params![member, each as i64], |r| {
+                    Ok(Request {
+                        row: r.get(0)?,
+                        to: MemberId(member),
+                        message: r.get(1)?,
+                        step: HeaderId(r.get(2)?),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            requests.extend(rows.into_iter().enumerate());
+        }
+        requests.sort_by_key(|(turn, _)| *turn);
+        Ok(requests.into_iter().map(|(_, request)| request).collect())
     }
 
     fn answer_request(&mut self, request: Request, announce: &mut bool) -> Result<(), Error> {
@@ -1923,7 +2022,7 @@ impl Engine {
             return Ok(false);
         };
         let shared: BTreeSet<HeaderId> = log.ancestors(position).collect();
-        let oldest = self.now().saturating_sub(CARRY_SECONDS) as i64;
+        let oldest = self.date()?.saturating_sub(CARRY_SECONDS) as i64;
         let rows: Vec<(Vec<u8>, [u8; 32])> = self
             .db
             .prepare(
@@ -1945,13 +2044,13 @@ impl Engine {
             if !done.insert(message.clone()) {
                 continue;
             }
+            // Whoever stored it was on the losing side too, so it is still waiting.
+            self.db.execute(
+                "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
+                params![self.me().0, id],
+            )?;
             if self.would_reach_someone_removed(HeaderId(step)) {
                 all = false;
-                // Whoever stored it was on the losing side too, so it is still waiting.
-                self.db.execute(
-                    "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
-                    params![self.me().0, id],
-                )?;
             } else {
                 self.post(&message, |_| Ok(()))?;
             }
@@ -2130,8 +2229,12 @@ impl Engine {
     pub fn expire(&mut self) -> Result<(), Error> {
         let now = self.now();
         let limit = now.saturating_sub(CARRY_SECONDS) as i64;
-        if self.clock_was_ahead(now)? {
+        let was_ahead = self.clock_was_ahead(now)?;
+        if was_ahead {
             self.start_the_week_now(now)?;
+        }
+        if was_ahead || now > meta_number(&self.db, LATEST)?.unwrap_or(0) {
+            set_meta(&self.db, LATEST, &now.to_le_bytes())?;
         }
         // We can no longer look for these, so ask for them instead.
         self.db.execute(
@@ -2147,11 +2250,27 @@ impl Engine {
         if let Some(group) = &mut self.group {
             forget_old_keys(&self.db, group, now)?;
         }
-        self.compare_again |= std::mem::take(&mut self.refused);
+        self.retry_refused()?;
         self.together(|engine| {
             engine.ask_again()?;
             engine.send_again()
         })
+    }
+
+    /// Has peers compare lists again once there is enough room for what we turned away.
+    fn retry_refused(&mut self) -> Result<(), Error> {
+        let since = self.date()?.saturating_sub(CARRY_SECONDS);
+        for whose in self.refused.clone() {
+            let used = match whose {
+                Some(author) => count_from(&self.db, author, since)?,
+                None => count_unknown(&self.db, true, since)?,
+            };
+            if used + WORTH_ASKING <= MAX_SHARE {
+                self.refused.remove(&whose);
+                self.compare_again = true;
+            }
+        }
+        Ok(())
     }
 
     /// Whether we have had dates later than now for so long that they must be wrong, not the clock.
@@ -2163,6 +2282,7 @@ impl Engine {
             [now as i64, (now + INVITE_SECONDS) as i64],
             |r| r.get(0),
         )?;
+        let later = later || self.date()? > now;
         let noticed = meta_number(&self.db, CLOCK_BACK)?;
         match noticed {
             Some(_) if !later => {
@@ -2182,8 +2302,11 @@ impl Engine {
     /// Otherwise what we stored while the clock was ahead would be kept for far too long.
     fn start_the_week_now(&self, now: u64) -> Result<(), Error> {
         let (now, invites) = (now as i64, (now + INVITE_SECONDS) as i64);
-        self.db
-            .execute("UPDATE posts SET received = ?1 WHERE received > ?1", [now])?;
+        // Those we no longer carry are not part of this week.
+        self.db.execute(
+            "UPDATE posts SET received = iif(body IS NULL, ?2, ?1) WHERE received > ?1",
+            [now, now - CARRY_SECONDS as i64 - 1],
+        )?;
         self.db
             .execute("UPDATE epochs SET ended = ?1 WHERE ended > ?1", [now])?;
         self.db.execute(
