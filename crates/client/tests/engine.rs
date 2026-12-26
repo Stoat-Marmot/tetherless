@@ -1948,3 +1948,128 @@ fn an_author_who_is_invited_back_is_asked_again() {
         assert_eq!(c.texts(), ["hi"], "Carol invites: {carol_invites}");
     }
 }
+
+/// Their app then calls `catch_up` a few times, as it would over this many seconds.
+fn later(group: &mut [&mut Peer], seconds: u64) {
+    for _ in 0..4 {
+        for p in group.iter_mut() {
+            p.engine.clock_offset += seconds / 4;
+            p.engine.catch_up().unwrap();
+        }
+        sync(group);
+    }
+}
+
+/// Sending it again would let whoever was added read it, though nobody needs it.
+#[test]
+fn a_message_everyone_has_is_not_sent_again_when_someone_is_added() {
+    for returning in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        // At the same moment, so Bob's change loses, and Dave has to ask for what he said.
+        b.engine.remove(c.id()).unwrap();
+        b.say("about Carol");
+        for _ in 0..3 {
+            later(&mut [&mut a, &mut b, &mut d], 240);
+            if a.engine.needs_repair().unwrap() {
+                a.engine.repair().unwrap();
+            }
+        }
+        later(&mut [&mut a, &mut b, &mut d], 4000);
+        assert_eq!((a.texts(), d.texts()), (b.texts(), b.texts()));
+        assert!(!a.engine.is_member(c.id()));
+
+        give(&a, &mut c);
+        let mut stranger = Peer::new(9);
+        let added = if returning { &mut c } else { &mut stranger };
+        admit(&mut a, &mut [&mut *added]);
+        later(&mut [&mut a, &mut b, &mut d, &mut *added], 4000);
+        assert_eq!(added.texts(), Vec::<String>::new(), "back: {returning}");
+    }
+}
+
+/// Asking for a copy means it could not be read, so having it is no reason to refuse.
+#[test]
+fn a_copy_that_could_not_be_read_is_sent_again() {
+    let [mut a, _b, c, _d] = four();
+    let first = a.say_and_find("hi");
+    // Restarting answers a request, at a new step each time.
+    let ask = |mut a: Peer, n: u8, post: PostId| {
+        admit(&mut a, &mut [&mut Peer::new(n)]);
+        let before = a.engine.post_ids().unwrap();
+        let mut a = a.restart_with_requests(&[c.id()], post);
+        a.engine.set_address([1; 32], RELAY.into()).unwrap();
+        a.engine.catch_up().unwrap();
+        a.engine.expire().unwrap();
+        let after = a.engine.post_ids().unwrap();
+        // The address is sent too, in a post of its own.
+        let new: Vec<PostId> = after.difference(&before).copied().collect();
+        let waiting = a.engine.unconfirmed_posts().unwrap();
+        let copy = new.into_iter().find(|id| waiting.contains(id));
+        (a, copy)
+    };
+    let (a, second) = ask(a, 11, first);
+    let second = second.expect("sent again");
+    let (a, none) = ask(a, 12, first);
+    assert_eq!(none, None, "Carol can read the second copy");
+    let (_, third) = ask(a, 13, second);
+    assert!(third.is_some(), "but not if she asks for that one");
+}
+
+/// Old junk must not hold up a request for a message someone really missed.
+#[test]
+fn when_someone_is_back_new_requests_go_first_and_very_old_ones_are_left() {
+    let [mut a, _b, _c, mut d] = four();
+    a.engine.clock_offset = 100 * DAY;
+    a.engine.remove(d.id()).unwrap();
+    give(&a, &mut d);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let now = now + 100 * DAY as i64;
+    // Asked for before: 3. Could not be read: 2.
+    let add = |n: i64, days: i64, state: i64| {
+        db.execute(
+            "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, ?3)",
+            params![
+                format!("{n:032}").into_bytes(),
+                now - days * DAY as i64,
+                state
+            ],
+        )
+        .unwrap();
+    };
+    db.execute_batch("BEGIN").unwrap();
+    add(0, 36, 3);
+    (1..=600).for_each(|n| add(n, 34, 3));
+    add(601, 0, 2);
+    db.execute_batch("COMMIT").unwrap();
+    let state = |n: i64| -> i64 {
+        db.query_row(
+            "SELECT state FROM posts WHERE id = ?1",
+            [format!("{n:032}").into_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    admit(&mut a, &mut [&mut Peer::new(9)]);
+    assert_eq!((state(1), state(601)), (3, 3), "a stranger answers nothing");
+    db.execute(
+        "UPDATE posts SET state = 2 WHERE id = ?1",
+        [format!("{:032}", 601).into_bytes()],
+    )
+    .unwrap();
+    a.engine.clock_offset += 60;
+    admit(&mut a, &mut [&mut d]);
+    assert_eq!(state(601), 3, "asked for first");
+    let waiting: i64 = db
+        .query_row("SELECT count(*) FROM posts WHERE state = 6", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(waiting, 101, "the rest of the 600");
+    assert_eq!(state(0), 3, "given up on");
+}

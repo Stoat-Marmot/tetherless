@@ -798,11 +798,7 @@ impl World {
                         DELIVERIES_CHECKED.fetch_add(1, Relaxed);
                     } else {
                         DELIVERIES_EXCUSED.fetch_add(1, Relaxed);
-                        let author_left = !roster.members().contains(&self.see(said.author).me());
-                        let lost = restored && !has_own;
-                        let excused = waits || author_left || lost || !can_repair;
                         assert!(!author_can_help || waits, "{p} never got {:?}", said.text);
-                        assert!(excused, "{p} never got {:?}, for no reason", said.text);
                     }
                 }
                 let counted = self.counted.get(&(said.author, me));

@@ -92,3 +92,6 @@ Fix it, add a test, and add a line here.
 | A message still said "waiting" after the app had stopped sending it | Arrives late |
 | A random test failed because it did not expect an invite to lose to someone who outranks the inviter | Arrives late |
 | If an author was removed and invited back, a message someone had asked for arrived up to a week late | Arrives late |
+| Asking again when someone was added made authors send old messages that everyone already had, and the new person could read them | Runs twice |
+| Repeated requests for old junk held up a request for a message someone really missed | Is hostile |
+| A check in the random group test could never fail | Watch each new test fail |

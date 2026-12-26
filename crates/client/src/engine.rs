@@ -56,6 +56,8 @@ const REQUESTED: i64 = 3;
 const FAR: i64 = 4;
 /// Sent before we joined, or while we were removed. We only carry it, and it has its own limit.
 const NOT_OURS: i64 = 5;
+/// Asked for before, and to be asked for again, after any we have not asked for yet.
+const ASK_ONCE_MORE: i64 = 6;
 /// Most of our own share that sending messages again may use. Otherwise someone who keeps asking
 /// could use all of it, and nobody would take our new messages.
 const MAX_AGAIN: u64 = MAX_SHARE / 2;
@@ -165,6 +167,7 @@ type Visible = (
 /// Someone asked for one of our posts, because they could not read it.
 struct Request {
     row: i64,
+    post: PostId,
     to: MemberId,
     message: Vec<u8>,
     step: HeaderId,
@@ -539,7 +542,7 @@ impl Engine {
     /// Older versions did not mark posts that were never meant for us, and would ask for them.
     fn sort_out_old_posts(&mut self) -> Result<(), Error> {
         let Some(log) = &self.log else { return Ok(()) };
-        for state in [UNREADABLE, REQUESTED] {
+        for state in [UNREADABLE, REQUESTED, ASK_ONCE_MORE] {
             let steps: Vec<[u8; 32]> = self
                 .db
                 .prepare("SELECT DISTINCT step FROM posts WHERE state = ?1")?
@@ -995,7 +998,7 @@ impl Engine {
         save_step(&tx, id, &signed.encode(), Some(&payload))?;
         let added = changes.iter().any(|c| matches!(c, Change::Add(_)));
         epoch_ended(&tx, date)?;
-        if added {
+        if brings_back(log, &signed.header) {
             ask_whoever_is_back(&tx, date)?;
         }
         forget_old_keys(&tx, group, now)?;
@@ -1594,8 +1597,8 @@ impl Engine {
             self.together(Self::answer_requests)?;
         }
         let waiting: bool = self.db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM posts WHERE state IN (?1, ?2, ?3))",
-            params![PENDING, UNREADABLE, FAR],
+            "SELECT EXISTS (SELECT 1 FROM posts WHERE state IN (?1, ?2, ?3, ?4))",
+            params![PENDING, UNREADABLE, FAR, ASK_ONCE_MORE],
             |r| r.get(0),
         )?;
         let now = self.now();
@@ -1635,6 +1638,7 @@ impl Engine {
             let payload = self.payload(next)?.ok_or(Error::Damaged)?;
             let joins = adds(&header, me);
             let added = header.changes.iter().any(|c| matches!(c, Change::Add(_)));
+            let back = brings_back(log, &header);
             let was_member = self.is_in_group();
             let (now, date) = (self.now(), self.date()?);
 
@@ -1662,7 +1666,7 @@ impl Engine {
                     )?;
                 } else if roster.members().contains(&me) {
                     epoch_ended(&tx, date)?;
-                    if added {
+                    if back {
                         ask_whoever_is_back(&tx, date)?;
                     }
                 }
@@ -1968,7 +1972,7 @@ impl Engine {
             let rows = self
                 .db
                 .prepare_cached(
-                    "SELECT requests.rowid, message, step
+                    "SELECT requests.rowid, message, step, post
                      FROM requests JOIN sent USING (post)
                      WHERE member = ?1 ORDER BY requests.rowid LIMIT ?2",
                 )?
@@ -1978,6 +1982,7 @@ impl Engine {
                         to: MemberId(member),
                         message: r.get(1)?,
                         step: HeaderId(r.get(2)?),
+                        post: PostId(r.get(3)?),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1988,11 +1993,13 @@ impl Engine {
     }
 
     fn answer_request(&mut self, request: Request, announce: &mut bool) -> Result<(), Error> {
+        let again = self.already_sent_again(&request)?;
         let Request {
             row,
             to,
             message,
             step,
+            ..
         } = request;
         self.db
             .execute("DELETE FROM requests WHERE rowid = ?1", [row])?;
@@ -2003,7 +2010,6 @@ impl Engine {
         if !entitled || !self.is_member(to) {
             return Ok(());
         }
-        let again = self.already_sent_again(&message, self.position.ok_or(Error::NotMember)?)?;
         match postcard::from_bytes(&message) {
             _ if again => {}
             // An old address would replace the current one.
@@ -2015,19 +2021,46 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether a message was already sent again at this step. Once per epoch is enough, however many
-    /// people ask. The first copy does not count, since that may be the one they could not read.
-    fn already_sent_again(&self, message: &[u8], step: HeaderId) -> Result<bool, Error> {
+    /// Whether a message was already sent again so that this person can read it. They may ask again
+    /// anyway, since they cannot tell that a message answers their request. Another copy would
+    /// cost everyone, and whoever joined in the meantime could read it.
+    fn already_sent_again(&self, request: &Request) -> Result<bool, Error> {
+        let Request {
+            to, message, post, ..
+        } = request;
+        let (Some(log), Some(position)) = (&self.log, self.position) else {
+            return Err(Error::NotMember);
+        };
+        // The steps since they last got fresh keys. They can read what was sent at any of these.
+        let mut readable = BTreeSet::new();
+        for at in log.ancestors(position) {
+            if !log.roster_at(at).is_some_and(|r| r.members().contains(to)) {
+                break;
+            }
+            readable.insert(at.0);
+            if log.get(at).is_some_and(|s| adds(&s.header, *to)) {
+                break;
+            }
+        }
         // The start has the message's random ID, and there is an index on it.
-        let steps: Vec<[u8; 32]> = self
-            .db
-            .prepare(
-                "SELECT step FROM sent
-                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1 ORDER BY rowid",
-            )?
-            .query_map([message], |r| r.get(0))?
+        let mut find = self.db.prepare(
+            "SELECT sent.step, body IS NOT NULL, post = ?2 FROM sent LEFT JOIN posts ON id = post
+             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+             ORDER BY sent.rowid",
+        )?;
+        let copies: Vec<([u8; 32], bool, bool)> = find
+            .query_map(params![message, post.0], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<_, _>>()?;
-        Ok(steps.iter().skip(1).any(|s| *s == step.0))
+        // Once per epoch is enough, however many people ask. The first copy does not count, since
+        // that may be the one they could not read.
+        let now = copies.iter().skip(1).any(|(step, ..)| *step == position.0);
+        // Nor does the one they ask for, or any before it.
+        let later = copies.iter().skip_while(|(_, _, asked)| !asked).skip(1);
+        let carried =
+            |(step, carried, _): &([u8; 32], bool, bool)| *carried && readable.contains(step);
+        Ok(now || later.into_iter().any(carried))
     }
 
     /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
@@ -2104,10 +2137,14 @@ impl Engine {
         }
         let ids: Vec<[u8; 32]> = self
             .db
-            .prepare("SELECT id FROM posts WHERE state IN (?1, ?2) ORDER BY seq LIMIT ?3")?
-            .query_map(params![PENDING, UNREADABLE, MAX_MISSING as i64], |r| {
-                r.get(0)
-            })?
+            .prepare(
+                "SELECT id FROM posts WHERE state IN (?1, ?2, ?3)
+                 ORDER BY state = ?3, seq LIMIT ?4",
+            )?
+            .query_map(
+                params![PENDING, UNREADABLE, ASK_ONCE_MORE, MAX_MISSING as i64],
+                |r| r.get(0),
+            )?
             .collect::<Result<_, _>>()?;
         if ids.is_empty() {
             return Ok(());
@@ -2343,7 +2380,7 @@ impl Engine {
              AND (?3 - received) / ?5 > max(0, ?4 - received) / ?5
              AND max(0, ?4 - received) / ?5 < ?6",
             params![
-                UNREADABLE,
+                ASK_ONCE_MORE,
                 REQUESTED,
                 now as i64,
                 last as i64,
@@ -2356,15 +2393,25 @@ impl Engine {
     }
 }
 
-/// Someone was added. They may be the author of posts we asked for while they were out, and nobody
+/// Someone came back. They may be the author of posts we asked for while they were out, and nobody
 /// else could answer. Posts we have given up on stay that way.
 fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
     let oldest = now.saturating_sub(CARRY_SECONDS * (ASK_AGAIN as u64 + 1));
     db.execute(
         "UPDATE posts SET state = ?1 WHERE state = ?2 AND received >= ?3",
-        params![UNREADABLE, REQUESTED, oldest as i64],
+        params![ASK_ONCE_MORE, REQUESTED, oldest as i64],
     )?;
     Ok(())
+}
+
+/// Whether a step adds someone who was a member before.
+fn brings_back(log: &Log, header: &Header) -> bool {
+    let was_member = |id| {
+        let mut before = header.parent.into_iter().flat_map(|p| log.ancestors(p));
+        before.any(|at| log.roster_at(at).is_some_and(|r| r.members().contains(id)))
+    };
+    let mut changes = header.changes.iter();
+    changes.any(|c| matches!(c, Change::Add(id) if was_member(id)))
 }
 
 /// Whether a step gives this member fresh keys through a welcome.
