@@ -10,7 +10,7 @@ use tetherless_fuzz::{damage, variant};
 static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let real = vec![
         variant(0, &([7u8; 16], 1_800_000_000u64, "hello")),
-        variant(1, &([7u8; 32], "https://relay.example/")),
+        variant(1, &([7u8; 32], "https://relay.example/", 1_800_000_000u64)),
         variant(2, &vec![[7u8; 32]; 3]),
         variant(
             3,

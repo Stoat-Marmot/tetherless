@@ -21,5 +21,8 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+openmls = { version = "0.10", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential.workspace = true
+openmls_traits.workspace = true
 proptest.workspace = true
 tempfile = "3"

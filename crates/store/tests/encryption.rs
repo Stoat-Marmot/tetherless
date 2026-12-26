@@ -112,3 +112,13 @@ fn a_profile_from_an_older_version_is_updated() {
         }
     }
 }
+
+/// The power can go while the key is being saved. It only counts once it is complete.
+#[test]
+fn a_key_that_was_only_half_saved_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("profile.key.new"), b"half").unwrap();
+    write_secret(dir.path(), Some("correct horse"));
+    assert!(read_secret(dir.path(), Some("correct horse")).is_ok());
+    assert!(!dir.path().join("profile.key.new").exists());
+}

@@ -7,6 +7,7 @@ mod common;
 
 use std::{
     hint::black_box,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -103,6 +104,12 @@ fn community(size: u8) -> Vec<Peer> {
     others
 }
 
+/// Another speed test starting or stopping during a measurement would change it.
+fn take_turns() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 type Times = Vec<(&'static str, Duration)>;
 
 fn time<T>(times: &mut Times, job: &'static str, mut work: impl FnMut() -> T) {
@@ -163,7 +170,12 @@ fn add_history(peer: &Peer, ids: std::ops::Range<u32>, still_carried: bool) {
         .unwrap();
         db.execute(
             "INSERT INTO messages (author, id, sent, text, held) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![peer.id().0, id, received as i64, "An ordinary message."],
+            params![
+                peer.id().0,
+                &id[..16],
+                received as i64,
+                "An ordinary message."
+            ],
         )
         .unwrap();
         db.execute(
@@ -190,6 +202,7 @@ fn ask_for_history(peer: &Peer, from: MemberId, ids: std::ops::Range<u32>) {
 
 #[test]
 fn this_weeks_messages_do_not_slow_down_new_ones() {
+    let _turn = take_turns();
     let mut group = community(2);
     let [a, b] = &mut group[..] else {
         unreachable!()
@@ -217,6 +230,7 @@ fn this_weeks_messages_do_not_slow_down_new_ones() {
 
 #[test]
 fn years_of_history_do_not_slow_down_everyday_use() {
+    let _turn = take_turns();
     let mut group = community(2);
     let years = if full() { 1_000_000 } else { 80_000 };
     let mut measure = |ids| {
@@ -249,9 +263,32 @@ fn years_of_history_do_not_slow_down_everyday_use() {
     compare("years of history", &before, &after, 3);
 }
 
+/// Someone who is often alone online has many messages that nobody ever confirmed. They stay that way.
+#[test]
+fn old_unconfirmed_messages_do_not_slow_down_comparing_lists() {
+    let _turn = take_turns();
+    let mut group = community(2);
+    let a = &mut group[0];
+    let many = if full() { 400_000 } else { 80_000 };
+    let measure = |ids| {
+        add_history(a, ids, false);
+        let db = tetherless_store::open(&a.profile.path(), None).unwrap();
+        db.execute("UPDATE messages SET held = 0", []).unwrap();
+        let mut times = Times::new();
+        time(&mut times, "finding unconfirmed ones", || {
+            a.engine.unconfirmed_posts().unwrap()
+        });
+        times
+    };
+    let before = measure(0..1_000);
+    let after = measure(1_000..many);
+    compare("unconfirmed messages", &before, &after, 3);
+}
+
 /// The keys of replaced versions of the group are saved together, every time any of them changes.
 #[test]
 fn many_member_changes_do_not_slow_down_messages() {
+    let _turn = take_turns();
     let mut group = community(2);
     let [a, b] = &mut group[..] else {
         unreachable!()
@@ -280,6 +317,7 @@ fn many_member_changes_do_not_slow_down_messages() {
 
 #[test]
 fn a_full_group_is_not_much_slower_than_a_pair() {
+    let _turn = take_turns();
     let measure = |size| {
         let mut group = community(size);
         let [a, b, ..] = &mut group[..] else {
@@ -295,6 +333,7 @@ fn a_full_group_is_not_much_slower_than_a_pair() {
 /// ask for them. Anyone could send thousands.
 #[test]
 fn messages_waiting_to_be_asked_for_do_not_slow_down_new_ones() {
+    let _turn = take_turns();
     let mut group = community(2);
     let [a, b] = &mut group[..] else {
         panic!("two people")
@@ -327,6 +366,7 @@ fn messages_waiting_to_be_asked_for_do_not_slow_down_new_ones() {
 /// Everyone announces their address now and then, and all of those say the same.
 #[test]
 fn old_announcements_do_not_slow_down_answering() {
+    let _turn = take_turns();
     let mut group = community(2);
     let [a, b] = &mut group[..] else {
         unreachable!()

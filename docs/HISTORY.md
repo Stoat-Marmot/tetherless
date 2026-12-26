@@ -12,6 +12,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2026-12-25 | First test between two homes. It passed |
 | 2026-12-26 | Tests that try random groups ([6](https://github.com/Stoat-Marmot/tetherless/pull/6)), large histories and damaged data ([7](https://github.com/Stoat-Marmot/tetherless/pull/7)) |
 | 2026-12-26 | Limits on stored messages ([8](https://github.com/Stoat-Marmot/tetherless/pull/8)), safer requests for missed messages ([9](https://github.com/Stoat-Marmot/tetherless/pull/9)), and a check before sending a message again when someone new could read it ([10](https://github.com/Stoat-Marmot/tetherless/pull/10)) |
+| 2026-12-26 | Documents say plainly what is built and what is planned ([11](https://github.com/Stoat-Marmot/tetherless/pull/11)). `/stats` shows connection quality and how fast messages are confirmed ([12](https://github.com/Stoat-Marmot/tetherless/pull/12)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 

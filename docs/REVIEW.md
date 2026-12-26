@@ -11,8 +11,8 @@ Tests written by the person who wrote the code share that person's blind spots. 
 | **Is huge** | Thousands of messages, 2,000 steps, 12 people, the largest item allowed |
 | **Arrives late** | Out of order, only partly, or never. What tells the user? |
 | **Stops halfway** | Killed, a panic, or a full disk, between any two lines. What is saved, and what was already sent? |
-| **Is hostile** | From a stranger, a member, a removed member or a demoted admin. What does one small item cost everyone else? |
-| **Has the wrong time** | A clock hours or years out, or one that moves backwards |
+| **Is hostile** | From a stranger, a member, a removed member or a demoted admin. What does one small item cost everyone else? What if it is properly signed, but odd? |
+| **Has the wrong time** | A clock hours or years out, or one that moves backwards. Does a library read the clock, or have a time limit of its own, where our tests cannot move it? |
 | **Fails quietly** | Is any error ignored? Would the user, or a test, ever know? |
 
 Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, invite or IP address reaches a log.
@@ -21,7 +21,7 @@ Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, 
 
 - Watch each new test fail without the change it is for.
 - Compare speeds with the same job on the same machine, never with a fixed time.
-- Anything that reads data from other people needs a target in `fuzz/`.
+- Anything that reads data from other people needs a target in `fuzz/`. If a format changes, change its example there too.
 - If the change adds something a person or an attacker can do, add it to `crates/client/tests/random_group.rs`.
 - Changes to encryption, networking or saving also need a reviewer who has not heard the author's reasoning.
 
@@ -111,3 +111,21 @@ Fix it, add a test, and add a line here.
 | A clock that had been a year ahead stopped the weekly requests for a missed message | Has the wrong time |
 | Thousands of answers from one author left no room to note a message we still needed, or that we had since read it | Is huge |
 | The long version of a speed test had never passed, because it left no room for what it measured | Break the code and see if a test fails |
+| About 84 days after an ordinary member joined, nobody could join or be added back, because the encryption library refuses old joining keys | Has the wrong time |
+| A PC clock over an hour behind could lock its owner out when someone joined | Has the wrong time |
+| A message could go missing if another arrived at the same instant, and an answer could miss the only person connected | Two things at once, with only two people |
+| A member could cut the owner off with a joining key too large for anyone else to accept | Is hostile |
+| A member could strand everyone who was offline with a joining key that lasted seconds | Is hostile |
+| A member could stop all repairs by copying someone's joining key | Is hostile |
+| A member could stop anyone new joining with a key copied from inside the group's key tree | Is hostile |
+| A member could keep someone locked out by copying their request and passing the copy on first | Is hostile |
+| An admin could make someone look removed while they kept the group's keys | Is hostile |
+| A member could have an 8 MB request sent to everyone again and again | Is hostile |
+| A message from the losing side of a split still showed as delivered if its author was away for over a week | Arrives late |
+| After a join that failed, the profile could not create a group | Stops halfway |
+| If a save failed, nothing was sent and nobody was told | Fails quietly |
+| An old address that arrived late replaced a newer one | Arrives late |
+| After putting back an old profile, others could keep an address its owner had left | Is old |
+| A power cut just after the first start could lose the key to the profile | Stops halfway |
+| Messages that nobody ever confirmed slowed down every connection a little more each year | Is huge |
+| Someone who had been removed was told to "try again shortly" when they typed | Fails quietly |
