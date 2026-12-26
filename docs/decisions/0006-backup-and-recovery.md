@@ -1,6 +1,6 @@
 # 0006: Backup and recovery
 
-Date: 2026-12-25. The project owner approved this for M2a, the simple desktop app. The details below are proposed.
+Date: 2026-12-25. Status: approved by the project owner for M2a, the simple desktop app. Not built. [0009](0009-stolen-profiles-and-moving.md) adds safe moves between PCs.
 
 ## Problem
 
@@ -24,4 +24,4 @@ An identity exists only on one PC. If that PC is lost, a member has to be invite
 
 ## Still to decide
 
-- How an owner recovers when there is no other admin to add them back. Until that is solved, the app should urge the owner to appoint one.
+- How an owner recovers when there is no other admin to add them back. The plan is for a stuck owner or admin to rejoin by themselves with new keys, in a way everyone sees, but only when no working admin can help. An experiment must first show that this works with our cipher suite. Until then, the app should urge the owner to appoint an admin.

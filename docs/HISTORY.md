@@ -1,0 +1,30 @@
+# History
+
+What was built when, and ideas we turned down. Dates are in UTC.
+
+## Built
+
+| Date | What |
+|---|---|
+| 2026-12-25 | **M0.** Project foundation, and proof that post-quantum connections, hidden IP addresses, group repair and 510 kbps audio work on one PC ([results](decisions/0001-m0-spike-results.md)) |
+| 2026-12-25 | **M1.** Encrypted group text from the command line, with a signed log of who is in the group and an encrypted profile ([pull request 1](https://github.com/Stoat-Marmot/tetherless/pull/1)) |
+| 2026-12-25 | Limits on filling the group's log ([3](https://github.com/Stoat-Marmot/tetherless/pull/3)), faster history ([4](https://github.com/Stoat-Marmot/tetherless/pull/4)), and noticing an old copy of a profile before it uses message keys twice ([5](https://github.com/Stoat-Marmot/tetherless/pull/5)) |
+| 2026-12-25 | First test between two homes. It passed |
+| 2026-12-26 | Tests that try random groups ([6](https://github.com/Stoat-Marmot/tetherless/pull/6)), large histories and damaged data ([7](https://github.com/Stoat-Marmot/tetherless/pull/7)) |
+| 2026-12-26 | Limits on stored messages ([8](https://github.com/Stoat-Marmot/tetherless/pull/8)), safer requests for missed messages ([9](https://github.com/Stoat-Marmot/tetherless/pull/9)), and a check before sending a message again when someone new could read it ([10](https://github.com/Stoat-Marmot/tetherless/pull/10)) |
+
+The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
+
+## Turned down
+
+| Idea | Why |
+|---|---|
+| Ed25519 signatures for group messages | A future quantum computer could forge them ([0002](decisions/0002-mls-ciphersuite.md)) |
+| Picking the winner of a split by comparing tags | An admin could retry until they won ([0004](decisions/0004-community-log.md)) |
+| A server that someone has to rent or keep on | Members carry each other's messages instead ([0003](decisions/0003-member-carried-delivery.md)) |
+| Optional updates | Old versions may have known security problems ([0005](decisions/0005-updates-from-github.md)) |
+| A Windows publisher certificate | The cost. Windows may warn about the app or block it ([0005](decisions/0005-updates-from-github.md)) |
+| Hiding restricted channels without separate keys | A modified app could read them ([0007](decisions/0007-restricted-channels.md)) |
+| Internet time services | They see IP addresses, and ordinary internet time can be faked ([0008](decisions/0008-named-successor.md)) |
+| A VPN built into the app | It adds little over an ordinary VPN, and a gap would leak an address the user thinks is hidden ([0010](decisions/0010-relays-and-ip-addresses.md)) |
+| A second voice codec, or codec plugins | More code that reads untrusted data, for little gain ([0011](decisions/0011-replaceable-voice-codec.md)) |

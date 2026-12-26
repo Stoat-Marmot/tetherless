@@ -1,9 +1,22 @@
 # Security policy
 
-This project is experimental and has not been independently audited.
+This project is experimental and has not been independently audited. Only the newest code on `main` gets fixes.
 
-Report vulnerabilities privately: open the repository's **Security** tab and choose **Report a vulnerability**.
-Do not open a public issue.
+## Reporting a problem
+
+Report it privately: open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a public issue.
+
+Please include:
+
+- What someone could do with it, and what they would need first, such as being a member of the group
+- The commit you looked at
+- Steps or a test that shows it, if you have one
+
+Use made-up data. Never include real keys, invites, messages, IP addresses or a real profile.
+
+This is a small hobby project, so we cannot promise how fast we will answer. Please give us a chance to fix the problem before you publish it. We will describe it openly once it is fixed, and credit you if you want. There is no bug bounty.
+
+Problems we already know about are in the [threat model](docs/THREAT_MODEL.md#known-weaknesses).
 
 ## Rules for contributors
 
