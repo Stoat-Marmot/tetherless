@@ -82,3 +82,24 @@ fn a_planted_wal_file_is_refused() {
         Err(Error::UnexpectedWal)
     ));
 }
+
+/// Profiles made before posts had an author still open, and gain the column.
+#[test]
+fn a_profile_from_an_older_version_is_updated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute_batch(
+        "DROP INDEX posts_by_author;
+         ALTER TABLE posts DROP COLUMN author;
+         INSERT INTO posts (id, step, received, state) VALUES (x'01', x'02', 3, 1);",
+    )
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let db = tetherless_store::open(dir.path(), None).unwrap();
+        let old: bool = db
+            .query_row("SELECT author IS NULL FROM posts", [], |r| r.get(0))
+            .unwrap();
+        assert!(old);
+    }
+}

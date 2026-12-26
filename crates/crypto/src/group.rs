@@ -33,6 +33,11 @@ const GROUP_DOMAIN: &[u8] = b"tetherless/group/0\0";
 /// How long an epoch's keys are kept after the next one replaces it, so late messages can still
 /// be read.
 pub const KEEP_EPOCHS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Most missed messages from one person that `decrypt` skips to read a newer one. Each costs a
+/// little work, even if the message turns out to be fake.
+const MAX_SKIP: u32 = 2_000;
+/// The same for `decrypt_far`.
+const MAX_FAR_SKIP: u32 = 100_000;
 /// Message lengths are rounded up to a multiple of this.
 const PADDING: usize = 256;
 /// Largest encoded payload accepted from the network.
@@ -167,8 +172,11 @@ fn owner(claimed: &[u8], key: &[u8]) -> Result<MemberId, Error> {
 fn unreadable<E>(error: &ProcessMessageError<E>) -> Error {
     match error {
         ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
-            MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
-        )) => Error::KeyAlreadyUsed,
+            MessageDecryptionError::SecretTreeError(e),
+        )) if *e == SecretTreeError::SecretReuseError => Error::KeyAlreadyUsed,
+        ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+            MessageDecryptionError::SecretTreeError(e),
+        )) if *e == SecretTreeError::TooDistantInTheFuture => Error::TooFarAhead,
         ProcessMessageError::StorageError(_) => Error::Storage,
         _ => Error::BadGroupData,
     }
@@ -188,18 +196,15 @@ fn member_id(member: &Member) -> Result<MemberId, Error> {
     )
 }
 
-fn ratchets() -> SenderRatchetConfiguration {
+fn create_config(skip: u32) -> MlsGroupCreateConfig {
     // Messages can be carried by different people, so they may arrive far out of order.
-    SenderRatchetConfiguration::new(256, 2000)
-}
-
-fn create_config() -> MlsGroupCreateConfig {
+    let ratchets = SenderRatchetConfiguration::new(256, skip);
     MlsGroupCreateConfig::builder()
         .ciphersuite(SUITE)
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .padding_size(PADDING)
         .set_past_epoch_deletion_policy(PastEpochDeletionPolicy::KeepAll)
-        .sender_ratchet_configuration(ratchets())
+        .sender_ratchet_configuration(ratchets)
         .use_ratchet_tree_extension(true)
         .build()
 }
@@ -212,7 +217,7 @@ impl Group {
         mls: &Mls<S>,
         me: &Identity,
     ) -> Result<(Self, [u8; 32]), Error> {
-        let group = MlsGroup::new(mls, me.signer(), &create_config(), credential(me))
+        let group = MlsGroup::new(mls, me.signer(), &create_config(MAX_SKIP), credential(me))
             .map_err(|_| Error::Group)?;
         let hash = hash_group_id(group.group_id());
         Ok((Self(group), hash))
@@ -365,7 +370,7 @@ impl Group {
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             return Err(Error::BadGroupData);
         };
-        let create = create_config();
+        let create = create_config(MAX_SKIP);
         let config: &MlsGroupJoinConfig = create.join_config();
         let processed = ProcessedWelcome::new_from_welcome(mls, config, welcome)
             .map_err(|e| cannot_join(&e))?;
@@ -402,7 +407,34 @@ impl Group {
             .map_err(|_| Error::Group)
     }
 
+    /// Like `decrypt`, but looks much further ahead. A fake message can make this take about a
+    /// second, so do it rarely.
+    pub fn decrypt_far<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+        step: HeaderId,
+        roster: &Roster,
+        body: &[u8],
+    ) -> Result<(MemberId, Vec<u8>), Error> {
+        self.set_skip(mls, MAX_FAR_SKIP)?;
+        let opened = self.decrypt(mls, step, roster, body)?;
+        self.set_skip(mls, MAX_SKIP)?;
+        Ok(opened)
+    }
+
+    fn set_skip<S: StorageProvider<CURRENT_VERSION>>(
+        &mut self,
+        mls: &Mls<S>,
+        skip: u32,
+    ) -> Result<(), Error> {
+        self.0
+            .set_configuration(&mls.storage, create_config(skip).join_config())
+            .map_err(|_| Error::Storage)
+    }
+
     /// Returns the proven author and the text.
+    ///
+    /// After an error, reload the group from storage and discard the transaction.
     pub fn decrypt<S: StorageProvider<CURRENT_VERSION>>(
         &mut self,
         mls: &Mls<S>,

@@ -71,6 +71,20 @@ pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+/// Adds what profiles made by older versions lack.
+fn add_columns(db: &Connection) -> Result<(), Error> {
+    let lacks_author: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('posts'))
+         AND NOT EXISTS (SELECT 1 FROM pragma_table_info('posts') WHERE name = 'author')",
+        [],
+        |r| r.get(0),
+    )?;
+    if lacks_author {
+        db.execute_batch("ALTER TABLE posts ADD COLUMN author BLOB")?;
+    }
+    Ok(())
+}
+
 /// Opens a profile, creating it if the folder has none.
 pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error> {
     fs::create_dir_all(folder)?;
@@ -110,6 +124,7 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
     SqliteStorageProvider::<Json, _>::new(&mut db)
         .run_migrations()
         .map_err(|_| Error::Migration)?;
+    add_columns(&db)?;
     db.execute_batch(include_str!("schema.sql"))?;
     Ok(db)
 }

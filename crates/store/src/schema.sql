@@ -19,14 +19,17 @@ CREATE TABLE IF NOT EXISTS posts (
     step     BLOB NOT NULL,
     body     BLOB,
     received INTEGER NOT NULL,
-    state    INTEGER NOT NULL
+    state    INTEGER NOT NULL,
+    author   BLOB -- Known once we have read it.
 ) STRICT;
 
 -- Without these, every new message means reading every stored one.
-CREATE INDEX IF NOT EXISTS posts_by_state ON posts (state);
+DROP INDEX IF EXISTS posts_by_state;
+CREATE INDEX IF NOT EXISTS posts_by_step ON posts (state, step);
 CREATE INDEX IF NOT EXISTS posts_carried ON posts (id) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_by_age ON posts (received) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_received ON posts (received, id);
+CREATE INDEX IF NOT EXISTS posts_by_author ON posts (author, received, state);
 
 -- Readable history. The author and message ID together stop duplicates.
 CREATE TABLE IF NOT EXISTS messages (
@@ -38,6 +41,8 @@ CREATE TABLE IF NOT EXISTS messages (
     held    INTEGER NOT NULL DEFAULT 0,
     UNIQUE (author, id)
 ) STRICT;
+
+CREATE INDEX IF NOT EXISTS messages_waiting ON messages (author) WHERE held = 0;
 
 -- Which of our own messages each encrypted post carried, so it can be sent again after a split.
 CREATE TABLE IF NOT EXISTS sent (
