@@ -290,3 +290,36 @@ fn a_full_group_is_not_much_slower_than_a_pair() {
     let (pair, full_group) = (measure(2), measure(12));
     compare("members", &pair, &full_group, 3);
 }
+
+/// Messages on a losing version of the group can never be read, and wait up to an hour before we
+/// ask for them. Anyone could send thousands.
+#[test]
+fn messages_waiting_to_be_asked_for_do_not_slow_down_new_ones() {
+    let mut group = community(2);
+    let [a, b] = &mut group[..] else {
+        panic!("two people")
+    };
+    let before = everyday(a, b);
+    let mut db = tetherless_store::open(&a.profile.path(), None).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..9_000u32 {
+        let mut id = [9; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        tx.execute(
+            "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, 0)",
+            params![id, [9u8; 32], vec![9u8; 8_000], a.engine.now() as i64],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+    // Uses up the first request, which would take some of them away.
+    a.engine.catch_up().unwrap();
+    let mut after = everyday(a, b);
+    let mut before = before;
+    // Finding what a peer lacks has to read what it sends, and all of this is new to them.
+    for times in [&mut before, &mut after] {
+        times.retain(|(job, _)| *job == "sending" || *job == "receiving");
+    }
+    compare("waiting messages", &before, &after, 5);
+}

@@ -101,6 +101,13 @@ fn give(from: &Peer, to: &mut Peer) -> Vec<Item> {
     sent
 }
 
+fn give_steps(from: &Peer, to: &mut Peer) {
+    let have = to.engine.step_ids().unwrap();
+    for step in from.engine.steps_missing_from(&have).unwrap() {
+        to.engine.receive(step).unwrap();
+    }
+}
+
 fn sync(group: &mut [&mut Peer]) {
     // Enough rounds for a request, its answer, and passing both along.
     for _ in 0..4 {
@@ -1305,10 +1312,12 @@ fn one_member_cannot_take_more_than_their_share() {
     let extra = c.write("too many");
     assert!(matches!(d.engine.receive(extra.clone()), Err(Error::Full)));
     assert!(d.texts().is_empty() && d.engine.take_outbox().is_empty());
+    assert!(!d.engine.take_ask_again(), "there is still no room");
     d.engine.receive(a.write("hello")).unwrap();
     assert_eq!(d.texts(), ["hello"]);
     // It was not used up by refusing it, so it can still arrive when there is room.
     d.wait(8 * DAY);
+    assert!(d.engine.take_ask_again(), "asks peers what we lack");
     d.engine.receive(extra).unwrap();
     assert_eq!(d.texts(), ["hello", "too many"]);
     assert!(d.engine.reused_keys.is_empty());
@@ -1371,7 +1380,7 @@ fn a_message_on_an_ignored_step_does_not_make_us_ask_again() {
     assert_eq!(a.engine.receive(post(step)).unwrap(), None);
 }
 
-/// A clock that was far ahead must not keep old keys, or a full share, for longer than a week.
+/// A clock that was far ahead must not keep old keys for much longer than a week.
 #[test]
 fn a_clock_that_was_ahead_does_not_keep_old_keys() {
     let [mut a, mut b, c, mut d] = four();
@@ -1383,8 +1392,8 @@ fn a_clock_that_was_ahead_does_not_keep_old_keys() {
     for step in b.engine.steps_missing_from(&have).unwrap() {
         d.engine.receive(step).unwrap();
     }
-    // Now the clock is put right.
-    for days in [0, 8] {
+    // Now the clock is put right. After a day we believe it.
+    for days in [0, 1, 9] {
         d.engine.clock_offset = days * DAY;
         d.engine.expire().unwrap();
     }
@@ -1455,7 +1464,7 @@ fn asking_to_be_added_back_repeatedly_does_not_fill_the_log() {
 }
 
 /// Windows often corrects the clock a little. An invite made just before must still work, but one
-/// made while the clock was far ahead must not last for longer than a day.
+/// made while the clock was far ahead must not last for longer than two days.
 #[test]
 fn invites_survive_a_clock_that_is_put_back() {
     let [mut a, ..] = four();
@@ -1463,10 +1472,170 @@ fn invites_survive_a_clock_that_is_put_back() {
         a.engine.clock_offset = ahead;
         let invite = a.engine.create_invite().unwrap();
         let mark = invite.secret.fingerprint();
-        a.engine.clock_offset = 0;
-        a.engine.expire().unwrap();
-        assert!(a.engine.invite_is_valid(&mark).unwrap());
-        a.engine.clock_offset = DAY + 60;
-        assert!(!a.engine.invite_is_valid(&mark).unwrap(), "a day later");
+        for days in [0, 1] {
+            a.engine.clock_offset = days * DAY;
+            assert!(a.engine.invite_is_valid(&mark).unwrap());
+            a.engine.expire().unwrap();
+        }
+        a.engine.clock_offset = 2 * DAY + 60;
+        assert!(!a.engine.invite_is_valid(&mark).unwrap(), "two days later");
     }
+}
+
+/// The same for messages, which would fill their author's share for a year.
+#[test]
+fn a_clock_that_was_ahead_does_not_keep_a_full_share() {
+    let [_a, _b, mut c, mut d] = four();
+    d.engine.clock_offset = 365 * DAY;
+    let mut d = d.restart_with_posts(SHARE, Some(c.id()));
+    for days in [0, 1, 9] {
+        d.engine.clock_offset = days * DAY;
+        d.engine.expire().unwrap();
+    }
+    d.engine.receive(c.write("hello")).unwrap();
+    assert_eq!(d.texts(), ["hello"]);
+}
+
+/// A PC with a flat clock battery can start years in the past, until Windows corrects it.
+#[test]
+fn a_clock_that_is_behind_for_a_while_loses_nothing() {
+    let [mut a, b, _c, mut d] = four();
+    for p in [&mut a, &mut d] {
+        p.engine.clock_offset = 400 * DAY;
+    }
+    let late = a.write("late");
+    a.engine.remove(b.id()).unwrap();
+    give_steps(&a, &mut d);
+    a.say("nobody has this");
+    for p in [&mut a, &mut d] {
+        for seconds in [0, 60 * 60, 400 * DAY + 60 * 60] {
+            p.engine.clock_offset = seconds;
+            p.engine.expire().unwrap();
+        }
+    }
+    d.engine.receive(late).unwrap();
+    assert_eq!(d.texts(), ["late"], "the old keys are still here");
+    give(&a, &mut d);
+    assert_eq!(d.texts(), ["late", "nobody has this"]);
+}
+
+/// Copies sent again count towards their author's share, so asking for many must not use it up.
+#[test]
+fn asking_for_old_messages_cannot_silence_their_author() {
+    let [mut a, _b, _c, mut d] = four();
+    let old = a.say_and_find("old");
+    let a = a.restart_with_posts(SHARE / 2, None);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute(
+        "UPDATE posts SET author = ?1, state = 1 WHERE author IS NULL",
+        [a.id().0],
+    )
+    .unwrap();
+    drop(db);
+    let mut a = a.restart_with_requests(&[d.id()], old);
+    assert!(
+        a.engine.take_outbox().is_empty(),
+        "no room to send it again"
+    );
+    let new = a.write("new");
+    d.engine.receive(new).unwrap();
+    assert_eq!(d.texts(), ["new"]);
+    // It is not forgotten.
+    a.wait(8 * DAY);
+    for item in a.engine.take_outbox() {
+        d.engine.receive(item).unwrap();
+    }
+    assert_eq!(d.texts(), ["new", "old"]);
+}
+
+/// Everything from before someone joined reaches them too, though they can never read it.
+#[test]
+fn messages_from_before_we_joined_do_not_use_up_other_limits() {
+    let [mut a, mut b, _c, _d] = four();
+    a.write("before");
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    let before = b.write("before");
+    e.engine.take_outbox();
+    assert_eq!(e.engine.receive(before.clone()).unwrap(), None);
+    assert!(
+        matches!(e.engine.take_outbox()[..], [Item::Post { .. }]),
+        "passed on, and nothing is asked for"
+    );
+    // As if there were as many of those as we keep.
+    let mut e = e.restart_with_posts(SHARE, None);
+    let db = tetherless_store::open(e.dir.path(), None).unwrap();
+    db.execute("UPDATE posts SET state = 5 WHERE author IS NULL", [])
+        .unwrap();
+    drop(db);
+    let more = b.write("more");
+    assert!(matches!(e.engine.receive(more), Err(Error::Full)));
+    let unreadable = damaged(&a.write("junk"));
+    e.engine.receive(unreadable).unwrap();
+    e.engine.receive(a.write("hello")).unwrap();
+    assert_eq!(e.texts(), ["hello"]);
+}
+
+/// A message we have but have not read yet must not show as delivered.
+#[test]
+fn a_message_waiting_to_be_asked_for_is_not_confirmed() {
+    let [mut a, mut b, mut c, d] = four();
+    b.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    give_steps(&b, &mut a);
+    give_steps(&a, &mut c);
+    // Uses up the first request, so the next has to wait.
+    a.engine.receive(damaged(&c.write("junk"))).unwrap();
+    let lost = b.write("from the losing side");
+    assert_eq!(a.engine.receive(lost).unwrap(), None);
+    assert!(a.texts().is_empty());
+}
+
+/// If we read a message some time after it arrived, its author must still find out.
+#[test]
+fn a_message_that_is_read_late_is_confirmed_then() {
+    let [mut a, mut b, _c, mut d] = four();
+    for n in 0..2_100 {
+        a.write(&n.to_string());
+        b.write(&n.to_string());
+    }
+    let real = a.write("real");
+    let id = real.post_id().unwrap();
+    d.engine.receive(damaged(&real)).unwrap();
+    assert_eq!(d.engine.receive(real.clone()).unwrap(), None);
+    d.engine.take_ask_again();
+    d.engine.clock_offset += 60;
+    d.engine.catch_up().unwrap();
+    assert_eq!(d.texts(), ["real"]);
+    assert!(d.engine.take_ask_again(), "compares lists again");
+    // The author then offers it once more.
+    assert!(a.engine.unconfirmed_posts().unwrap().contains(&id));
+    assert_eq!(d.engine.receive(real).unwrap(), Some(id));
+    a.engine.mark_held(id).unwrap();
+    assert!(!a.engine.unconfirmed_posts().unwrap().contains(&id));
+    // Finding one person must not make the next one wait.
+    d.engine.receive(b.write("also real")).unwrap();
+    assert_eq!(d.texts(), ["real", "also real"]);
+}
+
+/// After a week we can no longer look for it, but its author can send it again.
+#[test]
+fn a_message_from_far_ahead_is_asked_for_if_it_expires() {
+    let [mut a, _b, _c, mut d] = four();
+    for n in 0..2_100 {
+        a.write(&n.to_string());
+    }
+    let real = a.write("real");
+    d.engine.receive(damaged(&real)).unwrap();
+    d.engine.receive(real).unwrap();
+    d.engine.take_outbox();
+    d.wait(8 * DAY);
+    a.engine.take_outbox();
+    for request in d.engine.take_outbox() {
+        a.engine.receive(request).unwrap();
+    }
+    for item in a.engine.take_outbox() {
+        d.engine.receive(item).unwrap();
+    }
+    assert_eq!(d.texts(), ["real"]);
 }

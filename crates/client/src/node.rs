@@ -34,8 +34,10 @@ const MAX_QUEUE: usize = 32 * 1024 * 1024;
 const ROOM: usize = 2 * 1024 * 1024;
 /// Two people may dial each other at once, and an old connection may not have ended yet.
 const MAX_LINKS_EACH: usize = 3;
-/// Least time between answers to the same peer, if the last one had something in it.
+/// Time to wait after an answer that sent something, and after every few that did not. Catching
+/// up takes three.
 const ANSWER_PAUSE: Duration = Duration::from_secs(1);
+const QUICK_ANSWERS: u32 = 4;
 /// How often to ask one peer for what we lack, in seconds.
 const ASKING_AGAIN: Backoff = Backoff::new(1, 60);
 /// How long each admin leaves the ones ranked above to make a repair first.
@@ -436,7 +438,7 @@ async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool
     tokio::select! {
         _ = write_all(link.writer, outgoing, waiting) => {}
         _ = read_all(&inner, link.reader, &peer, id, invited) => {}
-        _ = answer(&inner, &peer) => {}
+        _ = answer(&inner.engine, &peer) => {}
         () = until_dropped(&inner, id) => {}
     }
 }
@@ -460,7 +462,8 @@ async fn write_all(
 }
 
 /// Sends a peer what it asked for, a little at a time.
-async fn answer(inner: &Inner, peer: &Peer) -> Result<(), Error> {
+async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
+    let mut quick = 0;
     loop {
         let Asked { steps, list, posts } = std::mem::take(&mut *lock(&peer.asked));
         if steps.is_none() && !list && posts.is_none() {
@@ -469,10 +472,10 @@ async fn answer(inner: &Inner, peer: &Peer) -> Result<(), Error> {
         }
         let mut sent = false;
         if let Some(have) = steps {
-            let missing = lock_engine(&inner.engine).missing_steps(&have)?;
+            let missing = lock_engine(engine).missing_steps_for(peer.member, &have)?;
             for id in missing {
                 peer.room().await;
-                let engine = lock_engine(&inner.engine);
+                let engine = lock_engine(engine);
                 if let Some(item) = engine.step(id)?
                     && engine.may_send(peer.member, &item)
                 {
@@ -484,7 +487,7 @@ async fn answer(inner: &Inner, peer: &Peer) -> Result<(), Error> {
         }
         if list {
             peer.room().await;
-            let engine = lock_engine(&inner.engine);
+            let engine = lock_engine(engine);
             // A removed member must not learn even how many messages there are.
             if engine.may_post(peer.member) {
                 peer.send(&Frame::HavePosts(engine.post_ids()?));
@@ -492,16 +495,21 @@ async fn answer(inner: &Inner, peer: &Peer) -> Result<(), Error> {
         }
         if let Some(have) = posts {
             let (missing, requests) = {
-                let engine = lock_engine(&inner.engine);
+                let engine = lock_engine(engine);
                 // Reading every post for someone who may have none would be wasted work.
-                match engine.may_post(peer.member) {
-                    true => (engine.missing_posts(&have)?, engine.rejoin_requests()),
-                    false => Default::default(),
+                if engine.is_member(peer.member) {
+                    let mut missing = engine.missing_posts(&have)?;
+                    let mut again = engine.unconfirmed_posts()?;
+                    again.retain(|id| have.contains(id));
+                    missing.extend(again);
+                    (missing, engine.rejoin_requests())
+                } else {
+                    Default::default()
                 }
             };
             for id in missing {
                 peer.room().await;
-                let engine = lock_engine(&inner.engine);
+                let engine = lock_engine(engine);
                 if let Some(item) = engine.carried(id)?
                     && engine.may_send(peer.member, &item)
                 {
@@ -509,14 +517,16 @@ async fn answer(inner: &Inner, peer: &Peer) -> Result<(), Error> {
                     peer.send(&Frame::Item(item));
                 }
             }
-            let engine = lock_engine(&inner.engine);
+            let engine = lock_engine(engine);
             for item in requests {
                 if engine.may_send(peer.member, &item) {
                     peer.send(&Frame::Item(item));
                 }
             }
         }
-        if sent {
+        quick += 1;
+        if sent || quick == QUICK_ANSWERS {
+            quick = 0;
             sleep(ANSWER_PAUSE).await;
         }
     }
@@ -750,6 +760,43 @@ mod tests {
         assert_eq!(accepted, MAX_QUEUE / (1024 * 1024));
         assert_eq!(sent.len(), accepted);
         assert!(sent.try_recv().is_ok());
+    }
+
+    /// Someone who was removed may still connect, and could ask without pause for what they may
+    /// not have.
+    #[tokio::test]
+    async fn asking_without_pause_does_not_keep_us_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        engine.create_community().unwrap();
+        let nobody = MemberId([1; 32]);
+        let everything = BTreeSet::new();
+        assert_eq!(engine.missing_steps_for(nobody, &everything).unwrap(), []);
+        assert_eq!(
+            engine
+                .missing_steps_for(engine.me(), &everything)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let engine = Mutex::new(engine);
+        let (queue, sent) = mpsc::unbounded_channel();
+        let peer = Peer { queue, ..peer(1) };
+        let ask = async {
+            loop {
+                peer.ask(|a| a.steps = Some(BTreeSet::new()));
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            _ = answer(&engine, &peer) => {}
+            () = ask => {}
+            () = sleep(ANSWER_PAUSE * 3 / 2) => {}
+        }
+        let answers = sent.len();
+        assert!((4..=8).contains(&answers), "gave {answers} answers");
     }
 
     /// Keys that should be gone but are not must never go unnoticed.

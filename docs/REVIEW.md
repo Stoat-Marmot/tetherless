@@ -71,4 +71,12 @@ Fix it, add a test, and add a line here.
 | A removed person could not be invited back with the same profile | Runs twice |
 | A member could make admins add them back without end, filling the log | Is hostile |
 | Tidying up invites deleted a valid one if the clock had just been put back a little | Has the wrong time |
+| Starting once with the clock far behind deleted undelivered messages and old keys | Has the wrong time |
+| Asking for someone's old messages could use up their share, so nobody took their new ones | Is hostile |
+| A message showed as delivered while it was still waiting to be read | Fails quietly |
+| Nobody told the author of a message that was read late | Arrives late |
+| Junk nobody could read yet was loaded again for every new message | Is huge |
+| A removed member could keep an app busy by asking for steps they may not have | Is hostile |
+| Messages from before someone joined used up their limit for unreadable ones | Is huge |
+| Refused messages were not asked for again when there was room | Fails quietly |
 | A new action in the random group test almost never happened, so it proved nothing | Count how often a random test reaches the thing it is for |
