@@ -74,7 +74,10 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - A device that has not yet heard about a removal or demotion can briefly follow that admin's version.
 - A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
 - For up to 7 days, a removed member can write messages that look as if they were sent before their removal. Members refuse them from that person directly, but one passed on by someone else is accepted.
-- A current member can fill others' disks, up to 50,000 carried messages of 64 KB. The answer is to remove them, but new messages may still be refused until theirs expire, up to 7 days later. Limits for each member are planned.
+- A current member can store up to 10,000 readable and 10,000 unreadable messages a week on each device, of up to 32 KB each. That is about 640 MB. Readable text is kept in the history. The answer is to remove them.
+- While unreadable junk fills its limit, a real message that cannot be read is not asked for. Messages that can be read are not affected.
+- Someone who sends more than 10,000 messages in a week only stops their own.
+- An admin's app adds the same person back at most about once a day if they keep asking. The first few times are faster.
 - A current admin can add up to 2,000 steps, each with up to 4 MB of data. Two admins working together can exceed that. The answer is to remove them.
 - An admin who reaches 2,000 steps can make no more changes.
 - Repairs need someone on the winning version who is an admin and online.

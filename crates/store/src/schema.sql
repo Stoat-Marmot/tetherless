@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS posts (
     step     BLOB NOT NULL,
     body     BLOB,
     received INTEGER NOT NULL,
-    state    INTEGER NOT NULL
+    state    INTEGER NOT NULL,
+    author   BLOB -- Known once we have read it.
 ) STRICT;
 
 -- Without these, every new message means reading every stored one.
@@ -27,6 +28,7 @@ CREATE INDEX IF NOT EXISTS posts_by_state ON posts (state);
 CREATE INDEX IF NOT EXISTS posts_carried ON posts (id) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_by_age ON posts (received) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_received ON posts (received, id);
+CREATE INDEX IF NOT EXISTS posts_by_author ON posts (author, received, state);
 
 -- Readable history. The author and message ID together stop duplicates.
 CREATE TABLE IF NOT EXISTS messages (

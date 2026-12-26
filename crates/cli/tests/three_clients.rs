@@ -208,6 +208,48 @@ async fn a_restored_old_copy_is_added_back() {
     b.see("welcome back").await;
 }
 
+/// Someone who was removed can be invited back with the same profile, and keeps their history.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_person_is_invited_back() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let ((mut a, _), (mut b, b_id)) = tokio::join!(Client::new(&map), Client::new(&map));
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    b.type_in("before leaving").await;
+    a.see("before leaving").await;
+    a.type_in(&format!("/remove {b_id}")).await;
+    b.see("You were removed").await;
+    invite(&mut a, &mut b).await;
+    a.type_in("welcome back").await;
+    b.see("welcome back").await;
+    b.type_in("thanks").await;
+    a.see("thanks").await;
+    let history = b.ask("/history").await;
+    assert!(history.contains("before leaving"));
+}
+
+/// Old data that cannot be deleted, as on a full disk, must not stop the app connecting.
+#[tokio::test(flavor = "multi_thread")]
+async fn connects_even_if_old_data_cannot_be_deleted() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&map).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    a.stop().await;
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END;
+         INSERT INTO invites VALUES (zeroblob(32), 0);",
+    )
+    .unwrap();
+    drop(db);
+    a.open().await;
+    a.see("could not be deleted").await;
+    a.until("/invite", |answer| !answer.contains("not connected"))
+        .await;
+}
+
 /// Messages are remembered for years. Telling each other which ones must not get too big to send.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_with_years_of_messages_still_catches_up() {

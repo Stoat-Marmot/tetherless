@@ -23,15 +23,18 @@ use tetherless_crypto::{
 };
 use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage, rusqlite};
 
-use crate::Error;
+use crate::{Error, backoff::Backoff};
 
 /// How long members carry each other's encrypted messages.
 pub const CARRY_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const INVITE_SECONDS: u64 = 24 * 60 * 60;
 /// Longest text a person can send, in bytes.
 pub const MAX_TEXT: usize = 8 * 1024;
-const MAX_BODY: usize = 64 * 1024;
-const MAX_CARRIED: u64 = 50_000;
+/// Fits the longest text or request, with its signature and padding.
+const MAX_BODY: usize = 32 * 1024;
+/// Most posts kept from one person in `CARRY_SECONDS`. Posts we cannot read could be from anyone,
+/// so they share one limit. Someone who sends too many then only stops their own.
+const MAX_SHARE: u64 = 10_000;
 /// Far longer than anyone carries a post, so a peer has no older ones left to offer us.
 const LIST_SECONDS: u64 = 4 * CARRY_SECONDS;
 /// Most post IDs to tell a peer at once. They must fit in one frame.
@@ -49,6 +52,15 @@ const PENDING: i64 = 0;
 const READ: i64 = 1;
 const UNREADABLE: i64 = 2;
 const REQUESTED: i64 = 3;
+/// Its author is far ahead of what we have read. See `read_far`.
+const FAR: i64 = 4;
+
+/// How often to ask for messages we cannot read. Junk looks the same as a message we missed, and
+/// every member would ask for it.
+const ASKING: Backoff = Backoff::new(10, 60 * 60);
+const LOOKING_FAR: Backoff = Backoff::new(30, 60 * 60);
+/// How often one person can be added back. Each time is a permanent step in the log.
+const ADDING_BACK: Backoff = Backoff::new(60, 24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PostId(pub [u8; 32]);
@@ -145,6 +157,11 @@ pub struct Engine {
     /// Steps whose encrypted half did not work. Not retried until restart.
     broken: BTreeSet<HeaderId>,
     rejoins: BTreeMap<MemberId, Rejoin>,
+    asking: Backoff,
+    looking_far: Backoff,
+    /// Whose messages we have found by looking far ahead since starting.
+    found_far: BTreeSet<MemberId>,
+    adding_back: BTreeMap<MemberId, Backoff>,
     outbox: Vec<Item>,
     events: Vec<Event>,
     /// The mark outside the profile folder, and what we last wrote there.
@@ -357,8 +374,25 @@ fn epoch_ended(db: &Connection, now: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// How many posts we keep from someone, or from people we do not know, since a given time.
+fn count_from(db: &Connection, author: Option<MemberId>, since: u64) -> Result<u64, Error> {
+    // `IS` also matches NULL. A post we have read without an author is from an older version.
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM posts
+         WHERE author IS ?1 AND received >= ?2 AND NOT (author IS NULL AND state = ?3)",
+        params![author.map(|a| a.0), since as i64, READ],
+        |r| r.get(0),
+    )?;
+    Ok(count as u64)
+}
+
 /// Deletes the keys of epochs that were replaced too long ago, or too many epochs ago.
 fn forget_old_keys(db: &Connection, group: &mut Group, now: u64) -> Result<(), Error> {
+    // If the clock was ahead for a while, the week starts now.
+    db.execute(
+        "UPDATE epochs SET ended = ?1 WHERE ended > ?1",
+        [now as i64],
+    )?;
     let limit = now.saturating_sub(KEEP_EPOCHS.as_secs()) as i64;
     db.execute("DELETE FROM epochs WHERE ended < ?1", [limit])?;
     let keep: u32 = db.query_row("SELECT count(*) FROM epochs", [], |r| r.get(0))?;
@@ -383,8 +417,9 @@ fn write_post(
     let body = group.encrypt(&mls(db)?, me, step, content)?;
     let id = post_id(step, &body);
     db.execute(
-        "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id.0, step.0, body, now as i64, READ],
+        "INSERT INTO posts (id, step, body, received, state, author)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id.0, step.0, body, now as i64, READ, me.id().0],
     )?;
     db.execute(
         "INSERT INTO sent VALUES (?1, ?2, ?3)",
@@ -426,6 +461,10 @@ impl Engine {
             address: None,
             broken: BTreeSet::new(),
             rejoins: BTreeMap::new(),
+            asking: ASKING,
+            looking_far: LOOKING_FAR,
+            found_far: BTreeSet::new(),
+            adding_back: BTreeMap::new(),
             outbox: Vec::new(),
             events: Vec::new(),
             mark,
@@ -474,6 +513,7 @@ impl Engine {
         self.get_in_step()?;
         let (outbox, events) = (self.outbox.len(), self.events.len());
         let rejoin = self.rejoins.get(&self.me.id()).cloned();
+        let waits = (self.asking, self.looking_far);
         self.db.execute_batch("SAVEPOINT together")?;
         let result = work(self);
         // Changes made before any other error are kept. Each part undoes its own unfinished work.
@@ -485,6 +525,7 @@ impl Engine {
         if failed || saved.is_err() {
             self.outbox.truncate(outbox);
             self.events.truncate(events);
+            (self.asking, self.looking_far) = waits;
             self.undo()?;
             // Its keys were saved earlier, so it still works.
             self.rejoins.extend(rejoin.map(|r| (r.member(), r)));
@@ -758,8 +799,15 @@ impl Engine {
     }
 
     /// Prepares to join. Returns the key package to give the inviter.
+    ///
+    /// Someone who was removed keeps their profile, and can be invited back to the same community.
     pub fn start_join(&mut self, invite: &Invite) -> Result<Vec<u8>, Error> {
-        if self.log.is_some() {
+        let me = self.me();
+        if let Some(log) = &self.log
+            && (log.community() != invite.community
+                || self.is_member(me)
+                || log.carry_over().add.contains(&me))
+        {
             return Err(Error::AlreadyInCommunity);
         }
         if invite.is_expired(self.now()) {
@@ -1162,24 +1210,40 @@ impl Engine {
             .contains(&step)
     }
 
-    pub fn steps_missing_from(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<Item>, Error> {
-        self.save_mark()?;
-        type Row = ([u8; 32], Vec<u8>, Option<Vec<u8>>);
-        let rows: Vec<Row> = self
+    /// The steps we have that a peer lacks, oldest first.
+    pub fn missing_steps(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<HeaderId>, Error> {
+        let ids: Vec<[u8; 32]> = self
             .db
-            .prepare("SELECT id, signed, payload FROM steps ORDER BY seq")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .prepare("SELECT id FROM steps ORDER BY seq")?
+            .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        Ok(rows
-            .into_iter()
-            .filter(|(id, ..)| !have.contains(&HeaderId(*id)))
-            .map(|(_, signed, payload)| Item::Step { signed, payload })
-            .collect())
+        let ids = ids.into_iter().map(HeaderId);
+        Ok(ids.filter(|id| !have.contains(id)).collect())
     }
 
-    pub fn posts_missing_from(&self, have: &BTreeSet<PostId>) -> Result<Vec<Item>, Error> {
+    pub fn step(&self, id: HeaderId) -> Result<Option<Item>, Error> {
         self.save_mark()?;
-        // Finds which are missing before reading any bodies, since most peers lack very few.
+        Ok(self
+            .db
+            .prepare_cached("SELECT signed, payload FROM steps WHERE id = ?1")?
+            .query_row([id.0], |r| {
+                Ok(Item::Step {
+                    signed: r.get(0)?,
+                    payload: r.get(1)?,
+                })
+            })
+            .optional()?)
+    }
+
+    pub fn steps_missing_from(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<Item>, Error> {
+        let ids = self.missing_steps(have)?;
+        ids.into_iter()
+            .filter_map(|id| self.step(id).transpose())
+            .collect()
+    }
+
+    /// The posts we carry that a peer lacks, oldest first.
+    pub fn missing_posts(&self, have: &BTreeSet<PostId>) -> Result<Vec<PostId>, Error> {
         // Left to choose, SQLite may read the whole table to avoid sorting.
         let ids: Vec<[u8; 32]> = self
             .db
@@ -1188,19 +1252,36 @@ impl Engine {
             )?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let mut read = self
+        let ids = ids.into_iter().map(PostId);
+        Ok(ids.filter(|id| !have.contains(id)).collect())
+    }
+
+    /// Nothing if we no longer carry it.
+    pub fn carried(&self, id: PostId) -> Result<Option<Item>, Error> {
+        self.save_mark()?;
+        Ok(self
             .db
-            .prepare("SELECT step, body FROM posts WHERE id = ?1")?;
-        let mut items = Vec::new();
-        for id in ids.into_iter().filter(|id| !have.contains(&PostId(*id))) {
-            items.push(read.query_row([id], |r| {
+            .prepare_cached("SELECT step, body FROM posts WHERE id = ?1 AND body IS NOT NULL")?
+            .query_row([id.0], |r| {
                 Ok(Item::Post {
                     step: HeaderId(r.get(0)?),
                     body: r.get(1)?,
                 })
-            })?);
-        }
-        items.extend(self.rejoins.values().cloned().map(Item::Rejoin));
+            })
+            .optional()?)
+    }
+
+    pub fn rejoin_requests(&self) -> Vec<Item> {
+        self.rejoins.values().cloned().map(Item::Rejoin).collect()
+    }
+
+    pub fn posts_missing_from(&self, have: &BTreeSet<PostId>) -> Result<Vec<Item>, Error> {
+        let ids = self.missing_posts(have)?;
+        let mut items = ids
+            .into_iter()
+            .filter_map(|id| self.carried(id).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        items.extend(self.rejoin_requests());
         Ok(items)
     }
 
@@ -1219,14 +1300,18 @@ impl Engine {
                 Ok(None)
             }
             Item::Post { step, body } => {
+                // Asking for the step would not help, since we would ignore it again.
+                if self.log.as_ref().is_some_and(|l| l.is_ignored(step)) {
+                    return Ok(None);
+                }
                 let id = post_id(step, &body);
                 if self.receive_post(id, step, body)? {
                     self.settle()?;
                 }
                 // Its author must not think that we have it.
                 let unreadable: bool = self.db.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3))",
-                    params![id.0, UNREADABLE, REQUESTED],
+                    "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3, ?4))",
+                    params![id.0, UNREADABLE, REQUESTED, FAR],
                     |r| r.get(0),
                 )?;
                 Ok((!unreadable).then_some(id))
@@ -1301,20 +1386,39 @@ impl Engine {
         if known {
             return Ok(false);
         }
-        let carried: i64 = self.db.query_row(
-            "SELECT count(*) FROM posts WHERE body IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        if carried as u64 >= MAX_CARRIED {
-            return Err(Error::Full);
-        }
         self.db.execute(
             "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id.0, step.0, body, self.now() as i64, PENDING],
         )?;
+        // Only reading it tells us whose share it counts towards.
+        self.read_posts()?;
+        if !self.has_room_for(id)? {
+            return Err(Error::Full);
+        }
         self.outbox.push(Item::Post { step, body });
         Ok(true)
+    }
+
+    /// Forgets a post that nobody we know wrote if there are too many of those. `read_post` has
+    /// already done the same for one that somebody did write.
+    fn has_room_for(&self, id: PostId) -> Result<bool, Error> {
+        let unknown: Option<bool> = self
+            .db
+            .query_row(
+                "SELECT author IS NULL FROM posts WHERE id = ?1",
+                [id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let since = self.now().saturating_sub(CARRY_SECONDS);
+        match unknown {
+            None => Ok(false),
+            Some(true) if count_from(&self.db, None, since)? > MAX_SHARE => {
+                self.db.execute("DELETE FROM posts WHERE id = ?1", [id.0])?;
+                Ok(false)
+            }
+            Some(_) => Ok(true),
+        }
     }
 
     // Catching up
@@ -1323,9 +1427,28 @@ impl Engine {
     fn settle(&mut self) -> Result<(), Error> {
         self.advance()?;
         self.read_posts()?;
+        self.read_far()?;
         self.ask_for_missing()?;
         self.send_again()?;
         self.ask_to_rejoin()
+    }
+
+    /// Does what was put off to limit its cost. Call this every second or so.
+    pub fn catch_up(&mut self) -> Result<(), Error> {
+        let waiting: bool = self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM posts WHERE state IN (?1, ?2, ?3))",
+            params![PENDING, UNREADABLE, FAR],
+            |r| r.get(0),
+        )?;
+        let now = self.now();
+        let ready = self.asking.ready(now) || self.looking_far.ready(now);
+        if !waiting || !ready || !self.is_current() {
+            return Ok(());
+        }
+        self.together(|engine| {
+            engine.read_far()?;
+            engine.ask_for_missing()
+        })
     }
 
     fn payload(&self, id: HeaderId) -> Result<Option<Payload>, Error> {
@@ -1467,36 +1590,92 @@ impl Engine {
         for (seq, step, body) in pending {
             let step = HeaderId(step);
             if reach.contains(&step) {
-                self.read_post(seq, step, &body)?;
+                self.read_post(seq, step, &body, false)?;
             }
         }
         Ok(())
     }
 
-    fn read_post(&mut self, seq: i64, step: HeaderId, body: &[u8]) -> Result<(), Error> {
+    /// Tries a post whose author is far ahead of what we have read. That happens after missing
+    /// thousands of their messages. It is slow, and the post may be fake, so repeats have to wait.
+    fn read_far(&mut self) -> Result<(), Error> {
+        while self.looking_far.ready(self.now()) {
+            // A random one, so fake posts cannot always come first.
+            let found: Option<(i64, [u8; 32], Vec<u8>)> = self
+                .db
+                .query_row(
+                    "SELECT seq, step, body FROM posts WHERE state = ?1 AND body IS NOT NULL
+                     ORDER BY random() LIMIT 1",
+                    [FAR],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((seq, step, body)) = found else {
+                return Ok(());
+            };
+            self.looking_far.used(self.now());
+            let Some(author) = self.read_post(seq, HeaderId(step), &body, true)? else {
+                continue;
+            };
+            // Finding someone for the first time is not junk, so the next person need not wait.
+            if self.found_far.insert(author) {
+                self.looking_far = LOOKING_FAR;
+            }
+            // Their other posts are close enough now.
+            self.db.execute(
+                "UPDATE posts SET state = ?2 WHERE state = ?1",
+                params![FAR, PENDING],
+            )?;
+            self.read_posts()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the author if it could be read.
+    fn read_post(
+        &mut self,
+        seq: i64,
+        step: HeaderId,
+        body: &[u8],
+        far: bool,
+    ) -> Result<Option<MemberId>, Error> {
+        let since = self.now().saturating_sub(CARRY_SECONDS);
         let (Some(log), Some(group)) = (&self.log, &mut self.group) else {
-            return Ok(());
+            return Ok(None);
         };
         let roster = log.roster_at(step).ok_or(Error::Damaged)?;
         let tx = Nested::begin(&self.db)?;
-        let opened = group.decrypt(&mls(&tx)?, step, roster, body);
+        let opened = match far {
+            true => group.decrypt_far(&mls(&tx)?, step, roster, body),
+            false => group.decrypt(&mls(&tx)?, step, roster, body),
+        };
         if matches!(opened, Err(tetherless_crypto::Error::KeyAlreadyUsed)) {
             self.reused_keys.insert(post_id(step, body).0);
         }
         if matches!(opened, Err(tetherless_crypto::Error::Storage)) {
             return Err(tetherless_crypto::Error::Storage.into());
         }
+        let too_far = matches!(opened, Err(tetherless_crypto::Error::TooFarAhead));
+        let state = if too_far && !far { FAR } else { UNREADABLE };
         let Ok((author, plain)) = opened else {
             drop(tx);
             self.db.execute(
                 "UPDATE posts SET state = ?2 WHERE seq = ?1",
-                params![seq, UNREADABLE],
+                params![seq, state],
             )?;
-            return self.reload();
+            self.reload()?;
+            return Ok(None);
         };
+        if count_from(&tx, Some(author), since)? >= MAX_SHARE {
+            // Undoes reading it too, so it can arrive again when there is room.
+            drop(tx);
+            self.db.execute("DELETE FROM posts WHERE seq = ?1", [seq])?;
+            self.reload()?;
+            return Ok(None);
+        }
         tx.execute(
-            "UPDATE posts SET state = ?2 WHERE seq = ?1",
-            params![seq, READ],
+            "UPDATE posts SET state = ?2, author = ?3 WHERE seq = ?1",
+            params![seq, READ, author.0],
         )?;
         let content = postcard::from_bytes(&plain).ok();
         match content {
@@ -1533,7 +1712,8 @@ impl Engine {
             }
             _ => {}
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(Some(author))
     }
 
     /// Sends our own messages again to members who should have been able to read them.
@@ -1697,6 +1877,11 @@ impl Engine {
                 hopeless.push(id);
             }
         }
+        // The rest can wait, and are then asked for together.
+        let now = self.now();
+        if !self.asking.ready(now) {
+            ids.clear();
+        }
         for id in ids.iter().map(|p| p.0).chain(hopeless) {
             self.db.execute(
                 "UPDATE posts SET state = ?2 WHERE id = ?1",
@@ -1706,6 +1891,7 @@ impl Engine {
         if ids.is_empty() {
             return Ok(());
         }
+        self.asking.used(now);
         self.post(&encode(&Content::Missing(ids)), |_| Ok(()))
     }
 
@@ -1784,7 +1970,13 @@ impl Engine {
             changes.push(Change::Remove(*id));
         }
         for (id, request) in &self.rejoins {
-            if *id == self.me() || lost.remove.contains(id) || !self.rejoin_still_applies(request) {
+            let wait = self.adding_back.get(id);
+            let too_soon = wait.is_some_and(|w| !w.ready(self.now()));
+            if *id == self.me()
+                || too_soon
+                || lost.remove.contains(id)
+                || !self.rejoin_still_applies(request)
+            {
                 continue;
             }
             let Ok(newcomer) = Newcomer::parse(&mls(&self.db)?, &request.key_package) else {
@@ -1813,21 +2005,39 @@ impl Engine {
         if changes.is_empty() {
             return Ok(());
         }
-        self.commit(changes, &newcomers, &BTreeSet::new())
+        self.commit(changes, &newcomers, &BTreeSet::new())?;
+        let now = self.now();
+        for newcomer in newcomers {
+            let wait = self.adding_back.entry(newcomer.id);
+            wait.or_insert(ADDING_BACK).used(now);
+        }
+        Ok(())
     }
 
     /// Deletes carried ciphertext and old keys after 7 days. Run at start and then hourly.
     pub fn expire(&mut self) -> Result<(), Error> {
-        let limit = self.now().saturating_sub(CARRY_SECONDS) as i64;
+        let now = self.now();
+        let limit = now.saturating_sub(CARRY_SECONDS) as i64;
+        // If the clock was ahead for a while, the week starts now.
+        self.db.execute(
+            "UPDATE posts SET received = ?1 WHERE received > ?1",
+            [now as i64],
+        )?;
+        // We can no longer look for these, so ask for them instead.
+        self.db.execute(
+            "UPDATE posts SET state = ?1 WHERE state = ?2 AND received < ?3",
+            params![UNREADABLE, FAR, limit],
+        )?;
         self.db.execute(
             "UPDATE posts SET body = NULL WHERE received < ?1 AND body IS NOT NULL",
             [limit],
         )?;
         self.db.execute(
-            "DELETE FROM invites WHERE expires <= ?1",
-            [self.now() as i64],
+            "UPDATE invites SET expires = ?1 WHERE expires > ?1",
+            [(now + INVITE_SECONDS) as i64],
         )?;
-        let now = self.now();
+        self.db
+            .execute("DELETE FROM invites WHERE expires <= ?1", [now as i64])?;
         if let Some(group) = &mut self.group {
             forget_old_keys(&self.db, group, now)?;
         }

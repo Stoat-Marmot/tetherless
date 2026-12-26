@@ -193,6 +193,11 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     meet(&mut a, &mut b);
     assert!(b.is_old_copy());
     assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
+    // Nobody is added back twice in quick succession, and until then he still cannot send.
+    a.repair().unwrap();
+    meet(&mut a, &mut b);
+    assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
+    a.clock_offset += 60;
     a.repair().unwrap();
     meet(&mut a, &mut b);
     b.send("four").unwrap();
@@ -323,6 +328,7 @@ fn asks_again_after_restarting_with_a_step_it_cannot_use() {
     let to_send = b.posts_missing_from(&b.post_ids().unwrap()).unwrap();
     assert!(matches!(to_send[..], [Item::Rejoin(_)]), "asks again");
     meet(&mut a, &mut b);
+    a.clock_offset += 60;
     a.repair().unwrap();
     meet(&mut a, &mut b);
     b.send("two").unwrap();

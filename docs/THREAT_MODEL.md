@@ -32,7 +32,7 @@ One group of friends, not a public service. No independent audit has been arrang
 ## Known weaknesses
 - An old copy of a profile is not noticed if the registry was restored along with it, as when a whole PC is rolled back to an earlier image, or if its registry entry was deleted. It could then use message keys twice.
 - Windows saves the registry a few seconds late, so a power cut can lose the newest marks. That alone is harmless: the profile is ahead of its mark, and the mark is corrected. But an old copy made in those seconds would not be noticed if it were restored.
-- An owner whose profile was replaced with an old copy needs another admin to add them back. If the group was split at the time, that admin may be on the losing side and need adding back too. Then neither can return.
+- An owner whose profile was replaced with an old copy needs another admin to add them back. If the group was split at the time, that admin may be on the losing side and need adding back too. Then neither can return, and nobody can add or remove anyone. Someone that admin had just added is left out too.
 - Old group keys are kept for 7 days after they are replaced, or longer if the app is closed, up to the last 30 epochs, so members can recover from splits. This weakens forward secrecy.
 - Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but could not forge group messages, which use ML-DSA-44.
 - The post-quantum MLS suites follow an IETF draft and may change.

@@ -4,7 +4,7 @@
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Event, Item, PostId};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
-use tetherless_crypto::Payload;
+use tetherless_crypto::{Mls, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
@@ -360,6 +360,9 @@ fn a_new_message_may_overtake_many_older_ones() {
         d.engine.receive(post).unwrap();
     }
     assert!(d.texts().len() < 300);
+    // The first is asked for at once, and the rest together soon after.
+    d.wait(60);
+    d.engine.catch_up().unwrap();
     sync(&mut [&mut a, &mut d]);
     assert_eq!(d.texts().len(), 300);
     // Nothing keeps going round.
@@ -655,6 +658,11 @@ fn a_request_for_a_message_survives_a_second_split() {
         sync(&mut [&mut a, &mut b, &mut c, &mut d]);
         if a.engine.needs_repair().unwrap() {
             a.engine.repair().unwrap();
+        }
+        // The same person is not added back twice in a row at once.
+        for p in [&mut a, &mut b, &mut d] {
+            p.wait(60);
+            p.engine.catch_up().unwrap();
         }
     }
     assert_together(&[&a, &b, &d]);
@@ -1187,4 +1195,278 @@ fn old_dated_steps_from_a_removed_admin_are_ignored() {
     assert!(a.engine.take_outbox().is_empty(), "not passed on either");
     let a = a.restart();
     assert!(a.engine.is_current() && !a.engine.is_member(b.id()));
+}
+
+// Limits on junk and storage
+
+/// The most messages one person can have stored in a week.
+const SHARE: u32 = 10_000;
+
+/// Changes a post as someone passing it on could. Its key is still found, but it cannot be read.
+fn damaged(post: &Item) -> Item {
+    let mut post = post.clone();
+    let Item::Post { body, .. } = &mut post else {
+        panic!("not a post");
+    };
+    *body.last_mut().unwrap() ^= 1;
+    post
+}
+
+impl Peer {
+    /// Sends a message and returns the post, without giving it to anyone.
+    fn write(&mut self, text: &str) -> Item {
+        self.engine.take_outbox();
+        self.say(text);
+        self.engine.take_outbox().remove(0)
+    }
+
+    fn wait(&mut self, seconds: u64) {
+        self.engine.clock_offset += seconds;
+        self.engine.expire().unwrap();
+    }
+
+    /// Restarts with this many stored posts that nobody could read, or that `author` wrote.
+    fn restart_with_posts(self, count: u32, author: Option<MemberId>) -> Self {
+        let mut db = tetherless_store::open(self.dir.path(), None).unwrap();
+        let step = self.engine.log_tip().unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..count {
+            let mut id = [7; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            tx.execute(
+                "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, step.0, [7u8; 9], self.engine.now() as i64, 3],
+            )
+            .unwrap();
+        }
+        if let Some(author) = author {
+            tx.execute("UPDATE posts SET author = ?1, state = 1", [author.0])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(db);
+        self.restart()
+    }
+}
+
+/// Someone away for months in a quiet group misses everything that expired in the meantime.
+#[test]
+fn someone_who_missed_thousands_of_messages_can_read_new_ones() {
+    let [mut a, _b, _c, mut d] = four();
+    for n in 0..2_100 {
+        a.write(&n.to_string());
+    }
+    let new = a.write("new");
+    d.engine.receive(new).unwrap();
+    assert_eq!(d.texts(), ["new"]);
+    let next = a.write("next");
+    d.engine.receive(next).unwrap();
+    assert_eq!(d.texts(), ["new", "next"]);
+}
+
+/// Looking that far ahead is slow, so fake messages must not make us do it for each one.
+#[test]
+fn fake_messages_cannot_keep_us_looking_far_ahead() {
+    let [mut a, _b, _c, mut d] = four();
+    for n in 0..2_100 {
+        a.write(&n.to_string());
+    }
+    let real = a.write("real");
+    d.engine.receive(damaged(&real)).unwrap();
+    d.engine.receive(real).unwrap();
+    assert!(d.texts().is_empty(), "too soon after the fake one");
+    d.wait(60);
+    d.engine.catch_up().unwrap();
+    assert_eq!(d.texts(), ["real"]);
+}
+
+/// Whoever fills our storage must not stop everyone else's messages.
+#[test]
+fn full_storage_does_not_stop_other_messages() {
+    let [mut a, _b, _c, d] = four();
+    let mut d = d.restart_with_posts(50_000, None);
+    let hello = a.write("hello");
+    assert!(d.engine.receive(hello).unwrap().is_some());
+    assert_eq!(d.texts(), ["hello"]);
+    // More junk is neither kept nor passed on.
+    d.engine.take_outbox();
+    let junk = damaged(&a.write("junk"));
+    let had = d.engine.post_ids().unwrap();
+    assert!(matches!(d.engine.receive(junk), Err(Error::Full)));
+    assert_eq!(d.engine.post_ids().unwrap(), had);
+    assert!(d.engine.take_outbox().is_empty());
+}
+
+#[test]
+fn one_member_cannot_take_more_than_their_share() {
+    let [mut a, _b, mut c, d] = four();
+    let mut d = d.restart_with_posts(SHARE, Some(c.id()));
+    d.engine.take_outbox();
+    let extra = c.write("too many");
+    assert!(matches!(d.engine.receive(extra.clone()), Err(Error::Full)));
+    assert!(d.texts().is_empty() && d.engine.take_outbox().is_empty());
+    d.engine.receive(a.write("hello")).unwrap();
+    assert_eq!(d.texts(), ["hello"]);
+    // It was not used up by refusing it, so it can still arrive when there is room.
+    d.wait(8 * DAY);
+    d.engine.receive(extra).unwrap();
+    assert_eq!(d.texts(), ["hello", "too many"]);
+    assert!(d.engine.reused_keys.is_empty());
+}
+
+/// Each request is far larger than a piece of junk, and everyone in the group makes one.
+#[test]
+fn junk_does_not_cause_a_flood_of_requests() {
+    let [mut a, _b, _c, mut d] = four();
+    d.engine.take_outbox();
+    let mut requests = 0;
+    for n in 0..40 {
+        let junk = damaged(&a.write(&n.to_string()));
+        let id = junk.post_id();
+        d.engine.receive(junk).unwrap();
+        d.engine.catch_up().unwrap();
+        requests += d
+            .engine
+            .take_outbox()
+            .iter()
+            .filter(|i| i.post_id() != id)
+            .count();
+        d.wait(1);
+    }
+    assert!((1..=4).contains(&requests), "made {requests} requests");
+    // The rest are asked for together, once enough time has passed.
+    d.wait(2 * 60 * 60);
+    d.engine.catch_up().unwrap();
+    assert_eq!(d.engine.take_outbox().len(), 1);
+    sync(&mut [&mut a, &mut d]);
+    assert_eq!(d.texts().len(), 40, "and all of them are sent again");
+}
+
+/// We will never have a step we ignore on purpose, so asking for it again would go on for ever.
+#[test]
+fn a_message_on_an_ignored_step_does_not_make_us_ask_again() {
+    let [mut a, b, _c, _d] = four();
+    let old = a.engine.log_tip().unwrap();
+    a.engine.remove(b.id()).unwrap();
+    let ignored = b
+        .engine
+        .identity()
+        .sign_header(Header::child(old, b.id(), vec![], [1; 32]))
+        .unwrap();
+    let post = |step| Item::Post {
+        step,
+        body: vec![1; 9],
+    };
+    let step = ignored.header.id();
+    assert!(matches!(
+        a.engine.receive(post(step)),
+        Err(Error::OutOfOrder)
+    ));
+    a.engine
+        .receive(Item::Step {
+            signed: ignored.encode(),
+            payload: None,
+        })
+        .unwrap();
+    assert_eq!(a.engine.receive(post(step)).unwrap(), None);
+}
+
+/// A clock that was far ahead must not keep old keys, or a full share, for longer than a week.
+#[test]
+fn a_clock_that_was_ahead_does_not_keep_old_keys() {
+    let [mut a, mut b, c, mut d] = four();
+    a.say("late");
+    let late = a.engine.posts_missing_from(&Default::default()).unwrap();
+    b.engine.remove(c.id()).unwrap();
+    d.engine.clock_offset = 365 * DAY;
+    let have = d.engine.step_ids().unwrap();
+    for step in b.engine.steps_missing_from(&have).unwrap() {
+        d.engine.receive(step).unwrap();
+    }
+    // Now the clock is put right.
+    for days in [0, 8] {
+        d.engine.clock_offset = days * DAY;
+        d.engine.expire().unwrap();
+    }
+    for post in late {
+        d.engine.receive(post).unwrap();
+    }
+    assert!(d.texts().is_empty(), "the keys are gone");
+}
+
+/// Someone who was removed can be invited back, with the profile they already have.
+#[test]
+fn a_removed_person_can_be_invited_back() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let invite = a.engine.create_invite().unwrap();
+    assert!(
+        matches!(d.engine.start_join(&invite), Err(Error::AlreadyInCommunity)),
+        "still a member"
+    );
+    a.engine.remove(d.id()).unwrap();
+    a.say("while away");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!d.engine.is_current());
+    let mut other = Peer::new(9);
+    other.engine.create_community().unwrap();
+    let elsewhere = other.engine.create_invite().unwrap();
+    assert!(d.engine.start_join(&elsewhere).is_err(), "one community");
+
+    let package = d.engine.start_join(&invite).unwrap();
+    let mut d = d.restart();
+    let asked = a.engine.check_join(d.id(), &invite.secret, &package);
+    a.engine.admit(vec![asked.unwrap()]).unwrap();
+    d.engine.set_address([4; 32], RELAY.into()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c, &d]);
+    a.say("welcome back");
+    d.say("thanks");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(sorted(d.texts()), ["before", "thanks", "welcome back"]);
+    assert_eq!(a.texts().len(), 4);
+    assert!(!a.engine.needs_repair().unwrap());
+}
+
+/// Each time an admin's app adds someone back, that is a permanent step, and admins have a limit.
+#[test]
+fn asking_to_be_added_back_repeatedly_does_not_fill_the_log() {
+    let [mut a, _b, _c, d] = four();
+    let db = tetherless_store::open(d.dir.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let before = a.engine.step_ids().unwrap().len();
+    for _ in 0..20 {
+        let me = d.engine.identity();
+        let package = key_package(&mls, me).unwrap();
+        let tip = a.engine.log_tip().unwrap();
+        let request = me.sign_rejoin(tip, package).unwrap();
+        a.engine.receive(Item::Rejoin(request)).unwrap();
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+        a.engine.clock_offset += 60;
+    }
+    let made = a.engine.step_ids().unwrap().len() - before;
+    assert!((1..=6).contains(&made), "made {made} steps");
+    // An honest request still works later.
+    a.engine.clock_offset += 2 * DAY;
+    assert!(a.engine.needs_repair().unwrap());
+}
+
+/// Windows often corrects the clock a little. An invite made just before must still work, but one
+/// made while the clock was far ahead must not last for longer than a day.
+#[test]
+fn invites_survive_a_clock_that_is_put_back() {
+    let [mut a, ..] = four();
+    for ahead in [60, 365 * DAY] {
+        a.engine.clock_offset = ahead;
+        let invite = a.engine.create_invite().unwrap();
+        let mark = invite.secret.fingerprint();
+        a.engine.clock_offset = 0;
+        a.engine.expire().unwrap();
+        assert!(a.engine.invite_is_valid(&mark).unwrap());
+        a.engine.clock_offset = DAY + 60;
+        assert!(!a.engine.invite_is_valid(&mark).unwrap(), "a day later");
+    }
 }

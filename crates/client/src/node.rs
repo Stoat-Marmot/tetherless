@@ -14,12 +14,12 @@ use tetherless_core::{HeaderId, MemberId};
 use tetherless_crypto::{ConnectionProof, Invite, InviteSecret, Newcomer, Side};
 use tetherless_net::{Link, Net, Reader, Relays, Writer};
 use tokio::{
-    sync::{Semaphore, broadcast, mpsc},
+    sync::{Notify, Semaphore, broadcast, mpsc},
     task::JoinSet,
     time::{interval, sleep, timeout},
 };
 
-use crate::{Contact, Engine, Error, Event, Item, PostId, engine::MAX_LISTED};
+use crate::{Contact, Engine, Error, Event, Item, PostId, backoff::Backoff, engine::MAX_LISTED};
 
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
 const JOIN_WAIT: Duration = Duration::from_secs(60);
@@ -28,8 +28,16 @@ const MAX_HELLO: usize = 32 * 1024;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const _: () = assert!(MAX_LISTED * size_of::<PostId>() + 16 < MAX_FRAME);
 const MAX_HANDSHAKES: usize = 32;
-/// A peer this far behind on reading is disconnected, and catches up when it returns.
-const MAX_QUEUE: usize = 60_000;
+/// A peer this many bytes behind on reading is disconnected, and catches up when it returns.
+const MAX_QUEUE: usize = 32 * 1024 * 1024;
+/// Older items are only added while less than this is waiting, so new ones are not held up.
+const ROOM: usize = 2 * 1024 * 1024;
+/// Two people may dial each other at once, and an old connection may not have ended yet.
+const MAX_LINKS_EACH: usize = 3;
+/// Least time between answers to the same peer, if the last one had something in it.
+const ANSWER_PAUSE: Duration = Duration::from_secs(1);
+/// How often to ask one peer for what we lack, in seconds.
+const ASKING_AGAIN: Backoff = Backoff::new(1, 60);
 /// How long each admin leaves the ones ranked above to make a repair first.
 const REPAIR_TURN: Duration = Duration::from_secs(3);
 
@@ -74,6 +82,16 @@ pub fn reencode(frame: &[u8]) -> Option<Vec<u8>> {
     decode::<Frame>(frame).ok().map(|f| encode(&f))
 }
 
+/// What a peer has asked for and not been given yet. Asking again replaces the earlier request, so
+/// it does not cost us more.
+#[derive(Default)]
+struct Asked {
+    steps: Option<BTreeSet<HeaderId>>,
+    /// Which posts we have.
+    list: bool,
+    posts: Option<BTreeSet<PostId>>,
+}
+
 /// The sending side of one connection.
 #[derive(Clone)]
 struct Peer {
@@ -82,13 +100,41 @@ struct Peer {
     waiting: Arc<AtomicUsize>,
     /// Something arrived out of order, so ask again for what we lack.
     behind: Arc<AtomicBool>,
+    asking: Arc<Mutex<Backoff>>,
+    asked: Arc<Mutex<Asked>>,
+    wake: Arc<Notify>,
 }
 
 impl Peer {
+    fn new(member: MemberId, queue: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            member,
+            queue,
+            waiting: Arc::default(),
+            behind: Arc::default(),
+            asking: Arc::new(Mutex::new(ASKING_AGAIN)),
+            asked: Arc::default(),
+            wake: Arc::default(),
+        }
+    }
+
     /// False when the connection is gone or hopelessly slow.
     fn send(&self, frame: &Frame) -> bool {
-        self.waiting.fetch_add(1, Ordering::Relaxed) < MAX_QUEUE
-            && self.queue.send(encode(frame)).is_ok()
+        let bytes = encode(frame);
+        self.waiting.fetch_add(bytes.len(), Ordering::Relaxed) < MAX_QUEUE
+            && self.queue.send(bytes).is_ok()
+    }
+
+    async fn room(&self) {
+        while self.waiting.load(Ordering::Relaxed) > ROOM {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Notes a request for `answer` to deal with.
+    fn ask(&self, note: impl FnOnce(&mut Asked)) {
+        note(&mut lock(&self.asked));
+        self.wake.notify_one();
     }
 }
 
@@ -105,6 +151,7 @@ struct Inner {
     joins: Mutex<Vec<Waiting>>,
     events: broadcast::Sender<Event>,
     next: AtomicUsize,
+    started: Instant,
 }
 
 /// A running client. Dropping it stops everything.
@@ -131,7 +178,8 @@ fn lock_engine(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 impl Node {
     pub async fn start(mut engine: Engine, relays: Relays) -> Result<Self, Error> {
         let net = Net::start(engine.endpoint_secret()?, relays).await?;
-        engine.expire()?;
+        // A full disk must not stop us connecting. `chores` tries again and reports it.
+        let clean = engine.expire().is_ok();
         engine.take_outbox();
         let inner = Arc::new(Inner {
             engine: Mutex::new(engine),
@@ -140,12 +188,13 @@ impl Node {
             joins: Mutex::default(),
             events: broadcast::channel(1024).0,
             next: AtomicUsize::new(0),
+            started: Instant::now(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(share_address(inner.clone()));
         tasks.spawn(accept_loop(inner.clone()));
         tasks.spawn(dial_loop(inner.clone()));
-        tasks.spawn(chores(inner.clone()));
+        tasks.spawn(chores(inner.clone(), clean));
         Ok(Self { inner, tasks })
     }
 
@@ -356,16 +405,23 @@ impl Drop for Registered {
     }
 }
 
+/// Ends a member's oldest connection if they have too many.
+fn add_link(links: &mut HashMap<u64, Peer>, id: u64, peer: Peer) {
+    let same = links.iter().filter(|(_, p)| p.member == peer.member);
+    let mut same: Vec<u64> = same.map(|(id, _)| *id).collect();
+    same.sort_unstable();
+    let extra = (same.len() + 1).saturating_sub(MAX_LINKS_EACH);
+    for old in &same[..extra] {
+        links.remove(old);
+    }
+    links.insert(id, peer);
+}
+
 async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool) {
     let (queue, outgoing) = mpsc::unbounded_channel();
-    let peer = Peer {
-        member,
-        queue,
-        waiting: Arc::default(),
-        behind: Arc::default(),
-    };
+    let peer = Peer::new(member, queue);
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
-    lock(&inner.links).insert(id, peer.clone());
+    add_link(&mut lock(&inner.links), id, peer.clone());
     let _registered = Registered {
         inner: inner.clone(),
         id,
@@ -380,6 +436,7 @@ async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool
     tokio::select! {
         _ = write_all(link.writer, outgoing, waiting) => {}
         _ = read_all(&inner, link.reader, &peer, id, invited) => {}
+        _ = answer(&inner, &peer) => {}
         () = until_dropped(&inner, id) => {}
     }
 }
@@ -397,9 +454,72 @@ async fn write_all(
 ) -> Result<(), Error> {
     while let Some(frame) = outgoing.recv().await {
         writer.write(&frame).await?;
-        waiting.fetch_sub(1, Ordering::Relaxed);
+        waiting.fetch_sub(frame.len(), Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// Sends a peer what it asked for, a little at a time.
+async fn answer(inner: &Inner, peer: &Peer) -> Result<(), Error> {
+    loop {
+        let Asked { steps, list, posts } = std::mem::take(&mut *lock(&peer.asked));
+        if steps.is_none() && !list && posts.is_none() {
+            peer.wake.notified().await;
+            continue;
+        }
+        let mut sent = false;
+        if let Some(have) = steps {
+            let missing = lock_engine(&inner.engine).missing_steps(&have)?;
+            for id in missing {
+                peer.room().await;
+                let engine = lock_engine(&inner.engine);
+                if let Some(item) = engine.step(id)?
+                    && engine.may_send(peer.member, &item)
+                {
+                    sent = true;
+                    peer.send(&Frame::Item(item));
+                }
+            }
+            peer.send(&Frame::StepsDone);
+        }
+        if list {
+            peer.room().await;
+            let engine = lock_engine(&inner.engine);
+            // A removed member must not learn even how many messages there are.
+            if engine.may_post(peer.member) {
+                peer.send(&Frame::HavePosts(engine.post_ids()?));
+            }
+        }
+        if let Some(have) = posts {
+            let (missing, requests) = {
+                let engine = lock_engine(&inner.engine);
+                // Reading every post for someone who may have none would be wasted work.
+                match engine.may_post(peer.member) {
+                    true => (engine.missing_posts(&have)?, engine.rejoin_requests()),
+                    false => Default::default(),
+                }
+            };
+            for id in missing {
+                peer.room().await;
+                let engine = lock_engine(&inner.engine);
+                if let Some(item) = engine.carried(id)?
+                    && engine.may_send(peer.member, &item)
+                {
+                    sent = true;
+                    peer.send(&Frame::Item(item));
+                }
+            }
+            let engine = lock_engine(&inner.engine);
+            for item in requests {
+                if engine.may_send(peer.member, &item) {
+                    peer.send(&Frame::Item(item));
+                }
+            }
+        }
+        if sent {
+            sleep(ANSWER_PAUSE).await;
+        }
+    }
 }
 
 async fn read_all(
@@ -420,36 +540,9 @@ async fn read_all(
                     newcomer,
                 });
             }
-            Frame::HaveSteps(have) => {
-                {
-                    let engine = lock_engine(&inner.engine);
-                    for item in engine.steps_missing_from(&have)? {
-                        if engine.may_send(peer.member, &item) {
-                            peer.send(&Frame::Item(item));
-                        }
-                    }
-                }
-                peer.send(&Frame::StepsDone);
-            }
-            Frame::StepsDone => {
-                let engine = lock_engine(&inner.engine);
-                // A removed member must not learn even how many messages there are.
-                if engine.may_post(peer.member) {
-                    peer.send(&Frame::HavePosts(engine.post_ids()?));
-                }
-            }
-            Frame::HavePosts(have) => {
-                let engine = lock_engine(&inner.engine);
-                // Reading every post for someone who may have none would be wasted work.
-                if !engine.may_post(peer.member) {
-                    continue;
-                }
-                for item in engine.posts_missing_from(&have)? {
-                    if engine.may_send(peer.member, &item) {
-                        peer.send(&Frame::Item(item));
-                    }
-                }
-            }
+            Frame::HaveSteps(have) => peer.ask(|a| a.steps = Some(have)),
+            Frame::StepsDone => peer.ask(|a| a.list = true),
+            Frame::HavePosts(have) => peer.ask(|a| a.posts = Some(have)),
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
             Frame::Item(item) => {
@@ -527,7 +620,7 @@ async fn dial_loop(inner: Arc<Inner>) {
 }
 
 /// Admits people, repairs splits, and deletes old data.
-async fn chores(inner: Arc<Inner>) {
+async fn chores(inner: Arc<Inner>, mut clean: bool) {
     let mut tick = interval(Duration::from_millis(250));
     let mut count = 0u64;
     let mut broken_since: Option<Instant> = None;
@@ -556,12 +649,7 @@ async fn chores(inner: Arc<Inner>) {
                         peers.remove(&link);
                         continue;
                     }
-                    for item in engine
-                        .steps_missing_from(&BTreeSet::new())
-                        .unwrap_or_default()
-                    {
-                        peer.send(&Frame::Item(item));
-                    }
+                    peer.ask(|a| a.steps = Some(BTreeSet::new()));
                 }
             }
             inner.pump(None);
@@ -583,17 +671,29 @@ async fn chores(inner: Arc<Inner>) {
                 inner.pump(None);
                 broken_since = None;
             }
-            let mut engine = lock_engine(&inner.engine);
-            let ask_all = engine.take_ask_again();
-            for peer in lock(&inner.links).values() {
-                if peer.behind.swap(false, Ordering::Relaxed) || ask_all {
-                    let have = engine.step_ids_for(peer.member).unwrap_or_default();
-                    peer.send(&Frame::HaveSteps(have));
+            {
+                let mut engine = lock_engine(&inner.engine);
+                let ask_all = engine.take_ask_again();
+                let now = inner.started.elapsed().as_secs();
+                for peer in lock(&inner.links).values() {
+                    let mut asking = lock(&peer.asking);
+                    let again = asking.ready(now) && peer.behind.swap(false, Ordering::Relaxed);
+                    if again {
+                        asking.used(now);
+                    }
+                    if again || ask_all {
+                        let have = engine.step_ids_for(peer.member).unwrap_or_default();
+                        peer.send(&Frame::HaveSteps(have));
+                    }
                 }
+                // If this fails, it tries again next time.
+                let _ = engine.catch_up();
             }
-        }
-        if count.is_multiple_of(4 * 60 * 60) {
-            clean_up(&inner.engine, &inner.events);
+            let hourly = count.is_multiple_of(4 * 60 * 60);
+            if hourly || !clean {
+                clean_up(&inner.engine, &inner.events);
+                clean = true;
+            }
             // It may have asked for something again.
             inner.pump(None);
         }
@@ -611,6 +711,46 @@ fn clean_up(engine: &Mutex<Engine>, events: &broadcast::Sender<Event>) {
 mod tests {
     use super::*;
     use crate::Marks;
+
+    fn peer(n: u8) -> Peer {
+        Peer::new(MemberId([n; 32]), mpsc::unbounded_channel().0)
+    }
+
+    /// Each connection uses memory, so one person must not open any number of them.
+    #[test]
+    fn one_person_has_only_a_few_connections() {
+        let mut links = HashMap::new();
+        add_link(&mut links, 0, peer(1));
+        for id in 1..10 {
+            add_link(&mut links, id, peer(2));
+        }
+        let left: BTreeSet<u64> = links.into_keys().collect();
+        assert_eq!(left, [0, 7, 8, 9].into(), "keeps the newest");
+    }
+
+    #[test]
+    fn asking_often_costs_no_more_and_the_queue_has_a_limit() {
+        let (queue, mut sent) = mpsc::unbounded_channel();
+        let peer = Peer { queue, ..peer(1) };
+        for n in 0..100 {
+            peer.ask(|a| a.steps = Some([HeaderId([n; 32])].into()));
+        }
+        let asked = std::mem::take(&mut *lock(&peer.asked));
+        assert_eq!(
+            asked.steps,
+            Some([HeaderId([99; 32])].into()),
+            "only the last"
+        );
+
+        let item = Frame::Item(Item::Post {
+            step: HeaderId([0; 32]),
+            body: vec![0; 1024 * 1024],
+        });
+        let accepted = (0..100).take_while(|_| peer.send(&item)).count();
+        assert_eq!(accepted, MAX_QUEUE / (1024 * 1024));
+        assert_eq!(sent.len(), accepted);
+        assert!(sent.try_recv().is_ok());
+    }
 
     /// Keys that should be gone but are not must never go unnoticed.
     #[test]

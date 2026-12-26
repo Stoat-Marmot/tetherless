@@ -1,5 +1,6 @@
 //! One device's view of its community. The command line and the desktop app both use this.
 
+mod backoff;
 pub mod engine;
 pub mod node;
 
@@ -52,7 +53,7 @@ pub enum Error {
     BadItem,
     #[error("something it depends on has not arrived yet")]
     OutOfOrder,
-    #[error("too many messages are waiting to be passed on")]
+    #[error("this person has sent too many messages this week")]
     Full,
     #[error("the system could not provide random numbers")]
     Random,

@@ -29,6 +29,7 @@ const LONGEST: u64 = 4 * 24 * HOUR;
 static KEYS_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_EXCUSED: AtomicUsize = AtomicUsize::new(0);
+static INVITED_BACK: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
 #[derive(Clone, Debug)]
@@ -39,6 +40,8 @@ enum Action {
     /// Everyone connects for long enough to sort everything out.
     Settle,
     Invite(u8),
+    /// Someone who was removed joins again with the same profile.
+    InviteBack(u8, u8),
     Remove(u8, u8),
     SetAdmins(Vec<u8>),
     Repair(u8),
@@ -85,6 +88,7 @@ fn action() -> impl Strategy<Value = Action> {
         10 => (who(), who(), trouble()).prop_map(|(a, b, t)| Action::Meet(a, b, t)),
         2 => Just(Action::Settle),
         2 => who().prop_map(Action::Invite),
+        2 => (who(), who()).prop_map(|(a, b)| Action::InviteBack(a, b)),
         2 => (who(), who()).prop_map(|(a, b)| Action::Remove(a, b)),
         2 => prop::collection::vec(who(), 0..3).prop_map(Action::SetAdmins),
         3 => who().prop_map(Action::Repair),
@@ -132,10 +136,24 @@ fn careless() -> impl Strategy<Value = Vec<Action>> {
     prop_oneof![1 => Just(becomes_old), 5 => one.prop_map(|a| vec![a])]
 }
 
+/// People keep being removed and invited back, which also needs several things in a row.
+fn restless() -> impl Strategy<Value = Vec<Action>> {
+    let one = prop_oneof![
+        3 => (0u8..2, 1u8..4).prop_map(|(by, who)| Action::Remove(by, who)),
+        4 => (0u8..2, any::<u8>()).prop_map(|(by, who)| Action::InviteBack(by, who)),
+        3 => (0u8..4).prop_map(Action::Say),
+        2 => Just(Action::SetAdmins(vec![1])),
+        1 => Just(Action::Settle),
+        5 => action(),
+    ];
+    prop::collection::vec(one, 1..40)
+}
+
 fn actions() -> impl Strategy<Value = Vec<Action>> {
     prop_oneof![
         2 => prop::collection::vec(action(), 1..50),
         1 => prop::collection::vec(careless(), 1..25).prop_map(|parts| parts.concat()),
+        1 => restless(),
     ]
 }
 
@@ -294,6 +312,45 @@ impl World {
         assert!(self.see(new).is_current(), "a new person can chat at once");
     }
 
+    fn invite_back(&mut self, by: usize, who: u8) {
+        // Only someone the inviter knows was removed. Picking anyone would rarely find one.
+        let gone = |p: &usize| {
+            let (engine, id) = (self.see(by), self.see(*p).me());
+            engine.was_ever_member(id) && !engine.is_member(id)
+        };
+        let gone: Vec<_> = (0..self.people.len()).filter(gone).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let who = gone[who as usize % gone.len()];
+        // They have to connect to use an invite, and find out that they were removed.
+        self.pass(by, who, None);
+        let id = self.see(who).me();
+        let Ok(invite) = self.at(by).create_invite() else {
+            return;
+        };
+        let was_removed = self.see(who).roster().is_some() && !self.see(who).is_member(id);
+        let package = match self.at(who).start_join(&invite) {
+            Ok(package) => package,
+            Err(e) => return assert!(matches!(e, Error::AlreadyInCommunity), "{e}"),
+        };
+        assert!(was_removed, "someone who was not removed joined again");
+        // The inviter may not have heard that they were removed.
+        let Ok(asked) = self.see(by).check_join(id, &invite.secret, &package) else {
+            return;
+        };
+        match self.at(by).admit(vec![asked]) {
+            Ok(()) => {
+                self.people[who].added_by = by;
+                self.people[who].may_be_gone |= self.people[by].lost_authority;
+                self.pass(by, who, None);
+                assert!(self.see(who).is_current(), "back in the group");
+                INVITED_BACK.fetch_add(1, Relaxed);
+            }
+            Err(e) => assert!(is_refusal(&e), "{e}"),
+        }
+    }
+
     /// `to` gets what it lacks and may have, as over a real connection. True if anything was new.
     fn pass(&mut self, from: usize, to: usize, trouble: Option<&Trouble>) -> bool {
         let (them, me) = (self.see(from).me(), self.see(to).me());
@@ -384,6 +441,7 @@ impl World {
             }
             Action::Settle => self.settle(),
             Action::Invite(p) => self.invite(self.person(p)),
+            Action::InviteBack(p, q) => self.invite_back(self.person(p), q),
             Action::Remove(p, q) => {
                 let (p, q) = (self.person(p), self.person(q));
                 let id = self.see(q).me();
@@ -645,7 +703,7 @@ impl World {
                 }
             }
             self.look();
-            if busy {
+            if busy || self.time_helps() {
                 continue;
             }
             let needs = |p: &usize| self.see(*p).needs_repair().unwrap();
@@ -657,6 +715,26 @@ impl World {
             }
         }
         panic!("the group never settles");
+    }
+
+    /// Some things are put off for a while. Lets an hour pass if anyone is waiting for that.
+    fn time_helps(&mut self) -> bool {
+        self.clock += HOUR;
+        let mut busy = false;
+        for p in 0..self.people.len() {
+            let before = self.see(p).needs_repair().unwrap();
+            self.set_clock(p);
+            self.at(p).catch_up().unwrap();
+            busy |= !self.at(p).take_outbox().is_empty();
+            busy |= self.see(p).needs_repair().unwrap() && !before;
+        }
+        if !busy {
+            self.clock -= HOUR;
+            for p in 0..self.people.len() {
+                self.set_clock(p);
+            }
+        }
+        busy
     }
 
     fn check(&self) {
@@ -684,7 +762,11 @@ impl World {
                 let unknown = everyone().all(|(q, e)| q == p || !e.was_ever_member(engine.me()));
                 let told = !engine.is_current() || unknown && anyone_restored;
                 assert!(told, "{p} still thinks they are a member");
-                assert!(self.people[p].may_be_gone, "nobody removed {p}");
+                // Someone added on the losing side of a split needs an admin to add them again.
+                assert!(
+                    self.people[p].may_be_gone || !can_repair,
+                    "nobody removed {p}"
+                );
             }
         }
         for said in &self.said {
@@ -764,7 +846,10 @@ fn the_rules_hold_whatever_happens() {
     the_rules_hold();
     let [keys, checked, excused] =
         [&KEYS_COMPARED, &DELIVERIES_CHECKED, &DELIVERIES_EXCUSED].map(|n| n.load(Relaxed));
-    println!("{keys} key checks, {checked} messages delivered, {excused} excused");
+    let back = INVITED_BACK.load(Relaxed);
+    println!(
+        "{keys} key checks, {checked} messages delivered, {excused} excused, {back} invited back"
+    );
     // Otherwise a pass would say very little.
     assert!(keys > 0 && checked > 0, "too little was checked");
     // Only a long run has enough messages for the proportion to mean anything.
@@ -772,4 +857,22 @@ fn the_rules_hold_whatever_happens() {
         checked + excused < 400 || checked > excused * 2,
         "too many were excused"
     );
+}
+
+/// The owner puts back an old profile just as the only other admin adds someone on the losing side
+/// of a split. Nobody can then add anyone, as "Known weaknesses" in the threat model says.
+#[test]
+fn a_newcomer_waits_if_every_admin_is_stuck() {
+    let mut world = World::new();
+    world.act(Action::Invite(0));
+    world.act(Action::BackUp(0));
+    world.act(Action::Say(0));
+    // The owner's app sends the message, so its key is used. The admin does not get it.
+    assert!(!world.waiting(0, 1).is_empty());
+    world.act(Action::Restore(0));
+    world.act(Action::Invite(1));
+    world.settle();
+    assert!(!world.see(0).is_current() && !world.see(1).is_current());
+    assert!(!world.see(4).is_current(), "the newcomer knows");
+    world.check();
 }

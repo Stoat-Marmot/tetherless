@@ -61,3 +61,14 @@ Fix it, add a test, and add a line here.
 | Asking for old messages again could freeze the author's app | Is huge |
 | The broken-data tests never tried several kinds of real data | Compare the targets with everything that reads other people's data |
 | A broken-data test could fail at random, because its slow setup counted towards the time limit | Compared with a fixed time |
+| After missing over 2,000 messages from one person, nothing new from them could be read | Is huge |
+| One member could fill everyone's storage and block all new messages for a week | Is hostile |
+| Each junk message made every member send a much larger request | Is hostile |
+| A message on a step we ignore made two apps resend it every second | Runs twice |
+| A clock that had been far ahead kept old keys for too long | Has the wrong time |
+| A full disk stopped the app connecting | Fails quietly |
+| A peer could ask for everything again and again, and we loaded it all each time | Is hostile |
+| A removed person could not be invited back with the same profile | Runs twice |
+| A member could make admins add them back without end, filling the log | Is hostile |
+| Tidying up invites deleted a valid one if the clock had just been put back a little | Has the wrong time |
+| A new action in the random group test almost never happened, so it proved nothing | Count how often a random test reaches the thing it is for |

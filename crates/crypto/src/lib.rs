@@ -22,6 +22,9 @@ pub enum Error {
     BadGroupData,
     #[error("this was encrypted with a key that had already been used")]
     KeyAlreadyUsed,
+    /// Its author has sent more messages than `Group::decrypt` will skip.
+    #[error("too many messages before this one are missing")]
+    TooFarAhead,
     /// Says nothing about the item being read. It may work later.
     #[error("the encrypted group could not be read or saved")]
     Storage,

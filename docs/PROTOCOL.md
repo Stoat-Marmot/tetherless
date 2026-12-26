@@ -16,6 +16,7 @@ Status: draft, version 0. Nothing here is stable.
 - Only the owner and admins commit membership changes. Each one is a signed header in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
 - A past epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed. At most 30 past epochs are kept, however recent. Someone who missed more changes than that asks for older messages again. Requests are carried for 7 days and repeated weekly, up to four times. If the sender stays away for longer than about five weeks, the message is lost to them.
+- A newer message can be read after missing up to 100,000 from the same person in one epoch. Beyond 2,000 this is slow and a fake message can cause it, so after a failure the app waits before trying again: 30 seconds at first, then longer, up to an hour.
 - Every commit renews its author's keys. Members refuse a commit that does anything its signed header does not say.
 - Message lengths are rounded up to a multiple of 256 bytes.
 - A removed member is sent their own removal, and nothing after it.
@@ -24,6 +25,8 @@ Status: draft, version 0. Nothing here is stable.
 - Members keep every encrypted community message for up to 7 days and pass on what others are missing ([decision](decisions/0003-member-carried-delivery.md)).
 - Messages keep the original sender's encryption and signature, so whoever passes one on cannot change it.
 - A sender shows a message as **waiting** until another member confirms having it. A member who stored it but could not read it does not confirm.
+- Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that. Messages a device cannot read have no known author, so they share one limit of 10,000.
+- Messages that cannot be read are asked for together, up to 500 at a time. The first request goes out at once, and later ones wait from 10 seconds up to an hour.
 - Carried direct messages are optional, padded to fixed sizes, limited in number and size, and deleted after 7 days.
 - Mailbox nodes are optional. No feature may depend on one. One can run on a small always-on computer and holds only sealed items.
 
@@ -44,7 +47,9 @@ Known gap in the test client: a waiting message is dropped after 7 days but stil
 2. They swap lists of community log steps and send what the other lacks, then do the same for encrypted messages.
 3. The connection stays open, and new items are passed on as they appear.
 
-A new person sends the invite secret only after the inviter has proved who they are. The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
+A new person sends the invite secret only after the inviter has proved who they are. The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now. Each side answers one list at a time, and sends what is missing in small amounts.
+
+Someone who was removed can be invited back with the same profile. They keep their history and safety number, and cannot read what was sent while they were out.
 
 ## Storage
 - One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).

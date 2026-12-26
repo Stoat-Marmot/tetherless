@@ -156,8 +156,9 @@ fn add_history(peer: &Peer, ids: std::ops::Range<u32>, still_carried: bool) {
         let mut id = [7; 32];
         id[..4].copy_from_slice(&n.to_be_bytes());
         db.execute(
-            "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![id, step.0, body, received as i64],
+            "INSERT INTO posts (id, step, body, received, state, author)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![id, step.0, body, received as i64, peer.id().0],
         )
         .unwrap();
         db.execute(

@@ -252,6 +252,11 @@ impl Log {
         }
     }
 
+    /// Whether we were given this header and chose not to keep it.
+    pub fn is_ignored(&self, id: HeaderId) -> bool {
+        self.ignored.contains_key(&id)
+    }
+
     /// True once after ignored headers may have started to count. Ask other members for them.
     pub fn take_ask_again(&mut self) -> bool {
         std::mem::take(&mut self.ask_again)
