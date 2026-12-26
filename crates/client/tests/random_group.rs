@@ -16,7 +16,7 @@ use std::{
 use common::Profile;
 use proptest::prelude::*;
 use tetherless_client::{Engine, Error, Item};
-use tetherless_core::{Header, HeaderId, MemberId, Rank, SignedHeader};
+use tetherless_core::{Change, Header, HeaderId, MemberId, Rank, SignedHeader};
 use tetherless_crypto::Payload;
 use tetherless_store::Error as StoreError;
 
@@ -180,8 +180,8 @@ struct Said {
     when: usize,
     /// Who was in the group, as far as the author knew.
     audience: BTreeSet<MemberId>,
-    /// Who had been removed, as far as the author knew. Perhaps before the author joined.
-    gone: BTreeSet<MemberId>,
+    /// The version of the group it was written for.
+    step: HeaderId,
 }
 
 struct World {
@@ -192,8 +192,6 @@ struct World {
     when: usize,
     /// The last time each author's app counted each person as a member.
     counted: BTreeMap<(usize, MemberId), usize>,
-    /// The first time.
-    met: BTreeMap<(usize, MemberId), usize>,
     /// Steps at which each person had authority.
     power: Vec<(usize, HeaderId)>,
     /// Who made which honest step on top of which.
@@ -232,7 +230,6 @@ impl World {
             clock: 0,
             when: 0,
             counted: BTreeMap::new(),
-            met: BTreeMap::new(),
             power: Vec::new(),
             steps: BTreeMap::new(),
             fake: BTreeSet::new(),
@@ -426,16 +423,13 @@ impl World {
     fn remember(&mut self, who: usize, text: String) {
         let engine = self.see(who);
         let audience = engine.roster().unwrap().members().clone();
-        let everyone = self.people.iter().flat_map(|p| &p.engine).map(Engine::me);
-        let gone = everyone
-            .filter(|id| engine.was_ever_member(*id) && !audience.contains(id))
-            .collect();
+        let step = engine.log_tip().unwrap();
         self.said.push(Said {
             text,
             author: who,
             when: self.when,
             audience,
-            gone,
+            step,
         });
     }
 
@@ -696,7 +690,6 @@ impl World {
             let (members, rank) = (roster.members().clone(), engine.my_rank());
             for id in members {
                 self.counted.insert((who, id), self.when);
-                self.met.entry((who, id)).or_insert(self.when);
             }
             if rank != Rank::NONE && self.power.last() != Some(&(who, tip)) {
                 self.power.push((who, tip));
@@ -748,6 +741,32 @@ impl World {
         busy
     }
 
+    /// Whether the group still has someone who was not in it when this was written, though nobody has
+    /// added them since. Then the author had seen them removed, and that removal lost.
+    fn waits(&self, said: &Said, headers: &BTreeMap<HeaderId, Header>) -> bool {
+        let back = |from| std::iter::successors(Some(from), |id| headers[id].parent);
+        let before: BTreeSet<_> = back(said.step).collect();
+        let first = self.see(0);
+        let since = back(first.log_tip().unwrap()).take_while(|id| !before.contains(id));
+        let added: Vec<_> = since.flat_map(|id| headers[&id].changes.clone()).collect();
+        let mut now = first.roster().unwrap().members().iter();
+        now.any(|m| !said.audience.contains(m) && !added.contains(&Change::Add(*m)))
+    }
+
+    /// Every step that anyone has.
+    fn headers(&self) -> BTreeMap<HeaderId, Header> {
+        let mut headers = BTreeMap::new();
+        for engine in self.people.iter().flat_map(|p| &p.engine) {
+            for item in engine.steps_missing_from(&BTreeSet::new()).unwrap() {
+                if let Item::Step { signed, .. } = item {
+                    let header = SignedHeader::decode(&signed).unwrap().header;
+                    headers.insert(header.id(), header);
+                }
+            }
+        }
+        headers
+    }
+
     fn check(&self) {
         let everyone = || (0..self.people.len()).map(|p| (p, self.see(p)));
         let (_, first) = everyone().next().unwrap();
@@ -787,6 +806,7 @@ impl World {
                 "{p} sent {needless:?} again for nobody"
             );
         }
+        let headers = self.headers();
         for said in &self.said {
             let kept = self.see(said.author).messages().unwrap();
             let restored = self.people[said.author].restored;
@@ -795,12 +815,7 @@ impl World {
             assert!(has_own || restored, "the author lost {:?}", said.text);
             let author_can_help =
                 can_repair && roster.members().contains(&self.see(said.author).me()) && has_own;
-            // It waits while the group has someone the author thought was gone.
-            let waits = roster.members().iter().any(|m| {
-                let met = self.met.get(&(said.author, *m));
-                let met = met.is_some_and(|when| *when < said.when);
-                !said.audience.contains(m) && (met || said.gone.contains(m))
-            });
+            let waits = headers.contains_key(&said.step) && self.waits(said, &headers);
             for (p, engine) in everyone() {
                 let me = engine.me();
                 let has = engine
@@ -915,6 +930,26 @@ fn a_newcomers_message_waits_for_someone_removed_before_they_joined() {
     world.check();
     assert!(has(&world, 0), "it is late, not lost");
     assert!(!has(&world, 2));
+}
+
+/// The same, but the removed person is invited back before the newcomer hears anything. They count
+/// as new then, so there is nothing left to wait for.
+#[test]
+fn a_newcomers_message_does_not_wait_for_someone_who_was_invited_back() {
+    let mut world = World::new();
+    world.act(Action::Remove(1, 2));
+    world.act(Action::Invite(1));
+    world.act(Action::SetAdmins(vec![2, 1]));
+    world.act(Action::Say(3));
+    world.act(Action::Remove(0, 2));
+    world.act(Action::InviteBack(0, 0));
+    assert!(world.see(2).is_current());
+    world.settle();
+    let headers = world.headers();
+    assert!(!world.waits(&world.said[0], &headers));
+    world.check();
+    let messages = world.see(0).messages().unwrap();
+    assert_eq!(messages.iter().filter(|m| m.text == "3 at 4").count(), 1);
 }
 
 /// The owner and an admin both remove someone, and the admin invites them back before hearing from

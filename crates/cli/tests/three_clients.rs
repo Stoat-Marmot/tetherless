@@ -250,7 +250,8 @@ async fn connects_even_if_old_data_cannot_be_deleted() {
         .await;
 }
 
-/// Messages are remembered for years. Telling each other which ones must not get too big to send.
+/// Messages are remembered for years. Telling each other which ones must not get too big to send,
+/// even if they are all from this month.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_with_years_of_messages_still_catches_up() {
     const OLD: u32 = 270_000;
@@ -266,7 +267,7 @@ async fn a_group_with_years_of_messages_still_catches_up() {
         db.execute_batch(&format!(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {OLD})
              INSERT INTO posts (id, step, received, state)
-             SELECT CAST(printf('%032d', i) AS BLOB), zeroblob(32), 0, 1 FROM n"
+             SELECT CAST(printf('%032d', i) AS BLOB), zeroblob(32), unixepoch(), 1 FROM n"
         ))
         .unwrap();
     }

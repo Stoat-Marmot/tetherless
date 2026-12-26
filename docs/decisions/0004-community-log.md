@@ -37,9 +37,10 @@ The answer never depends on the order headers arrived in.
 A former admin keeps their signing key, so they could sign old-dated headers forever. To stop them filling the log:
 
 - A device ignores new headers from anyone without authority in the winning version. These cannot change the winner: whoever removed or demoted the author was more senior, and that work already counts for more. They are also skipped when deciding what to redo.
-- Headers that arrived while their author still had authority are kept, so devices may hold different sets. They still agree on the winner and on what to redo.
+- Headers that arrived while their author still had authority are kept, so devices may hold different sets. They still agree on the winner and on what to redo, except at the limit below.
 - If someone who outranks the author built on an ignored header, it is accepted the next time it arrives. Otherwise a device could never follow that person's version.
 - When the admin list changes, a device asks its peers again for anything it ignored.
+- A header may add, remove or re-add each person only once. The encryption makes all of a header's changes together, so two about one person could leave them with keys after the log says they are gone.
 - At most 2,000 headers are kept from any one admin. The owner has no limit, so can always remove them.
 
 ### After a split
@@ -49,10 +50,11 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - A member stuck on a losing version signs a request to be added back, naming the latest step they know. It stops counting once they are added again, so it cannot be replayed.
 - Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
 - Anyone added back after a losing version also sends again what they wrote there, since others may never have stored it.
-- If the group still has someone the author had removed, because that removal lost, the message waits until they are gone. If that takes more than 7 days, it is never delivered.
+- If the group still has someone the author had removed, because that removal lost, the message waits until they are gone. After 7 days it is no longer sent by itself, but still goes to members who ask for it once that person is gone.
 - Someone who was only ever added on a losing version may see the steps up to the one that beat it, so they know they are not in the group.
 - If a winning step's encrypted half is missing or does not match its header, someone who outranks its author can replace it.
-- Admins repair in rank order, a few seconds apart, so they rarely clash.
+- Admins repair in rank order, a few seconds apart, so they rarely clash. If the repairs do not work together, each is tried alone, so one bad request cannot hold up the others.
+- Joining keys over 16 KB are refused. So is a second request to be added back that copies someone else's keys.
 
 ## Attacks considered
 
@@ -77,10 +79,10 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - A current member can store up to 10,000 readable and 10,000 unreadable messages a week on each device, of up to 32 KB each, and another 10,000 on a device whose owner joined recently. That is up to about 960 MB. Readable text is kept in the history. The answer is to remove them.
 - While unreadable junk fills its limit, a real message that cannot be read is not asked for. Messages that can be read are not affected.
 - Someone who sends more than 10,000 messages in a week only stops their own.
-- A member can ask for so many old messages that an author's app uses up its weekly half for sending again. Others may then wait up to a week for messages they missed, but no longer, because members take turns. New messages are not affected.
+- A member can ask for so many old messages that an author's app uses up its weekly half for sending again. Others may then wait up to a week for messages they missed, because members take turns. New messages are not affected. An author who writes over 5,000 messages a week leaves no room for sending again until they write fewer.
 - An admin's app adds the same person back at most about once a day if they keep asking. The first few times are faster.
 - A current admin can add up to 2,000 steps, each with up to 4 MB of data. Two admins working together can exceed that. The answer is to remove them.
-- An admin who reaches 2,000 steps can make no more changes.
+- An admin who reaches 2,000 steps can make no more changes. A hostile one could give some members one set of 2,000 and the others a different set, and so split the group. Removing them heals it.
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.

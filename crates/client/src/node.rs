@@ -302,20 +302,14 @@ impl Node {
 }
 
 impl Inner {
-    /// Sends new items to every connected peer who may have them, except where they came from.
-    fn pump(&self, from: Option<u64>) {
+    /// Sends new items to every connected peer who may have them. `from` is an item that has just
+    /// arrived, and the connection it came from.
+    fn pump(&self, from: Option<(u64, &Item)>) {
         let mut engine = lock_engine(&self.engine);
+        send_new(&mut engine, &lock(&self.links), from);
         for event in engine.take_events() {
             // Nobody listening is fine. Everything is in the database.
             let _ = self.events.send(event);
-        }
-        let links = lock(&self.links);
-        for item in engine.take_outbox() {
-            for (_, peer) in links.iter().filter(|(id, _)| Some(**id) != from) {
-                if engine.may_send(peer.member, &item) {
-                    peer.send(&Frame::Item(item.clone()));
-                }
-            }
         }
     }
 
@@ -356,6 +350,18 @@ impl Inner {
             .identity()
             .prove_connection(Side::Listener, &link.channel)?;
         Ok((member, Frame::Ready { proof }, invited))
+    }
+}
+
+/// Only the item that arrived is left out for whoever sent it. There may be others waiting, such as
+/// our answer to it or something we wrote at the same moment.
+fn send_new(engine: &mut Engine, links: &HashMap<u64, Peer>, from: Option<(u64, &Item)>) {
+    for item in engine.take_outbox() {
+        for (id, peer) in links {
+            if from != Some((*id, &item)) && engine.may_send(peer.member, &item) {
+                peer.send(&Frame::Item(item.clone()));
+            }
+        }
     }
 }
 
@@ -599,8 +605,8 @@ async fn read_all(
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
             Frame::Item(item) => {
-                let result = lock_engine(&inner.engine).receive(item);
-                inner.pump(Some(link));
+                let result = lock_engine(&inner.engine).receive(item.clone());
+                inner.pump(Some((link, &item)));
                 match result {
                     Ok(Some(id)) => peer.send(&Frame::Stored(id)),
                     Ok(None) => {}
@@ -872,6 +878,39 @@ mod tests {
         }
         let answers = sent.len();
         assert!((4..=8).contains(&answers), "gave {answers} answers");
+    }
+
+    /// Our own message may be waiting when something arrives. The two happen on different threads.
+    #[test]
+    fn only_what_arrived_is_not_sent_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        engine.create_community().unwrap();
+        engine.take_outbox();
+        let (queue, mut sent) = mpsc::unbounded_channel();
+        let peer = Peer {
+            queue,
+            member: engine.me(),
+            ..peer(1)
+        };
+        let links = HashMap::from([(7, peer)]);
+        let mut sends = |engine: &mut Engine, from: (u64, &Item)| {
+            send_new(engine, &links, Some(from));
+            std::iter::from_fn(|| sent.try_recv().ok()).count()
+        };
+        let before = engine.post_ids().unwrap();
+        engine.send("ours").unwrap();
+        let arrived = Item::Post {
+            step: engine.log_tip().unwrap(),
+            body: vec![1],
+        };
+        assert_eq!(sends(&mut engine, (7, &arrived)), 1);
+        for (link, copies) in [(7, 0), (8, 1)] {
+            engine.send("again").unwrap();
+            let new = engine.posts_missing_from(&before).unwrap().pop().unwrap();
+            assert_eq!(sends(&mut engine, (link, &new)), copies);
+        }
     }
 
     /// They may have read it since they last said what they have.

@@ -163,7 +163,12 @@ fn add_history(peer: &Peer, ids: std::ops::Range<u32>, still_carried: bool) {
         .unwrap();
         db.execute(
             "INSERT INTO messages (author, id, sent, text, held) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![peer.id().0, id, received as i64, "An ordinary message."],
+            params![
+                peer.id().0,
+                &id[..16],
+                received as i64,
+                "An ordinary message."
+            ],
         )
         .unwrap();
         db.execute(
@@ -247,6 +252,27 @@ fn years_of_history_do_not_slow_down_everyday_use() {
     let before = measure(0..1_000);
     let after = measure(1_000..years);
     compare("years of history", &before, &after, 3);
+}
+
+/// Someone who is often alone online has many messages that nobody ever confirmed. They stay that way.
+#[test]
+fn old_unconfirmed_messages_do_not_slow_down_comparing_lists() {
+    let mut group = community(2);
+    let a = &mut group[0];
+    let many = if full() { 400_000 } else { 80_000 };
+    let measure = |ids| {
+        add_history(a, ids, false);
+        let db = tetherless_store::open(&a.profile.path(), None).unwrap();
+        db.execute("UPDATE messages SET held = 0", []).unwrap();
+        let mut times = Times::new();
+        time(&mut times, "finding unconfirmed ones", || {
+            a.engine.unconfirmed_posts().unwrap()
+        });
+        times
+    };
+    let before = measure(0..1_000);
+    let after = measure(1_000..many);
+    compare("unconfirmed messages", &before, &after, 3);
 }
 
 /// The keys of replaced versions of the group are saved together, every time any of them changes.

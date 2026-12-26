@@ -1,12 +1,21 @@
 //! Whole communities in one process. Items are passed by hand, so tests can cut the network
 //! wherever they like.
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
+use openmls::prelude::{
+    BasicCredential, CapabilitiesPolicy, Ciphersuite, CredentialWithKey, Extension, Extensions,
+    KeyPackage, Lifetime, UnknownExtension, tls_codec::Serialize as _,
+};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_traits::signatures::Signer;
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Event, Item, PostId, stats::Times};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
-use tetherless_crypto::{Mls, Payload, key_package};
+use tetherless_crypto::{Group, Mls, Newcomer, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
@@ -2902,4 +2911,359 @@ fn a_request_made_again_includes_what_we_were_told_about() {
     d.engine.clock_offset += 2 * 60 * 60;
     d.engine.expire().unwrap();
     assert_eq!(sent(), before + 1, "asks again");
+}
+
+/// Bob's change loses while he is away. Whoever read his message was on the losing side too.
+#[test]
+fn a_confirmation_from_the_losing_side_does_not_count_however_late() {
+    for days in [6, 8, 60] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let earlier = b.say_and_find("before the split");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        b.confirmed(earlier);
+        a.engine.set_admins(vec![]).unwrap();
+        b.engine.remove(d.id()).unwrap();
+        let post = b.say_and_find("only Carol saw this");
+        give(&b, &mut c);
+        b.confirmed(post);
+        let held = |p: &Peer| -> Vec<bool> {
+            let all = p.engine.messages().unwrap();
+            all.iter().map(|m| m.held).collect()
+        };
+        assert_eq!(held(&b), [true, true]);
+        for p in [&mut a, &mut b, &mut c, &mut d] {
+            p.engine.clock_offset = days * DAY;
+            p.engine.expire().unwrap();
+        }
+        heal(&mut [&mut a, &mut b, &mut d], 4000);
+        assert_together(&[&a, &b, &d]);
+        assert_eq!(a.texts(), ["before the split"]);
+        assert_eq!(held(&b), [true, false], "after {days} days");
+        assert_eq!(held(&b.restart()), [true, false]);
+    }
+}
+
+/// The inviter's app was closed, so nothing came of it.
+#[test]
+fn a_join_that_never_started_does_not_stop_us_creating_a_group() {
+    let mut a = Peer::new(1);
+    a.engine.create_community().unwrap();
+    let invite = a.engine.create_invite().unwrap();
+    let mut b = Peer::new(2);
+    b.engine.start_join(&invite).unwrap();
+    b.engine.create_community().unwrap();
+}
+
+/// Even if our clock was ahead when we moved to the one before.
+#[test]
+fn a_new_address_counts_after_the_clock_is_put_right() {
+    let [mut a, mut b, ..] = four();
+    for (offset, relay) in [
+        (400 * DAY, "https://old.example/"),
+        (0, "https://new.example/"),
+    ] {
+        b.engine.clock_offset = offset;
+        b.engine.set_address([8; 32], relay.into()).unwrap();
+        give(&b, &mut a);
+        let known = a.engine.contacts().unwrap();
+        assert_eq!(
+            known.iter().find(|k| k.member == b.id()).unwrap().relay,
+            relay
+        );
+    }
+}
+
+/// An address that arrives late must not replace a newer one.
+#[test]
+fn an_old_address_does_not_replace_a_newer_one() {
+    let [mut a, mut b, ..] = four();
+    let had = b.engine.post_ids().unwrap();
+    b.engine
+        .set_address([8; 32], "https://old.example/".into())
+        .unwrap();
+    let old = b.engine.posts_missing_from(&had).unwrap();
+    let had = b.engine.post_ids().unwrap();
+    b.engine
+        .set_address([9; 32], "https://new.example/".into())
+        .unwrap();
+    for item in b
+        .engine
+        .posts_missing_from(&had)
+        .unwrap()
+        .into_iter()
+        .chain(old)
+    {
+        a.engine.receive(item).unwrap();
+    }
+    let known = a.engine.contacts().unwrap();
+    let bob = known.iter().find(|k| k.member == b.id()).unwrap();
+    assert_eq!(bob.relay, "https://new.example/");
+}
+
+/// Bob's removal of Dave lost, so what he wrote after it must wait until Dave is gone. That can be
+/// after we stop sending it, but whoever missed it still asks each week.
+#[test]
+fn a_message_held_back_for_over_a_week_arrives_once_it_is_asked_for() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.engine.set_admins(vec![d.id(), b.id()]).unwrap();
+    b.engine.remove(d.id()).unwrap();
+    b.say("not for dave");
+    give_steps(&a, &mut c);
+    give(&b, &mut c);
+    heal(&mut [&mut a, &mut b, &mut c, &mut d], 4000);
+    stay_open(&mut [&mut a, &mut b, &mut c, &mut d], 9);
+    assert!(a.texts().is_empty() && c.texts().is_empty());
+    a.engine.remove(d.id()).unwrap();
+    stay_open(&mut [&mut a, &mut b, &mut c, &mut d], 16);
+    assert_eq!((a.texts(), c.texts()), (b.texts(), b.texts()));
+    assert!(d.texts().is_empty());
+}
+
+/// Otherwise it looks as if everyone else is offline.
+#[test]
+fn we_are_told_once_if_nothing_can_be_sent() {
+    let mut a = Peer::new(1);
+    a.engine.create_community().unwrap();
+    a.engine.take_outbox();
+    a.engine.take_events();
+    let marks = a.dir.path().join("marks");
+    let mut names = std::fs::read_dir(&marks).unwrap();
+    let name = names.find_map(|f| {
+        let name = f.unwrap().file_name().into_string().unwrap();
+        (!name.contains('.')).then_some(name)
+    });
+    // Takes the place of the file that the mark is written to first.
+    let in_the_way = marks.join(format!("{}.new", name.unwrap()));
+    for _ in 0..2 {
+        std::fs::create_dir(&in_the_way).unwrap();
+        a.say("hello");
+        assert!(a.engine.take_outbox().is_empty());
+        assert_eq!(a.engine.take_events(), [Event::CannotSend]);
+        assert!(a.engine.take_outbox().is_empty());
+        assert_eq!(a.engine.take_events(), [], "said already");
+        std::fs::remove_dir(&in_the_way).unwrap();
+        assert_eq!(a.engine.take_outbox().len(), 1, "sent after all");
+    }
+}
+
+// Joining keys that are properly signed, but odd
+
+impl Peer {
+    fn signer(&self) -> SignatureKeyPair {
+        postcard::from_bytes(&self.engine.identity().to_secret_bytes()).unwrap()
+    }
+
+    /// A real joining key, saved in this profile. It counts from and until these days from now, and
+    /// is padded with this many bytes.
+    fn package(&self, from: i64, until: i64, extra: usize) -> Vec<u8> {
+        let db = tetherless_store::open(self.dir.path(), None).unwrap();
+        let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+        let signer = self.signer();
+        let who = CredentialWithKey {
+            credential: BasicCredential::new(self.id().0.to_vec()).into(),
+            signature_key: signer.public().into(),
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let day = |n: i64| now.as_secs().checked_add_signed(n * DAY as i64).unwrap();
+        let mut builder =
+            KeyPackage::builder().key_package_lifetime(Lifetime::init(day(from), day(until)));
+        if extra > 0 {
+            let junk = Extension::Unknown(0xf0aa, UnknownExtension(vec![0; extra]));
+            builder = builder
+                .key_package_extensions(Extensions::single(junk).unwrap())
+                .capabilities_policy(CapabilitiesPolicy::Widen);
+        }
+        let suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let bundle = builder.build(suite, &mls, &signer, who).unwrap();
+        bundle.key_package().tls_serialize_detached().unwrap()
+    }
+
+    /// What someone's app sends to be added back. A member can always sign one.
+    fn rejoin(&self, package: Vec<u8>) -> Item {
+        let tip = self.engine.log_tip().unwrap();
+        Item::Rejoin(self.engine.identity().sign_rejoin(tip, package).unwrap())
+    }
+}
+
+/// Puts someone else's encryption key in a joining key, and signs it again.
+fn with_key_of(package: &[u8], other: &[u8], signer: &SignatureKeyPair) -> Vec<u8> {
+    const LEAF: usize = 4 + 2 + 1216;
+    const SIGNED: usize = 2 + 2420;
+    let sign = |label: &str, content: &[u8]| {
+        let label = format!("MLS 1.0 {label}");
+        let mut signed = vec![label.len() as u8];
+        signed.extend(label.as_bytes());
+        // The shortest way to write this length, as MLS requires.
+        match content.len() {
+            n if n < 16384 => signed.extend((0x4000 | n as u16).to_be_bytes()),
+            n => signed.extend((0x8000_0000 | n as u32).to_be_bytes()),
+        }
+        signed.extend(content);
+        let signature = signer.sign(&signed).unwrap();
+        [&(0x4000u16 | 2420).to_be_bytes()[..], &signature].concat()
+    };
+    // It ends with the signature of the leaf, no extensions, and its own signature.
+    let mut leaf = package[LEAF..package.len() - SIGNED - 1 - SIGNED].to_vec();
+    leaf[2..2 + 1216].copy_from_slice(&other[LEAF + 2..LEAF + 2 + 1216]);
+    let leaf_signature = sign("LeafNodeTBS", &leaf);
+    let mut out = [&package[..LEAF], &leaf, &leaf_signature, &[0]].concat();
+    let signature = sign("KeyPackageTBS", &out);
+    out.extend(signature);
+    out
+}
+
+/// OpenMLS checks everyone's joining key by the PC's clock each time someone joins, and refuses any
+/// older than 84 days. The other one is from someone whose clock is ahead of everyone's.
+#[test]
+fn joining_works_whatever_the_dates_in_joining_keys() {
+    for (from, until) in [(-100, -16), (2, 86)] {
+        let [mut a, mut b, mut c, mut d] = [1, 2, 3, 4].map(Peer::new);
+        a.engine.create_community().unwrap();
+        admit(&mut a, &mut [&mut b, &mut c]);
+        let invite = a.engine.create_invite().unwrap();
+        d.engine.start_join(&invite).unwrap();
+        let package = d.package(from, until, 0);
+        let asked = a.engine.check_join(d.id(), &invite.secret, &package);
+        a.engine.admit(vec![asked.unwrap()]).unwrap();
+        // Bob and Carol apply the step, and Dave joins from it.
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_together(&[&a, &b, &c, &d]);
+
+        let mut eve = Peer::new(5);
+        admit(&mut a, &mut [&mut eve]);
+        let back = b.rejoin(b.package(from, until, 0));
+        a.engine.receive(back).unwrap();
+        a.engine.repair().unwrap();
+        a.say("everyone");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut eve]);
+        assert_together(&[&a, &b, &c, &d, &eve]);
+        assert_eq!((b.texts(), eve.texts()), (a.texts(), a.texts()));
+    }
+}
+
+/// The admin's app would answer by itself, with a step too large for anyone else to accept. It
+/// would then be alone on that step.
+#[test]
+fn an_oversized_joining_key_is_refused() {
+    let [mut a, mut b, _c, d] = four();
+    for extra in [16 * 1024, 5 * 1024 * 1024] {
+        let request = d.rejoin(d.package(0, 1, extra));
+        a.engine.receive(request).unwrap();
+        assert_eq!(a.engine.rejoin_requests(), [], "nor kept or passed on");
+        assert!(!a.engine.needs_repair().unwrap());
+    }
+    a.engine.receive(d.rejoin(vec![0; 8_000_000])).unwrap();
+    assert_eq!(a.engine.rejoin_requests(), []);
+
+    let mut eve = Peer::new(5);
+    let invite = a.engine.create_invite().unwrap();
+    eve.engine.start_join(&invite).unwrap();
+    let package = eve.package(0, 1, 5 * 1024 * 1024);
+    let asked = a.engine.check_join(eve.id(), &invite.secret, &package);
+    assert!(asked.is_err());
+    a.say("still here");
+    give(&a, &mut b);
+    assert_eq!(b.texts(), ["still here"]);
+}
+
+/// Dave copies the key in Carol's request, or one that is in use, so that both cannot be added.
+#[test]
+fn a_copied_joining_key_does_not_hold_up_others() {
+    for copies_request in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let carols = c.package(0, 1, 0);
+        let copied = match copies_request {
+            true => carols.clone(),
+            false => {
+                let used = b.package(0, 1, 0);
+                a.engine.receive(b.rejoin(used.clone())).unwrap();
+                a.engine.repair().unwrap();
+                sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+                used
+            }
+        };
+        let copied = with_key_of(&d.package(0, 1, 0), &copied, &d.signer());
+        let steps = a.engine.step_ids().unwrap().len();
+        a.engine.receive(c.rejoin(carols)).unwrap();
+        a.engine.receive(d.rejoin(copied)).unwrap();
+        let result = a.engine.repair();
+        assert_eq!(result.is_ok(), copies_request, "{result:?}");
+        assert_eq!(a.engine.step_ids().unwrap().len(), steps + 1);
+        assert!(
+            !a.engine.needs_repair().unwrap(),
+            "does not try each second"
+        );
+        a.say("hello");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_together(&[&a, &b, &c, &d]);
+        assert_eq!(c.texts(), ["hello"]);
+    }
+}
+
+/// Two people join in the same quarter of a second, one with keys that cannot be used.
+#[test]
+fn someone_who_joins_with_a_copied_key_does_not_hold_up_others() {
+    let [mut a, b, ..] = four();
+    let used = b.package(0, 1, 0);
+    a.engine.receive(b.rejoin(used.clone())).unwrap();
+    a.engine.repair().unwrap();
+    let (mut eve, mut finn) = (Peer::new(5), Peer::new(6));
+    let mut waiting = Vec::new();
+    for (p, copies) in [(&mut eve, true), (&mut finn, false)] {
+        let invite = a.engine.create_invite().unwrap();
+        let mut package = p.engine.start_join(&invite).unwrap();
+        if copies {
+            package = with_key_of(&package, &used, &p.signer());
+        }
+        let asked = a.engine.check_join(p.id(), &invite.secret, &package);
+        waiting.push((invite, asked.unwrap()));
+    }
+    let (invites, waiting): (Vec<_>, Vec<_>) = waiting.into_iter().unzip();
+    a.engine.admit(waiting).unwrap_err();
+    give(&a, &mut finn);
+    assert!(finn.engine.is_current() && !a.engine.is_member(eve.id()));
+    let left = |i: usize| {
+        let secret = &invites[i].secret;
+        a.engine.invite_is_valid(&secret.fingerprint()).unwrap()
+    };
+    assert!(
+        left(0) && !left(1),
+        "only the invite that worked is used up"
+    );
+}
+
+/// The log would say that Dave is gone, but he would have the group's keys.
+#[test]
+fn a_step_may_not_change_the_same_person_twice() {
+    let [mut a, b, _c, d] = four();
+    let tip = b.engine.log_tip().unwrap();
+    let changes = vec![Change::Readd(d.id()), Change::Remove(d.id())];
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let find = "SELECT value FROM meta WHERE name = 'group'";
+    let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+    let mut group = Group::load(&mls, &id).unwrap().unwrap();
+    let newcomer = Newcomer::parse(&mls, &d.package(0, 1, 0)).unwrap();
+    let me = b.engine.identity();
+    let payload = group.commit(&mls, me, tip, &changes, &[newcomer]).unwrap();
+    let hash = Payload::hash(&payload.encode());
+    let header = Header::child(tip, b.id(), changes, hash);
+    let step = Item::Step {
+        signed: me.sign_header(header.clone()).unwrap().encode(),
+        payload: Some(payload.encode()),
+    };
+    assert!(matches!(a.engine.receive(step), Err(Error::Log(_))));
+    assert!(a.engine.is_current() && a.engine.is_member(d.id()));
+
+    // Nor would the keys be accepted, if the log had allowed it.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let mut group = Group::load(&mls, &id).unwrap().unwrap();
+    let without = Header::child(tip, b.id(), vec![Change::Remove(d.id())], hash);
+    let without = a.engine.roster().unwrap().apply(&without).unwrap();
+    let applied = group.apply(&mls, &header, &payload, &without);
+    assert!(matches!(
+        applied,
+        Err(tetherless_crypto::Error::BadGroupData)
+    ));
 }
