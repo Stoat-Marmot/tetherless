@@ -328,6 +328,7 @@ impl Group {
             return Err(Error::BadGroupData);
         }
         self.0.merge_pending_commit(mls).map_err(|_| Error::Group)?;
+        self.has_no_copied_keys()?;
         Ok(payload)
     }
 
@@ -396,6 +397,31 @@ impl Group {
             })?;
         if self.members()? != *roster.members() {
             return Err(Error::BadGroupData);
+        }
+        self.has_no_copied_keys()
+    }
+
+    /// OpenMLS lets someone be added with a key copied from inside the key tree, but then nobody
+    /// can join, because newcomers refuse a tree that has one key twice.
+    fn has_no_copied_keys(&self) -> Result<(), Error> {
+        let tree = self.0.export_ratchet_tree();
+        let mut seen = BTreeSet::new();
+        let mut size = 0;
+        for leaf in tree.leaves() {
+            let key = leaf.encryption_key().tls_serialize_detached();
+            let key = key.map_err(|_| Error::Group)?;
+            size = key.len();
+            if !seen.insert(key) {
+                return Err(Error::BadGroupData);
+            }
+        }
+        for parent in tree.parents() {
+            // OpenMLS does not hand out this key, but it comes first when written out.
+            let mut key = parent.tls_serialize_detached().map_err(|_| Error::Group)?;
+            key.truncate(size);
+            if !seen.insert(key) {
+                return Err(Error::BadGroupData);
+            }
         }
         Ok(())
     }

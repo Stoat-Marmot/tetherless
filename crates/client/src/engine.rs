@@ -346,6 +346,20 @@ fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> 
     if let Some(marked) = old_copy {
         set_meta(db, ENCRYPTED, &marked.to_le_bytes())?;
         db.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+        // Others may know a later address that we have no record of, so give the next one a new date
+        // even if it is the same as this.
+        if let Some(Ok(Content::Presence {
+            endpoint, since, ..
+        })) = meta(db, ANNOUNCED)?.map(|b| postcard::from_bytes(&b))
+        {
+            let relay = String::new();
+            let unknown = encode(&Content::Presence {
+                endpoint,
+                relay,
+                since,
+            });
+            set_meta(db, ANNOUNCED, &unknown)?;
+        }
     }
     Ok(())
 }
@@ -2624,7 +2638,7 @@ impl Engine {
         if self
             .rejoins
             .get(&me)
-            .is_some_and(|r| self.rejoin_still_applies(r))
+            .is_some_and(|r| self.rejoin_still_applies(r) && !self.others_were_added_since(r))
         {
             return Ok(());
         }
@@ -2654,11 +2668,27 @@ impl Engine {
         !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
     }
 
+    /// One of them may have used a copy of our keys, which then no longer work for us.
+    fn others_were_added_since(&self, request: &Rejoin) -> bool {
+        let Some(log) = &self.log else { return false };
+        let path = log.winning_path().iter().rev();
+        path.take_while(|id| **id != request.tip)
+            .filter_map(|id| log.get(*id))
+            .flat_map(|step| &step.header.changes)
+            .any(|change| matches!(change, Change::Add(_) | Change::Readd(_)))
+    }
+
+    /// Whether `request` was made after `old`, going by the step each names.
+    fn is_newer(&self, request: &Rejoin, old: &Rejoin) -> bool {
+        let path = self.log.as_ref().map_or(&[][..], Log::winning_path);
+        let place = |r: &Rejoin| path.iter().position(|id| *id == r.tip);
+        place(request) > place(old)
+    }
+
     fn rejoin_is_useful(&self, request: &Rejoin) -> bool {
-        let known = self
-            .rejoins
-            .get(&request.member())
-            .is_some_and(|old| old == request || self.rejoin_still_applies(old));
+        let known = self.rejoins.get(&request.member()).is_some_and(|old| {
+            old == request || self.rejoin_still_applies(old) && !self.is_newer(request, old)
+        });
         !known
             && self.rejoin_still_applies(request)
             && self.check.check_rejoin(request)

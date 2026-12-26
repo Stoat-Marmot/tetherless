@@ -8,7 +8,8 @@ use std::{
 
 use openmls::prelude::{
     BasicCredential, CapabilitiesPolicy, Ciphersuite, CredentialWithKey, Extension, Extensions,
-    KeyPackage, Lifetime, UnknownExtension, tls_codec::Serialize as _,
+    KeyPackage, KeyPackageIn, Lifetime, MlsMessageOut, OpenMlsProvider as _, ProtocolVersion,
+    UnknownExtension, tls_codec::Deserialize as _, tls_codec::Serialize as _,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer;
@@ -3266,4 +3267,200 @@ fn a_step_may_not_change_the_same_person_twice() {
         applied,
         Err(tetherless_crypto::Error::BadGroupData)
     ));
+}
+
+/// Public keys inside the group's key tree, which every member knows.
+fn inner_keys(p: &Peer) -> Vec<Vec<u8>> {
+    let db = tetherless_store::open(p.dir.path(), None).unwrap();
+    let find = "SELECT value FROM meta WHERE name = 'group'";
+    let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+    let storage = tetherless_store::mls_storage(&db);
+    let group = openmls::group::MlsGroup::load(&storage, &openmls::group::GroupId::from_slice(&id))
+        .unwrap()
+        .unwrap();
+    let tree = group
+        .export_ratchet_tree()
+        .tls_serialize_detached()
+        .unwrap();
+    let start = [1, 2, 0x44, 0xc0];
+    (0..tree.len() - 1220)
+        .filter(|i| tree[*i..*i + 4] == start)
+        .map(|i| tree[i + 4..i + 4 + 1216].to_vec())
+        .collect()
+}
+
+/// Like `four`, but joining one at a time, so everyone's place in the key tree is always the same.
+fn four_in_order() -> [Peer; 4] {
+    let [mut a, mut b, mut c, mut d] = [1, 2, 3, 4].map(Peer::new);
+    a.engine.create_community().unwrap();
+    for p in [&mut b, &mut c, &mut d] {
+        admit(&mut a, &mut [p]);
+    }
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    [a, b, c, d]
+}
+
+/// Eve, an ordinary member, asks to be added back with a key copied from inside the tree.
+#[test]
+fn a_key_copied_from_inside_the_group_does_not_stop_people_joining() {
+    let mut refused = 0;
+    for n in 0..4 {
+        let [mut a, mut b, mut c, mut d] = four_in_order();
+        let mut e = Peer::new(5);
+        admit(&mut c, &mut [&mut e]);
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+        let Some(key) = inner_keys(&e).get(n).cloned() else {
+            continue;
+        };
+        // `with_key_of` takes the key from its place in a package.
+        let other = [&[0; 4 + 2 + 1216 + 2][..], &key].concat();
+        let package = with_key_of(&e.package(0, 1, 0), &other, &e.signer());
+        a.engine.receive(e.rejoin(package)).unwrap();
+        // Some inner keys are replaced by the same step, so those copies do no harm.
+        refused += usize::from(a.engine.repair().is_err());
+        a.engine.receive(d.rejoin(d.package(0, 1, 0))).unwrap();
+        let _ = a.engine.repair();
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        let mut finn = Peer::new(6);
+        admit(&mut a, &mut [&mut finn]);
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut finn]);
+        assert_together(&[&a, &b, &c, &d, &finn]);
+    }
+    assert!(refused > 0);
+}
+
+/// The same, but an admin's modified app adds Eve without checking.
+#[test]
+fn a_step_that_adds_a_key_copied_from_inside_the_group_is_refused() {
+    let mut refused = 0;
+    for n in 0..4 {
+        let [mut a, mut b, mut c, mut d] = four_in_order();
+        let mut e = Peer::new(5);
+        admit(&mut c, &mut [&mut e]);
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+        let Some(key) = inner_keys(&e).get(n).cloned() else {
+            continue;
+        };
+        let other = [&[0; 4 + 2 + 1216 + 2][..], &key].concat();
+        let package = with_key_of(&e.package(0, 1, 0), &other, &e.signer());
+
+        let tip = b.engine.log_tip().unwrap();
+        let db = tetherless_store::open(b.dir.path(), None).unwrap();
+        let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+        let find = "SELECT value FROM meta WHERE name = 'group'";
+        let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+        let group_id = openmls::group::GroupId::from_slice(&id);
+        let mut group = openmls::group::MlsGroup::load(mls.storage(), &group_id)
+            .unwrap()
+            .unwrap();
+        let eve = group
+            .members()
+            .find(|m| m.credential.serialized_content() == e.id().0)
+            .unwrap();
+        let package = KeyPackageIn::tls_deserialize_exact(&package)
+            .unwrap()
+            .validate(mls.crypto(), ProtocolVersion::Mls10)
+            .unwrap();
+        let (commit, welcome, _) = group
+            .commit_builder()
+            .force_self_update(true)
+            .with_aad(tip.0.to_vec())
+            .propose_removals([eve.index])
+            .propose_adds([package])
+            .load_psks(mls.storage())
+            .unwrap()
+            .build(mls.rand(), mls.crypto(), &b.signer(), |_| true)
+            .unwrap()
+            .stage_commit(&mls)
+            .unwrap()
+            .into_messages();
+        let bytes = |m: MlsMessageOut| m.tls_serialize_detached().unwrap();
+        let payload = postcard::to_allocvec(&(bytes(commit), welcome.map(bytes))).unwrap();
+        let changes = vec![Change::Readd(e.id())];
+        let header = Header::child(tip, b.id(), changes, Payload::hash(&payload));
+
+        let db = tetherless_store::open(a.dir.path(), None).unwrap();
+        let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+        let mut group = Group::load(&mls, &id).unwrap().unwrap();
+        let payload = Payload::decode(&payload).unwrap();
+        match group.apply(&mls, &header, &payload, a.engine.roster().unwrap()) {
+            Ok(()) => {}
+            Err(tetherless_crypto::Error::BadGroupData) => refused += 1,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    // Some inner keys are replaced by the same step, so those copies do no harm.
+    assert!((1..4).contains(&refused), "{refused}");
+}
+
+/// Carol is stranded. Dave hears her request first, and gives the owner his copy before hers.
+#[test]
+fn someone_whose_copied_request_arrives_second_gets_back_in() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    c.engine.remove(d.id()).unwrap();
+    give(&a, &mut b);
+    give(&a, &mut d);
+    give_steps(&a, &mut c);
+    let mine = c.engine.rejoin_requests();
+    let [Item::Rejoin(request)] = &mine[..] else {
+        panic!("{}", mine.len())
+    };
+    let copy = with_key_of(&d.package(0, 1, 0), &request.key_package, &d.signer());
+    a.engine.receive(d.rejoin(copy)).unwrap();
+    a.engine.receive(mine[0].clone()).unwrap();
+    assert_eq!(a.engine.rejoin_requests().len(), 1, "one is a copy");
+    a.engine.repair().unwrap();
+    // The old request still goes round, and must not replace the newer one.
+    a.engine.receive(mine[0].clone()).unwrap();
+    heal(&mut [&mut a, &mut b, &mut c], 4000);
+    a.engine.receive(mine[0].clone()).unwrap();
+    heal(&mut [&mut a, &mut b, &mut c], 4000);
+    assert_together(&[&a, &b, &c]);
+}
+
+/// Bob moves, puts back his old profile, and is at the older address again.
+#[test]
+fn the_address_is_right_after_an_old_profile_was_put_back() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b = {
+        let dir = std::mem::replace(&mut b.dir, tempfile::tempdir().unwrap());
+        drop(b);
+        std::fs::copy(dir.path().join("profile.db"), dir.path().join("old.db")).unwrap();
+        Peer {
+            started: Instant::now(),
+            engine: open(&dir),
+            dir,
+        }
+    };
+    b.engine.clock_offset = 100;
+    b.engine
+        .set_address([2; 32], "https://moved.example/".into())
+        .unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    b = {
+        let dir = std::mem::replace(&mut b.dir, tempfile::tempdir().unwrap());
+        drop(b);
+        std::fs::copy(dir.path().join("old.db"), dir.path().join("profile.db")).unwrap();
+        Peer {
+            started: Instant::now(),
+            engine: open(&dir),
+            dir,
+        }
+    };
+    b.engine.clock_offset = 200;
+    b.engine.set_address([2; 32], RELAY.into()).unwrap();
+    assert!(b.engine.is_old_copy());
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        a.engine.repair().unwrap();
+    }
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c, &d]);
+    let known = a.engine.contacts().unwrap();
+    assert_eq!(
+        known.iter().find(|k| k.member == b.id()).unwrap().relay,
+        RELAY
+    );
 }

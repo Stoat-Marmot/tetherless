@@ -117,11 +117,14 @@ Fix it, add a test, and add a line here.
 | A member could cut the owner off with a joining key too large for anyone else to accept | Is hostile |
 | A member could strand everyone who was offline with a joining key that lasted seconds | Is hostile |
 | A member could stop all repairs by copying someone's joining key | Is hostile |
+| A member could stop anyone new joining with a key copied from inside the group's key tree | Is hostile |
+| A member could keep someone locked out by copying their request and passing the copy on first | Is hostile |
 | An admin could make someone look removed while they kept the group's keys | Is hostile |
 | A member could have an 8 MB request sent to everyone again and again | Is hostile |
 | A message from the losing side of a split still showed as delivered if its author was away for over a week | Arrives late |
 | After a join that failed, the profile could not create a group | Stops halfway |
 | If a save failed, nothing was sent and nobody was told | Fails quietly |
 | An old address that arrived late replaced a newer one | Arrives late |
+| After putting back an old profile, others could keep an address its owner had left | Is old |
 | A power cut just after the first start could lose the key to the profile | Stops halfway |
 | Messages that nobody ever confirmed slowed down every connection a little more each year | Is huge |

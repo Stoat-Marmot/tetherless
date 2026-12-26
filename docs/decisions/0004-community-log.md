@@ -54,7 +54,9 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - Someone who was only ever added on a losing version may see the steps up to the one that beat it, so they know they are not in the group.
 - If a winning step's encrypted half is missing or does not match its header, someone who outranks its author can replace it.
 - Admins repair in rank order, a few seconds apart, so they rarely clash. If the repairs do not work together, each is tried alone, so one bad request cannot hold up the others.
-- Joining keys over 16 KB are refused. So is a second request to be added back that copies someone else's keys.
+- Joining keys over 16 KB are refused. So is a second request to be added back that copies someone else's keys. So is any step that leaves the same key in the group twice, even deep inside its key tree.
+- If someone else is added while a member waits to be added back, the member makes new keys and asks again, in case theirs were copied. A request that names a later step replaces an earlier one. Someone hostile who always passes on their copy first can still cause delays until they are removed. The log shows them being added back each time.
+- Someone who was only ever added on a losing version cannot see later steps, so they cannot tell this has happened. They need a new invite.
 
 ## Attacks considered
 
