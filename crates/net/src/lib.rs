@@ -162,6 +162,7 @@ pub struct Link {
     /// A secret only the two ends of this connection share. Identity proofs sign it.
     pub channel: [u8; 32],
     pub dialled: bool,
+    pub monitor: Monitor,
 }
 
 impl Link {
@@ -187,9 +188,43 @@ impl Link {
                 recv,
                 _conn: conn.clone(),
             },
+            monitor: Monitor(conn.clone()),
             writer: Writer { send, conn },
             channel,
             dialled,
+        })
+    }
+}
+
+/// Reads how a connection is doing. Keeping one does not keep the connection open.
+#[derive(Clone, Debug)]
+pub struct Monitor(Connection);
+
+/// How one connection is doing. It never says where the other side is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    pub relay: bool,
+    /// Round trip.
+    pub delay: Duration,
+    /// Packets we sent, and how many of those were lost. A relay can hide loss on the way, which
+    /// then shows up as delay.
+    pub sent: u64,
+    pub lost: u64,
+}
+
+impl Monitor {
+    /// `None` if no route is in use right now.
+    pub fn quality(&self) -> Option<Quality> {
+        let paths = self.0.paths();
+        let path = paths.iter().find(|p| p.is_selected())?;
+        let stats = path.stats();
+        // QUIC finds the largest packet that fits by sending some that may be too big. Losing
+        // those is normal.
+        Some(Quality {
+            relay: path.is_relay(),
+            delay: stats.rtt,
+            sent: stats.sent_packets.saturating_sub(stats.sent_plpmtud_probes),
+            lost: stats.lost_packets.saturating_sub(stats.lost_plpmtud_probes),
         })
     }
 }

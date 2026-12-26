@@ -24,7 +24,7 @@ Status: draft, version 0. Nothing here is stable.
 - iroh (QUIC, TLS 1.3), key exchange restricted to `X25519MLKEM768`. There is no fallback.
 - Each app has one endpoint, which is **relay-only**. It has no IP transport, so it cannot give another member an IP address.
 - Apps connect only to relays on their trusted list, whatever an invite or member says. Otherwise a member could name their own server as a relay and learn everyone's IP address. The list is iroh's public relays.
-- The app opens and works without a relay. It connects when one answers, and tells members if its relay changes.
+- Without a relay, the app opens and you can read history and write messages. Nothing is sent until one answers. The app tells members if its relay changes.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups
@@ -67,6 +67,7 @@ Every arrow goes through a relay.
 ### Confirming
 - A sender sees a message as **waiting** until another member's app confirms it. An app confirms only once it has decrypted the message. That does not mean that everyone has it, or that a person has seen it.
 - After a split, confirmations of a copy on the losing side do not count, since the others ignore that copy.
+- A message written on the losing side is sent again on the winning side. If the group still has someone who had been removed when it was written, it waits until they are gone, for up to a week. Its author sees it as unconfirmed.
 - The sender offers unconfirmed messages again when two apps compare lists, in case they were read later.
 
 ### Expiry
@@ -83,7 +84,7 @@ Every arrow goes through a relay.
 ### Sending a message again
 - Only the author sends a message again. It has the same message ID, so nobody sees it twice.
 - It is not sent again to someone who should be able to read a newer copy that is still being carried. Once that copy has expired, the author sends another to whoever still needs it.
-- It names the posts that carried it before. Apps cannot check that, so they still ask for those posts each week, but say who claims to have answered. Only that person ignores the request, so a false claim about someone else's message does nothing. At most 10,000 claims from each person are kept, for seven weeks.
+- It names the posts that carried it before. Apps cannot check that, so they still ask for those posts each week, but say who claims to have answered. Only that person ignores the request, so a false claim about someone else's message does nothing. At most 10,000 claims from each person are kept, for seven weeks. Messages the app still needs have a separate limit of the same size.
 
 ### When someone new could read it
 After a split, someone who comes back may ask for a copy of a message they have already read, because they cannot read that copy. Sending it again could show it to someone who joined since. So:
@@ -92,7 +93,7 @@ After a split, someone who comes back may ask for a copy of a message they have 
 2. Only an app that has read none of them asks again. It names who told it, so only the author acts on that.
 3. The author then sends it, and anyone in the group at that moment can read it.
 
-Someone who really missed the message therefore waits for one more exchange with the author. The author says this once for as long as it can still reach them. An app that needs the message repeats its request each week for up to seven weeks, in case the author has gone offline.
+Someone who really missed the message therefore waits for one more exchange with the author. The author says this once for as long as it can still reach them. An app that needs the message repeats its request each week for up to seven weeks, in case the author has gone offline. If it was closed for longer than that, it asks once more when it opens.
 
 ### Limits
 - Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that.
@@ -184,7 +185,7 @@ flowchart TD
 - Opus, 48 kHz, constant bitrate, 6 to 510 kbps per channel. The part that knows about Opus can be replaced ([decision](decisions/0011-replaceable-voice-codec.md)).
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
-- Packets keep the same size and pace while someone is quiet or muted, so a relay cannot see who is talking.
+- Packets keep the same size and pace while someone is quiet or muted, so their size and timing should not show when someone talks. They still show that a call is happening, and for how long.
 - Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
 - Voice and music have separate bitrates. The suggested voice default is 96 to 128 kbps.
 - Optional noise suppression on the speaker's own PC, before encoding and encryption. Never applied to music or bots.

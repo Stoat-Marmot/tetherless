@@ -106,4 +106,8 @@ Fix it, add a test, and add a line here.
 | Someone who came back after a split asked for a message they had already read, and the copy sent in reply reached someone new | Is old |
 | A new exchange before sending a message again lost it if its author was only online briefly, or after a month | Arrives late |
 | A note about a message was ignored if it arrived before that message | Arrives late |
+| Someone away for months forgot what they still needed before asking for it again | Is old |
+| An author who was invited back was not asked at once for a message they had told us about | Arrives late |
+| A clock that had been a year ahead stopped the weekly requests for a missed message | Has the wrong time |
+| Thousands of answers from one author left no room to note a message we still needed, or that we had since read it | Is huge |
 | The long version of a speed test had never passed, because it left no room for what it measured | Break the code and see if a test fails |

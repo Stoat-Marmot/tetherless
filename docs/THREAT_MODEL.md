@@ -51,6 +51,6 @@ One group of friends, not a public service. No independent audit has been arrang
 - An owner whose profile was replaced with an old copy needs another admin to add them back. If the group was split at the time, that admin may be on the losing side and need adding back too. Then neither can return, and nobody can add or remove anyone. Someone that admin had just added is left out too.
 - A PC clock that is far ahead can delete undelivered messages and old keys early. One that stays far behind for over a day can too, once it is corrected.
 - Old group keys are kept for 7 days after they are replaced, or longer if the app is closed, up to the last 30 epochs, so members can recover from splits. This weakens forward secrecy.
-- Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but could not forge group messages, which use ML-DSA-44.
+- Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but is not expected to be able to forge group messages, which use ML-DSA-44.
 - The post-quantum MLS suites follow an IETF draft and may change.
 - ML-DSA-44 is used without a classical signature beside it, and its implementation is young.

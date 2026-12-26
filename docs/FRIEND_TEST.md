@@ -28,10 +28,21 @@ This is an experimental text window, not the finished app. Send only throwaway m
 | 9 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive. Note how long it takes |
 | 10 | Host | `/remove WHO`, then send a message | The friend is told, and does not see the message |
 
+## Measure the speed
+
+About 10 minutes, with new throwaway profiles. Do it before step 6, or start again with `/create` and `/invite`.
+
+1. Both type `/stats`. It should list the other person as `relay`.
+2. Take turns sending short messages, one at a time, until each of you has sent about 100.
+3. Both type `/stats` again before closing the program, because it forgets everything when it closes.
+
+Times count from pressing Enter until the other person's app confirms the message. The relay's delay is included. `/stats` shows no messages, invites or IP addresses, but it does show the names and IDs you see in `/members`.
+
 ## Write down
 
 - Any step that did something else, and exactly what the window said
 - How long steps 3, 4 and 9 took
+- What `/stats` said for each of you
 - Any Windows warning
 
 Never post an invite code or a screenshot of one.

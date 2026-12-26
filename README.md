@@ -12,7 +12,7 @@ What works today is a **command-line text client for Windows**. There is no desk
 |---|---|
 | Encrypted group text chat | Works |
 | Single-use invites, safety numbers, adding and removing people | Works |
-| Friends passing on messages for someone who has left | Works |
+| Friends carrying messages for people who are offline | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
 | Desktop app, backups and moving to another PC | Planned next (M2a) |
@@ -61,6 +61,7 @@ cargo run --release --locked -p tetherless-cli -- --profile some-folder
 | `/invite` | Make an invite for one person, valid for 24 hours. Send it privately, and keep the program open until they have joined |
 | `/join INVITE` | Join a group |
 | `/verify WHO` | Show the safety number to compare with someone |
+| `/stats` | See the delay to each friend, and how fast your messages are confirmed |
 | `/help` | See every command |
 
 Anything else you type is sent as a message. [Testing with a friend](docs/FRIEND_TEST.md) walks through it all.

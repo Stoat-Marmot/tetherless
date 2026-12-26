@@ -1,10 +1,10 @@
 //! Whole communities in one process. Items are passed by hand, so tests can cut the network
 //! wherever they like.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Event, Item, PostId};
+use tetherless_client::{Engine, Error, Event, Item, PostId, stats::Times};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
 use tetherless_crypto::{Mls, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
@@ -13,6 +13,7 @@ const RELAY: &str = "https://relay.example/";
 const DAY: u64 = 24 * 60 * 60;
 
 struct Peer {
+    started: Instant,
     engine: Engine,
     dir: TempDir,
 }
@@ -30,7 +31,11 @@ impl Peer {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = open(&dir);
         engine.set_address([n; 32], RELAY.into()).unwrap();
-        Self { engine, dir }
+        Self {
+            started: Instant::now(),
+            engine,
+            dir,
+        }
     }
 
     fn id(&self) -> MemberId {
@@ -58,6 +63,19 @@ impl Peer {
         *after.difference(&before).next().unwrap()
     }
 
+    /// Someone connected since the start confirms one of our posts.
+    fn confirmed(&mut self, post: PostId) {
+        let start = self.started;
+        self.engine.confirm(post, Instant::now(), start).unwrap();
+    }
+
+    /// How many of our messages are waiting, were confirmed at once, and were confirmed later.
+    fn counts(&self) -> (usize, usize, usize) {
+        let all = self.engine.confirmations();
+        let count = |t: Option<Times>| t.map_or(0, |t| t.count);
+        (all.waiting, count(all.at_once), count(all.later))
+    }
+
     /// Restarts as if these people had asked for one of our posts, whatever their apps allow.
     fn restart_with_requests(self, from: &[MemberId], post: PostId) -> Self {
         let db = tetherless_store::open(self.dir.path(), None).unwrap();
@@ -73,6 +91,7 @@ impl Peer {
         let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
         drop(self);
         Self {
+            started: Instant::now(),
             engine: open(&dir),
             dir,
         }
@@ -622,8 +641,9 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     // Carol is on Bob's side at first, so her copy does not count for long.
     give(&b, &mut c);
     for post in b.engine.post_ids().unwrap() {
-        b.engine.mark_held(post).unwrap();
+        b.confirmed(post);
     }
+    assert_eq!(b.counts(), (0, 1, 0));
     for _ in 0..3 {
         sync(&mut [&mut a, &mut b, &mut c, &mut d]);
         if a.engine.needs_repair().unwrap() {
@@ -633,9 +653,10 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     assert_together(&[&a, &b, &c, &d]);
     assert!(d.texts().is_empty());
     assert!(!b.engine.messages().unwrap()[0].held, "still says waiting");
+    assert_eq!(b.counts(), (1, 0, 0), "and so does /stats");
     // Carol still has it, but that does not help Alice.
     assert!(!b.engine.unconfirmed_posts().unwrap().contains(&post));
-    b.engine.mark_held(post).unwrap();
+    b.confirmed(post);
     assert!(!b.engine.messages().unwrap()[0].held, "Alice needs it too");
 
     // Nor if Carol, who could read it, asks for it again.
@@ -1619,7 +1640,7 @@ fn a_message_that_is_read_late_is_confirmed_then() {
     // The author then offers it once more.
     assert!(a.engine.unconfirmed_posts().unwrap().contains(&id));
     assert_eq!(d.engine.receive(real).unwrap(), Some(id));
-    a.engine.mark_held(id).unwrap();
+    a.confirmed(id);
     assert!(!a.engine.unconfirmed_posts().unwrap().contains(&id));
     // Finding one person must not make the next one wait.
     d.engine.receive(b.write("also real")).unwrap();
@@ -1908,6 +1929,24 @@ fn a_failed_read_does_not_break_a_good_step() {
     assert!(failures >= 3, "only {failures} reads failed");
 }
 
+/// Someone who could not read it asked for it, so the time says little about speed.
+#[test]
+fn a_message_sent_again_on_request_is_timed_separately() {
+    let [mut a, mut b, c, mut d] = four();
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut d);
+    a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+    a.say("hello");
+    let quick = a.say_and_find("read at once");
+    a.confirmed(quick);
+    heal(&mut [&mut a, &mut d], 240);
+    assert_eq!(sorted(d.texts()), ["hello", "read at once"]);
+    for post in a.engine.post_ids().unwrap() {
+        a.confirmed(post);
+    }
+    assert_eq!(a.counts(), (0, 1, 1));
+}
+
 /// It is dropped after a week, so saying that it is still waiting would be wrong.
 #[test]
 fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
@@ -1927,7 +1966,7 @@ fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
 
     b.say("read by Alice");
     let post = give(&b, &mut a).remove(0).post_id().unwrap();
-    b.engine.mark_held(post).unwrap();
+    b.confirmed(post);
     assert_eq!(state(&b), (true, false), "delivered");
 }
 
@@ -2291,8 +2330,16 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
     a.engine.clock_offset = 48 * DAY;
     a.engine.expire().unwrap();
     assert_eq!(count("SELECT count(*) FROM answered"), 1500);
+    // Each is asked for once more before it is forgotten, which again takes several requests.
     a.engine.clock_offset = 50 * DAY;
     a.engine.expire().unwrap();
+    let kept =
+        "SELECT count(*) FROM answered WHERE post NOT IN (SELECT id FROM posts WHERE state = 6)";
+    assert_eq!(count(kept), 0);
+    for _ in 0..4 {
+        a.engine.clock_offset += 60 * 60;
+        a.engine.expire().unwrap();
+    }
     assert_eq!(count("SELECT count(*) FROM answered"), 0);
 }
 
@@ -2562,13 +2609,13 @@ fn what_carried_a_message_is_kept_only_by_who_needs_it() {
         give(&a, &mut b);
         give_steps(&a, &mut d);
         let db = tetherless_store::open(d.dir.path(), None).unwrap();
-        // As if he had asked for it, and Bob had claimed many other answers.
+        // As if he had asked for it, and Bob had claimed to have sent much else that he lacks.
         let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 3)";
         let now = d.engine.now() as i64;
         db.execute(post, params![missed.0, now]).unwrap();
         db.execute_batch("BEGIN").unwrap();
         for n in 0..noted {
-            let claim = "INSERT INTO answered (post, author, received) VALUES (?1, ?2, ?3)";
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3, 1)";
             let id = format!("{n:032}").into_bytes();
             db.execute(claim, params![id, b.id().0, now]).unwrap();
         }
@@ -2728,4 +2775,131 @@ fn a_waiting_request_still_says_that_someone_needs_a_message() {
     b.engine.catch_up().unwrap();
     give(&b, &mut d);
     assert_eq!(d.texts(), ["missed"]);
+}
+
+/// Dave cannot read Bob's message. Bob says on day 33 what carried it, and Dave hears that on day
+/// 36, after his usual requests have ended. Bob has gone by then.
+fn told_late() -> [Peer; 4] {
+    let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
+    give(&a, &mut d);
+    stay_open(&mut [&mut a, &mut d, &mut e], 32);
+    b.engine.clock_offset = 33 * DAY;
+    stay_open(&mut [&mut a, &mut b, &mut e], 36);
+    d.engine.clock_offset = 36 * DAY;
+    [a, b, d, e]
+}
+
+/// Long enough to forget what Bob said, if it did not ask first.
+#[test]
+fn someone_away_for_months_still_asks_for_what_they_missed() {
+    let [mut a, mut b, mut d, mut e] = told_late();
+    stay_open(&mut [&mut a, &mut d, &mut e], 37);
+    assert!(d.texts().is_empty());
+    stay_open(&mut [&mut a, &mut b, &mut e], 90);
+    d.engine.clock_offset = 90 * DAY;
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e], 110);
+    assert_eq!(d.texts(), ["missed"]);
+}
+
+/// He may not stay until the next weekly request.
+#[test]
+fn an_author_invited_back_is_asked_at_once_for_what_they_told_us_about() {
+    let [mut a, mut b, mut d, mut e] = told_late();
+    a.engine.remove(b.id()).unwrap();
+    give(&a, &mut b);
+    stay_open(&mut [&mut a, &mut d, &mut e], 37);
+    assert!(d.texts().is_empty());
+    b.engine.clock_offset = 37 * DAY;
+    admit(&mut a, &mut [&mut b]);
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e], 38);
+    assert_eq!(d.texts(), ["missed"]);
+}
+
+/// Dave's clock is a year ahead when he hears what Bob said. Bob then misses the first request.
+#[test]
+fn a_clock_that_was_ahead_does_not_stop_the_weekly_requests() {
+    let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
+    give(&a, &mut d);
+    stay_open(&mut [&mut a, &mut d, &mut e], 29);
+    b.engine.clock_offset = 30 * DAY;
+    b.engine.expire().unwrap();
+    give(&a, &mut b);
+    b.engine.catch_up().unwrap();
+    give(&b, &mut a);
+    a.engine.clock_offset = 30 * DAY;
+    d.engine.clock_offset = 395 * DAY;
+    give(&a, &mut d);
+    d.engine.expire().unwrap();
+    d.engine.catch_up().unwrap();
+    d.engine.clock_offset = 30 * DAY;
+    stay_open(&mut [&mut a, &mut d, &mut e], 40);
+    b.engine.clock_offset = 40 * DAY;
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e], 70);
+    assert_eq!(d.texts(), ["missed"]);
+}
+
+/// Fills Dave's notes about what Bob has answered.
+fn fill_claims(d: &Peer, author: MemberId, count: u32) {
+    let db = tetherless_store::open(d.dir.path(), None).unwrap();
+    let fill = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ?3)
+                INSERT INTO answered SELECT randomblob(32), ?1, ?2, 0 FROM n";
+    let values = params![author.0, d.engine.now() as i64, count];
+    db.execute(fill, values).unwrap();
+}
+
+#[test]
+fn many_answers_do_not_crowd_out_a_message_we_still_lack() {
+    let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
+    fill_claims(&d, b.id(), 10_000);
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e], 80);
+    assert_eq!(d.texts(), ["missed"]);
+}
+
+/// Otherwise Dave would say for weeks that he needs it, and Frank would be sent it.
+#[test]
+fn a_message_we_have_read_is_not_asked_for_even_with_many_answers() {
+    let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
+    give(&a, &mut b);
+    b.engine.catch_up().unwrap();
+    give(&a, &mut d);
+    d.engine.clock_offset += 60;
+    d.engine.catch_up().unwrap();
+    give(&d, &mut b);
+    b.engine.catch_up().unwrap();
+    give(&b, &mut d);
+    assert!(d.texts().is_empty(), "only told what carried it");
+    fill_claims(&d, b.id(), 10_000);
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e], 6);
+    assert_eq!(d.texts(), ["missed"]);
+    let mut f = Peer::new(10);
+    f.engine.clock_offset = a.engine.clock_offset;
+    admit(&mut a, &mut [&mut f]);
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e, &mut f], 25);
+    assert!(f.texts().is_empty());
+}
+
+/// Carol could not read Dave's old request, so he makes a new one. It must still include what Bob
+/// told him about.
+#[test]
+fn a_request_made_again_includes_what_we_were_told_about() {
+    let [mut a, _b, mut d, mut e] = told_late();
+    stay_open(&mut [&mut a, &mut d, &mut e], 37);
+    let db = tetherless_store::open(d.dir.path(), None).unwrap();
+    let sent = || -> i64 {
+        db.query_row("SELECT count(*) FROM sent", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = sent();
+    d.engine.clock_offset += 2 * 60 * 60;
+    d.engine.expire().unwrap();
+    assert_eq!(sent(), before, "nothing to ask for yet");
+    db.execute(
+        "INSERT INTO requests SELECT ?1, post, 0 FROM sent ORDER BY rowid DESC LIMIT 1",
+        [a.id().0],
+    )
+    .unwrap();
+    d.engine.expire().unwrap();
+    d.engine.clock_offset += 2 * 60 * 60;
+    d.engine.expire().unwrap();
+    assert_eq!(sent(), before + 1, "asks again");
 }
