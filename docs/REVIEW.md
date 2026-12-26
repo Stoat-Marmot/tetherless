@@ -21,7 +21,7 @@ Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, 
 
 - Watch each new test fail without the change it is for.
 - Compare speeds with the same job on the same machine, never with a fixed time.
-- Anything that reads data from other people needs a target in `fuzz/`.
+- Anything that reads data from other people needs a target in `fuzz/`. If a format changes, change its example there too.
 - If the change adds something a person or an attacker can do, add it to `crates/client/tests/random_group.rs`.
 - Changes to encryption, networking or saving also need a reviewer who has not heard the author's reasoning.
 
