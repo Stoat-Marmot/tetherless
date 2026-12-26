@@ -3326,6 +3326,51 @@ fn we_are_told_why_a_message_cannot_be_sent() {
     assert!(matches!(c.engine.send("hi"), Err(Error::Removed)));
 }
 
+/// Someone new may hear that they were added before the keys arrive. They only have to wait.
+#[test]
+fn a_newcomer_without_keys_yet_does_not_ask_to_be_added_back() {
+    let [mut a, mut b] = [1, 2].map(Peer::new);
+    a.engine.create_community().unwrap();
+    let invite = a.engine.create_invite().unwrap();
+    let package = b.engine.start_join(&invite).unwrap();
+    let newcomer = a
+        .engine
+        .check_join(b.id(), &invite.secret, &package)
+        .unwrap();
+    a.engine.admit(vec![newcomer]).unwrap();
+
+    let steps = a.engine.steps_missing_from(&BTreeSet::new()).unwrap();
+    for step in &steps {
+        let Item::Step { signed, .. } = step.clone() else {
+            panic!("not a step");
+        };
+        let payload = None;
+        b.engine.receive(Item::Step { signed, payload }).unwrap();
+    }
+    assert!(b.engine.roster().unwrap().members().contains(&b.id()));
+    assert!(!b.engine.is_stranded().unwrap());
+    assert!(b.engine.rejoin_requests().is_empty());
+
+    for step in steps {
+        b.engine.receive(step).unwrap();
+    }
+    assert!(b.engine.is_current(), "joined");
+}
+
+#[test]
+fn a_verified_friend_stays_verified() {
+    let [a, b, c, _d] = four();
+    let (bob, carol) = (b.id(), c.id());
+    let mut a = a;
+    assert!(!a.engine.is_verified(bob).unwrap());
+    a.engine.set_verified(bob, true).unwrap();
+    let mut a = a.restart();
+    assert!(a.engine.is_verified(bob).unwrap());
+    assert!(!a.engine.is_verified(carol).unwrap(), "only Bob");
+    a.engine.set_verified(bob, false).unwrap();
+    assert!(!a.restart().engine.is_verified(bob).unwrap());
+}
+
 /// Eve, an ordinary member, asks to be added back with a key copied from inside the tree.
 #[test]
 fn a_key_copied_from_inside_the_group_does_not_stop_people_joining() {

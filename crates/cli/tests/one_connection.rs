@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Engine, Marks, Node};
+use tetherless_client::{Contact, Engine, Marks, Node};
 use tetherless_net::Relays;
 use tokio::time::sleep;
 
@@ -76,4 +76,64 @@ async fn a_request_is_answered_over_the_only_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_is_answered_with_a_third_person() {
     asks_and_is_answered(3).await;
+}
+
+/// How to reach someone, as they would put it in an invite.
+fn contact(node: &Node) -> Contact {
+    let invite = node.with(|e| e.create_invite()).unwrap();
+    Contact {
+        member: invite.inviter,
+        endpoint: invite.relay_only_endpoint,
+        relay: invite.relay_url,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_can_answer_in_place_of_someone_else() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 3).await;
+    let ids: Vec<_> = all.iter().map(|(_, n)| n.with(|e| e.me())).collect();
+    all[0].1.with(|e| e.set_admins(vec![ids[2]])).unwrap();
+    until("Carol is an admin", || {
+        all[2].1.with(|e| e.create_invite()).is_ok()
+    })
+    .await;
+
+    // Bob leaves, and his address now leads Alice to Carol.
+    let wrong = Contact {
+        member: ids[1],
+        ..contact(&all[2].1)
+    };
+    let (_dir, bob) = all.remove(1);
+    let alice = &all[0].1;
+    alice.with(|e| e.save_contact(&wrong)).unwrap();
+    bob.stop().await;
+    until("Bob is gone", || !alice.connected().contains(&ids[1])).await;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(8) {
+        assert_eq!(alice.connected(), [ids[2]].into(), "that was Carol");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Calling again would replace a working connection over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_called_again_while_connected() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let owner = &all[0].1;
+    let (mut before, mut replaced) = (0, 0);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(4) {
+        let stats = owner.stats();
+        let quality = stats.connections.values().next().expect("connected");
+        // A new connection counts its packets from the start again.
+        if let Some(q) = quality {
+            replaced += u32::from(q.sent < before);
+            before = q.sent;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    // Once is possible, if both called at the same moment and one of those has just ended.
+    assert!(replaced <= 1, "replaced {replaced} times");
 }
