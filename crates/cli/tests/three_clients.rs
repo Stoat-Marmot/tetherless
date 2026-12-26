@@ -208,6 +208,35 @@ async fn a_restored_old_copy_is_added_back() {
     b.see("welcome back").await;
 }
 
+/// Messages are remembered for years. Telling each other which ones must not get too big to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_with_years_of_messages_still_catches_up() {
+    const OLD: u32 = 270_000;
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let ((mut a, _), (mut b, _)) = tokio::join!(Client::new(&map), Client::new(&map));
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    b.stop().await;
+    a.stop().await;
+    for client in [&a, &b] {
+        let db = tetherless_store::open(client.dir.path(), None).unwrap();
+        db.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {OLD})
+             INSERT INTO posts (id, step, received, state)
+             SELECT CAST(printf('%032d', i) AS BLOB), zeroblob(32), 0, 1 FROM n"
+        ))
+        .unwrap();
+    }
+
+    a.open().await;
+    a.type_in("sent while bob was away").await;
+    a.until("/history", |h| h.contains("sent while bob was away"))
+        .await;
+    b.open().await;
+    b.see("sent while bob was away").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_clients() {
     let (map, _, _relay) = run_relay_server().await.unwrap();

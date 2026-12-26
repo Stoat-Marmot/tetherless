@@ -34,12 +34,32 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Otherwise the two jobs overwrite each other's builds.
+          key: ${{ matrix.name }}
       - if: matrix.name == 'lint'
         run: cargo fmt --all --check
       # The program people run, without the options that only tests use.
       - if: matrix.name == 'lint'
         run: cargo clippy -p tetherless-cli --locked -- -D warnings
       - run: ${{ matrix.run }}
+
+  # Gives damaged data to everything that reads what other people send. Longer at night.
+  damaged-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENSSL_SRC_PERL: perl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - run: bash fuzz/install.sh
+      - run: bash fuzz/run.sh 60 "$GITHUB_RUN_NUMBER"
 
   dependencies:
     runs-on: ubuntu-latest

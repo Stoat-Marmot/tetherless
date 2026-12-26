@@ -8,7 +8,7 @@ id = "generic-api-key"
 [[rules.allowlists]]
 description = "libcrux-secrets package name in Cargo.lock"
 condition = "AND"
-paths = ['''^Cargo\.lock$''']
+paths = ['''^(fuzz/)?Cargo\.lock$''']
 regexTarget = "match"
 regexes = ['''libcrux-secrets"''']
 

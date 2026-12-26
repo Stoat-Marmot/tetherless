@@ -1,0 +1,68 @@
+# Longer versions of the tests that look for trouble by trying random things.
+#
+# Logs are public, so they only name what failed. Run it again with SHOW=1 or the same seed to see why.
+name: Nightly
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENSSL_SRC_PERL: C:/Strawberry/perl/bin/perl.exe
+
+jobs:
+  damaged-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OPENSSL_SRC_PERL: perl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - run: bash fuzz/install.sh
+      - run: bash fuzz/run.sh 1200 "$GITHUB_RUN_NUMBER"
+
+  random-groups:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+      - run: cargo test -p tetherless-client --locked --no-run
+      - name: Try 2,000 random groups
+        run: |
+          pids=()
+          for part in 1 2 3 4; do
+            PROPTEST_CASES=500 PROPTEST_RNG_SEED=$((GITHUB_RUN_NUMBER * 10 + part)) \
+              cargo test -p tetherless-client --locked --test random_group > "$RUNNER_TEMP/$part" 2>&1 &
+            pids+=($!)
+          done
+          failed=0
+          for i in 0 1 2 3; do
+            wait "${pids[$i]}" || { echo "Failed with seed $((GITHUB_RUN_NUMBER * 10 + i + 1))"; failed=1; }
+          done
+          exit "$failed"
+      # On its own, since it measures time.
+      - name: Largest speed tests
+        env:
+          GROWTH: full
+        run: cargo test -p tetherless-client --locked --test growth -- --nocapture --test-threads=1

@@ -1,8 +1,6 @@
 //! Whole communities in one process. Items are passed by hand, so tests can cut the network
 //! wherever they like.
 
-use std::time::{Duration, Instant};
-
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Event, Item, PostId};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
@@ -18,7 +16,11 @@ struct Peer {
 }
 
 fn open(dir: &TempDir) -> Engine {
-    Engine::open_with(dir.path(), None, Marks::Folder(dir.path().join("marks"))).unwrap()
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+    // Losing power is tested in `crash.rs`. Waiting here only makes these slow.
+    engine.never_wait_for_the_disk().unwrap();
+    engine
 }
 
 impl Peer {
@@ -268,6 +270,202 @@ fn a_change_deletes_old_keys_too() {
         d.engine.receive(post).unwrap();
     }
     assert!(d.engine.is_member(d.id()) && d.texts().is_empty());
+}
+
+/// Whoever is offline during many changes gets those first, and only then the older messages.
+#[test]
+fn a_message_from_too_many_changes_ago_is_sent_again() {
+    for changes in [30, 31] {
+        let [mut a, mut b, _c, mut d] = four();
+        b.say("early");
+        give(&b, &mut a);
+        for n in 0..changes {
+            let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
+            a.engine.set_admins(admins).unwrap();
+        }
+        give(&a, &mut d);
+        let kept = changes == 30;
+        assert_eq!(d.texts().len(), usize::from(kept), "after {changes}");
+        // Only Bob can send it again.
+        sync(&mut [&mut a, &mut b, &mut d]);
+        assert_eq!(d.texts(), ["early"], "after {changes}");
+    }
+}
+
+/// Requests are carried for only a week, like any other post, so the app has to ask again.
+#[test]
+fn a_message_is_asked_for_again_if_its_author_was_away() {
+    for days in [9, 20] {
+        let [mut a, mut b, _c, mut d] = four();
+        b.say("early");
+        give(&b, &mut a);
+        for n in 0..31 {
+            let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
+            a.engine.set_admins(admins).unwrap();
+        }
+        // Bob is away.
+        for day in 0..=days {
+            for p in [&mut a, &mut b, &mut d] {
+                p.engine.clock_offset = day * DAY;
+            }
+            for p in [&mut a, &mut d] {
+                p.engine.expire().unwrap();
+            }
+            sync(&mut [&mut a, &mut d]);
+        }
+        assert!(d.texts().is_empty(), "only Bob can send it again");
+        sync(&mut [&mut a, &mut b, &mut d]);
+        assert_eq!(d.texts(), ["early"], "after {days} days");
+    }
+}
+
+/// The author's app must not say that someone has a message they could not read.
+#[test]
+fn an_unreadable_message_is_not_confirmed() {
+    let [mut a, mut b, _c, mut d] = four();
+    b.say("early");
+    let post = give(&b, &mut a).pop().unwrap();
+    for n in 0..31 {
+        let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
+        a.engine.set_admins(admins).unwrap();
+    }
+    assert!(a.engine.receive(post.clone()).unwrap().is_some());
+    for step in a
+        .engine
+        .steps_missing_from(&d.engine.step_ids().unwrap())
+        .unwrap()
+    {
+        d.engine.receive(step).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(d.engine.receive(post.clone()).unwrap(), None);
+    }
+    assert!(d.texts().is_empty());
+}
+
+/// A new message can overtake older ones. Only so many keys are kept for those, so the rest have
+/// to be sent again.
+#[test]
+fn a_new_message_may_overtake_many_older_ones() {
+    let [mut a, _b, _c, mut d] = four();
+    for n in 0..300 {
+        a.say(&n.to_string());
+    }
+    let mut posts = a
+        .engine
+        .posts_missing_from(&d.engine.post_ids().unwrap())
+        .unwrap();
+    d.engine.receive(posts.pop().unwrap()).unwrap();
+    for post in posts {
+        d.engine.receive(post).unwrap();
+    }
+    assert!(d.texts().len() < 300);
+    sync(&mut [&mut a, &mut d]);
+    assert_eq!(d.texts().len(), 300);
+    // Nothing keeps going round.
+    let before = a.engine.post_ids().unwrap();
+    sync(&mut [&mut a, &mut d]);
+    assert_eq!(a.engine.post_ids().unwrap(), before);
+}
+
+/// The app must not forget a message it no longer lists, or anyone could send it again for ever.
+#[test]
+fn old_posts_are_not_listed_but_are_still_known() {
+    let [mut a, mut b, _c, _d] = four();
+    a.say("long ago");
+    let posts = a.engine.posts_missing_from(&Default::default()).unwrap();
+    give(&a, &mut b);
+    b.engine.clock_offset = 27 * DAY;
+    assert!(!b.engine.post_ids().unwrap().is_empty());
+    b.engine.clock_offset = 29 * DAY;
+    b.engine.expire().unwrap();
+    assert!(b.engine.post_ids().unwrap().is_empty());
+    b.engine.take_outbox();
+    for post in posts {
+        b.engine.receive(post).unwrap();
+    }
+    assert!(b.engine.take_outbox().is_empty(), "passes nothing on");
+    assert_eq!(b.texts(), ["long ago"]);
+}
+
+/// Several versions of the group are replaced on different days, and each keeps its own week.
+#[test]
+fn each_version_of_the_group_keeps_its_own_week() {
+    const MINUTE: u64 = 60;
+    for (seconds, expected) in [
+        (7 * DAY - MINUTE, vec!["first", "second"]),
+        (7 * DAY + MINUTE, vec!["second"]),
+        (10 * DAY - MINUTE, vec!["second"]),
+        (10 * DAY + MINUTE, vec![]),
+    ] {
+        let [mut a, b, _c, mut d] = four();
+        for (text, day) in [("first", 0), ("second", 3)] {
+            a.say(text);
+            d.engine.clock_offset = day * DAY;
+            a.engine.set_admins(vec![b.id()]).unwrap();
+            let have = d.engine.step_ids().unwrap();
+            for step in a.engine.steps_missing_from(&have).unwrap() {
+                d.engine.receive(step).unwrap();
+            }
+        }
+        d.engine.clock_offset = seconds;
+        d.engine.expire().unwrap();
+        give(&a, &mut d);
+        assert_eq!(d.texts(), expected, "after {seconds} seconds");
+    }
+}
+
+/// A profile from before we noted when keys were replaced. It may lose old keys, but must work.
+#[test]
+fn a_profile_with_no_record_of_replaced_keys_still_works() {
+    let [mut a, b, _c, mut d] = four();
+    drop(d.engine);
+    let db = tetherless_store::open(d.dir.path(), None).unwrap();
+    db.execute_batch("DROP TABLE epochs; DROP INDEX posts_received")
+        .unwrap();
+    drop(db);
+    d.engine = open(&d.dir);
+    d.engine.expire().unwrap();
+    a.say("after the update");
+    a.engine.remove(b.id()).unwrap();
+    a.say("and after a change");
+    give(&a, &mut d);
+    assert_eq!(d.texts(), ["after the update", "and after a change"]);
+}
+
+/// Cleaning up can fail half-way. It must say so, and finish next time.
+#[test]
+fn an_interrupted_cleanup_is_finished_later() {
+    let [mut a, b, _c, mut d] = four();
+    a.say("late");
+    let late = a.engine.posts_missing_from(&Default::default()).unwrap();
+    a.engine.remove(b.id()).unwrap();
+    let have = d.engine.step_ids().unwrap();
+    for step in a.engine.steps_missing_from(&have).unwrap() {
+        d.engine.receive(step).unwrap();
+    }
+    d.engine.clock_offset = 8 * DAY;
+    let other = tetherless_store::open(d.dir.path(), None).unwrap();
+    // Lets it forget when the keys were replaced, but not delete them.
+    other
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE INSERT ON openmls_group_data
+             BEGIN SELECT RAISE(ABORT, 'on purpose'); END;
+             CREATE TRIGGER stop2 BEFORE UPDATE ON openmls_group_data
+             BEGIN SELECT RAISE(ABORT, 'on purpose'); END",
+        )
+        .unwrap();
+    assert!(d.engine.expire().is_err_and(|e| e.is_storage()));
+    other
+        .execute_batch("DROP TRIGGER stop; DROP TRIGGER stop2")
+        .unwrap();
+    drop(other);
+    d = d.restart();
+    d.engine.expire().unwrap();
+    for post in late {
+        d.engine.receive(post).unwrap();
+    }
+    assert!(d.texts().is_empty(), "the keys are gone");
 }
 
 /// Anyone can ask for any message, but only those who were there may have it.
@@ -625,7 +823,6 @@ fn a_full_disk_does_not_split_the_group() {
 #[test]
 fn sending_works_again_after_a_full_disk() {
     let [mut a, mut b, ..] = four();
-    a.engine.never_wait_for_the_disk().unwrap();
     let reader = tetherless_store::open(a.dir.path(), None).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     let count = "SELECT count(*) FROM posts";
@@ -990,79 +1187,4 @@ fn old_dated_steps_from_a_removed_admin_are_ignored() {
     assert!(a.engine.take_outbox().is_empty(), "not passed on either");
     let a = a.restart();
     assert!(a.engine.is_current() && !a.engine.is_member(b.id()));
-}
-
-/// A busy group holds thousands of messages for each other. That must not slow down new ones.
-#[test]
-fn stored_messages_do_not_slow_down_new_ones() {
-    const HELD: u32 = 8_000;
-    const ALLOWED: Duration = Duration::from_millis(100);
-
-    let [mut a, mut b] = [1, 2].map(Peer::new);
-    a.engine.create_community().unwrap();
-    admit(&mut a, &mut [&mut b]);
-    sync(&mut [&mut a, &mut b]);
-    for _ in 0..3 {
-        b.say("hello");
-    }
-    sync(&mut [&mut a, &mut b]);
-
-    // The fastest of several tries, since a busy machine can stall any one of them.
-    let mut measure = |a: &mut Peer| {
-        let mut fastest = [Duration::MAX; 3];
-        for _ in 0..9 {
-            b.say("hello");
-            let items = b.engine.take_outbox();
-            let mut have = a.engine.post_ids().unwrap();
-            for _ in 0..3 {
-                have.pop_first().unwrap();
-            }
-
-            let start = Instant::now();
-            let found = a.engine.posts_missing_from(&have).unwrap();
-            let finding = start.elapsed();
-            assert_eq!(found.len(), 3);
-
-            let start = Instant::now();
-            for item in items {
-                a.engine.receive(item).unwrap();
-            }
-            let receiving = start.elapsed();
-
-            let start = Instant::now();
-            a.engine.expire().unwrap();
-            let cleaning = start.elapsed();
-
-            for (best, taken) in fastest.iter_mut().zip([finding, receiving, cleaning]) {
-                *best = taken.min(*best);
-            }
-        }
-        fastest
-    };
-    let empty = measure(&mut a);
-
-    // Written straight to the database, since sending this many would take minutes.
-    let db = tetherless_store::open(a.dir.path(), None).unwrap();
-    db.execute_batch("BEGIN").unwrap();
-    let step = a.engine.log_tip().unwrap();
-    for n in 0..HELD {
-        let mut id = [7; 32];
-        id[..4].copy_from_slice(&n.to_be_bytes());
-        db.execute(
-            "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![id, step.0, vec![n as u8; 3000], a.engine.now() as i64],
-        )
-        .unwrap();
-    }
-    db.execute_batch("COMMIT").unwrap();
-    drop(db);
-
-    // The machine's own speed is in both numbers, so only the difference matters.
-    let full = measure(&mut a);
-    for (job, (empty, full)) in ["finding", "receiving", "cleaning up"]
-        .iter()
-        .zip(empty.into_iter().zip(full))
-    {
-        assert!(full < empty + ALLOWED, "{job}: {empty:?} became {full:?}");
-    }
 }

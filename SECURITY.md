@@ -9,6 +9,6 @@ Do not open a public issue.
 
 - Do not write cryptographic primitives. Use the reviewed libraries already in the workspace.
 - Never log keys, plaintext, invites or peer IP addresses.
-- Every parser that takes network input needs a size limit and a fuzz target.
+- Every parser that takes network input needs a size limit and a fuzz target in `fuzz/`. They run on every pull request, and for longer every night.
 - Enable the commit checks described in `README.md` before your first commit.
 - New dependencies must pass `cargo deny check`.
