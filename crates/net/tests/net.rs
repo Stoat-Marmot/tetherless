@@ -39,6 +39,21 @@ async fn both_ends_share_a_channel_secret_that_is_new_each_time() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_connection_says_how_it_is_doing() {
+    let (mut a, mut b) = pair().await;
+    for _ in 0..20 {
+        a.writer.write(b"ping").await.unwrap();
+        b.reader.read(100).await.unwrap();
+    }
+    for link in [&a, &b] {
+        let quality = link.monitor.quality().unwrap();
+        assert!(quality.relay && quality.sent > 0, "{quality:?}");
+        assert!(quality.lost <= quality.sent, "{quality:?}");
+        assert!(!quality.delay.is_zero());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn oversized_frames_are_refused() {
     let (mut a, mut b) = pair().await;
     a.writer.write(&[0; 101]).await.unwrap();

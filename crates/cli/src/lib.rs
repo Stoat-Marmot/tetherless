@@ -1,8 +1,11 @@
 //! A plain text client for testing. Reads commands from one stream and prints to another.
 
-use std::io;
+use std::{io, time::Duration};
 
-use tetherless_client::{Engine, Error, Event, Message, Node};
+use tetherless_client::{
+    Engine, Error, Event, Message, Node, Stats,
+    stats::{MAX_COUNTED, Times},
+};
 use tetherless_core::{MemberId, Rank};
 use tetherless_crypto::{Invite, safety_number};
 use tokio::{
@@ -16,6 +19,7 @@ const HELP: &str = "\
 /join INVITE       join a community
 /members           list members and who is connected
 /history           show all messages, and whether yours have reached anyone
+/stats             show delays, and how fast your messages are confirmed
 /verify WHO        show the safety number to compare in person or on a call
 /verified WHO      record that the numbers matched
 /name WHO NAME     set a private nickname
@@ -182,6 +186,10 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                     .join("\n"),
             )
         })?,
+        "/stats" => {
+            let stats = node.stats();
+            node.with(|e| describe_stats(e, &stats))
+        }
         "/verify" => node.with(|e| {
             let who = find(e, rest)?;
             Ok::<_, Error>(format!(
@@ -218,10 +226,68 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
         })?,
         _ if word.starts_with('/') => "Unknown command. Type /help.".into(),
         _ => {
-            node.with(|e| e.send(line))?;
+            node.send(line)?;
             String::new()
         }
     })
+}
+
+fn describe_stats(engine: &Engine, stats: &Stats) -> String {
+    let mut lines = vec!["Connections now:".to_string()];
+    if stats.connections.is_empty() {
+        lines.push("  nobody".into());
+    }
+    for (id, quality) in &stats.connections {
+        let state = match quality {
+            Some(q) => format!(
+                "{}, {} there and back, {} of {} packets lost",
+                if q.relay { "relay" } else { "direct" },
+                time(q.delay),
+                q.lost,
+                q.sent
+            ),
+            None => "unknown".into(),
+        };
+        lines.push(format!("  {}: {state}", label(engine, *id)));
+    }
+    let messages = &stats.messages;
+    lines.push(format!(
+        "Your messages since starting (up to the last {MAX_COUNTED}):"
+    ));
+    lines.push(format!("  {} not confirmed yet", messages.waiting));
+    let times = |t: &Times| {
+        format!(
+            "middle {}, 95 in 100 within {}, slowest {}",
+            time(t.middle),
+            time(t.most),
+            time(t.slowest)
+        )
+    };
+    match &messages.at_once {
+        Some(t) => lines.push(format!(
+            "  {} confirmed by a friend's app: {}",
+            t.count,
+            times(t)
+        )),
+        None => lines.push("  0 confirmed by a friend's app".into()),
+    }
+    if let Some(t) = &messages.later {
+        lines.push(format!(
+            "  {} more confirmed after reconnecting or sending again: {}",
+            t.count,
+            times(t)
+        ));
+    }
+    lines.push("Confirmed means their app read it in, not that they saw it.".into());
+    lines.join("\n")
+}
+
+fn time(time: Duration) -> String {
+    match time.as_millis() {
+        0 => "under 1 ms".into(),
+        ms @ 1..1000 => format!("{ms} ms"),
+        _ => format!("{:.1} s", time.as_secs_f64()),
+    }
 }
 
 fn members(node: &Node) -> Result<String, Error> {

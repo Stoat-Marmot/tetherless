@@ -376,6 +376,65 @@ async fn three_clients() {
     }
 }
 
+/// From `/stats`: messages waiting, confirmed at once, and confirmed later.
+fn counts(stats: &str) -> [usize; 3] {
+    ["not confirmed yet", "confirmed by", "more confirmed"].map(|what| {
+        let line = stats.lines().find(|l| {
+            let words = l.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit());
+            words.starts_with(what)
+        });
+        line.map_or(0, |l| l.split_whitespace().next().unwrap().parse().unwrap())
+    })
+}
+
+/// Only for this session, and nothing that says where anyone is.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_show_delays_and_confirmations() {
+    let (map, url, _relay) = run_relay_server().await.unwrap();
+    let ((mut a, _), (mut b, b_id)) = tokio::join!(Client::new(&map), Client::new(&map));
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    let nobody = a.ask("/stats").await;
+    assert!(nobody.contains("  nobody\n"), "{nobody}");
+    assert!(nobody.contains("0 not confirmed yet"), "{nobody}");
+
+    invite(&mut a, &mut b).await;
+    a.until("/members", |m| online(m, 1)).await;
+    for n in 0..5 {
+        a.type_in(&format!("number {n}")).await;
+        b.see(&format!("number {n}")).await;
+    }
+    // The first may have been confirmed over the connection that replaces the one for joining.
+    let done = |s: &str| {
+        let [waiting, at_once, later] = counts(s);
+        waiting == 0 && at_once > 0 && at_once + later == 5
+    };
+    let stats = a.until("/stats", done).await;
+    let [_, at_once, later] = counts(&stats);
+    assert!(stats.contains(&format!("{b_id}: relay, ")), "{stats}");
+    assert!(!stats.contains("number"), "{stats}");
+    let host = url.host_str().unwrap();
+    assert!(!stats.contains(host) && !stats.contains("127.0.0.1"));
+    // Bob received five messages, but wrote none.
+    let theirs = b.ask("/stats").await;
+    assert_eq!(counts(&theirs), [0; 3], "{theirs}");
+
+    // How long Bob was away must not count as a slow message.
+    b.stop().await;
+    a.until("/members", |m| online(m, 0)).await;
+    a.type_in("while bob was away").await;
+    a.until("/stats", |s| counts(s)[0] == 1).await;
+    b.open().await;
+    b.see("while bob was away").await;
+    let stats = a.until("/stats", |s| counts(s)[0] == 0).await;
+    assert_eq!(counts(&stats), [0, at_once, later + 1], "{stats}");
+
+    a.stop().await;
+    a.open().await;
+    let stats = a.ask("/stats").await;
+    assert_eq!(counts(&stats), [0; 3], "forgotten: {stats}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ten_people_join_at_once() {
     let (map, _, _relay) = run_relay_server().await.unwrap();

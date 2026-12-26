@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -23,7 +23,11 @@ use tetherless_crypto::{
 };
 use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage, rusqlite};
 
-use crate::{Error, backoff::Backoff};
+use crate::{
+    Error,
+    backoff::Backoff,
+    stats::{Confirmations, Timings},
+};
 
 /// How long members carry each other's encrypted messages.
 pub const CARRY_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -228,6 +232,7 @@ pub struct Engine {
     /// The mark outside the profile folder, and what we last wrote there.
     mark: Mark,
     marked: Cell<u64>,
+    timings: Timings,
     /// Set while this profile is an older copy of itself, to the mark it was behind.
     old_copy: Option<u64>,
     #[doc(hidden)]
@@ -617,6 +622,7 @@ impl Engine {
             events: Vec::new(),
             mark,
             marked: Cell::new(marked),
+            timings: Timings::default(),
             old_copy,
             clock_offset: 0,
             reused_keys: BTreeSet::new(),
@@ -1170,6 +1176,11 @@ impl Engine {
     // Messages
 
     pub fn send(&mut self, text: &str) -> Result<(), Error> {
+        self.send_since(text, Instant::now())
+    }
+
+    /// `started` is when the person sent it, for `/stats`.
+    pub fn send_since(&mut self, text: &str, started: Instant) -> Result<(), Error> {
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err(Error::BadLength);
         }
@@ -1191,7 +1202,9 @@ impl Engine {
                 params![me.0, id, now as i64, text],
             )?;
             Ok(())
-        })
+        })?;
+        self.timings.sent(id, started);
+        Ok(())
     }
 
     fn post(
@@ -1238,8 +1251,22 @@ impl Engine {
         Ok(rows)
     }
 
-    /// Another member says they stored this post.
-    pub fn mark_held(&mut self, post: PostId) -> Result<(), Error> {
+    /// Another member says they stored this post. `at` is when we heard, and `connected` when the
+    /// connection that brought it was made. They are only for `/stats`.
+    pub fn confirm(&mut self, post: PostId, at: Instant, connected: Instant) -> Result<(), Error> {
+        if let Some(message) = self.mark_held(post)? {
+            self.timings.confirmed(message, at, connected);
+        }
+        Ok(())
+    }
+
+    /// How fast our messages were confirmed since we started.
+    pub fn confirmations(&self) -> Confirmations {
+        self.timings.summary()
+    }
+
+    /// Returns the message's ID if nobody had confirmed it before.
+    fn mark_held(&mut self, post: PostId) -> Result<Option<[u8; 16]>, Error> {
         let found: Option<(Vec<u8>, [u8; 32])> = self
             .db
             .query_row(
@@ -1249,10 +1276,10 @@ impl Engine {
             )
             .optional()?;
         let Some((content, step)) = found else {
-            return Ok(());
+            return Ok(None);
         };
         let Ok(Content::Text { id, .. }) = postcard::from_bytes(&content) else {
-            return Ok(());
+            return Ok(None);
         };
         // Every member confirms, but only the first one changes anything.
         let message = params![self.me().0, id];
@@ -1267,8 +1294,9 @@ impl Engine {
                 "UPDATE messages SET held = 1 WHERE author = ?1 AND id = ?2",
                 message,
             )?;
+            return Ok(Some(id));
         }
-        Ok(())
+        Ok(None)
     }
 
     // Contacts
@@ -2230,6 +2258,10 @@ impl Engine {
                     self.post(&encode(&Content::Copies { post, all }), |_| Ok(()))?;
                 }
             }
+            Ok(Content::Text { id, .. }) => {
+                self.post(&message, |_| Ok(()))?;
+                self.timings.sent_again(id);
+            }
             _ => self.post(&message, |_| Ok(()))?,
         }
         Ok(())
@@ -2362,6 +2394,7 @@ impl Engine {
                 "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
                 params![self.me().0, id],
             )?;
+            self.timings.waiting_again(id);
             if self.would_reach_someone_removed(HeaderId(step)) {
                 all = false;
             } else {

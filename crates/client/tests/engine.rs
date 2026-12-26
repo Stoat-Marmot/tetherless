@@ -1,10 +1,10 @@
 //! Whole communities in one process. Items are passed by hand, so tests can cut the network
 //! wherever they like.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Event, Item, PostId};
+use tetherless_client::{Engine, Error, Event, Item, PostId, stats::Times};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
 use tetherless_crypto::{Mls, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
@@ -13,6 +13,7 @@ const RELAY: &str = "https://relay.example/";
 const DAY: u64 = 24 * 60 * 60;
 
 struct Peer {
+    started: Instant,
     engine: Engine,
     dir: TempDir,
 }
@@ -30,7 +31,11 @@ impl Peer {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = open(&dir);
         engine.set_address([n; 32], RELAY.into()).unwrap();
-        Self { engine, dir }
+        Self {
+            started: Instant::now(),
+            engine,
+            dir,
+        }
     }
 
     fn id(&self) -> MemberId {
@@ -58,6 +63,19 @@ impl Peer {
         *after.difference(&before).next().unwrap()
     }
 
+    /// Someone connected since the start confirms one of our posts.
+    fn confirmed(&mut self, post: PostId) {
+        let start = self.started;
+        self.engine.confirm(post, Instant::now(), start).unwrap();
+    }
+
+    /// How many of our messages are waiting, were confirmed at once, and were confirmed later.
+    fn counts(&self) -> (usize, usize, usize) {
+        let all = self.engine.confirmations();
+        let count = |t: Option<Times>| t.map_or(0, |t| t.count);
+        (all.waiting, count(all.at_once), count(all.later))
+    }
+
     /// Restarts as if these people had asked for one of our posts, whatever their apps allow.
     fn restart_with_requests(self, from: &[MemberId], post: PostId) -> Self {
         let db = tetherless_store::open(self.dir.path(), None).unwrap();
@@ -73,6 +91,7 @@ impl Peer {
         let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
         drop(self);
         Self {
+            started: Instant::now(),
             engine: open(&dir),
             dir,
         }
@@ -622,8 +641,9 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     // Carol is on Bob's side at first, so her copy does not count for long.
     give(&b, &mut c);
     for post in b.engine.post_ids().unwrap() {
-        b.engine.mark_held(post).unwrap();
+        b.confirmed(post);
     }
+    assert_eq!(b.counts(), (0, 1, 0));
     for _ in 0..3 {
         sync(&mut [&mut a, &mut b, &mut c, &mut d]);
         if a.engine.needs_repair().unwrap() {
@@ -633,9 +653,10 @@ fn a_late_message_does_not_reach_someone_its_author_had_removed() {
     assert_together(&[&a, &b, &c, &d]);
     assert!(d.texts().is_empty());
     assert!(!b.engine.messages().unwrap()[0].held, "still says waiting");
+    assert_eq!(b.counts(), (1, 0, 0), "and so does /stats");
     // Carol still has it, but that does not help Alice.
     assert!(!b.engine.unconfirmed_posts().unwrap().contains(&post));
-    b.engine.mark_held(post).unwrap();
+    b.confirmed(post);
     assert!(!b.engine.messages().unwrap()[0].held, "Alice needs it too");
 
     // Nor if Carol, who could read it, asks for it again.
@@ -1619,7 +1640,7 @@ fn a_message_that_is_read_late_is_confirmed_then() {
     // The author then offers it once more.
     assert!(a.engine.unconfirmed_posts().unwrap().contains(&id));
     assert_eq!(d.engine.receive(real).unwrap(), Some(id));
-    a.engine.mark_held(id).unwrap();
+    a.confirmed(id);
     assert!(!a.engine.unconfirmed_posts().unwrap().contains(&id));
     // Finding one person must not make the next one wait.
     d.engine.receive(b.write("also real")).unwrap();
@@ -1908,6 +1929,24 @@ fn a_failed_read_does_not_break_a_good_step() {
     assert!(failures >= 3, "only {failures} reads failed");
 }
 
+/// Someone who could not read it asked for it, so the time says little about speed.
+#[test]
+fn a_message_sent_again_on_request_is_timed_separately() {
+    let [mut a, mut b, c, mut d] = four();
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut d);
+    a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+    a.say("hello");
+    let quick = a.say_and_find("read at once");
+    a.confirmed(quick);
+    heal(&mut [&mut a, &mut d], 240);
+    assert_eq!(sorted(d.texts()), ["hello", "read at once"]);
+    for post in a.engine.post_ids().unwrap() {
+        a.confirmed(post);
+    }
+    assert_eq!(a.counts(), (0, 1, 1));
+}
+
 /// It is dropped after a week, so saying that it is still waiting would be wrong.
 #[test]
 fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
@@ -1927,7 +1966,7 @@ fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
 
     b.say("read by Alice");
     let post = give(&b, &mut a).remove(0).post_id().unwrap();
-    b.engine.mark_held(post).unwrap();
+    b.confirmed(post);
     assert_eq!(state(&b), (true, false), "delivered");
 }
 

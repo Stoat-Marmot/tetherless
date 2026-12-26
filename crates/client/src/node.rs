@@ -12,14 +12,16 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tetherless_core::{HeaderId, MemberId};
 use tetherless_crypto::{ConnectionProof, Invite, InviteSecret, Newcomer, Side};
-use tetherless_net::{Link, Net, Reader, Relays, Writer};
+use tetherless_net::{Link, Monitor, Net, Reader, Relays, Writer};
 use tokio::{
     sync::{Notify, Semaphore, broadcast, mpsc},
     task::JoinSet,
     time::{interval, sleep, timeout},
 };
 
-use crate::{Contact, Engine, Error, Event, Item, PostId, backoff::Backoff, engine::MAX_LISTED};
+use crate::{
+    Contact, Engine, Error, Event, Item, PostId, Stats, backoff::Backoff, engine::MAX_LISTED,
+};
 
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
 const JOIN_WAIT: Duration = Duration::from_secs(60);
@@ -109,6 +111,8 @@ struct Peer {
     asked: Arc<Mutex<Asked>>,
     wake: Arc<Notify>,
     too_slow: Arc<Notify>,
+    since: Instant,
+    monitor: Option<Monitor>,
 }
 
 impl Peer {
@@ -122,6 +126,8 @@ impl Peer {
             asked: Arc::default(),
             wake: Arc::default(),
             too_slow: Arc::default(),
+            since: Instant::now(),
+            monitor: None,
         }
     }
 
@@ -259,6 +265,26 @@ impl Node {
 
     pub fn connected(&self) -> BTreeSet<MemberId> {
         lock(&self.inner.links).values().map(|p| p.member).collect()
+    }
+
+    /// Sends a message. The time it takes to be confirmed counts from now, even if the engine is
+    /// busy with something else first.
+    pub fn send(&self, text: &str) -> Result<(), Error> {
+        let started = Instant::now();
+        self.with(|e| e.send_since(text, started))
+    }
+
+    pub fn stats(&self) -> Stats {
+        let messages = lock_engine(&self.inner.engine).confirmations();
+        let links = lock(&self.inner.links);
+        let mut links: Vec<_> = links.iter().collect();
+        // If there are several to one person, the newest is the one that lasts.
+        links.sort_by_key(|(id, _)| **id);
+        let quality = |p: &Peer| p.monitor.as_ref().and_then(Monitor::quality);
+        Stats {
+            messages,
+            connections: links.iter().map(|(_, p)| (p.member, quality(p))).collect(),
+        }
     }
 
     pub async fn stop(mut self) {
@@ -430,7 +456,10 @@ fn add_link(links: &mut HashMap<u64, Peer>, id: u64, peer: Peer) {
 
 async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool) {
     let (queue, outgoing) = mpsc::unbounded_channel();
-    let peer = Peer::new(member, queue);
+    let peer = Peer {
+        monitor: Some(link.monitor),
+        ..Peer::new(member, queue)
+    };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
     add_link(&mut lock(&inner.links), id, peer.clone());
     let _registered = Registered {
@@ -581,9 +610,10 @@ async fn read_all(
                 }
             }
             Frame::Stored(id) => {
+                let now = Instant::now();
                 let mut engine = lock_engine(&inner.engine);
                 if engine.is_member(peer.member) {
-                    engine.mark_held(id)?;
+                    engine.confirm(id, now, peer.since)?;
                 }
             }
             Frame::Hello { .. } | Frame::Ready { .. } | Frame::Join { .. } => {
@@ -875,7 +905,8 @@ mod tests {
                 }
             }
             assert_eq!(offered, expected);
-            lock_engine(&engine).mark_held(post).unwrap();
+            let now = Instant::now();
+            lock_engine(&engine).confirm(post, now, now).unwrap();
         }
     }
 

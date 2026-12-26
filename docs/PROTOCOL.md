@@ -24,7 +24,7 @@ Status: draft, version 0. Nothing here is stable.
 - iroh (QUIC, TLS 1.3), key exchange restricted to `X25519MLKEM768`. There is no fallback.
 - Each app has one endpoint, which is **relay-only**. It has no IP transport, so it cannot give another member an IP address.
 - Apps connect only to relays on their trusted list, whatever an invite or member says. Otherwise a member could name their own server as a relay and learn everyone's IP address. The list is iroh's public relays.
-- The app opens and works without a relay. It connects when one answers, and tells members if its relay changes.
+- Without a relay, the app opens and you can read history and write messages. Nothing is sent until one answers. The app tells members if its relay changes.
 - No public address publishing. Invites carry the relay-only endpoint ID and relay URL.
 
 ## Groups
@@ -184,7 +184,7 @@ flowchart TD
 - Opus, 48 kHz, constant bitrate, 6 to 510 kbps per channel. The part that knows about Opus can be replaced ([decision](decisions/0011-replaceable-voice-codec.md)).
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
-- Packets keep the same size and pace while someone is quiet or muted, so a relay cannot see who is talking.
+- Packets keep the same size and pace while someone is quiet or muted, so their size and timing should not show when someone talks. They still show that a call is happening, and for how long.
 - Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
 - Voice and music have separate bitrates. The suggested voice default is 96 to 128 kbps.
 - Optional noise suppression on the speaker's own PC, before encoding and encryption. Never applied to music or bots.
