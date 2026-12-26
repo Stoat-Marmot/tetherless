@@ -2507,7 +2507,8 @@ fn someone_who_missed_a_message_gets_it_though_someone_new_joined() {
 /// Bob says what else carried a message, once for as long as Dave can still get that.
 #[test]
 fn what_carried_a_message_is_said_again_only_if_needed() {
-    let [mut a, mut b, _c, d] = four();
+    let [mut a, mut b, _c, mut d] = four();
+    let dave = d.id();
     let missed = b.say_and_find("missed");
     give(&b, &mut a);
     admit(&mut a, &mut [&mut Peer::new(9)]);
@@ -2515,7 +2516,7 @@ fn what_carried_a_message_is_said_again_only_if_needed() {
     let ask = |b: Peer, post: PostId| {
         let db = tetherless_store::open(b.dir.path(), None).unwrap();
         let ask = "INSERT INTO requests VALUES (?1, ?2, 0)";
-        db.execute(ask, params![d.id().0, post.0]).unwrap();
+        db.execute(ask, params![dave.0, post.0]).unwrap();
         let before = b.engine.post_ids().unwrap();
         let mut b = b.restart();
         b.engine.catch_up().unwrap();
@@ -2528,9 +2529,17 @@ fn what_carried_a_message_is_said_again_only_if_needed() {
         (b, new.into_iter().find(|id| kind(id) == "05"))
     };
     let (b, first) = ask(b, missed);
-    let first = first.expect("said");
-    let (b, none) = ask(b, missed);
+    first.expect("said");
+    let (mut b, none) = ask(b, missed);
     assert_eq!(none, None, "Dave can still get the first");
+    // With new keys he cannot.
+    give(&a, &mut d);
+    a.engine.remove(d.id()).unwrap();
+    give(&a, &mut d);
+    admit(&mut a, &mut [&mut d]);
+    give(&a, &mut b);
+    let (b, first) = ask(b, missed);
+    let first = first.expect("said for his new keys");
     let db = tetherless_store::open(b.dir.path(), None).unwrap();
     let expire = "UPDATE posts SET body = NULL WHERE id = ?1";
     db.execute(expire, [first.0]).unwrap();
@@ -2584,4 +2593,139 @@ fn what_carried_a_message_is_kept_only_by_who_needs_it() {
             assert_eq!(kept, expected, "with {noted} before");
         }
     }
+}
+
+/// Bob says "missed", which Dave will not be able to read, and then Erin joins.
+fn one_missed_and_one_new() -> ([Peer; 5], PostId) {
+    let [mut a, mut b, c, d] = four();
+    let missed = b.say_and_find("missed");
+    give(&b, &mut a);
+    // Too many changes for the keys to be kept.
+    for n in 0..32 {
+        let admins = [b.id(), c.id()][..1 + n % 2].to_vec();
+        a.engine.set_admins(admins).unwrap();
+    }
+    let mut e = Peer::new(9);
+    admit(&mut a, &mut [&mut e]);
+    ([a, b, c, d, e], missed)
+}
+
+/// Bob comes back after a month, and Dave is away until Bob has already answered his request.
+#[test]
+fn an_author_who_comes_back_late_can_still_send_what_someone_missed() {
+    for (author, asker) in [(33, 36), (33, 38), (34, 36)] {
+        let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
+        give(&a, &mut d);
+        stay_open(&mut [&mut a, &mut d, &mut e], author - 1);
+        b.engine.clock_offset = author * DAY;
+        stay_open(&mut [&mut a, &mut b, &mut e], asker);
+        d.engine.clock_offset = asker * DAY;
+        stay_open(&mut [&mut a, &mut b, &mut d, &mut e], asker + 20);
+        assert_eq!(d.texts(), ["missed"], "days {author} and {asker}");
+    }
+}
+
+/// Bob is only ever online long enough to hear requests and answer them once.
+#[test]
+fn an_author_who_is_hardly_online_can_still_send_what_someone_missed() {
+    let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
+    give(&a, &mut d);
+    for day in [30, 38, 46] {
+        stay_open(&mut [&mut a, &mut d, &mut e], day);
+        b.engine.clock_offset = day * DAY;
+        b.engine.expire().unwrap();
+        give(&a, &mut b);
+        b.engine.catch_up().unwrap();
+        give(&b, &mut a);
+    }
+    stay_open(&mut [&mut a, &mut d, &mut e], 48);
+    assert_eq!(d.texts(), ["missed"]);
+}
+
+/// Carol asks for it first, and what Bob says reaches Dave before the message itself.
+#[test]
+fn what_carried_a_message_may_arrive_before_it() {
+    let ([mut a, mut b, c, mut d, mut e], missed) = one_missed_and_one_new();
+    give_steps(&a, &mut b);
+    give_steps(&a, &mut d);
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let ask = "INSERT INTO requests VALUES (?1, ?2, 0)";
+    db.execute(ask, params![c.id().0, missed.0]).unwrap();
+    drop(db);
+    let mut b = b.restart();
+    b.engine.catch_up().unwrap();
+    let have = d.engine.post_ids().unwrap();
+    let mut items = b.engine.posts_missing_from(&have).unwrap();
+    items.sort_by_key(|item| item.post_id() == Some(missed));
+    assert_eq!(items.last().unwrap().post_id(), Some(missed));
+    assert!(items.len() > 1);
+    for item in items {
+        d.engine.receive(item).unwrap();
+    }
+    stay_open(&mut [&mut a, &mut b, &mut d, &mut e], 1);
+    assert_eq!(d.texts(), ["missed"]);
+}
+
+/// Bob can only make Dave say once that he still needs a message, until a week has passed.
+#[test]
+fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
+    let ([a, mut b, _c, mut d, _e], missed) = one_missed_and_one_new();
+    give(&a, &mut b);
+    give(&a, &mut d);
+    let dave = tetherless_store::open(d.dir.path(), None).unwrap();
+    let state = "SELECT state FROM posts WHERE id = ?1";
+    let state = || -> i64 { dave.query_row(state, [missed.0], |r| r.get(0)).unwrap() };
+    for expected in [6, 3] {
+        // He has asked.
+        let asked = "UPDATE posts SET state = 3 WHERE id = ?1";
+        dave.execute(asked, [missed.0]).unwrap();
+        let db = tetherless_store::open(b.dir.path(), None).unwrap();
+        // As if what Bob said before had expired.
+        let expire = "UPDATE posts SET body = NULL WHERE id IN (
+                          SELECT post FROM sent WHERE hex(substr(message, 1, 1)) = '05')";
+        db.execute(expire, []).unwrap();
+        let ask = "INSERT INTO requests VALUES (?1, ?2, 0)";
+        db.execute(ask, params![d.id().0, missed.0]).unwrap();
+        drop(db);
+        b = b.restart();
+        b.engine.catch_up().unwrap();
+        let have = d.engine.post_ids().unwrap();
+        let items = b.engine.posts_missing_from(&have).unwrap();
+        assert!(!items.is_empty());
+        for item in items {
+            d.engine.receive(item).unwrap();
+        }
+        assert_eq!(state(), expected);
+    }
+}
+
+/// An ordinary request that arrives later does not replace one that says he needs it.
+#[test]
+fn a_waiting_request_still_says_that_someone_needs_a_message() {
+    let ([a, mut b, _c, mut d, _e], missed) = one_missed_and_one_new();
+    give(&a, &mut b);
+    give(&a, &mut d);
+    d.engine.clock_offset += 60;
+    d.engine.catch_up().unwrap();
+    let dave = tetherless_store::open(d.dir.path(), None).unwrap();
+    let request = "SELECT post FROM sent WHERE hex(substr(message, 1, 1)) = '02'";
+    let request = PostId(dave.query_row(request, [], |r| r.get(0)).unwrap());
+    let mut items = d
+        .engine
+        .posts_missing_from(&b.engine.post_ids().unwrap())
+        .unwrap();
+    // Last, since anything that arrives makes Bob answer what is waiting.
+    items.sort_by_key(|item| item.post_id() == Some(request));
+    let last = items.pop().unwrap();
+    assert_eq!(last.post_id(), Some(request));
+    for item in items {
+        b.engine.receive(item).unwrap();
+    }
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let ask = "INSERT INTO requests VALUES (?1, ?2, 1)";
+    db.execute(ask, params![d.id().0, missed.0]).unwrap();
+    b.engine.receive(last).unwrap();
+    b.engine.catch_up().unwrap();
+    give(&b, &mut d);
+    assert_eq!(d.texts(), ["missed"]);
 }

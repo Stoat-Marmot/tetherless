@@ -483,11 +483,12 @@ fn note_copies(
     all: &[PostId],
     now: u64,
 ) -> Result<(), Error> {
-    let known = "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state NOT IN (?2, ?3))
+    // It may arrive before the post itself.
+    let needed = "SELECT NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state IN (?2, ?3))
                  AND (SELECT count(*) FROM answered WHERE author = ?4) < ?5";
     let limit = MAX_CLAIMS as i64;
     if !db.query_row(
-        known,
+        needed,
         params![post.0, READ, NOT_OURS, author.0, limit],
         |r| r.get::<_, bool>(0),
     )? {
@@ -498,21 +499,12 @@ fn note_copies(
         let read = "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?2)";
         have |= db.query_row(read, params![copy.0, READ], |r| r.get::<_, bool>(0))?;
     }
-    let new = "NOT EXISTS (SELECT 1 FROM answered WHERE post = ?2 AND author = ?5)";
     if !have {
         // Say so soon, but only once, so nobody can keep us asking.
         db.execute(
-            &format!(
-                "UPDATE posts SET state = ?1
-                 WHERE id = ?2 AND state = ?3 AND received >= ?4 AND {new}"
-            ),
-            params![
-                ASK_ONCE_MORE,
-                post.0,
-                REQUESTED,
-                oldest_to_ask_for(now),
-                author.0
-            ],
+            "UPDATE posts SET state = ?1 WHERE id = ?2 AND state = ?3
+             AND NOT EXISTS (SELECT 1 FROM answered WHERE post = ?2 AND author = ?4)",
+            params![ASK_ONCE_MORE, post.0, REQUESTED, author.0],
         )?;
     }
     db.execute(
@@ -2198,14 +2190,13 @@ impl Engine {
 
     fn answer_request(&mut self, request: Request, announce: &mut bool) -> Result<(), Error> {
         let again = self.already_sent_again(&request)?;
-        let check_first = !request.lacking && self.someone_new_would_read(&request.message)?;
         let Request {
             row,
             to,
             message,
             step,
             post,
-            ..
+            lacking,
         } = request;
         self.db
             .execute("DELETE FROM requests WHERE rowid = ?1", [row])?;
@@ -2233,7 +2224,7 @@ impl Engine {
             }
             // If so, `resend_from_losing_side` sends it once they are gone.
             _ if self.would_reach_someone_removed(step) => {}
-            Ok(Content::Text { .. }) if check_first => {
+            Ok(Content::Text { .. }) if !lacking && self.someone_new_would_read(&message)? => {
                 if !self.told_about_copies(post, to)? {
                     let all = copies_of(&self.db, &message)?;
                     self.post(&encode(&Content::Copies { post, all }), |_| Ok(()))?;
@@ -2688,6 +2679,21 @@ impl Engine {
                 last as i64,
                 CARRY_SECONDS as i64,
                 ASK_AGAIN
+            ],
+        )?;
+        // Someone who has told us what carried a message may have gone before they heard that we
+        // still need it. So that is repeated too, until `expire` forgets what they told us.
+        self.db.execute(
+            "UPDATE posts SET state = ?1 WHERE state = ?2 AND id IN (
+                 SELECT post FROM answered WHERE lacking = 1
+                 AND (?3 - received) / ?5 > max(0, ?4 - received) / ?5
+             )",
+            params![
+                ASK_ONCE_MORE,
+                REQUESTED,
+                now as i64,
+                last as i64,
+                CARRY_SECONDS as i64
             ],
         )?;
         set_meta(&self.db, ASKED_AGAIN, &now.to_le_bytes())?;

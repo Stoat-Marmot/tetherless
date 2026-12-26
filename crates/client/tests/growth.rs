@@ -362,6 +362,7 @@ fn old_announcements_do_not_slow_down_answering() {
         times
     };
     let before = measure(0..100);
-    let after = measure(100..if full() { 5_000 } else { 1_000 });
+    // Half of what one person may have carried is for new messages, so more would leave no room.
+    let after = measure(100..if full() { 4_000 } else { 1_000 });
     compare("old announcements", &before, &after, 4);
 }
