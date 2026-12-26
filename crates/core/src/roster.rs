@@ -90,7 +90,15 @@ impl Roster {
             return Err(Denied::NotAdmin);
         }
         let mut next = self.clone();
+        // MLS makes all changes at once, in no order. So two about one person could leave them with
+        // the group's keys after the last of them removed them here.
+        let mut named = BTreeSet::new();
         for change in &header.changes {
+            if let Change::Add(id) | Change::Remove(id) | Change::Readd(id) = change
+                && !named.insert(*id)
+            {
+                return Err(Denied::Conflict);
+            }
             next.apply_one(header.author, rank, change)?;
         }
         Ok(next)

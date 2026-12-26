@@ -92,5 +92,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     name     TEXT,
     endpoint BLOB,
     relay    TEXT,
-    verified INTEGER NOT NULL DEFAULT 0
+    verified INTEGER NOT NULL DEFAULT 0,
+    -- When they say they moved to this address, so an older one that arrives late is ignored.
+    since    INTEGER NOT NULL DEFAULT 0
 ) STRICT;

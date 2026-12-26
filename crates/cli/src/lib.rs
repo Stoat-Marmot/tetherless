@@ -129,6 +129,11 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::CleanupFailed => {
             Some("Old messages and keys could not be deleted. Is the disk full?".into())
         }
+        Event::CannotSend => Some(
+            "Nothing can be sent, because this PC could not save it first. Is the disk full? \
+             It keeps trying."
+                .into(),
+        ),
     }
 }
 

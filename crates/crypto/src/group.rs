@@ -5,9 +5,10 @@ use std::{collections::BTreeSet, time::Duration};
 use openmls::{
     framing::errors::{MessageDecryptionError, SecretTreeError},
     group::{
-        JoinBuilder, MergeCommitError, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
-        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion, PastEpochDeletionPolicy,
-        ProcessMessageError, ProcessedWelcome, StageCommitError, ValidationError, WelcomeError,
+        JoinBuilder, LeafNodeLifetimePolicy, MergeCommitError, MlsGroup, MlsGroupCreateConfig,
+        MlsGroupJoinConfig, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PastEpochDeletion,
+        PastEpochDeletionPolicy, ProcessMessageError, ProcessedWelcome, StageCommitError,
+        ValidationError, WelcomeError,
     },
     prelude::{
         BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Member,
@@ -42,6 +43,14 @@ const MAX_FAR_SKIP: u32 = 100_000;
 const PADDING: usize = 256;
 /// Largest encoded payload accepted from the network.
 pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
+
+/// Largest joining key accepted from the network. Ours are about 9 KB. They end up in a payload, and
+/// nobody accepts one of those that is too large.
+pub const MAX_KEY_PACKAGE: usize = 16 * 1024;
+/// OpenMLS would refuse joining keys after 84 days, by the PC's own clock. It checks everyone's again
+/// whenever someone joins, so one old entry would then keep everyone out. Ours need no end date: an
+/// invite is used while both are connected, and a `Rejoin` names the step it is for.
+const NEVER_EXPIRE: LeafNodeLifetimePolicy = LeafNodeLifetimePolicy::Skip;
 
 /// Cryptography plus wherever this device keeps its MLS state.
 pub struct Mls<S> {
@@ -121,9 +130,12 @@ pub struct Newcomer {
 
 impl Newcomer {
     pub fn parse<S>(mls: &Mls<S>, bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_KEY_PACKAGE {
+            return Err(Error::BadGroupData);
+        }
         let package = KeyPackageIn::tls_deserialize_exact(bytes)
             .map_err(|_| Error::BadGroupData)?
-            .validate(&mls.crypto, ProtocolVersion::Mls10)
+            .validate_with_lifetime_policy(&mls.crypto, ProtocolVersion::Mls10, NEVER_EXPIRE)
             .map_err(|_| Error::BadGroupData)?;
         if package.ciphersuite() != SUITE {
             return Err(Error::BadGroupData);
@@ -134,6 +146,20 @@ impl Newcomer {
             leaf.signature_key().as_slice(),
         )?;
         Ok(Self { id, package })
+    }
+
+    /// Whether both hold the same public key. A group cannot have both, and one must be a copy.
+    pub fn clashes_with(&self, other: &Self) -> bool {
+        let keys = |n: &Self| {
+            let leaf = n.package.leaf_node().encryption_key();
+            [
+                leaf.tls_serialize_detached(),
+                n.package.hpke_init_key().tls_serialize_detached(),
+            ]
+            .map(|key| key.expect("a key always encodes"))
+        };
+        let ours = keys(self);
+        keys(other).iter().any(|key| ours.contains(key))
     }
 }
 
@@ -282,24 +308,32 @@ impl Group {
             .with_aad(parent.0.to_vec())
             .propose_removals(leaves)
             .propose_adds(packages)
+            .leaf_node_lifetime_policy(NEVER_EXPIRE)
             .load_psks(&mls.storage)
             .map_err(|_| Error::Group)?
             .build(&mls.crypto, &mls.crypto, me.signer(), |_| true)
             .map_err(|_| Error::Group)?
             .stage_commit(mls)
             .map_err(|_| Error::Group)?;
-        self.0.merge_pending_commit(mls).map_err(|_| Error::Group)?;
         let (commit, welcome, _) = bundle.into_messages();
         let bytes = |m: openmls::prelude::MlsMessageOut| {
             m.tls_serialize_detached().map_err(|_| Error::Group)
         };
-        Ok(Payload {
+        let payload = Payload {
             commit: bytes(commit)?,
             welcome: welcome.map(bytes).transpose()?,
-        })
+        };
+        // Nobody else would accept it, and we would be on a step of our own.
+        if payload.encode().len() > MAX_PAYLOAD {
+            return Err(Error::BadGroupData);
+        }
+        self.0.merge_pending_commit(mls).map_err(|_| Error::Group)?;
+        self.has_no_copied_keys()?;
+        Ok(payload)
     }
 
-    /// Applies someone else's commit, only if it does exactly what its header says.
+    /// Applies someone else's commit, only if it does exactly what its header says. `roster` is who
+    /// is left afterwards.
     ///
     /// After an error, reload the group from storage and discard the transaction.
     pub fn apply<S: StorageProvider<CURRENT_VERSION>>(
@@ -307,11 +341,12 @@ impl Group {
         mls: &Mls<S>,
         header: &Header,
         payload: &Payload,
+        roster: &Roster,
     ) -> Result<(), Error> {
         let message = protocol_message(&payload.commit)?;
         let processed = self
             .0
-            .process_message(mls, message)
+            .process_message_with_lifetime_policy(mls, message, NEVER_EXPIRE)
             .map_err(|e| unreadable(&e))?;
         let parent = header.parent.ok_or(Error::BadGroupData)?;
         if processed.aad() != parent.0 || self.sender(processed.sender())? != header.author {
@@ -359,7 +394,36 @@ impl Group {
             .map_err(|e| match e {
                 MergeCommitError::StorageError(_) => Error::Storage,
                 _ => Error::Group,
-            })
+            })?;
+        if self.members()? != *roster.members() {
+            return Err(Error::BadGroupData);
+        }
+        self.has_no_copied_keys()
+    }
+
+    /// OpenMLS lets someone be added with a key copied from inside the key tree, but then nobody
+    /// can join, because newcomers refuse a tree that has one key twice.
+    fn has_no_copied_keys(&self) -> Result<(), Error> {
+        let tree = self.0.export_ratchet_tree();
+        let mut seen = BTreeSet::new();
+        let mut size = 0;
+        for leaf in tree.leaves() {
+            let key = leaf.encryption_key().tls_serialize_detached();
+            let key = key.map_err(|_| Error::Group)?;
+            size = key.len();
+            if !seen.insert(key) {
+                return Err(Error::BadGroupData);
+            }
+        }
+        for parent in tree.parents() {
+            // OpenMLS does not hand out this key, but it comes first when written out.
+            let mut key = parent.tls_serialize_detached().map_err(|_| Error::Group)?;
+            key.truncate(size);
+            if !seen.insert(key) {
+                return Err(Error::BadGroupData);
+            }
+        }
+        Ok(())
     }
 
     /// Joins from the welcome in a payload. `first` and `roster` come from the checked log.
@@ -381,6 +445,7 @@ impl Group {
             .map_err(|e| cannot_join(&e))?;
         let group = JoinBuilder::new(mls, processed)
             .replace_old_group()
+            .skip_lifetime_validation()
             .build()
             .map_err(|e| cannot_join(&e))?
             .into_group(mls)

@@ -124,8 +124,12 @@ enum Content {
         sent: u64,
         text: String,
     },
-    /// Where to reach the author: always their relay-only endpoint.
-    Presence { endpoint: [u8; 32], relay: String },
+    /// Where to reach the author: always their relay-only endpoint. `since` is when they moved there.
+    Presence {
+        endpoint: [u8; 32],
+        relay: String,
+        since: u64,
+    },
     /// Posts the author was entitled to read but could not, because of a split.
     Missing(Vec<PostId>),
     /// Text that was sent before, and the posts that carried it then.
@@ -167,6 +171,9 @@ pub enum Event {
     MembersChanged,
     /// Old messages or keys could not be deleted. Reported once, and it keeps trying.
     CleanupFailed,
+    /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
+    /// and it keeps trying.
+    CannotSend,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +248,8 @@ pub struct Engine {
     /// Posts and steps that used a key someone had already used. Tests check it stays empty.
     #[doc(hidden)]
     pub reused_keys: BTreeSet<[u8; 32]>,
+    /// Set while nothing can be sent, once we have said so.
+    said_cannot_send: bool,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
     out_of_step: bool,
     /// Which steps people who are not members may see, for one version of the log.
@@ -283,8 +292,11 @@ fn meta_number(db: &Connection, name: &str) -> Result<Option<u64>, Error> {
 /// How many things we have encrypted for the group, plus a random start that hides the number.
 const ENCRYPTED: &str = "encrypted";
 const OLD_COPY: &str = "old_copy";
-/// Present while we may have messages that only a losing version of the group was sent.
+/// Present while we may have messages that only a losing version of the group was sent. Empty until
+/// `forget_losing_confirmations` has run.
 const RESEND: &str = "resend";
+/// The address we last told everyone, as we said it.
+const ANNOUNCED: &str = "announced";
 /// When we last looked for posts to ask for again.
 const ASKED_AGAIN: &str = "asked_again";
 /// When we first noticed dates later than now.
@@ -334,6 +346,20 @@ fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> 
     if let Some(marked) = old_copy {
         set_meta(db, ENCRYPTED, &marked.to_le_bytes())?;
         db.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+        // Others may know a later address that we have no record of, so give the next one a new date
+        // even if it is the same as this.
+        if let Some(Ok(Content::Presence {
+            endpoint, since, ..
+        })) = meta(db, ANNOUNCED)?.map(|b| postcard::from_bytes(&b))
+        {
+            let relay = String::new();
+            let unknown = encode(&Content::Presence {
+                endpoint,
+                relay,
+                since,
+            });
+            set_meta(db, ANNOUNCED, &unknown)?;
+        }
     }
     Ok(())
 }
@@ -629,6 +655,7 @@ impl Engine {
             old_copy,
             clock_offset: 0,
             reused_keys: BTreeSet::new(),
+            said_cannot_send: false,
             out_of_step: false,
             visible: RefCell::default(),
             undo_fails: false,
@@ -966,11 +993,15 @@ impl Engine {
         self.roster().map_or(Rank::NONE, |r| r.rank(self.me()))
     }
 
-    /// Returns what to send now. Holds everything back if the mark cannot be saved.
+    /// Returns what to send now. Holds everything back if the mark cannot be saved, and says so.
     pub fn take_outbox(&mut self) -> Vec<Item> {
         if self.get_in_step().is_err() || self.save_mark().is_err() {
+            if !std::mem::replace(&mut self.said_cannot_send, true) {
+                self.events.push(Event::CannotSend);
+            }
             return Vec::new();
         }
+        self.said_cannot_send = false;
         std::mem::take(&mut self.outbox)
     }
 
@@ -981,10 +1012,12 @@ impl Engine {
     // Creating and joining
 
     pub fn create_community(&mut self) -> Result<HeaderId, Error> {
-        if self.community().is_some() {
+        if self.log.is_some() {
             return Err(Error::AlreadyInCommunity);
         }
         let tx = Nested::begin(&self.db)?;
+        // Nothing came of an invite we tried earlier.
+        tx.execute("DELETE FROM meta WHERE name = 'joining'", [])?;
         let (group, hash) = Group::create(&mls(&tx)?, &self.me)?;
         let signed = self.me.sign_header(Header::first(self.me.id(), hash))?;
         let log = Log::new(signed.clone(), &self.check)?;
@@ -1074,19 +1107,47 @@ impl Engine {
 
     /// Adds everyone waiting in one step. Each invite is used up in the same transaction.
     pub fn admit(&mut self, waiting: Vec<([u8; 32], Newcomer)>) -> Result<(), Error> {
-        let (mut used, mut newcomers, mut changes) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let (mut used, mut added) = (BTreeSet::new(), BTreeSet::new());
+        let (mut newcomers, mut changes) = (Vec::new(), Vec::new());
         for (fingerprint, newcomer) in waiting {
             let id = newcomer.id;
-            let fresh = !self.is_member(id) && !changes.contains(&Change::Add(id));
+            let fresh = !self.is_member(id) && !added.contains(&id);
             if fresh && self.invite_is_valid(&fingerprint)? && used.insert(fingerprint) {
-                changes.push(Change::Add(id));
+                added.insert(id);
+                changes.push((Change::Add(id), Some(fingerprint)));
                 newcomers.push(newcomer);
             }
         }
+        self.commit_what_works(&changes, &newcomers)
+    }
+
+    /// Makes changes in one step, each with the invite it uses up. If they do not work together,
+    /// makes each that works by itself. One person's keys may be made to clash with another's, and
+    /// that must not hold up everyone else.
+    fn commit_what_works(
+        &mut self,
+        changes: &[(Change, Option<[u8; 32]>)],
+        newcomers: &[Newcomer],
+    ) -> Result<(), Error> {
         if changes.is_empty() {
             return Ok(());
         }
-        self.commit(changes, &newcomers, &used)
+        let mut commit = |part: &[(Change, Option<[u8; 32]>)]| {
+            let changes = part.iter().map(|(change, _)| change.clone()).collect();
+            let invites = part.iter().filter_map(|(_, invite)| *invite).collect();
+            self.commit(changes, newcomers, &invites)
+        };
+        let mut result = commit(changes);
+        if changes.len() > 1 && matches!(&result, Err(e) if !e.is_storage()) {
+            result = Ok(());
+            for one in changes.chunks(1) {
+                match commit(one) {
+                    Err(e) if e.is_storage() => return Err(e),
+                    one => result = result.and(one),
+                }
+            }
+        }
+        result
     }
 
     // Changing membership
@@ -1190,7 +1251,7 @@ impl Engine {
         self.get_in_step()?;
         self.check_may_encrypt()?;
         if !self.is_current() {
-            return Err(Error::Behind);
+            return Err(self.why_not_current());
         }
         let (id, now) = (random_id()?, self.now());
         let content = Content::Text {
@@ -1208,6 +1269,16 @@ impl Engine {
         })?;
         self.timings.sent(id, started);
         Ok(())
+    }
+
+    /// Trying again only helps if we are still in the group, or an admin's app will add us back.
+    fn why_not_current(&self) -> Error {
+        let me = self.me();
+        match &self.log {
+            None => Error::NotMember,
+            Some(log) if self.is_member(me) || log.carry_over().add.contains(&me) => Error::Behind,
+            Some(_) => Error::Removed,
+        }
     }
 
     fn post(
@@ -1330,7 +1401,27 @@ impl Engine {
         let Some((endpoint, relay)) = self.address.clone() else {
             return Ok(());
         };
-        self.post(&encode(&Content::Presence { endpoint, relay }), |_| Ok(()))
+        // The same words each time we say the same, so that it counts as one message.
+        let last = match meta(&self.db, ANNOUNCED)?.map(|b| postcard::from_bytes(&b)) {
+            Some(Ok(Content::Presence {
+                endpoint: old_endpoint,
+                relay: old_relay,
+                since,
+            })) => Some((since, old_endpoint == endpoint && old_relay == relay)),
+            _ => None,
+        };
+        let since = match last {
+            Some((since, true)) => since,
+            // Even if our clock was ahead then.
+            Some((since, false)) => self.now().max(since.saturating_add(1)),
+            None => self.now(),
+        };
+        let content = encode(&Content::Presence {
+            endpoint,
+            relay,
+            since,
+        });
+        self.post(&content, |tx| set_meta(tx, ANNOUNCED, &content))
     }
 
     /// Everyone we know how to reach who is or was a member. Past members are included so they can
@@ -1561,25 +1652,24 @@ impl Engine {
 
     /// The copies we carry of our own unconfirmed messages: message ID, post and step.
     fn waiting_copies(&self) -> Result<Vec<([u8; 16], PostId, HeaderId)>, Error> {
-        let me = self.me();
-        let waiting: Vec<[u8; 16]> = self
+        // Starts from what we still carry, not from what is waiting. A message that nobody ever
+        // confirmed waits for good, so there are more of those each year. A message starts with
+        // which kind it is, then its ID.
+        let copies = self
             .db
-            .prepare("SELECT id FROM messages WHERE author = ?1 AND held = 0")?
-            .query_map([me.0], |r| r.get(0))?
+            .prepare(
+                "SELECT messages.id, sent.post, sent.step
+                 FROM posts CROSS JOIN sent ON sent.post = posts.id
+                 CROSS JOIN messages ON messages.author = ?1
+                     AND messages.id = substr(message, 2, 16) AND held = 0
+                 WHERE posts.author = ?1 AND body IS NOT NULL AND substr(message, 1, 1) = x'00'
+                 AND received >= (SELECT min(received) FROM posts WHERE body IS NOT NULL)
+                 ORDER BY posts.seq",
+            )?
+            .query_map([self.me().0], |r| {
+                Ok((r.get(0)?, PostId(r.get(1)?), HeaderId(r.get(2)?)))
+            })?
             .collect::<Result<_, _>>()?;
-        let mut find = self.db.prepare(
-            "SELECT post, sent.step FROM sent JOIN posts ON posts.id = sent.post
-             WHERE substr(message, 1, 17) = ?1 AND body IS NOT NULL",
-        )?;
-        let mut copies = Vec::new();
-        for id in waiting {
-            // How the message starts: which kind it is, then its ID.
-            let start = [&[0][..], &id].concat();
-            for found in find.query_map([start], |r| Ok((r.get(0)?, r.get(1)?)))? {
-                let (post, step) = found?;
-                copies.push((id, PostId(post), HeaderId(step)));
-            }
-        }
         Ok(copies)
     }
 
@@ -1825,7 +1915,7 @@ impl Engine {
             let tx = Nested::begin(&self.db)?;
             let mls = mls(&tx)?;
             let result = match &mut self.group {
-                Some(group) if !joins => group.apply(&mls, &header, &payload),
+                Some(group) if !joins => group.apply(&mls, &header, &payload, &roster),
                 _ => Group::join(&mls, &payload, &first, &roster).map(|g| self.group = Some(g)),
             };
             if matches!(result, Err(tetherless_crypto::Error::KeyAlreadyUsed)) {
@@ -2092,13 +2182,17 @@ impl Engine {
                     }));
                 }
             }
-            Some(Content::Presence { endpoint, relay })
-                if relay.len() <= 256 && relay.starts_with("https://") =>
-            {
+            Some(Content::Presence {
+                endpoint,
+                relay,
+                since,
+            }) if relay.len() <= 256 && relay.starts_with("https://") => {
+                // Different people can carry an old and a new one, so they may arrive in any order.
                 tx.execute(
-                    "INSERT INTO contacts (member, endpoint, relay) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3",
-                    params![author.0, endpoint, relay],
+                    "INSERT INTO contacts (member, endpoint, relay, since) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3, since = ?4
+                     WHERE ?4 >= since",
+                    params![author.0, endpoint, relay, since as i64],
                 )?;
             }
             Some(Content::Copies { post, all }) => {
@@ -2145,7 +2239,15 @@ impl Engine {
             return Ok(());
         }
         self.answer_requests()?;
-        if meta(&self.db, RESEND)?.is_some() && self.resend_from_losing_side()? {
+        let Some(resend) = meta(&self.db, RESEND)? else {
+            return Ok(());
+        };
+        // Once is enough, since nobody's confirmation from there counts any more.
+        if resend.is_empty() {
+            self.forget_losing_confirmations()?;
+            set_meta(&self.db, RESEND, &[1])?;
+        }
+        if self.resend_from_losing_side()? {
             self.db
                 .execute("DELETE FROM meta WHERE name = ?1", [RESEND])?;
         }
@@ -2369,6 +2471,45 @@ impl Engine {
         Ok(false)
     }
 
+    /// Whoever confirmed what we wrote on a version of the log that lost was on that side too. So it
+    /// is still waiting, or was never delivered if it is too old to send again.
+    fn forget_losing_confirmations(&mut self) -> Result<(), Error> {
+        let ours = self.reach();
+        let mut steps = self.db.prepare("SELECT DISTINCT step FROM sent")?;
+        let steps: Vec<[u8; 32]> = steps
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for step in steps.into_iter().filter(|s| !ours.contains(&HeaderId(*s))) {
+            let messages: Vec<Vec<u8>> = self
+                .db
+                .prepare_cached("SELECT message FROM sent WHERE step = ?1")?
+                .query_map([step], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for message in messages {
+                let Ok(Content::Text { id, .. }) = postcard::from_bytes(&message) else {
+                    continue;
+                };
+                let copies: Vec<[u8; 32]> = self
+                    .db
+                    .prepare_cached(
+                        "SELECT step FROM sent
+                         WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1",
+                    )?
+                    .query_map([&message], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if copies.iter().any(|s| ours.contains(&HeaderId(*s))) {
+                    continue;
+                }
+                self.db.execute(
+                    "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
+                    params![self.me().0, id],
+                )?;
+                self.timings.waiting_again(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Sends again what we wrote on a version of the log that lost. Others may have ignored the
     /// steps it was written after, and then they never even store it, so they cannot ask.
     ///
@@ -2394,18 +2535,10 @@ impl Engine {
             .collect();
         let mut all = true;
         for (message, step) in rows {
-            let Ok(Content::Text { id, .. }) = postcard::from_bytes(&message) else {
-                continue;
-            };
-            if !done.insert(message.clone()) {
+            let is_text = matches!(postcard::from_bytes(&message), Ok(Content::Text { .. }));
+            if !is_text || !done.insert(message.clone()) {
                 continue;
             }
-            // Whoever stored it was on the losing side too, so it is still waiting.
-            self.db.execute(
-                "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
-                params![self.me().0, id],
-            )?;
-            self.timings.waiting_again(id);
             if self.would_reach_someone_removed(HeaderId(step)) {
                 all = false;
             } else {
@@ -2515,7 +2648,7 @@ impl Engine {
         if self
             .rejoins
             .get(&me)
-            .is_some_and(|r| self.rejoin_still_applies(r))
+            .is_some_and(|r| self.rejoin_still_applies(r) && !self.others_were_added_since(r))
         {
             return Ok(());
         }
@@ -2545,12 +2678,44 @@ impl Engine {
         !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
     }
 
+    /// One of them may have used a copy of our keys, which then no longer work for us.
+    fn others_were_added_since(&self, request: &Rejoin) -> bool {
+        let Some(log) = &self.log else { return false };
+        let path = log.winning_path().iter().rev();
+        path.take_while(|id| **id != request.tip)
+            .filter_map(|id| log.get(*id))
+            .flat_map(|step| &step.header.changes)
+            .any(|change| matches!(change, Change::Add(_) | Change::Readd(_)))
+    }
+
+    /// Whether `request` was made after `old`, going by the step each names.
+    fn is_newer(&self, request: &Rejoin, old: &Rejoin) -> bool {
+        let path = self.log.as_ref().map_or(&[][..], Log::winning_path);
+        let place = |r: &Rejoin| path.iter().position(|id| *id == r.tip);
+        place(request) > place(old)
+    }
+
     fn rejoin_is_useful(&self, request: &Rejoin) -> bool {
-        let known = self
-            .rejoins
-            .get(&request.member())
-            .is_some_and(|old| old == request || self.rejoin_still_applies(old));
-        !known && self.rejoin_still_applies(request) && self.check.check_rejoin(request)
+        let known = self.rejoins.get(&request.member()).is_some_and(|old| {
+            old == request || self.rejoin_still_applies(old) && !self.is_newer(request, old)
+        });
+        !known
+            && self.rejoin_still_applies(request)
+            && self.check.check_rejoin(request)
+            && self.rejoin_is_usable(request).unwrap_or(false)
+    }
+
+    /// Whether the keys in a request are what they should be, and nobody else asked with the same
+    /// ones first. Otherwise a copy could keep the person it was copied from out.
+    fn rejoin_is_usable(&self, request: &Rejoin) -> Result<bool, Error> {
+        let (member, mls) = (request.member(), mls(&self.db)?);
+        let asked = Newcomer::parse(&mls, &request.key_package)?;
+        let others = self.rejoins.iter().filter(|(id, _)| **id != member);
+        let clashes = others
+            .filter(|(_, other)| self.rejoin_still_applies(other))
+            .filter_map(|(_, other)| Newcomer::parse(&mls, &other.key_package).ok())
+            .any(|other| asked.clashes_with(&other));
+        Ok(asked.id == member && !clashes)
     }
 
     /// Repairs an admin could make now: re-adding stranded people and redoing lost changes.
@@ -2600,16 +2765,18 @@ impl Engine {
     /// Makes the repairs in one step. Admins should wait their turn by rank, so they rarely clash.
     pub fn repair(&mut self) -> Result<(), Error> {
         let (changes, newcomers) = self.repairs()?;
-        if changes.is_empty() {
-            return Ok(());
+        let changes: Vec<_> = changes.into_iter().map(|change| (change, None)).collect();
+        let result = self.commit_what_works(&changes, &newcomers);
+        if matches!(&result, Err(e) if e.is_storage()) {
+            return result;
         }
-        self.commit(changes, &newcomers, &BTreeSet::new())?;
+        // Whoever could not be added has to wait too, or we would try each second.
         let now = self.now();
         for newcomer in newcomers {
             let wait = self.adding_back.entry(newcomer.id);
             wait.or_insert(ADDING_BACK).used(now);
         }
-        Ok(())
+        result
     }
 
     /// Deletes carried ciphertext and old keys after 7 days. Run at start and then hourly.

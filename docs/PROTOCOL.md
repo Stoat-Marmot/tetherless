@@ -66,8 +66,8 @@ Every arrow goes through a relay.
 
 ### Confirming
 - A sender sees a message as **waiting** until another member's app confirms it. An app confirms only once it has decrypted the message. That does not mean that everyone has it, or that a person has seen it.
-- After a split, confirmations of a copy on the losing side do not count, since the others ignore that copy.
-- A message written on the losing side is sent again on the winning side. If the group still has someone who had been removed when it was written, it waits until they are gone, for up to a week. Its author sees it as unconfirmed.
+- After a split, confirmations of a copy on the losing side do not count, however old, since the others ignore that copy.
+- A message written on the losing side is sent again on the winning side. If the group still has someone who had been removed when it was written, it waits until they are gone, and its author sees it as unconfirmed. After a week it is no longer sent by itself, but anyone who missed it and asks for it can still get it once that person is gone.
 - The sender offers unconfirmed messages again when two apps compare lists, in case they were read later.
 
 ### Expiry
@@ -102,6 +102,8 @@ Someone who really missed the message therefore waits for one more exchange with
 - Messages sent again on request may use at most half of their author's 10,000, so asking for many cannot stop the author's new ones. The rest waits, up to 5,000 for each member, and members take turns.
 
 ### Clocks
+Joining keys carry dates, but the app ignores them, so they never keep anyone out. An invite's 24 hours are checked against both people's clocks.
+
 If the clock goes back, it may be the clock that is wrong now. New items are dated by the latest time seen so far, and stored dates are corrected only after the clock has stayed back for a day.
 
 ## How two members sync
@@ -110,6 +112,9 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 3. The connection stays open, and new items are passed on as they appear.
 
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
+- A new item goes to everyone connected who may have it, except back to whoever it came from.
+- People announce their address when it changes and when someone joins. Each new address has a later date than the one before, so an old one that arrives late is ignored.
+- If the app cannot save what it needs to before sending, it sends nothing, says so, and keeps trying.
 - Each side answers one list at a time, and sends what is missing in small amounts. If more than 32 MB is waiting to go to one peer, the connection ends, and they catch up when they reconnect.
 
 ## Invites and contacts

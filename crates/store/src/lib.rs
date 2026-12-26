@@ -3,7 +3,11 @@
 mod key;
 mod mark;
 
-use std::{fs, path::Path};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
 
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::Connection;
@@ -13,6 +17,7 @@ pub use rusqlite;
 
 const DATABASE: &str = "profile.db";
 const KEY: &str = "profile.key";
+const NEW_KEY: &str = "profile.key.new";
 /// We never use write-ahead logging, so this file should not exist.
 const WAL: &str = "profile.db-wal";
 
@@ -77,6 +82,7 @@ fn add_columns(db: &Connection) -> Result<(), Error> {
         ("posts", "author", "BLOB"),
         ("answered", "lacking", "INTEGER NOT NULL DEFAULT 0"),
         ("requests", "lacking", "INTEGER NOT NULL DEFAULT 0"),
+        ("contacts", "since", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let missing: bool = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1))
@@ -102,7 +108,16 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
         return Err(Error::BadKey);
     } else {
         let (key, sealed) = key::create(passphrase)?;
-        fs::write(&key_file, sealed)?;
+        // The database is saved safely from the start, and is useless without this. So the key must
+        // not be lost, or only half saved, if the power goes.
+        let new = folder.join(NEW_KEY);
+        let mut file = File::create(&new)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(new, &key_file)?;
+        #[cfg(not(windows))]
+        File::open(folder)?.sync_all()?;
         key
     };
 
