@@ -103,3 +103,4 @@ Fix it, add a test, and add a line here.
 | A member who kept asking for someone's old requests could stop them repeating a request for a message they missed | Is hostile |
 | A member could fill storage with made-up posts that their message claimed to replace | Is hostile |
 | A test could fail at random, because it checked the exact second that something expired | Compared with a fixed time |
+| Someone who came back after a split asked for a message they had already read, and the copy sent in reply reached someone new | Is old |

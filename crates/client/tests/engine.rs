@@ -62,7 +62,7 @@ impl Peer {
     fn restart_with_requests(self, from: &[MemberId], post: PostId) -> Self {
         let db = tetherless_store::open(self.dir.path(), None).unwrap();
         for member in from {
-            let insert = "INSERT INTO requests (member, post) VALUES (?1, ?2)";
+            let insert = "INSERT INTO requests VALUES (?1, ?2, 1)";
             db.execute(insert, params![member.0, post.0]).unwrap();
         }
         drop(db);
@@ -1680,7 +1680,7 @@ fn restart_with_many_requests(a: Peer, count: u32, who: MemberId) -> Peer {
         let message = [&[0][..], &id[..16], &[1, 2, b'h', b'i']].concat();
         let insert = "INSERT INTO sent VALUES (?1, ?2, ?3)";
         tx.execute(insert, params![id, message, step.0]).unwrap();
-        let insert = "INSERT INTO requests VALUES (?1, ?2)";
+        let insert = "INSERT INTO requests VALUES (?1, ?2, 1)";
         tx.execute(insert, params![who.0, id]).unwrap();
     }
     tx.commit().unwrap();
@@ -1765,7 +1765,7 @@ fn requests_from_one_person_are_limited() {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO requests SELECT ?1, id FROM posts WHERE author = ?2 LIMIT ?3",
+        "INSERT INTO requests SELECT ?1, id, 1 FROM posts WHERE author = ?2 LIMIT ?3",
         params![d.id().0, a.id().0, SHARE / 2],
     )
     .unwrap();
@@ -2243,7 +2243,7 @@ fn only_the_author_can_say_that_a_request_was_answered() {
         }
         let author = if liar { b.id() } else { a.id() };
         let db = tetherless_store::open(d.dir.path(), None).unwrap();
-        let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+        let claim = "INSERT INTO answered (post, author, received) VALUES (?1, ?2, ?3)";
         let now = d.engine.now() as i64;
         db.execute(claim, params![post.0, author.0, now]).unwrap();
         drop(db);
@@ -2265,8 +2265,9 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
         let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 2)";
         db.execute(post, params![id, now]).unwrap();
         for who in 0..3u8 {
-            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
-            db.execute(claim, params![id, [who; 32], now]).unwrap();
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3, ?4)";
+            db.execute(claim, params![id, [who; 32], now, who % 2])
+                .unwrap();
         }
     }
     db.execute_batch("COMMIT").unwrap();
@@ -2362,8 +2363,9 @@ fn the_largest_request_is_small_enough() {
         db.execute(post, params![id, now]).unwrap();
         // On the last ones, since a larger position takes more space.
         for who in 0..if n < 400 { 0 } else { 4u8 } {
-            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
-            db.execute(claim, params![id, [who; 32], now]).unwrap();
+            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3, ?4)";
+            db.execute(claim, params![id, [who; 32], now, who % 2])
+                .unwrap();
         }
     }
     db.execute_batch("COMMIT").unwrap();
@@ -2386,7 +2388,7 @@ fn one_person_can_only_claim_so_many_answers() {
         let db = tetherless_store::open(a.dir.path(), None).unwrap();
         db.execute_batch("BEGIN").unwrap();
         for n in 0..noted {
-            let claim = "INSERT INTO answered VALUES (?1, ?2, ?3)";
+            let claim = "INSERT INTO answered (post, author, received) VALUES (?1, ?2, ?3)";
             let id = format!("{n:032}").into_bytes();
             db.execute(claim, params![id, b.id().0, a.engine.now() as i64])
                 .unwrap();
@@ -2428,5 +2430,158 @@ fn asking_for_an_old_request_does_not_bring_back_what_we_gave_up_on() {
         let sent = a.engine.post_ids().unwrap();
         let requests = sent.difference(&after).count();
         assert_eq!(requests, expected, "after {days} days");
+    }
+}
+
+/// Dave has read a message, but cannot tell that a copy he cannot read is the same one.
+#[test]
+fn someone_who_comes_back_does_not_cause_a_copy_for_newcomers() {
+    for carol_lies in [false, true] {
+        let [mut a, mut b, c, mut d] = four();
+        b.engine.remove(c.id()).unwrap();
+        b.say("about Carol");
+        give(&b, &mut d);
+        assert_eq!(d.texts(), ["about Carol"]);
+        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        heal(&mut [&mut a, &mut b], 240);
+        let mut e = Peer::new(9);
+        admit(&mut a, &mut [&mut e]);
+        heal(&mut [&mut a, &mut b, &mut e], 4000);
+        assert!(e.texts().is_empty());
+        if carol_lies {
+            // As if she had said that Dave has not read what these carried.
+            let db = tetherless_store::open(d.dir.path(), None).unwrap();
+            for post in b.engine.post_ids().unwrap() {
+                let lie = "INSERT INTO answered VALUES (?1, ?2, ?3, 1)";
+                let now = d.engine.now() as i64;
+                db.execute(lie, params![post.0, c.id().0, now]).unwrap();
+            }
+        }
+        let everyone = &mut [&mut a, &mut b, &mut d, &mut e];
+        heal(everyone, 4000);
+        stay_open(everyone, 16);
+        assert_eq!(e.texts(), Vec::<String>::new(), "Carol lies: {carol_lies}");
+    }
+}
+
+/// Dave missed a message, so he gets it even though Erin, who is new, can then read it too.
+#[test]
+fn someone_who_missed_a_message_gets_it_though_someone_new_joined() {
+    for carol_lies in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let known = c.say_and_find("from Carol");
+        give(&c, &mut d);
+        let missed = b.say_and_find("missed");
+        give(&b, &mut a);
+        give(&b, &mut c);
+        // Too many changes for the keys to be kept.
+        for n in 0..32 {
+            let admins = [b.id(), c.id()][..1 + n % 2].to_vec();
+            a.engine.set_admins(admins).unwrap();
+        }
+        let mut e = Peer::new(9);
+        admit(&mut a, &mut [&mut e]);
+        if carol_lies {
+            // Her app will say that it carried the same as a message that Dave has read.
+            let db = tetherless_store::open(c.dir.path(), None).unwrap();
+            let lie = "INSERT INTO sent SELECT ?1, message, step FROM sent WHERE post = ?2";
+            db.execute(lie, params![missed.0, known.0]).unwrap();
+        }
+        let everyone = &mut [&mut a, &mut b, &mut c, &mut d, &mut e];
+        later(everyone, 240);
+        let db = tetherless_store::open(everyone[3].dir.path(), None).unwrap();
+        let claims =
+            "SELECT count(*) FROM answered WHERE post = ?1 AND author = ?2 AND lacking = 0";
+        let claims = |who: MemberId| -> i64 {
+            db.query_row(claims, params![missed.0, who.0], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(claims(everyone[2].id()), i64::from(carol_lies));
+        later(everyone, 4000);
+        let read = everyone[3].texts();
+        assert!(read.contains(&"missed".into()), "Carol lies: {carol_lies}");
+        assert_eq!(claims(everyone[1].id()), 1, "Bob is not asked again");
+    }
+}
+
+/// Bob says what else carried a message, once for as long as Dave can still get that.
+#[test]
+fn what_carried_a_message_is_said_again_only_if_needed() {
+    let [mut a, mut b, _c, d] = four();
+    let missed = b.say_and_find("missed");
+    give(&b, &mut a);
+    admit(&mut a, &mut [&mut Peer::new(9)]);
+    give(&a, &mut b);
+    let ask = |b: Peer, post: PostId| {
+        let db = tetherless_store::open(b.dir.path(), None).unwrap();
+        let ask = "INSERT INTO requests VALUES (?1, ?2, 0)";
+        db.execute(ask, params![d.id().0, post.0]).unwrap();
+        let before = b.engine.post_ids().unwrap();
+        let mut b = b.restart();
+        b.engine.catch_up().unwrap();
+        let after = b.engine.post_ids().unwrap();
+        // What we said, by its kind. The address may be sent as well.
+        let kind = "SELECT hex(substr(message, 1, 1)) FROM sent WHERE post = ?1";
+        let kind = |id: &PostId| -> String { db.query_row(kind, [id.0], |r| r.get(0)).unwrap() };
+        let new: Vec<_> = after.difference(&before).copied().collect();
+        assert!(new.iter().all(|id| kind(id) != "00"), "not the text");
+        (b, new.into_iter().find(|id| kind(id) == "05"))
+    };
+    let (b, first) = ask(b, missed);
+    let first = first.expect("said");
+    let (b, none) = ask(b, missed);
+    assert_eq!(none, None, "Dave can still get the first");
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let expire = "UPDATE posts SET body = NULL WHERE id = ?1";
+    db.execute(expire, [first.0]).unwrap();
+    drop(db);
+    // This time he asks for what Bob said, which he could not read.
+    let (_, second) = ask(b, first);
+    assert!(second.is_some(), "said again");
+}
+
+/// Bob's app says what else carried a message. Only whoever still needs it keeps that, and only
+/// so much from one person.
+#[test]
+fn what_carried_a_message_is_kept_only_by_who_needs_it() {
+    for (noted, expected) in [(9_999, 1), (10_000, 0)] {
+        let [mut a, mut b, _c, mut d] = four();
+        let missed = b.say_and_find("missed");
+        give(&b, &mut a);
+        let mut e = Peer::new(9);
+        admit(&mut a, &mut [&mut e]);
+        give(&a, &mut b);
+        give_steps(&a, &mut d);
+        let db = tetherless_store::open(d.dir.path(), None).unwrap();
+        // As if he had asked for it, and Bob had claimed many other answers.
+        let post = "INSERT INTO posts (id, step, received, state) VALUES (?1, zeroblob(32), ?2, 3)";
+        let now = d.engine.now() as i64;
+        db.execute(post, params![missed.0, now]).unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        for n in 0..noted {
+            let claim = "INSERT INTO answered (post, author, received) VALUES (?1, ?2, ?3)";
+            let id = format!("{n:032}").into_bytes();
+            db.execute(claim, params![id, b.id().0, now]).unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+
+        let other = tetherless_store::open(b.dir.path(), None).unwrap();
+        let ask = "INSERT INTO requests VALUES (?1, ?2, 0)";
+        other.execute(ask, params![d.id().0, missed.0]).unwrap();
+        drop(other);
+        let b = b.restart();
+        for (who, expected) in [(&mut a, 0), (&mut e, 0), (&mut d, expected)] {
+            // They pass on what Bob said, but not the message itself.
+            let have = std::iter::once(missed).chain(who.engine.post_ids().unwrap());
+            let items = b.engine.posts_missing_from(&have.collect()).unwrap();
+            assert!(!items.is_empty());
+            for item in items {
+                who.engine.receive(item).unwrap();
+            }
+            let db = tetherless_store::open(who.dir.path(), None).unwrap();
+            let kept = "SELECT count(*) FROM answered WHERE post = ?1 AND lacking = 1";
+            let kept: i64 = db.query_row(kept, [missed.0], |r| r.get(0)).unwrap();
+            assert_eq!(kept, expected, "with {noted} before");
+        }
     }
 }

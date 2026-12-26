@@ -83,7 +83,7 @@ fn a_planted_wal_file_is_refused() {
     ));
 }
 
-/// Profiles made before posts had an author still open, and gain the column.
+/// Profiles made before some columns existed still open, and gain them.
 #[test]
 fn a_profile_from_an_older_version_is_updated() {
     let dir = tempfile::tempdir().unwrap();
@@ -91,6 +91,10 @@ fn a_profile_from_an_older_version_is_updated() {
     db.execute_batch(
         "DROP INDEX posts_by_author;
          ALTER TABLE posts DROP COLUMN author;
+         ALTER TABLE answered DROP COLUMN lacking;
+         ALTER TABLE requests DROP COLUMN lacking;
+         INSERT INTO answered VALUES (x'01', x'02', 3);
+         INSERT INTO requests VALUES (x'01', x'02');
          INSERT INTO posts (id, step, received, state) VALUES (x'01', x'02', 3, 1);",
     )
     .unwrap();
@@ -101,5 +105,10 @@ fn a_profile_from_an_older_version_is_updated() {
             .query_row("SELECT author IS NULL FROM posts", [], |r| r.get(0))
             .unwrap();
         assert!(old);
+        for table in ["answered", "requests"] {
+            let lacking = format!("SELECT lacking FROM {table}");
+            let lacking: i64 = db.query_row(&lacking, [], |r| r.get(0)).unwrap();
+            assert_eq!(lacking, 0, "{table}");
+        }
     }
 }
