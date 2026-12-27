@@ -3,6 +3,7 @@
 mod backoff;
 pub mod engine;
 pub mod node;
+pub mod show;
 pub mod stats;
 
 use tetherless_core::{Denied, InsertError};

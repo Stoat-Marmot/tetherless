@@ -166,6 +166,8 @@ pub enum Event {
     /// A relay accepted us for the first time since starting.
     Online,
     Message(Message),
+    /// Some of our own messages reached someone, or turned out not to have.
+    StatusChanged,
     Joined,
     Removed,
     MembersChanged,
@@ -178,6 +180,9 @@ pub enum Event {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
+    /// Tells it apart from every other message on this device, and never changes. Other devices use
+    /// other numbers.
+    pub number: i64,
     pub author: MemberId,
     pub sent: u64,
     pub text: String,
@@ -1312,10 +1317,11 @@ impl Engine {
         let carried: BTreeSet<_> = copies.into_iter().map(|(id, ..)| id).collect();
         let rows = self
             .db
-            .prepare("SELECT author, sent, text, held, id FROM messages ORDER BY seq")?
+            .prepare("SELECT author, sent, text, held, id, seq FROM messages ORDER BY seq")?
             .query_map([], |r| {
                 let author = MemberId(r.get(0)?);
                 Ok(Message {
+                    number: r.get(5)?,
                     author,
                     sent: r.get::<_, i64>(1)? as u64,
                     text: r.get(2)?,
@@ -1332,6 +1338,7 @@ impl Engine {
     pub fn confirm(&mut self, post: PostId, at: Instant, connected: Instant) -> Result<(), Error> {
         if let Some(message) = self.mark_held(post)? {
             self.timings.confirmed(message, at, connected);
+            self.events.push(Event::StatusChanged);
         }
         Ok(())
     }
@@ -2176,6 +2183,7 @@ impl Engine {
                 )?;
                 if new == 1 {
                     self.events.push(Event::Message(Message {
+                        number: tx.last_insert_rowid(),
                         author,
                         sent,
                         text,
@@ -2481,6 +2489,7 @@ impl Engine {
         let steps: Vec<[u8; 32]> = steps
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
+        let mut changed = 0;
         for step in steps.into_iter().filter(|s| !ours.contains(&HeaderId(*s))) {
             let messages: Vec<Vec<u8>> = self
                 .db
@@ -2502,12 +2511,15 @@ impl Engine {
                 if copies.iter().any(|s| ours.contains(&HeaderId(*s))) {
                     continue;
                 }
-                self.db.execute(
+                changed += self.db.execute(
                     "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
                     params![self.me().0, id],
                 )?;
                 self.timings.waiting_again(id);
             }
+        }
+        if changed > 0 {
+            self.events.push(Event::StatusChanged);
         }
         Ok(())
     }

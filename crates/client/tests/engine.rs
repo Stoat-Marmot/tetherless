@@ -2944,6 +2944,7 @@ fn a_confirmation_from_the_losing_side_does_not_count_however_late() {
             all.iter().map(|m| m.held).collect()
         };
         assert_eq!(held(&b), [true, true]);
+        b.engine.take_events();
         for p in [&mut a, &mut b, &mut c, &mut d] {
             p.engine.clock_offset = days * DAY;
             p.engine.expire().unwrap();
@@ -2952,8 +2953,49 @@ fn a_confirmation_from_the_losing_side_does_not_count_however_late() {
         assert_together(&[&a, &b, &d]);
         assert_eq!(a.texts(), ["before the split"]);
         assert_eq!(held(&b), [true, false], "after {days} days");
+        let told = b.engine.take_events().contains(&Event::StatusChanged);
+        assert!(told, "the window must not go on saying it arrived");
         assert_eq!(held(&b.restart()), [true, false]);
     }
+}
+
+/// Otherwise the window goes on saying it is waiting.
+#[test]
+fn a_message_reaching_someone_is_announced_once() {
+    let [mut a, ..] = four();
+    let post = a.say_and_find("hello");
+    a.engine.take_events();
+    a.confirmed(post);
+    assert_eq!(a.engine.take_events(), [Event::StatusChanged]);
+    a.confirmed(post);
+    assert_eq!(a.engine.take_events(), [], "said already");
+}
+
+/// Two messages can have the same author, text and time.
+#[test]
+fn a_message_keeps_its_own_number() {
+    let [mut a, mut b, ..] = four();
+    a.say("same");
+    a.say("same");
+    let numbers = |p: &Peer| -> Vec<i64> {
+        let all = p.engine.messages().unwrap();
+        all.iter().map(|m| m.number).collect()
+    };
+    let before = numbers(&a);
+    assert_ne!(before[0], before[1]);
+    b.engine.take_events();
+    give(&a, &mut b);
+    let events = b.engine.take_events().into_iter();
+    let announced: Vec<_> = events
+        .filter_map(|e| match e {
+            Event::Message(m) => Some(m.number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, numbers(&b));
+    give(&b, &mut a);
+    let a = a.restart();
+    assert_eq!(numbers(&a)[..2], before);
 }
 
 /// The inviter's app was closed, so nothing came of it.

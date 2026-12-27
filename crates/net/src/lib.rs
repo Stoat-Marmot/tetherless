@@ -105,6 +105,12 @@ impl Net {
         }
     }
 
+    /// Whether a relay is connected to us right now.
+    pub fn on_relay(&self) -> bool {
+        let relays = self.endpoint.home_relay_status().get();
+        relays.iter().any(|r| r.is_connected())
+    }
+
     /// Uses only relays we already trust. A relay sees our IP address, so a member who could
     /// name any server as their relay would learn it.
     pub async fn connect(&self, endpoint: &[u8; 32], relay: &str) -> Result<Link, Error> {

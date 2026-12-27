@@ -263,6 +263,11 @@ impl Node {
         }
     }
 
+    /// Whether a relay is connected to us right now. `Engine::is_online` stays true once it was.
+    pub fn on_relay(&self) -> bool {
+        self.inner.net.on_relay()
+    }
+
     pub fn connected(&self) -> BTreeSet<MemberId> {
         lock(&self.inner.links).values().map(|p| p.member).collect()
     }
@@ -621,6 +626,8 @@ async fn read_all(
                 if engine.is_member(peer.member) {
                     engine.confirm(id, now, peer.since)?;
                 }
+                drop(engine);
+                inner.pump(None);
             }
             Frame::Hello { .. } | Frame::Ready { .. } | Frame::Join { .. } => {
                 return Err(Error::BadItem);

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Contact, Engine, Marks, Node};
+use tetherless_client::{Contact, Engine, Event, Marks, Node};
 use tetherless_core::HeaderId;
 use tetherless_crypto::{Identity, Side};
 use tetherless_net::{Net, Relays};
@@ -170,4 +170,31 @@ async fn nobody_is_called_again_while_connected() {
     }
     // Once is possible, if both called at the same moment and one of those has just ended.
     assert!(replaced <= 1, "replaced {replaced} times");
+}
+
+/// Compares when the app knew with when it said so. The clean-up each second would say so too, but
+/// half a second late on average.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaching_someone_is_announced_at_once() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let owner = &all[0].1;
+    let mut late = Vec::new();
+    for _ in 0..9 {
+        let mut events = owner.events();
+        owner.send("hello").unwrap();
+        // Unlike `with`, asking for these does not send out anything new.
+        until("arrives", || owner.stats().messages.waiting == 0).await;
+        let knew = Instant::now();
+        while timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("announced")
+            .unwrap()
+            != Event::StatusChanged
+        {}
+        late.push(knew.elapsed());
+        sleep(Duration::from_millis(130)).await;
+    }
+    late.sort();
+    assert!(late[4] < Duration::from_millis(100), "{late:?}");
 }

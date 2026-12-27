@@ -132,3 +132,6 @@ Fix it, add a test, and add a line here.
 | The random group test called a message sent again needless, though someone had lost it by putting back an old profile | Is old |
 | No test noticed if the key that locks a profile stopped being random, or if a forged request to be added back was accepted | Break the code and see if a test fails |
 | The random group test judged who was an admin by a change that a full disk had kept from being saved | Stops halfway |
+| An older refresh of the window could replace a newer one, so a new message vanished until the next | Two things at once |
+| The window could go on saying a message had reached someone after a split was repaired, though it was waiting again | Fails quietly |
+| The window said a message was waiting for up to 2 seconds after it had arrived | Arrives late |
