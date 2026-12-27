@@ -985,7 +985,7 @@ mod tests {
         // Back to once an hour, and a new problem is reported again.
         set(old);
         failures(CLEAN_EVERY + 200, 2 * CLEAN_EVERY);
-        assert_eq!(left(), 1);
+        assert_eq!(left(), 1, "not due again yet");
         set("CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END");
         assert_eq!(failures(2 * CLEAN_EVERY, 3 * CLEAN_EVERY), 1);
     }

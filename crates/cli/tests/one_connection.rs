@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
 use tetherless_client::{Contact, Engine, Marks, Node};
-use tetherless_net::Relays;
-use tokio::time::sleep;
+use tetherless_core::HeaderId;
+use tetherless_crypto::{Identity, Side};
+use tetherless_net::{Net, Relays};
+use tokio::time::{sleep, timeout};
 
 async fn start(relays: &RelayMap) -> (TempDir, Node) {
     let dir = tempfile::tempdir().unwrap();
@@ -114,6 +116,38 @@ async fn nobody_can_answer_in_place_of_someone_else() {
         assert_eq!(alice.connected(), [ids[2]].into(), "that was Carol");
         sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Says hello as an app would, and reads what comes back. The first number means `Hello`.
+async fn greet(net: &Net, to: &Contact, me: &Identity, community: HeaderId) -> bool {
+    let mut link = net.connect(&to.endpoint, &to.relay).await.unwrap();
+    let proof = me.prove_connection(Side::Dialler, &link.channel).unwrap();
+    let hello = (0u8, community, proof, None::<[u8; 32]>);
+    let hello = postcard::to_allocvec(&hello).unwrap();
+    link.writer.write(&hello).await.unwrap();
+    timeout(Duration::from_secs(10), link.reader.read(32 * 1024))
+        .await
+        .expect("answers or hangs up")
+        .is_ok()
+}
+
+/// The answer proves who we are, so nobody else may have it. Not even a member who asks about some
+/// other group.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_members_who_name_the_group_are_answered() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let owner = &all[0].1;
+    let to = contact(owner);
+    let community = owner.with(|e| e.community()).unwrap();
+    let net = Net::start([7; 32], Relays::Test(relays)).await.unwrap();
+    let friend = all[1].1.with(|e| e.identity().to_secret_bytes());
+    let friend = Identity::from_secret_bytes(&friend).unwrap();
+    let stranger = Identity::generate().unwrap();
+    assert!(!greet(&net, &to, &stranger, community).await, "a stranger");
+    let other = HeaderId([1; 32]);
+    assert!(!greet(&net, &to, &friend, other).await, "another group");
+    assert!(greet(&net, &to, &friend, community).await, "a member");
 }
 
 /// Calling again would replace a working connection over and over.

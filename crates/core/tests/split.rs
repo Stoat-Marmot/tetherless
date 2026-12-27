@@ -315,6 +315,18 @@ fn permissions() {
         w.by(1, base, vec![Change::Readd(id(1))]),
         denied(Denied::Conflict)
     );
+    assert_eq!(
+        w.by(1, base, vec![Change::Readd(id(99))]),
+        denied(Denied::Conflict)
+    );
+    for (what, admins) in [
+        ("named twice", vec![id(1), id(1)]),
+        ("the owner", vec![id(OWNER)]),
+        ("not a member", vec![id(99)]),
+    ] {
+        let set = w.by(OWNER, base, vec![Change::SetAdmins(admins)]);
+        assert_eq!(set, denied(Denied::Conflict), "{what}");
+    }
     let bot = w.by(1, base, vec![Change::AddBot(id(50))]).unwrap();
     assert_eq!(w.log.roster_at(bot).unwrap().rank(id(50)), Rank::NONE);
     assert!(
@@ -322,6 +334,54 @@ fn permissions() {
         "bots hold no group keys"
     );
     assert_eq!(w.by(50, bot, vec![]), denied(Denied::NotAdmin));
+
+    // Admins wait for those above them before making a repair.
+    let place = |n| w.log.roster().rank(id(n)).position();
+    assert_eq!([OWNER, 1, 2, 3].map(place), [0, 1, 2, u32::MAX]);
+}
+
+/// Everyone must refuse the same steps, or they would end up with different member lists.
+#[test]
+fn steps_from_a_newer_version_or_with_too_many_changes_are_refused() {
+    let (mut w, base) = World::new();
+    let bots = |n: u8| (0..n).map(|n| Change::AddBot(id(n))).collect::<Vec<_>>();
+    let many = [bots(255), bots(2)].concat();
+    assert_eq!(w.by(1, base, many), Err(InsertError::Unsupported));
+
+    let mut encoded = sign(1, Header::child(base, id(1), vec![], [9; 32])).encode();
+    assert_eq!(encoded[0], 0, "the version comes first");
+    encoded[0] = 1;
+    let newer = SignedHeader::decode(&encoded).unwrap().header;
+    let newer = w.log.insert(sign(1, newer), &Fake);
+    assert_eq!(newer, Err(InsertError::Unsupported));
+}
+
+/// Someone's work was ignored, and now counts again. Others must be asked for it once.
+#[test]
+fn ignored_work_is_asked_for_when_its_author_is_an_admin_again() {
+    let (mut w, base) = World::new();
+    let demoted = w
+        .by(OWNER, base, vec![Change::SetAdmins(vec![id(1)])])
+        .unwrap();
+    assert!(!w.log.take_ask_again(), "nothing was ignored");
+    assert_eq!(w.by(2, base, vec![]), Err(InsertError::Ignored));
+    let next = w.by(OWNER, demoted, vec![Change::Add(id(10))]).unwrap();
+    assert!(!w.log.take_ask_again(), "it still does not count");
+    let back = vec![Change::SetAdmins(vec![id(1), id(2)])];
+    w.by(OWNER, next, back).unwrap();
+    assert!(w.log.take_ask_again());
+    assert!(!w.log.take_ask_again(), "once");
+}
+
+/// Otherwise an admin could wait until the owner can no longer remove them.
+#[test]
+fn the_owner_has_no_limit() {
+    let (mut w, base) = World::new();
+    for n in 0..=tetherless_core::log::MAX_PER_ADMIN as u32 {
+        let mut hash = [9; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        w.with_hash(OWNER, base, vec![], hash).unwrap();
+    }
 }
 
 #[test]
@@ -344,6 +404,12 @@ fn forged_or_foreign_headers_are_rejected() {
     assert_eq!(
         w.log.insert(other.clone(), &Fake),
         Err(InsertError::WrongCommunity)
+    );
+    // Even from someone with no authority. They may have been given some in what we lack.
+    let orphan = Header::child(other.header.id(), id(3), vec![], [0; 32]);
+    assert_eq!(
+        w.log.insert(sign(3, orphan), &Fake),
+        Err(InsertError::MissingParent(other.header.id()))
     );
     let orphan = sign(
         OWNER,
@@ -502,6 +568,11 @@ proptest! {
         }
         let good = sign(1, Header::child(HeaderId([1; 32]), id(1), vec![Change::Add(id(3))], [2; 32]));
         let mut encoded = good.encode();
+        // The number of changes, written in two bytes where one is enough.
+        const COUNT: usize = 1 + 1 + 32 + 32;
+        prop_assert_eq!(encoded[COUNT], 1);
+        let longer = [&encoded[..COUNT], &[0x81, 0], &encoded[COUNT + 1..]].concat();
+        prop_assert_eq!(SignedHeader::decode(&longer), None);
         prop_assert_eq!(SignedHeader::decode(&encoded), Some(good));
         encoded.extend(vec![0; extra]);
         prop_assert_eq!(SignedHeader::decode(&encoded), None);

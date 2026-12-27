@@ -1,6 +1,8 @@
 use proptest::prelude::*;
 use tetherless_core::{Change, Header, HeaderId, InsertError, Log};
-use tetherless_crypto::{Error, Identity, Invite, InviteSecret, Side, Verifier, safety_number};
+use tetherless_crypto::{
+    Error, Identity, Invite, InviteSecret, Rejoin, Side, Verifier, safety_number,
+};
 
 #[test]
 fn real_signatures_drive_the_community_log() {
@@ -46,6 +48,33 @@ fn connection_proofs_cannot_be_reused() {
         check.check_connection(&proof, Side::Listener, &[1; 32]),
         bad
     );
+}
+
+/// Otherwise anyone could have a member's keys replaced with their own.
+#[test]
+fn a_request_to_be_added_back_cannot_be_forged_or_changed() {
+    let check = Verifier::new().unwrap();
+    let [alice, mallory] = [(); 2].map(|()| Identity::generate().unwrap());
+    let (tip, keys) = (HeaderId([1; 32]), vec![2; 40]);
+    let real = alice.sign_rejoin(tip, keys.clone()).unwrap();
+    assert!(check.check_rejoin(&real));
+    assert_eq!(real.member(), alice.id());
+
+    let mut later = real.clone();
+    later.tip = HeaderId([3; 32]);
+    assert!(!check.check_rejoin(&later), "for another step");
+    let mut other_keys = real.clone();
+    other_keys.key_package[0] ^= 1;
+    assert!(!check.check_rejoin(&other_keys), "with other keys");
+
+    // The encoding ends with the public key and the signature, so this swaps only the signature.
+    let forged = mallory.sign_rejoin(tip, keys).unwrap();
+    let [real, forged] = [real, forged].map(|r| postcard::to_allocvec(&r).unwrap());
+    let signature = real.len() - 2420;
+    let mixed = [&real[..signature], &forged[signature..]].concat();
+    let mixed: Rejoin = postcard::from_bytes(&mixed).unwrap();
+    assert_eq!(mixed.member(), alice.id());
+    assert!(!check.check_rejoin(&mixed), "signed by someone else");
 }
 
 #[test]

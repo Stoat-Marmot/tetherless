@@ -51,6 +51,11 @@ mod tests {
         }
         assert_eq!(used, [0, 10, 30, 70, 130, 190, 250]);
         assert!(b.ready(100), "the clock was put back");
+        b.used(250 + 23 * 60);
+        assert!(!b.ready(250 + 23 * 60 + 59), "not quiet for long enough");
+        b = Backoff::new(10, 60);
+        b.used(0);
+        b.used(250);
         b.used(250 + 24 * 60);
         assert!(b.ready(250 + 24 * 60 + 10), "quiet for long enough");
     }
