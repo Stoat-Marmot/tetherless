@@ -862,7 +862,8 @@ impl Engine {
             let Ok(Content::Text { text, .. }) = postcard::from_bytes(&message) else {
                 continue;
             };
-            let first = members(copies[0].0)?;
+            // Everyone an earlier copy was for. They may have lost it since.
+            let mut before = members(copies[0].0)?.clone();
             for (n, (step, _)) in copies.iter().enumerate().skip(1) {
                 let now = members(*step)?;
                 let could_read = |who: &&MemberId| {
@@ -871,10 +872,11 @@ impl Engine {
                     earlier.any(|(at, carried)| *carried && steps.contains(at))
                 };
                 let me = self.me();
-                let mut others = first.intersection(now).filter(|who| **who != me);
-                if !now.is_subset(first) && others.all(|who| could_read(&who)) {
+                let mut others = before.intersection(now).filter(|who| **who != me);
+                if !now.is_subset(&before) && others.all(|who| could_read(&who)) {
                     found.push(text.clone());
                 }
+                before.extend(now);
             }
         }
         Ok(found)

@@ -4,9 +4,11 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Engine, Marks, Node};
-use tetherless_net::Relays;
-use tokio::time::sleep;
+use tetherless_client::{Contact, Engine, Marks, Node};
+use tetherless_core::HeaderId;
+use tetherless_crypto::{Identity, Side};
+use tetherless_net::{Net, Relays};
+use tokio::time::{sleep, timeout};
 
 async fn start(relays: &RelayMap) -> (TempDir, Node) {
     let dir = tempfile::tempdir().unwrap();
@@ -76,4 +78,96 @@ async fn a_request_is_answered_over_the_only_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_is_answered_with_a_third_person() {
     asks_and_is_answered(3).await;
+}
+
+/// How to reach someone, as they would put it in an invite.
+fn contact(node: &Node) -> Contact {
+    let invite = node.with(|e| e.create_invite()).unwrap();
+    Contact {
+        member: invite.inviter,
+        endpoint: invite.relay_only_endpoint,
+        relay: invite.relay_url,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_can_answer_in_place_of_someone_else() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 3).await;
+    let ids: Vec<_> = all.iter().map(|(_, n)| n.with(|e| e.me())).collect();
+    all[0].1.with(|e| e.set_admins(vec![ids[2]])).unwrap();
+    until("Carol is an admin", || {
+        all[2].1.with(|e| e.create_invite()).is_ok()
+    })
+    .await;
+
+    // Bob leaves, and his address now leads Alice to Carol.
+    let wrong = Contact {
+        member: ids[1],
+        ..contact(&all[2].1)
+    };
+    let (_dir, bob) = all.remove(1);
+    let alice = &all[0].1;
+    alice.with(|e| e.save_contact(&wrong)).unwrap();
+    bob.stop().await;
+    until("Bob is gone", || !alice.connected().contains(&ids[1])).await;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(8) {
+        assert_eq!(alice.connected(), [ids[2]].into(), "that was Carol");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Says hello as an app would, and reads what comes back. The first number means `Hello`.
+async fn greet(net: &Net, to: &Contact, me: &Identity, community: HeaderId) -> bool {
+    let mut link = net.connect(&to.endpoint, &to.relay).await.unwrap();
+    let proof = me.prove_connection(Side::Dialler, &link.channel).unwrap();
+    let hello = (0u8, community, proof, None::<[u8; 32]>);
+    let hello = postcard::to_allocvec(&hello).unwrap();
+    link.writer.write(&hello).await.unwrap();
+    timeout(Duration::from_secs(10), link.reader.read(32 * 1024))
+        .await
+        .expect("answers or hangs up")
+        .is_ok()
+}
+
+/// The answer proves who we are, so nobody else may have it. Not even a member who asks about some
+/// other group.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_members_who_name_the_group_are_answered() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let owner = &all[0].1;
+    let to = contact(owner);
+    let community = owner.with(|e| e.community()).unwrap();
+    let net = Net::start([7; 32], Relays::Test(relays)).await.unwrap();
+    let friend = all[1].1.with(|e| e.identity().to_secret_bytes());
+    let friend = Identity::from_secret_bytes(&friend).unwrap();
+    let stranger = Identity::generate().unwrap();
+    assert!(!greet(&net, &to, &stranger, community).await, "a stranger");
+    let other = HeaderId([1; 32]);
+    assert!(!greet(&net, &to, &friend, other).await, "another group");
+    assert!(greet(&net, &to, &friend, community).await, "a member");
+}
+
+/// Calling again would replace a working connection over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_called_again_while_connected() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let owner = &all[0].1;
+    let (mut before, mut replaced) = (0, 0);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(4) {
+        let stats = owner.stats();
+        let quality = stats.connections.values().next().expect("connected");
+        // A new connection counts its packets from the start again.
+        if let Some(q) = quality {
+            replaced += u32::from(q.sent < before);
+            before = q.sent;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    // Once is possible, if both called at the same moment and one of those has just ended.
+    assert!(replaced <= 1, "replaced {replaced} times");
 }

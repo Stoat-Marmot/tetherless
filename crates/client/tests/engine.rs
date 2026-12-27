@@ -14,7 +14,9 @@ use openmls::prelude::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer;
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Event, Item, PostId, stats::Times};
+use tetherless_client::{
+    Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
+};
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
 use tetherless_crypto::{Group, Mls, Newcomer, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
@@ -1514,6 +1516,8 @@ fn invites_survive_a_clock_that_is_put_back() {
             assert!(a.engine.invite_is_valid(&mark).unwrap());
             a.engine.expire().unwrap();
         }
+        a.engine.clock_offset = DAY + 30;
+        assert!(a.engine.invite_is_valid(&mark).unwrap(), "not cut short");
         a.engine.clock_offset = 2 * DAY + 60;
         assert!(!a.engine.invite_is_valid(&mark).unwrap(), "two days later");
     }
@@ -1545,7 +1549,15 @@ fn a_clock_that_is_behind_for_a_while_loses_nothing() {
     give_steps(&a, &mut d);
     a.say("nobody has this");
     for p in [&mut a, &mut d] {
-        for seconds in [0, 60 * 60, 400 * DAY + 60 * 60] {
+        // It happens twice. The second time, the clock then goes back even further.
+        for seconds in [
+            0,
+            60 * 60,
+            400 * DAY + 60 * 60,
+            2 * DAY,
+            60 * 60,
+            400 * DAY + 2 * 60 * 60,
+        ] {
             p.engine.clock_offset = seconds;
             p.engine.expire().unwrap();
         }
@@ -2977,28 +2989,27 @@ fn a_new_address_counts_after_the_clock_is_put_right() {
 /// An address that arrives late must not replace a newer one.
 #[test]
 fn an_old_address_does_not_replace_a_newer_one() {
-    let [mut a, mut b, ..] = four();
-    let had = b.engine.post_ids().unwrap();
-    b.engine
-        .set_address([8; 32], "https://old.example/".into())
-        .unwrap();
-    let old = b.engine.posts_missing_from(&had).unwrap();
-    let had = b.engine.post_ids().unwrap();
-    b.engine
-        .set_address([9; 32], "https://new.example/".into())
-        .unwrap();
-    for item in b
-        .engine
-        .posts_missing_from(&had)
-        .unwrap()
-        .into_iter()
-        .chain(old)
-    {
-        a.engine.receive(item).unwrap();
+    // They may have moved to another relay, or to another endpoint on the same one.
+    for (endpoint, relay) in [
+        (9, "https://new.example/"),
+        (8, "https://new.example/"),
+        (9, "https://old.example/"),
+    ] {
+        let [mut a, mut b, ..] = four();
+        let mut moves_to = |endpoint: u8, relay: &str| {
+            let had = b.engine.post_ids().unwrap();
+            b.engine.set_address([endpoint; 32], relay.into()).unwrap();
+            b.engine.posts_missing_from(&had).unwrap()
+        };
+        let old = moves_to(8, "https://old.example/");
+        let new = moves_to(endpoint, relay);
+        for item in new.into_iter().chain(old) {
+            a.engine.receive(item).unwrap();
+        }
+        let known = a.engine.contacts().unwrap();
+        let bob = known.iter().find(|k| k.member == b.id()).unwrap();
+        assert_eq!((bob.endpoint, &*bob.relay), ([endpoint; 32], relay));
     }
-    let known = a.engine.contacts().unwrap();
-    let bob = known.iter().find(|k| k.member == b.id()).unwrap();
-    assert_eq!(bob.relay, "https://new.example/");
 }
 
 /// Bob's removal of Dave lost, so what he wrote after it must wait until Dave is gone. That can be
@@ -3269,6 +3280,150 @@ fn a_step_may_not_change_the_same_person_twice() {
     ));
 }
 
+impl Peer {
+    /// Encrypts anything at all as a message, whatever this person's app allows.
+    fn craft(&self, content: &impl serde::Serialize) -> Item {
+        let db = tetherless_store::open(self.dir.path(), None).unwrap();
+        let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+        let find = "SELECT value FROM meta WHERE name = 'group'";
+        let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+        let mut group = Group::load(&mls, &id).unwrap().unwrap();
+        let step = self.engine.log_tip().unwrap();
+        let content = postcard::to_allocvec(content).unwrap();
+        let me = self.engine.identity();
+        let body = group.encrypt(&mls, me, step, &content).unwrap();
+        Item::Post { step, body }
+    }
+}
+
+/// Bob's app is altered, and sends what ours never would.
+#[test]
+fn messages_that_are_too_long_and_strange_addresses_are_ignored() {
+    let [mut a, b, ..] = four();
+    let relay = |a: &Peer| {
+        let known = a.engine.contacts().unwrap();
+        let bob = known.into_iter().find(|k| k.member == b.id());
+        bob.unwrap().relay
+    };
+    let text = |n: u8, text: String| (0u8, [n; 16], 0u64, text);
+    let address = |relay: String| (1u8, [9u8; 32], relay, u64::MAX >> 1);
+    a.engine
+        .receive(b.craft(&text(1, "x".repeat(MAX_TEXT + 1))))
+        .unwrap();
+    for bad in [
+        "http://relay.example/".into(),
+        format!("https://{}/", "x".repeat(256)),
+    ] {
+        a.engine.receive(b.craft(&address(bad))).unwrap();
+    }
+    assert!(a.texts().is_empty());
+    assert_eq!(relay(&a), RELAY);
+
+    // Control: these are allowed, so the others were refused for the right reason.
+    let longest = "x".repeat(MAX_TEXT);
+    let good = "https://other.example/".to_string();
+    a.engine
+        .receive(b.craft(&text(2, longest.clone())))
+        .unwrap();
+    a.engine.receive(b.craft(&address(good.clone()))).unwrap();
+    assert_eq!(a.texts(), [longest]);
+    assert_eq!(relay(&a), good);
+}
+
+/// Everyone would drop a message that is too long, so its author must be told.
+#[test]
+fn messages_that_nobody_would_accept_are_not_sent() {
+    let [mut a, mut b, ..] = four();
+    a.engine.take_outbox();
+    for bad in [String::new(), "x".repeat(MAX_TEXT + 1)] {
+        assert!(matches!(a.engine.send(&bad), Err(Error::BadLength)));
+    }
+    assert!(a.engine.take_outbox().is_empty() && a.texts().is_empty());
+    let longest = "x".repeat(MAX_TEXT);
+    a.say(&longest);
+    give(&a, &mut b);
+    assert_eq!(b.texts(), [longest]);
+}
+
+#[test]
+fn nicknames_are_kept_and_never_sent() {
+    let [mut a, b, ..] = four();
+    assert_eq!(a.engine.name(b.id()).unwrap(), None);
+    a.engine.take_outbox();
+    a.engine.set_name(b.id(), "Bobby").unwrap();
+    assert!(a.engine.take_outbox().is_empty());
+    let a = a.restart();
+    assert_eq!(a.engine.name(b.id()).unwrap().unwrap(), "Bobby");
+}
+
+/// Otherwise our app would keep calling someone who was never in the group.
+#[test]
+fn only_people_who_were_ever_members_are_called() {
+    let [mut a, b, ..] = four();
+    let stranger = Contact {
+        member: MemberId([9; 32]),
+        endpoint: [9; 32],
+        relay: RELAY.into(),
+    };
+    a.engine.save_contact(&stranger).unwrap();
+    let known = a.engine.contacts().unwrap();
+    assert!(!known.iter().any(|k| k.member == stranger.member));
+    assert!(known.iter().any(|k| k.member == b.id()));
+}
+
+/// Two people may share a PC. One's marks must not be taken for the other's.
+#[test]
+fn two_profiles_can_be_open_on_one_pc() {
+    let [marks, one, two] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let open = |dir: &TempDir| {
+        Engine::open_with(dir.path(), None, Marks::Folder(marks.path().into())).unwrap()
+    };
+    let engines = [&one, &two].map(open);
+    assert_ne!(engines[0].me(), engines[1].me());
+}
+
+/// The owner has heard that Bob changed something, but not what. Changing something else now would
+/// undo Bob's step.
+#[test]
+fn nobody_changes_anything_while_a_step_is_still_arriving() {
+    let [mut a, mut b, c, d] = four();
+    let had = b.engine.step_ids().unwrap();
+    b.engine.remove(d.id()).unwrap();
+    let step = b.engine.steps_missing_from(&had).unwrap().remove(0);
+    let Item::Step { signed, .. } = step.clone() else {
+        panic!()
+    };
+    let half = Item::Step {
+        signed,
+        payload: None,
+    };
+    a.engine.receive(half).unwrap();
+    assert!(!a.engine.is_current());
+    assert!(matches!(a.engine.remove(c.id()), Err(Error::Behind)));
+    a.engine.receive(step).unwrap();
+    assert!(a.engine.is_current() && !a.engine.is_member(d.id()));
+    a.engine.remove(c.id()).unwrap();
+}
+
+/// Carol is stranded. Each request makes new keys, and everyone passes it on.
+#[test]
+fn someone_stranded_asks_to_be_added_back_once() {
+    let [mut a, _b, mut c, d] = four();
+    c.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![]).unwrap();
+    c.engine.take_outbox();
+    give_steps(&a, &mut c);
+    assert!(c.engine.is_stranded().unwrap());
+    let asked = |c: &mut Peer| {
+        let sent = c.engine.take_outbox();
+        sent.iter().filter(|i| matches!(i, Item::Rejoin(_))).count()
+    };
+    assert_eq!(asked(&mut c), 1);
+    let post = a.write("hello");
+    c.engine.receive(post).unwrap();
+    assert_eq!(asked(&mut c), 0, "nothing new to ask");
+}
+
 /// Public keys inside the group's key tree, which every member knows.
 fn inner_keys(p: &Peer) -> Vec<Vec<u8>> {
     let db = tetherless_store::open(p.dir.path(), None).unwrap();
@@ -3324,6 +3479,51 @@ fn we_are_told_why_a_message_cannot_be_sent() {
     a.engine.remove(c.id()).unwrap();
     give(&a, &mut c);
     assert!(matches!(c.engine.send("hi"), Err(Error::Removed)));
+}
+
+/// Someone new may hear that they were added before the keys arrive. They only have to wait.
+#[test]
+fn a_newcomer_without_keys_yet_does_not_ask_to_be_added_back() {
+    let [mut a, mut b] = [1, 2].map(Peer::new);
+    a.engine.create_community().unwrap();
+    let invite = a.engine.create_invite().unwrap();
+    let package = b.engine.start_join(&invite).unwrap();
+    let newcomer = a
+        .engine
+        .check_join(b.id(), &invite.secret, &package)
+        .unwrap();
+    a.engine.admit(vec![newcomer]).unwrap();
+
+    let steps = a.engine.steps_missing_from(&BTreeSet::new()).unwrap();
+    for step in &steps {
+        let Item::Step { signed, .. } = step.clone() else {
+            panic!("not a step");
+        };
+        let payload = None;
+        b.engine.receive(Item::Step { signed, payload }).unwrap();
+    }
+    assert!(b.engine.roster().unwrap().members().contains(&b.id()));
+    assert!(!b.engine.is_stranded().unwrap());
+    assert!(b.engine.rejoin_requests().is_empty());
+
+    for step in steps {
+        b.engine.receive(step).unwrap();
+    }
+    assert!(b.engine.is_current(), "joined");
+}
+
+#[test]
+fn a_verified_friend_stays_verified() {
+    let [a, b, c, _d] = four();
+    let (bob, carol) = (b.id(), c.id());
+    let mut a = a;
+    assert!(!a.engine.is_verified(bob).unwrap());
+    a.engine.set_verified(bob, true).unwrap();
+    let mut a = a.restart();
+    assert!(a.engine.is_verified(bob).unwrap());
+    assert!(!a.engine.is_verified(carol).unwrap(), "only Bob");
+    a.engine.set_verified(bob, false).unwrap();
+    assert!(!a.restart().engine.is_verified(bob).unwrap());
 }
 
 /// Eve, an ordinary member, asks to be added back with a key copied from inside the tree.

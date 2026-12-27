@@ -139,3 +139,40 @@ fn account_lock(plain: &[u8], has_passphrase: bool) -> Result<Vec<u8>, Error> {
 fn account_unlock(file: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(file.to_vec())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// If this were ever the same for two people, either could open the other's profile.
+    #[test]
+    fn every_key_is_random_and_is_the_one_used() {
+        let [a, b] = [(); 2].map(|()| create(Some("a passphrase")).unwrap());
+        for (DatabaseKey(key), _) in [&a, &b] {
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(*DatabaseKey(key.clone()).as_pragma(), format!("x'{hex}'"));
+            assert!(BTreeSet::from_iter(key.iter()).len() > 8, "looks random");
+        }
+        assert_ne!(a.0.0, b.0.0);
+        let parts = |file: &[u8]| match postcard::from_bytes(&account_unlock(file).unwrap()) {
+            Ok(Stored::Passphrase { salt, nonce, .. }) => (salt, nonce),
+            _ => panic!("locked with a passphrase"),
+        };
+        let (a, b) = (parts(&a.1), parts(&b.1));
+        assert!(a.0 != b.0 && a.1 != b.1);
+    }
+
+    /// Changing how passphrases are turned into keys would lock people out of their profiles.
+    #[test]
+    fn a_passphrase_always_gives_the_same_key() {
+        let cipher = passphrase_cipher("a passphrase", &[1; 16]).unwrap();
+        let sealed = cipher.encrypt(&[2; 24].into(), &[3u8; 4][..]).unwrap();
+        let expected = [
+            200, 117, 123, 173, 31, 5, 144, 62, 231, 221, 164, 201, 64, 190, 21, 25, 84, 116, 46,
+            128u8,
+        ];
+        assert_eq!(sealed, expected);
+    }
+}

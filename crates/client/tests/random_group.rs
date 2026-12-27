@@ -645,6 +645,8 @@ impl World {
         self.fake.insert(signed.header.id().0);
         for q in 0..self.people.len() {
             let engine = self.at(q);
+            // First finishes undoing a change that it could not save.
+            engine.take_outbox();
             let powerless = engine
                 .roster()
                 .is_none_or(|r| r.rank(signed.header.author) == Rank::NONE);
@@ -976,4 +978,46 @@ fn an_invite_does_not_undo_a_removal_by_someone_who_outranks_the_inviter() {
     world.settle();
     world.check();
     assert!((0..3).all(|p| world.see(p).is_member(id) && world.see(p).is_current()));
+}
+
+/// Someone is invited back, and may then read a message that was sent again for somebody else. They
+/// put back an older profile, which loses it, so they ask. That shows it to nobody new.
+#[test]
+fn a_copy_lost_with_an_old_profile_is_sent_once_more() {
+    let mut world = World::new();
+    world.act(Action::BackUp(2));
+    // At the same moment, so the admin's app cannot read what the owner says next.
+    world.act(Action::Remove(0, 2));
+    world.act(Action::Remove(1, 2));
+    world.act(Action::Say(0));
+    let text = world.said[0].text.clone();
+    world.act(Action::InviteBack(0, 0));
+    world.act(Action::Remove(0, 1));
+    world.act(Action::Restore(2));
+    world.act(Action::InviteBack(0, 0));
+    world.settle();
+    world.check();
+    let messages = world.see(2).messages().unwrap();
+    assert!(messages.iter().any(|m| m.text == text));
+}
+
+/// An admin's app is told that they are not one any more, but cannot save that or undo it. It then
+/// goes back to what it had saved, so to that app they are still an admin.
+#[test]
+fn a_change_that_could_not_be_saved_does_not_count() {
+    let calm = Trouble {
+        lose_one_in: 0,
+        shuffle: false,
+        seed: 0,
+    };
+    let mut world = World::new();
+    world.act(Action::SetAdmins(vec![]));
+    world.act(Action::Meet(2, 0, calm));
+    let had = world.see(1).step_ids().unwrap();
+    world.act(Action::NoSpace(1, 2, 0));
+    assert_eq!(world.see(1).step_ids().unwrap(), had, "nothing was saved");
+    assert!(world.see(1).roster().unwrap().admins().is_empty());
+    world.act(Action::Forge(1, 0));
+    world.settle();
+    world.check();
 }
