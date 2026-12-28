@@ -96,23 +96,30 @@ After a split, someone who comes back may ask for a copy of a message they have 
 Someone who really missed the message therefore waits for one more exchange with the author. The author says this once for as long as it can still reach them. An app that needs the message repeats its request each week for up to seven weeks, in case the author has gone offline. If it was closed for longer than that, it asks once more when it opens.
 
 ### Message order
-Apps that have the same messages show them in the same order, whatever order they arrived in.
+Apps that have the same messages show them in the same order, whatever order they arrived in ([decision](decisions/0012-message-order.md)).
 
 - Each message names up to 8 of the latest messages its author's app had. It is always shown below those, so an answer never appears above its question. The names are hashes of whole messages, so two messages can never each claim to come after the other.
 - A message's time is when it was written, by its author's clock. If a message it comes after has a later time, it takes that time instead, and goes just below.
-- If the times are equal, the hash decides, which is the same everywhere.
+- If two messages would be in the same place, the date their authors gave decides, and then the hash. Both are the same everywhere.
 - When a message arrived never affects the order, since that differs between devices.
 - If something a message names arrives later, the message moves below it, and so does whatever follows.
 - A message is marked as late if it goes above one that was here at least a minute earlier.
 
 Each message also says the latest time its author's app had seen in anyone else's message, or when their invite was made if there was none. If someone who had a message wrote more than 7 days before its date, that date is wrong, and what its author had seen is used instead. Someone who wrote from before what the author had seen proves nothing, since their own clock is slow. The date the author gave is still saved, and is shown as before.
 
-This leaves three cases where a clock that is ahead still puts messages too low: it is up to 7 days ahead, two people's clocks are ahead at once, or nobody has answered yet. The order is the same for everyone with the same messages.
+A clock that is ahead still puts messages in the wrong place if:
+
+- it is up to 7 days ahead,
+- two people's clocks are ahead at once,
+- nobody has answered yet, or
+- it belongs to whoever made the group, and they had seen no message from anyone else when they wrote.
+
+An altered app can also avoid the rule by lying about what it has seen. Even then, the order is the same for everyone with the same messages.
 
 An altered app can send two different messages with one ID. Everyone keeps both, so nobody sees a different one from the rest.
 
 ### Messages from a newer version
-What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again the next time it starts. Other damaged contents are ignored.
+What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again each time it starts. Other damaged contents are ignored.
 
 ### Limits
 - Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that.
@@ -166,7 +173,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 A first window exists. It can chat in a group that the command-line client made or joined. The rest of this section is still planned.
 
 ### Message order and late messages
-The order, and what happens to late messages, are [built](#message-order). Still to come:
+The order, marking late messages and loading older ones are [built](#message-order). Still to come:
 
 - After being away, a person sees a divider above what they missed.
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
