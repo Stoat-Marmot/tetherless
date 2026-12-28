@@ -15,6 +15,7 @@ Voice, files, screen sharing and direct connections are planned, not built. Rows
 | **The relay** (run by n0) | No | Yes | It sees which apps connect, when, and roughly how much they send. Not names or group names |
 | **Your internet provider** | No | Yes | It sees that you use the relay, when, and roughly how much |
 | **GitHub** | No | Only if you visit or download from it | No |
+| **Microsoft** (desktop window only) | No, unless Windows sends a crash report. We have not checked that yet | Yes, when WebView2 contacts it | No. It can tell that your Windows account opened something that uses WebView2 |
 
 From M3, verified contacts you connect to directly will see your IP address too.
 
