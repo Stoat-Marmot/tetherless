@@ -33,7 +33,8 @@ pub struct Text {
     pub id: [u8; 16],
     pub sent: u64,
     /// The latest time among other people's messages that the author's app had, or when they were
-    /// invited if it had none. If `sent` turns out to be wrong, this is used instead.
+    /// invited if it had none. If `sent` turns out to be wrong, this is used instead. Whoever made
+    /// the group may have neither, and then their message was one of the first.
     pub seen: Option<u64>,
     /// The latest messages the author's app had.
     pub after: Vec<Tag>,
@@ -98,9 +99,10 @@ impl Dates {
 
     /// When it counts as written.
     fn at(&self) -> i64 {
-        match (self.wrong, self.seen) {
-            (true, Some(seen)) => seen,
-            _ => self.sent,
+        if self.wrong {
+            self.seen.unwrap_or(0)
+        } else {
+            self.sent
         }
     }
 
@@ -109,13 +111,12 @@ impl Dates {
     /// Not if it is from before what the author of `other` had seen. Then its own clock is slow.
     fn disproves(&self, other: &Self) -> bool {
         let by = |time: i64| {
-            time < other.sent.saturating_sub(WRONG_SECONDS)
-                && other.seen.is_some_and(|seen| time >= seen)
+            time < other.sent.saturating_sub(WRONG_SECONDS) && time >= other.seen.unwrap_or(0)
         };
         // Someone whose clock is ahead may write several in a row, so what is known about the last
         // of them counts for those before it. `sent` still counts too, or what one message shows
         // could change, and then the order would depend on what arrived first.
-        by(self.sent) || (self.wrong && self.seen.is_some_and(by))
+        by(self.sent) || by(self.at())
     }
 }
 
@@ -450,6 +451,17 @@ mod tests {
         assert_eq!(in_any_order(&chat[..3]), ["1", "2", "3"]);
     }
 
+    /// Nobody had written before them, and nobody invited them, so nothing says when it was.
+    #[test]
+    fn whoever_made_the_group_can_have_a_wrong_date_too() {
+        let first = write(1, 4000 * DAY, vec![]);
+        let second = write(2, 4000 * DAY + 5, vec![first.tag(ANN)]);
+        let answer = answer(3, 101 * DAY, 4000 * DAY, &[&second]);
+        let newcomer = write(4, 103 * DAY, vec![]);
+        let chat = [first, second, answer, newcomer];
+        assert_eq!(in_any_order(&chat), ["1", "2", "3", "4"]);
+    }
+
     /// Whoever is slow follows a message with a good date, and must not seem to correct it.
     #[test]
     fn a_slow_clock_does_not_move_other_messages() {
@@ -602,7 +614,7 @@ mod tests {
         let db = new();
         let far = write(1, u64::MAX, vec![]);
         add(&db, ANN, &far, 10).unwrap();
-        add(&db, BEN, &write(2, 11, vec![far.tag(ANN)]), 11).unwrap();
+        add(&db, BEN, &write(2, u64::MAX, vec![far.tag(ANN)]), 11).unwrap();
         add(&db, BEN, &write(3, 12, vec![]), 12).unwrap();
         assert_eq!(shown(&db), ["3", "1", "2"]);
     }

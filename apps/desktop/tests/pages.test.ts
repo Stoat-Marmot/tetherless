@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Chat, Line } from "../src/api.ts";
-import { pager, stayed } from "../src/pages.ts";
+import { atEnd, pager, stayed } from "../src/pages.ts";
 import { times } from "../src/words.ts";
 
 /** A chat with messages 1 to `last`, read the way the app does, two to a page. */
@@ -99,6 +99,17 @@ test("someone who has just scrolled up is not pulled back down", () => {
   assert.ok(stayed({ ...at, scrollHeight: 5000 }, 900), "new messages came");
   assert.ok(stayed({ scrollTop: 700, scrollHeight: 1000, clientHeight: 300 }, 900), "the window grew");
   assert.ok(!stayed({ ...at, scrollTop: 800 }, 900));
+});
+
+test("whoever reached the end is still there when the last messages are added", () => {
+  const at = { scrollTop: 900, scrollHeight: 1000, clientHeight: 100 };
+  assert.ok(atEnd(at, false));
+  assert.ok(!atEnd(at, true), "there is more to load");
+  const added = { ...at, scrollHeight: 1081 };
+  assert.ok(atEnd(added, false, true));
+  assert.ok(!atEnd(added, true, true));
+  assert.ok(!atEnd(added, false), "they had scrolled up");
+  assert.ok(!atEnd({ ...at, scrollHeight: 1101 }, false, true), "some of it would be skipped");
 });
 
 test("a time that cannot be true is never shown as when it was written", () => {

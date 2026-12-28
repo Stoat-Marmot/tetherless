@@ -2,7 +2,7 @@ import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from
 import { flushSync } from "react-dom";
 import { type Chat, getHome, getMessages, type Home, type Late, type Line, onChange, type Person, sawLate, send } from "./api";
 import { Dunes } from "./Dunes";
-import { below, NEAR, pager, stayed } from "./pages";
+import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { refresher } from "./refresh";
 import { lateNotice, STATES, times } from "./words";
 import { type Draft, writer } from "./write";
@@ -104,6 +104,8 @@ export function App() {
   const bottom = useRef(0);
   /** The top message on the screen and how far down it was, so it can stay there. */
   const kept = useRef<{ number: number; top: number }>(undefined);
+  /** Whether they were at the end of what was loaded, before the messages now being drawn. */
+  const wasAtEnd = useRef(false);
   /** Late messages to go to once they are loaded, and the last one we went to. */
   const goTo = useRef<Late>(undefined);
   const [found, setFound] = useState<number>();
@@ -120,7 +122,6 @@ export function App() {
     return line && { number: Number(line.dataset.number), top: line.getBoundingClientRect().top - box.top };
   }
 
-  const isAtBottom = (at: HTMLElement, chat: Chat) => !chat.newer && below(at) < NEAR;
   const isFollowing = () => atBottom.current && (!list.current || stayed(list.current, bottom.current));
 
   const [load] = useState(() =>
@@ -131,6 +132,7 @@ export function App() {
       showChat: (chat) => {
         // At once, or whatever they scroll in between would be undone.
         kept.current = topLine();
+        wasAtEnd.current = !!list.current && below(list.current) < NEAR;
         flushSync(() => setChat(chat));
       },
       showProblem: setFailed,
@@ -178,7 +180,7 @@ export function App() {
     if (wanted) {
       wanted.scrollIntoView({ block: "center" });
       // In a short chat nothing scrolls, so nothing else would notice that this is the end.
-      atBottom.current = isAtBottom(at, chat);
+      atBottom.current = atEnd(at, chat.newer);
       bottom.current = at.scrollTop;
       goTo.current = undefined;
       setFound(late.first);
@@ -194,13 +196,17 @@ export function App() {
       at.scrollTop = at.scrollHeight;
       bottom.current = at.scrollTop;
     } else {
-      // Remembered, since keeping the place can move the list further down than the bottom was.
-      atBottom.current = false;
       if (kept.current && same) {
         at.scrollTop += same.getBoundingClientRect().top - at.getBoundingClientRect().top - kept.current.top;
       }
+      // Worked out again, since keeping the place can move the list further down than the bottom was,
+      // and the last messages can be added without anyone scrolling.
+      atBottom.current = atEnd(at, chat.newer, wasAtEnd.current);
+      if (atBottom.current) at.scrollTop = at.scrollHeight;
+      bottom.current = at.scrollTop;
     }
     kept.current = undefined;
+    wasAtEnd.current = false;
   }, [chat, home, load]);
 
   function showLate() {
@@ -249,7 +255,7 @@ export function App() {
             tabIndex={0}
             aria-label="Messages"
             onScroll={({ currentTarget: at }) => {
-              atBottom.current = isAtBottom(at, chat);
+              atBottom.current = atEnd(at, chat.newer);
               if (atBottom.current) bottom.current = at.scrollTop;
               if ((chat.older && at.scrollTop < 300) || (chat.newer && below(at) < 300)) void load(true);
             }}

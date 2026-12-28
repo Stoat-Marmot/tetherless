@@ -4111,5 +4111,13 @@ fn only_so_much_from_a_newer_version_is_kept() {
     assert_eq!(state(last), (1, false));
     let mut a = a.restart();
     a.engine.catch_up().unwrap();
+    assert_eq!(state(last), (1, false), "still the same version");
+    db.execute(
+        "UPDATE meta SET value = x'0101' WHERE name = 'understood'",
+        [],
+    )
+    .unwrap();
+    let mut a = a.restart();
+    a.engine.catch_up().unwrap();
     assert!(matches!(state(last), (2 | 3, true)), "{:?}", state(last));
 }

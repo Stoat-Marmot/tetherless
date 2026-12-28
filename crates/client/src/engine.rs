@@ -376,6 +376,8 @@ const CLOCK_BACK: &str = "clock_back";
 const LATEST: &str = "latest";
 /// When the invite we last used was made.
 const INVITED: &str = "invited";
+/// What the version that last read what was kept for later could understand.
+const UNDERSTOOD: &str = "understood";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -1644,9 +1646,18 @@ impl Engine {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let now = self.date()?;
+        let understood = [CONTENT_VERSION, KINDS];
+        let updated = meta(&self.db, UNDERSTOOD)?.as_deref() != Some(&understood);
+        if updated {
+            set_meta(&self.db, UNDERSTOOD, &understood)?;
+        }
         for (seq, author, plain, received) in saved {
             if plain.is_empty() {
-                // There was no room for it. Its author may still be able to send it again.
+                // There was no room for it. Its author may still be able to send it again, but until
+                // an update there would be no more use for it than before.
+                if !updated {
+                    continue;
+                }
                 self.db.execute(
                     "UPDATE posts SET newer = NULL, state = ?2 WHERE seq = ?1",
                     params![seq, UNREADABLE],

@@ -9,6 +9,13 @@ type Scrolled = { scrollTop: number; scrollHeight: number; clientHeight: number 
 export const below = (at: Scrolled) => at.scrollHeight - at.scrollTop - at.clientHeight;
 
 /**
+ * Whether this is the end of the chat. If someone was at the end of what was loaded, and the rest of
+ * the chat was then added below, it is if that fits on the screen, so nothing is skipped.
+ */
+export const atEnd = (at: Scrolled, newer: boolean, wasAtEnd = false) =>
+  !newer && below(at) < (wasAtEnd ? Math.max(NEAR, at.clientHeight) : NEAR);
+
+/**
  * Whether someone who was at the bottom, scrolled to `bottom`, has not scrolled up since. The browser
  * says so only when it next draws, so this looks where the list is now. New messages do not change
  * that, but scrolling does.

@@ -177,3 +177,6 @@ Fix it, add a test, and add a line here.
 | The random group test never had more messages at the end than one can name, or false times | Break the code and see if a test fails |
 | A query meant a person's ID but got a message's, and never ended | Watch each new test fail |
 | Scrolling just as new messages were drawn was undone, or jumped to the bottom | Two things at once |
+| The rule for wrong dates left out whoever made the group | Has the wrong time |
+| What there was no room to keep was asked for at every start, though it could not be read yet | Runs twice |
+| If one last message was added just as someone reached the end, the window did not follow new ones | Two things at once |
