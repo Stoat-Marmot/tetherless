@@ -7,6 +7,7 @@ Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `cargo fmt --all --check`
 - `cargo deny check`
+- In `apps/desktop`, for the page inside the window: `npm ci`, `npm test`, `npm run build`
 
 ## Review
 - Go through `docs/REVIEW.md` before opening a pull request.
