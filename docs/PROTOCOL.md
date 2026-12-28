@@ -117,6 +117,14 @@ An altered app can also avoid the rule by lying about what it has seen. Even the
 
 An altered app can send two different messages with one ID. Everyone keeps both, so nobody sees a different one from the rest.
 
+### What is new
+The window draws a line above the first message that came since you last had the end of the chat on the screen, in the window you were using.
+
+- The profile saves the number of the last message you have read. It is never sent, so nobody learns what you have read.
+- This goes by when messages arrived, not by their place. Late messages have a notice of their own, and are not counted.
+- When you open the window or come back to it, the chat goes to the line. What was written before you came counts as missed, even if it arrives a little later. That goes by its author's clock, so a clock that is slow can draw a line above a message that was just written.
+- A profile from before this was saved starts with everything read. In the command-line client, `/history` counts as reading everything.
+
 ### Messages from a newer version
 What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again after an update. Other damaged contents are ignored.
 
@@ -172,9 +180,8 @@ Message keys must never be used twice, which an old copy of a profile could do.
 A first window exists. It can chat in a group that the command-line client made or joined. The rest of this section is still planned.
 
 ### Message order and late messages
-The order, marking late messages and loading older ones are [built](#message-order). Still to come:
+The order, marking late messages, loading older ones and [showing what is new](#what-is-new) are built. Still to come:
 
-- After being away, a person sees a divider above what they missed.
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
 
 ### How long messages are kept

@@ -40,6 +40,18 @@ export type Line = {
 /** Late messages the person has not been shown: how many, the one furthest up, and the last to come. */
 export type Late = { count: number; first: number; last: number };
 
+/** Other people's messages that this person has not read, without the late ones. */
+export type News = {
+  /** The first one in the chat, when it was written by its author's clock, and when it came. */
+  first: number;
+  sent: number;
+  arrived: number;
+  /** The last one that came. Reading to the end of the chat covers all up to this. */
+  last: number;
+  /** How many come after `lines`. */
+  below: number;
+};
+
 export type Chat = {
   /** Part of the chat, in order. */
   lines: Line[];
@@ -48,6 +60,9 @@ export type Chat = {
   /** Whether there are more after these. */
   newer: boolean;
   late: Late | null;
+  /** They have read every message up to this number. */
+  read: number;
+  news: News | null;
 };
 
 export const getHome = () => invoke<Home>("home");
@@ -55,5 +70,7 @@ export const getHome = () => invoke<Home>("home");
 export const getMessages = (around: number | null) => invoke<Chat>("messages", { around });
 /** The person has been told about every late message up to `last`. */
 export const sawLate = (last: number) => invoke<void>("saw_late", { last });
+/** The person has read every message up to `last`. Nobody else is told. */
+export const readUpTo = (last: number) => invoke<void>("read_up_to", { last });
 export const send = (text: string) => invoke<void>("send", { text });
 export const onChange = (work: () => void) => listen("changed", work);

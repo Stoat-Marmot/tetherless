@@ -3879,6 +3879,79 @@ fn a_late_message_is_marked_until_it_is_seen() {
     );
 }
 
+/// What is new to Alice: the first and last of it, and how many are below message number `than`.
+fn news(p: &Peer, than: Option<i64>) -> Option<(String, String, u64)> {
+    let all = p.engine.messages().unwrap();
+    let text = |n: i64| all.iter().find(|m| m.number == n).unwrap().text.clone();
+    let new = p.engine.news(than).unwrap()?;
+    Some((text(new.first), text(new.last), new.below))
+}
+
+#[test]
+fn what_is_new_goes_by_when_it_arrived() {
+    let [mut a, mut b, mut c, _d] = four();
+    assert_eq!(news(&a, None), None);
+    c.say("written early");
+    b.engine.clock_offset = 60 * 60;
+    b.say("one");
+    a.engine.clock_offset = 60 * 60;
+    give(&b, &mut a);
+    a.say("my own");
+    b.say("two");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None), Some(("one".into(), "two".into(), 0)));
+    let number = |p: &Peer, text: &str| {
+        let all = p.engine.messages().unwrap();
+        all.iter().find(|m| m.text == text).unwrap().number
+    };
+    let one = number(&a, "one");
+    assert_eq!(news(&a, Some(one)).unwrap().2, 1, "mine does not count");
+
+    // It goes above the rest, has a notice of its own, and must not hide the others.
+    a.engine.clock_offset += 60 * 60;
+    give(&c, &mut a);
+    assert_eq!(a.texts()[0], "written early");
+    assert_eq!(news(&a, None), Some(("one".into(), "two".into(), 0)));
+    let late = number(&a, "written early");
+    a.engine.read_up_to(one).unwrap();
+    assert_eq!(news(&a, None), Some(("two".into(), "two".into(), 0)));
+    a.engine.read_up_to(late).unwrap();
+    assert_eq!(news(&a, None), None);
+    assert!(a.engine.unseen_late().unwrap().is_some());
+
+    // Neither an old answer nor a wrong one changes that.
+    a.engine.read_up_to(one).unwrap();
+    assert_eq!(news(&a, None), None);
+    a.engine.read_up_to(i64::MAX).unwrap();
+    let mut a = a.restart();
+    assert_eq!(news(&a, None), None, "it was saved");
+    a.engine.clock_offset = 2 * 60 * 60;
+    a.say("mine, above the new one");
+    a.engine.clock_offset += 60;
+    b.engine.clock_offset = a.engine.clock_offset;
+    b.say("three");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None), Some(("three".into(), "three".into(), 0)));
+}
+
+/// Someone who updates must not find years of old messages marked as new.
+#[test]
+fn everything_in_an_older_profile_counts_as_read() {
+    let [mut a, mut b, ..] = four();
+    b.say("old");
+    give(&b, &mut a);
+    assert!(news(&a, None).is_some());
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let forget = "DELETE FROM meta WHERE name = 'read'";
+    assert_eq!(db.execute(forget, []).unwrap(), 1);
+    drop(db);
+    let mut a = a.restart();
+    assert_eq!(news(&a, None), None);
+    b.say("new");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None).unwrap().0, "new");
+}
+
 /// Bob has a newer app. Alice must not lose what he sends, or tell him that she has it.
 #[test]
 fn what_only_a_newer_version_understands_is_kept_and_not_confirmed() {

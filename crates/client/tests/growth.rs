@@ -241,6 +241,11 @@ fn years_of_history_do_not_slow_down_everyday_use() {
             unreachable!()
         };
         let mut times = everyday(a, b);
+        a.engine.read_up_to(i64::MAX).unwrap();
+        b.say();
+        time(&mut times, "finding what is new", || {
+            a.engine.news(None).unwrap()
+        });
         time(&mut times, "listing for a peer", || {
             a.engine.post_ids().unwrap()
         });

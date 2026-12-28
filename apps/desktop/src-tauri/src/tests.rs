@@ -89,6 +89,24 @@ async fn two_windows_chat() {
     b.send("back").unwrap();
     until("the answer", || texts(&a) == ["one\ntwo\t3", "back"]).await;
 
+    // What each has not read. Their own messages are not among that.
+    let new = |n: &Node, around| {
+        let shown = chat(n, around).unwrap();
+        let text = |number| shown.lines.iter().find(|l| l.number == number).unwrap();
+        let new = shown.news.as_ref()?;
+        assert!(shown.read < new.first && new.arrived >= new.sent);
+        Some((text(new.first).text.clone(), new.last, new.below))
+    };
+    let (_, last, below) = new(&b, None).unwrap();
+    assert_eq!(new(&a, None).unwrap().0, "back");
+    assert_eq!(
+        (new(&b, None).unwrap().0.as_str(), below),
+        ("one\ntwo\t3", 0)
+    );
+    b.with(|e| e.read_up_to(last)).unwrap();
+    assert_eq!(new(&b, None), None);
+    assert_eq!(chat(&b, None).unwrap().read, last);
+
     // One window closes, and the other writes meanwhile.
     b.stop().await;
     until("b is gone", || {
@@ -160,6 +178,32 @@ async fn a_long_chat_loads_a_page_at_a_time() {
     a.stop().await;
 }
 
+/// Only part of the chat is in the window, but the button counts all that is new.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_messages_beyond_what_is_loaded_are_counted() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = open(&dir, &relays).await;
+    a.with(|e| e.create_community()).unwrap();
+    for n in 0..PAGE + 5 {
+        a.send(&n.to_string()).unwrap();
+    }
+    a.stop().await;
+    // As if someone else had written them.
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute("UPDATE messages SET author = zeroblob(32)", [])
+        .unwrap();
+    drop(db);
+    let a = open(&dir, &relays).await;
+    let first = chat(&a, None).unwrap().news.unwrap().first;
+    assert_eq!(chat(&a, None).unwrap().news.unwrap().below, 0);
+    let shown = chat(&a, Some(first)).unwrap();
+    assert_eq!(shown.lines[0].number, first);
+    assert_eq!((shown.lines.len(), shown.newer), (PAGE + 1, true));
+    assert_eq!(shown.news.unwrap().below, 4);
+    a.stop().await;
+}
+
 /// Otherwise people learn to ignore the one warning that matters.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warning_is_shown_once_and_goes_away() {
@@ -219,6 +263,7 @@ fn the_window_may_do_very_little() {
             "allow-home",
             "allow-messages",
             "allow-saw-late",
+            "allow-read-up-to",
             "allow-send",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
@@ -290,6 +335,15 @@ fn nothing_is_changed_after_the_settings() {
          .on_new_window(|_,_|NewWindowResponse::Deny)\
          .build()?;Ok(())"
     );
+}
+
+/// Tauri's `is_focused` says no while the page has the keyboard, so nothing would count as read. Only
+/// a real window shows that, so this checks that nobody goes back to it.
+#[test]
+fn the_page_says_if_the_window_is_in_use() {
+    assert!(!include_str!("main.rs").contains("is_focused"));
+    let page = include_str!("../../src/App.tsx");
+    assert!(page.contains("reading.here(document.hasFocus())"));
 }
 
 /// Its own web traffic has nowhere to go.

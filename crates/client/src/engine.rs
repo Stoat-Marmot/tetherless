@@ -259,6 +259,21 @@ pub struct Page {
     pub newer: bool,
 }
 
+/// Messages from others that the person has not read yet. Late ones are not among them, since they
+/// have a notice of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct News {
+    /// The number of the first one in the chat, when it was written by its author's clock, and when
+    /// it reached this device.
+    pub first: i64,
+    pub sent: u64,
+    pub arrived: u64,
+    /// The number of the last one to arrive.
+    pub last: i64,
+    /// How many are further down than the message that was asked about.
+    pub below: u64,
+}
+
 /// Late messages that the person has not been shown yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Late {
@@ -378,6 +393,8 @@ const LATEST: &str = "latest";
 const INVITED: &str = "invited";
 /// What the version that last read what was kept for later could understand.
 const UNDERSTOOD: &str = "understood";
+/// The person has read every message up to this number. It never leaves this device.
+const READ_TO: &str = "read";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -839,6 +856,7 @@ impl Engine {
         engine.reload()?;
         // Finishes anything left over, such as a step whose keys turned out to be missing.
         let start = |engine: &mut Self| {
+            engine.start_counting_new()?;
             engine.sort_out_old_posts()?;
             engine.read_newer()?;
             engine.settle()
@@ -1621,6 +1639,78 @@ impl Engine {
             "UPDATE messages SET late = 2 WHERE late = 1 AND seq <= ?1",
             [last],
         )?;
+        Ok(())
+    }
+
+    /// Profiles from before this was saved: whatever they already have counts as read.
+    fn start_counting_new(&mut self) -> Result<(), Error> {
+        if meta(&self.db, READ_TO)?.is_none() {
+            set_meta(&self.db, READ_TO, &self.last_number()?.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The number of the last message to arrive, or 0.
+    fn last_number(&self) -> Result<i64, Error> {
+        let last = "SELECT coalesce(max(seq), 0) FROM messages";
+        Ok(self.db.prepare_cached(last)?.query_row([], |r| r.get(0))?)
+    }
+
+    /// The person has read every message up to this number.
+    pub fn read(&self) -> Result<i64, Error> {
+        match meta_number(&self.db, READ_TO)? {
+            Some(number) => Ok(number as i64),
+            None => self.last_number(),
+        }
+    }
+
+    /// What the person has not read yet. Counts those further down than message number `than`.
+    ///
+    /// It goes by when they arrived here, or a message from someone who was offline could hide others.
+    pub fn news(&self, than: Option<i64>) -> Result<Option<News>, Error> {
+        let (read, me) = (self.read()?, self.me().0);
+        // Going by number, it looks only at what came since. Another index would read years of them.
+        let first = self
+            .db
+            .prepare_cached(
+                "SELECT seq, sent, arrived FROM messages NOT INDEXED
+                 WHERE seq > ?1 AND author != ?2 AND late = 0
+                 ORDER BY at, turn, sent, tag LIMIT 1",
+            )?
+            .query_row(params![read, me], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        let Some((first, sent, arrived)) = first else {
+            return Ok(None);
+        };
+        let (last, below) = self
+            .db
+            .prepare_cached(
+                "SELECT max(m.seq), count(p.seq)
+                 FROM messages m NOT INDEXED LEFT JOIN messages p
+                 ON p.seq = ?3 AND (m.at, m.turn, m.sent, m.tag) > (p.at, p.turn, p.sent, p.tag)
+                 WHERE m.seq > ?1 AND m.author != ?2 AND m.late = 0",
+            )?
+            .query_row(params![read, me, than], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?))
+            })?;
+        Ok(Some(News {
+            first,
+            sent: sent as u64,
+            arrived: arrived as u64,
+            last,
+            below: below as u64,
+        }))
+    }
+
+    /// The person has read every message up to number `last`. This never goes back.
+    pub fn read_up_to(&mut self, last: i64) -> Result<(), Error> {
+        self.get_in_step()?;
+        let last = last.min(self.last_number()?);
+        if last > self.read()? {
+            set_meta(&self.db, READ_TO, &last.to_le_bytes())?;
+        }
         Ok(())
     }
 

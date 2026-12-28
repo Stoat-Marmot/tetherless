@@ -10,7 +10,7 @@ pub mod stats;
 use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
-pub use engine::{Contact, Engine, Event, Item, Late, Message, Page, PostId};
+pub use engine::{Contact, Engine, Event, Item, Late, Message, News, Page, PostId};
 pub use node::Node;
 pub use stats::Stats;
 pub use tetherless_store::Marks;

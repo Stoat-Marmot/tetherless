@@ -15,7 +15,7 @@ function saved(last: number) {
       const end = around === null ? chat.last : Math.min(chat.last, around + 2);
       const lines = Array.from({ length: end - start + 1 }, (_, i) => ({ number: start + i })) as Line[];
       chat.meanwhile();
-      return { lines, older: start > 1, newer: end < chat.last, late: null } satisfies Chat;
+      return { lines, older: start > 1, newer: end < chat.last, late: null, read: 0, news: null } satisfies Chat;
     },
     () => chat.top,
   );

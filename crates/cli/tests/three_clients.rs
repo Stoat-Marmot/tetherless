@@ -252,6 +252,32 @@ async fn connects_even_if_old_data_cannot_be_deleted() {
         .await;
 }
 
+/// The window calls nothing new that the terminal has shown. A full disk must not hide the history.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_history_shows_counts_as_read() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let ((mut a, _), (mut b, _)) = tokio::join!(Client::new(&map), Client::new(&map));
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    a.type_in("one").await;
+    b.see("one").await;
+    let read = |client: &Client| -> bool {
+        let db = tetherless_store::open(client.dir.path(), None).unwrap();
+        let find = "SELECT value != zeroblob(8) FROM meta WHERE name = 'read'";
+        db.query_row(find, [], |r| r.get(0)).unwrap()
+    };
+    let full = "CREATE TRIGGER full BEFORE INSERT ON meta WHEN NEW.name = 'read'
+                BEGIN SELECT RAISE(ABORT, 'full'); END;";
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    db.execute_batch(full).unwrap();
+    assert!(b.ask("/history").await.contains("one"));
+    assert!(!read(&b));
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    assert!(b.ask("/history").await.contains("one"));
+    assert!(read(&b));
+}
+
 /// Messages are remembered for years. Telling each other which ones must not get too big to send,
 /// even if they are all from this month.
 #[tokio::test(flavor = "multi_thread")]

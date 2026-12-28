@@ -20,6 +20,7 @@ Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, 
 ## Tests
 
 - Watch each new test fail without the change it is for.
+- Try changes to the window in the real app too. A browser with made-up messages cannot show everything.
 - Compare speeds with the same job on the same machine, never with a fixed time.
 - Anything that reads data from other people needs a target in `fuzz/`. If a format changes, change its example there too.
 - If the change adds something a person or an attacker can do, add it to `crates/client/tests/random_group.rs`.
@@ -180,3 +181,6 @@ Fix it, add a test, and add a line here.
 | The rule for wrong dates left out whoever made the group | Has the wrong time |
 | What there was no room to keep was asked for at every start, though it could not be read yet | Runs twice |
 | If one last message was added just as someone reached the end, the window did not follow new ones | Two things at once |
+| Coming back to the window marked everything as read before the chat had moved to what was new | Two things at once |
+| Sending, or going to the newest message, from far up could stop halfway, depending on how fast the screen was drawn | Two things at once |
+| Tauri said the window was not in use while someone was typing in it, so no new messages were ever pointed out or counted as read. Tests with a made-up window passed | Try changes in the real app |

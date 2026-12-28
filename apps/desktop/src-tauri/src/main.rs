@@ -83,6 +83,15 @@ async fn saw_late(app: State<'_, App>, last: i64) -> Result<(), String> {
     }
 }
 
+/// The person has read every message up to number `last`. Nobody else is told.
+#[tauri::command]
+async fn read_up_to(app: State<'_, App>, last: i64) -> Result<(), String> {
+    match &*app.stage.read().await {
+        Stage::Open(node) => node.with(|e| e.read_up_to(last)).map_err(|e| e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 async fn send(app: State<'_, App>, text: String) -> Result<(), String> {
     match &*app.stage.read().await {
@@ -226,7 +235,9 @@ fn main() {
         .manage(App {
             stage: RwLock::new(Stage::Starting),
         })
-        .invoke_handler(tauri::generate_handler![home, messages, saw_late, send])
+        .invoke_handler(tauri::generate_handler![
+            home, messages, saw_late, read_up_to, send
+        ])
         .setup(move |app| {
             window(app, window_files.clone())?;
             if let Some(profile) = ours {

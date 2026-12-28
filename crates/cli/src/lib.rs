@@ -188,6 +188,8 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
         }
         "/members" => members(node)?,
         "/history" => node.with(|e| {
+            // So the window does not call them new. If that cannot be saved, they are still shown.
+            let _ = e.read_up_to(i64::MAX);
             let me = e.me();
             let line = |m: &Message| {
                 let state = match (m.author == me && !m.held, m.carried) {

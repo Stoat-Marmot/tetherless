@@ -58,6 +58,22 @@ pub struct Chat {
     pub newer: bool,
     /// Messages that went above others, if the person has not been shown them yet.
     pub late: Option<Late>,
+    /// The person has read every message up to this number.
+    pub read: i64,
+    /// Other people's messages that they have not read, without the late ones.
+    pub news: Option<News>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct News {
+    /// The first one in the chat, when it was written by its author's clock, and when it came.
+    pub first: i64,
+    pub sent: u64,
+    pub arrived: u64,
+    /// The last one that came. Reading to the end of the chat covers all up to this.
+    pub last: i64,
+    /// How many come after `lines`.
+    pub below: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -206,7 +222,8 @@ pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
                 }),
             })
         });
-        let lines = lines.collect::<Result<_, Error>>()?;
+        let lines = lines.collect::<Result<Vec<Line>, Error>>()?;
+        let news = e.news(lines.last().map(|l| l.number))?;
         Ok(Chat {
             lines,
             older: found.older,
@@ -215,6 +232,14 @@ pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
                 count: l.count,
                 first: l.first,
                 last: l.last,
+            }),
+            read: e.read()?,
+            news: news.map(|n| News {
+                first: n.first,
+                sent: n.sent,
+                arrived: n.arrived,
+                last: n.last,
+                below: n.below,
             }),
         })
     })
