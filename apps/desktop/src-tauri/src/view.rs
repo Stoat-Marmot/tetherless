@@ -12,15 +12,18 @@ const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the
 const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save it first. Is the \
                            disk full? It keeps trying.";
 
-/// Until the window can load older pages.
-pub const MAX_LINES: usize = 500;
+/// How many messages the window loads at a time.
+pub const PAGE: usize = 100;
+
+/// How far a message's time may be ahead of ours, in seconds, before we say that a clock is wrong.
+const CLOCKS_DIFFER: u64 = 5 * 60;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Home {
     /// Something that stops this person from chatting, in plain words.
     pub problem: Option<String>,
     /// What is wrong at the moment. Each goes away once it works again.
-    pub notices: Vec<&'static str>,
+    pub notices: Vec<String>,
     pub can_write: bool,
     pub on_relay: bool,
     /// Us first, then by rank.
@@ -49,8 +52,21 @@ pub enum Link {
 #[derive(Debug, Default, Serialize)]
 pub struct Chat {
     pub lines: Vec<Line>,
-    /// How many older messages are saved but left out.
-    pub older: usize,
+    /// Whether there are more before these.
+    pub older: bool,
+    /// Whether there are more after these.
+    pub newer: bool,
+    /// Messages that went above others, if the person has not been shown them yet.
+    pub late: Option<Late>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Late {
+    pub count: u64,
+    /// The one furthest up.
+    pub first: i64,
+    /// The last one that came. Seeing the notice covers all up to this.
+    pub last: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,8 +75,14 @@ pub struct Line {
     pub author: String,
     pub name: String,
     pub you: bool,
-    /// Seconds since 1970.
+    /// Seconds since 1970, by the author's clock.
     pub sent: u64,
+    /// When it reached this PC.
+    pub arrived: u64,
+    /// It went above messages that were already here.
+    pub late: bool,
+    /// It says that it was written in the future, so one of the two clocks is wrong.
+    pub clocks_differ: bool,
     pub text: String,
     pub state: Option<State>,
 }
@@ -112,10 +134,17 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         };
         let mut notices = Vec::new();
         if e.cannot_send() {
-            notices.push(CANNOT_SEND);
+            notices.push(CANNOT_SEND.into());
         }
         if cannot_clean {
-            notices.push(CLEANUP_FAILED);
+            notices.push(CLEANUP_FAILED.into());
+        }
+        for who in e.needs_update_for()? {
+            notices.push(format!(
+                "{} sent something that this version cannot show. It will appear once you have a newer \
+                 version of Tetherless.",
+                name(e, who)?
+            ));
         }
         let mut people = Vec::new();
         if let Some(roster) = e.roster() {
@@ -153,18 +182,22 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     })
 }
 
-pub fn chat(node: &Node) -> Result<Chat, Error> {
+/// Reads the last page. With `around`, reads that message with a page before it and a page after it,
+/// so what the window holds never grows with the chat.
+pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
     node.with(|e| {
         let me = e.me();
-        let all = e.messages()?;
-        let older = all.len().saturating_sub(MAX_LINES);
-        let lines = all.into_iter().skip(older).map(|m| {
+        let found = e.page(around, PAGE, PAGE)?;
+        let lines = found.messages.into_iter().map(|m| {
             Ok(Line {
                 number: m.number,
                 author: short(m.author),
                 name: name(e, m.author)?,
                 you: m.author == me,
                 sent: m.sent,
+                arrived: m.arrived,
+                late: m.late,
+                clocks_differ: m.sent > m.arrived.saturating_add(CLOCKS_DIFFER),
                 text: printable(&m.text),
                 state: (m.author == me).then_some(match (m.held, m.carried) {
                     (true, _) => State::Reached,
@@ -174,6 +207,15 @@ pub fn chat(node: &Node) -> Result<Chat, Error> {
             })
         });
         let lines = lines.collect::<Result<_, Error>>()?;
-        Ok(Chat { lines, older })
+        Ok(Chat {
+            lines,
+            older: found.older,
+            newer: found.newer,
+            late: e.unseen_late()?.map(|l| Late {
+                count: l.count,
+                first: l.first,
+                last: l.last,
+            }),
+        })
     })
 }

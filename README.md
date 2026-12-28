@@ -13,6 +13,7 @@ What works today is a **command-line text client for Windows**. A first **deskto
 | Encrypted group text chat | Works |
 | Single-use invites, safety numbers, adding and removing people | Works |
 | Friends carrying messages for people who are offline | Works |
+| The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
 | Desktop app | Being built (M2a). A first window can chat |
@@ -66,6 +67,8 @@ cargo run --release --locked -p tetherless-cli -- --profile some-folder
 | `/help` | See every command |
 
 Anything else you type is sent as a message. [Testing with a friend](docs/FRIEND_TEST.md) walks through it all.
+
+**Saved formats can still change.** A newer version may not open an older profile. It leaves it unchanged, and you start a new group.
 
 **There are no backups yet.** If you lose the profile folder or your Windows account, you lose that identity and its messages.
 

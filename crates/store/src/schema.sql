@@ -20,29 +20,60 @@ CREATE TABLE IF NOT EXISTS posts (
     body     BLOB,
     received INTEGER NOT NULL,
     state    INTEGER NOT NULL,
-    author   BLOB -- Known once we have read it.
+    author   BLOB, -- Known once we have read it.
+    -- What was inside, if only a newer version of the app understands it. Read again after updating.
+    -- Empty if there was no room for it, so it is asked for again then.
+    newer    BLOB
 ) STRICT;
 
 -- Without these, every new message means reading every stored one.
-DROP INDEX IF EXISTS posts_by_state;
 CREATE INDEX IF NOT EXISTS posts_by_step ON posts (state, step);
 CREATE INDEX IF NOT EXISTS posts_carried ON posts (id) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_by_age ON posts (received) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS posts_received ON posts (received, id);
 CREATE INDEX IF NOT EXISTS posts_by_author ON posts (author, received, state);
+-- With the length, so their total size can be found without reading them.
+CREATE INDEX IF NOT EXISTS posts_newer ON posts (author, length(newer)) WHERE newer IS NOT NULL;
 
--- Readable history. The author and message ID together stop duplicates.
+-- Readable history. `tag` is a hash of the whole message, which stops duplicates. `order.rs`
+-- decides the place, which is `at`, `turn`, `sent` and `tag`, compared in that order.
 CREATE TABLE IF NOT EXISTS messages (
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,
     author  BLOB NOT NULL,
     id      BLOB NOT NULL,
     sent    INTEGER NOT NULL,
+    -- The latest time its author had seen in anyone else's message.
+    seen    INTEGER,
+    -- 1 if a message that names it shows that `sent` is wrong.
+    wrong   INTEGER NOT NULL DEFAULT 0,
     text    TEXT NOT NULL,
     held    INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (author, id)
+    tag     BLOB NOT NULL UNIQUE,
+    at      INTEGER NOT NULL,
+    turn    INTEGER NOT NULL,
+    -- When it reached this device. Never used for the order, since it differs between devices.
+    arrived INTEGER NOT NULL,
+    -- 1 if it went above what was already here, until the person has been shown it. Then 2.
+    late    INTEGER NOT NULL DEFAULT 0,
+    -- 1 while no other message names it.
+    newest  INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS messages_by_id ON messages (author, id);
+CREATE INDEX IF NOT EXISTS messages_by_author ON messages (author, at);
 CREATE INDEX IF NOT EXISTS messages_waiting ON messages (author) WHERE held = 0;
+CREATE INDEX IF NOT EXISTS messages_by_place ON messages (at, turn, sent, tag);
+CREATE INDEX IF NOT EXISTS messages_newest ON messages (at, turn, sent, tag) WHERE newest = 1;
+CREATE INDEX IF NOT EXISTS messages_late ON messages (at, turn, sent, tag) WHERE late = 1;
+
+-- Which messages each one comes after. `before` may not have arrived yet.
+CREATE TABLE IF NOT EXISTS follows (
+    before BLOB NOT NULL,
+    tag    BLOB NOT NULL,
+    PRIMARY KEY (before, tag)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS follows_by_tag ON follows (tag, before);
 
 -- Members who say that a message we have read replaces this post, which we could not read. They may
 -- be lying, so we still ask for it, but tell its author.
@@ -65,8 +96,8 @@ CREATE TABLE IF NOT EXISTS sent (
     step    BLOB NOT NULL
 ) STRICT;
 
--- A message starts with its random ID, so this finds its other copies.
-CREATE INDEX IF NOT EXISTS sent_by_start ON sent (substr(message, 1, 17));
+-- A message starts with its version, its kind and its random ID, so this finds its other copies.
+CREATE INDEX IF NOT EXISTS sent_by_start ON sent (substr(message, 1, 18));
 
 -- When each past epoch was replaced, so its keys can be deleted 7 days later.
 CREATE TABLE IF NOT EXISTS epochs (

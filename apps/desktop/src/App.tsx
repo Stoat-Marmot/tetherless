@@ -1,8 +1,10 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type Chat, getHome, getMessages, type Home, type Line, onChange, type Person, send } from "./api";
+import { flushSync } from "react-dom";
+import { type Chat, getHome, getMessages, type Home, type Late, type Line, onChange, type Person, sawLate, send } from "./api";
 import { Dunes } from "./Dunes";
+import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { refresher } from "./refresh";
-import { STATES } from "./words";
+import { lateNotice, STATES, times } from "./words";
 import { type Draft, writer } from "./write";
 
 const LINKS = {
@@ -10,13 +12,6 @@ const LINKS = {
   relay: "Connected through a relay",
   direct: "Connected directly",
 };
-
-function when(seconds: number) {
-  const date = new Date(seconds * 1000);
-  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  const today = date.toDateString() === new Date().toDateString();
-  return today ? time : `${date.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}, ${time}`;
-}
 
 function Picture({ name, small }: { name: string; small?: boolean }) {
   return (
@@ -26,12 +21,12 @@ function Picture({ name, small }: { name: string; small?: boolean }) {
   );
 }
 
-function Message({ line }: { line: Line }) {
+function Message({ line, found }: { line: Line; found: boolean }) {
   return (
-    <li>
+    <li data-number={line.number} className={found ? "found" : undefined}>
       <Picture name={line.name} />
       <div className="body">
-        <span className="name">{line.name}</span> <time>{when(line.sent)}</time>
+        <span className="name">{line.name}</span> <time>{times(line)}</time>
         <p dir="auto">{line.text}</p>
         {line.state && <span className={`state ${line.state}`}>{STATES[line.state]}</span>}
       </div>
@@ -99,19 +94,54 @@ function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => 
 
 export function App() {
   const [home, setHome] = useState<Home>();
-  const [chat, setChat] = useState<Chat>({ lines: [], older: 0 });
+  const [chat, setChat] = useState<Chat>({ lines: [], older: false, newer: false, late: null });
   const [failed, setFailed] = useState("");
   const [draft, setDraft] = useState<Draft>({ text: "", error: "" });
   const [members, setMembers] = useState(true);
   const list = useRef<HTMLOListElement>(null);
   const atBottom = useRef(true);
+  /** Where the list was scrolled to when it was last at the bottom. */
+  const bottom = useRef(0);
+  /** The top message on the screen and how far down it was, so it can stay there. */
+  const kept = useRef<{ number: number; top: number }>(undefined);
+  /** Whether they were at the end of what was loaded, before the messages now being drawn. */
+  const wasAtEnd = useRef(false);
+  /** Late messages to go to once they are loaded, and the last one we went to. */
+  const goTo = useRef<Late>(undefined);
+  const [found, setFound] = useState<number>();
+  /** Which late messages they have been told about, and whether that could not be saved. */
+  const [told, setTold] = useState(0);
+  const [untold, setUntold] = useState("");
+  const [pages] = useState(() => pager(getMessages, () => (isFollowing() ? null : topLine()?.number ?? null)));
+
+  /** The first message on the screen, and how far down it is. */
+  function topLine() {
+    const box = list.current?.getBoundingClientRect();
+    const lines = [...(list.current?.querySelectorAll<HTMLElement>("li[data-number]") ?? [])];
+    const line = box && lines.find((line) => line.getBoundingClientRect().bottom > box.top);
+    return line && { number: Number(line.dataset.number), top: line.getBoundingClientRect().top - box.top };
+  }
+
+  const isFollowing = () => atBottom.current && (!list.current || stayed(list.current, bottom.current));
 
   const [load] = useState(() =>
-    refresher({ getHome, getMessages, showHome: setHome, showChat: setChat, showProblem: setFailed }),
+    refresher({
+      getHome,
+      getMessages: pages.get,
+      showHome: setHome,
+      showChat: (chat) => {
+        // At once, or whatever they scroll in between would be undone.
+        kept.current = topLine();
+        wasAtEnd.current = !!list.current && below(list.current) < NEAR;
+        flushSync(() => setChat(chat));
+      },
+      showProblem: setFailed,
+    }),
   );
   const [writing] = useState(() =>
     writer(send, setDraft, () => {
       atBottom.current = true;
+      bottom.current = 0;
       void load(true);
     }),
   );
@@ -138,10 +168,54 @@ export function App() {
     return () => document.removeEventListener("contextmenu", menu);
   }, []);
 
-  // Follow new messages, unless they scrolled up to read.
+  // Follow new messages, unless they scrolled up to read. Then what they read stays where it is,
+  // whatever was added above it.
   useLayoutEffect(() => {
-    if (list.current && atBottom.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [chat, home]);
+    const at = list.current;
+    if (!at) return;
+    const line = (number: number) => at.querySelector<HTMLElement>(`li[data-number="${number}"]`);
+    const late = goTo.current;
+    const wanted = late && line(late.first);
+    const same = kept.current && line(kept.current.number);
+    if (wanted) {
+      wanted.scrollIntoView({ block: "center" });
+      // In a short chat nothing scrolls, so nothing else would notice that this is the end.
+      atBottom.current = atEnd(at, chat.newer);
+      bottom.current = at.scrollTop;
+      goTo.current = undefined;
+      setFound(late.first);
+      setTold(late.last);
+      sawLate(late.last).then(
+        () => {
+          setUntold("");
+          void load(true);
+        },
+        (why) => setUntold(`This could not be saved, so the notice may come back later: ${why}`),
+      );
+    } else if (isFollowing()) {
+      at.scrollTop = at.scrollHeight;
+      bottom.current = at.scrollTop;
+    } else {
+      if (kept.current && same) {
+        at.scrollTop += same.getBoundingClientRect().top - at.getBoundingClientRect().top - kept.current.top;
+      }
+      // Worked out again, since keeping the place can move the list further down than the bottom was,
+      // and the last messages can be added without anyone scrolling.
+      atBottom.current = atEnd(at, chat.newer, wasAtEnd.current);
+      if (atBottom.current) at.scrollTop = at.scrollHeight;
+      bottom.current = at.scrollTop;
+    }
+    kept.current = undefined;
+    wasAtEnd.current = false;
+  }, [chat, home, load]);
+
+  function showLate() {
+    if (!chat.late) return;
+    atBottom.current = false;
+    goTo.current = chat.late;
+    pages.show(chat.late.first);
+    void load(true);
+  }
 
   const people = home?.people ?? [];
   const problem = failed || home?.problem;
@@ -181,16 +255,23 @@ export function App() {
             tabIndex={0}
             aria-label="Messages"
             onScroll={({ currentTarget: at }) => {
-              atBottom.current = at.scrollHeight - at.scrollTop - at.clientHeight < 40;
+              atBottom.current = atEnd(at, chat.newer);
+              if (atBottom.current) bottom.current = at.scrollTop;
+              if ((chat.older && at.scrollTop < 300) || (chat.newer && below(at) < 300)) void load(true);
             }}
           >
-            {chat.older > 0 && (
-              <li className="older">{chat.older} older messages are saved, but this version cannot show them yet.</li>
-            )}
+            {chat.older && <li className="older">Loading older messages…</li>}
             {chat.lines.map((line) => (
-              <Message key={line.number} line={line} />
+              <Message key={line.number} line={line} found={line.number === found} />
             ))}
+            {chat.newer && <li className="older">Loading newer messages…</li>}
           </ol>
+          {untold && <p className="notice">{untold}</p>}
+          {chat.late && chat.late.last > told && (
+            <p className="notice late">
+              {lateNotice(chat.late.count)} <button onClick={showLate}>Show</button>
+            </p>
+          )}
           {problem && <p className="notice">{problem}</p>}
           {home?.can_write && <Write draft={draft} type={writing.type} submit={() => void writing.submit()} />}
         </section>

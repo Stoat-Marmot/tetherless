@@ -51,6 +51,18 @@ pub async fn run(
     if node.with(|e| e.is_old_copy()) {
         say(&mut output, OLD_COPY).await?;
     }
+    let outdated = node.with(|e| {
+        let who = e.needs_update_for()?;
+        Ok::<_, Error>(
+            who.into_iter()
+                .map(|id| needs_update(e, id))
+                .collect::<Vec<_>>(),
+        )
+    });
+    // Every time, since the event comes only once.
+    for text in outdated.unwrap_or_default() {
+        say(&mut output, &text).await?;
+    }
     // It may have connected before we were listening.
     if node.with(|e| e.is_online()) {
         say(&mut output, ONLINE).await?;
@@ -106,10 +118,12 @@ fn label(engine: &Engine, id: MemberId) -> String {
 fn describe(engine: &Engine, event: &Event) -> Option<String> {
     match event {
         Event::Message(m) => Some(format!(
-            "<{}> {}",
+            "<{}> {}{}",
             label(engine, m.author),
-            one_line(&m.text)
+            one_line(&m.text),
+            late(m)
         )),
+        Event::NeedsUpdate(who) => Some(needs_update(engine, *who)),
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some("You were removed from the community.".into()),
@@ -123,6 +137,18 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
                 .into(),
         ),
     }
+}
+
+fn needs_update(engine: &Engine, who: MemberId) -> String {
+    format!(
+        "{} sent something that this version cannot show. It will appear once you have a newer \
+         version of Tetherless.",
+        label(engine, who)
+    )
+}
+
+fn late(m: &Message) -> &'static str {
+    if m.late { " (arrived late)" } else { "" }
 }
 
 /// Keeps a message from faking extra lines.
@@ -169,7 +195,12 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                     (true, false) => " (nobody confirmed it, and it is no longer being sent)",
                     _ => "",
                 };
-                format!("<{}> {}{state}", label(e, m.author), one_line(&m.text))
+                format!(
+                    "<{}> {}{}{state}",
+                    label(e, m.author),
+                    one_line(&m.text),
+                    late(m)
+                )
             };
             Ok::<_, Error>(
                 e.messages()?

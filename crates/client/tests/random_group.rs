@@ -30,11 +30,17 @@ static KEYS_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_EXCUSED: AtomicUsize = AtomicUsize::new(0);
 static INVITED_BACK: AtomicUsize = AtomicUsize::new(0);
+static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
 #[derive(Clone, Debug)]
 enum Action {
     Say(u8),
+    /// Someone's clock is wrong by this many days while they write.
+    WrongClock(u8, i16),
+    /// An altered app writes several messages at once, from any day, that do not say what they
+    /// follow. To everyone else they look like messages that were held back.
+    Strange(u8, i16, u8),
     /// Two people connect. Some items are lost or arrive in the wrong order.
     Meet(u8, u8, Trouble),
     /// Everyone connects for long enough to sort everything out.
@@ -81,10 +87,17 @@ fn trouble() -> impl Strategy<Value = Trouble> {
     )
 }
 
+/// Around the seven days that make a date wrong, or years.
+fn days() -> impl Strategy<Value = i16> {
+    prop_oneof![-12i16..12, any::<i16>()]
+}
+
 fn action() -> impl Strategy<Value = Action> {
     let who = || 0u8..MOST_PEOPLE as u8;
     prop_oneof![
         8 => who().prop_map(Action::Say),
+        2 => (who(), days()).prop_map(|(a, d)| Action::WrongClock(a, d)),
+        1 => (who(), days(), 1u8..11).prop_map(|(a, d, n)| Action::Strange(a, d, n)),
         10 => (who(), who(), trouble()).prop_map(|(a, b, t)| Action::Meet(a, b, t)),
         2 => Just(Action::Settle),
         2 => who().prop_map(Action::Invite),
@@ -421,6 +434,22 @@ impl World {
         }
     }
 
+    fn say_strangely(&mut self, who: usize, days: i16, altered: Option<u8>) {
+        for n in 0..altered.unwrap_or(1) {
+            let text = format!("{who} at {}, strange {n}", self.when);
+            let sent = self
+                .see(who)
+                .now()
+                .saturating_add_signed(i64::from(days) * 24 * 3600);
+            match self.at(who).send_strange(&text, sent, altered.is_some()) {
+                Ok(()) => self.remember(who, text),
+                Err(e) => assert!(is_refusal(&e), "{e}"),
+            }
+        }
+        let loose = self.see(who).loose_ends().unwrap();
+        MOST_LOOSE_ENDS.fetch_max(loose, Relaxed);
+    }
+
     fn remember(&mut self, who: usize, text: String) {
         let engine = self.see(who);
         let audience = engine.roster().unwrap().members().clone();
@@ -438,6 +467,8 @@ impl World {
         self.when += 1;
         match action {
             Action::Say(p) => self.say(self.person(p)),
+            Action::WrongClock(p, days) => self.say_strangely(self.person(p), days, None),
+            Action::Strange(p, days, n) => self.say_strangely(self.person(p), days, Some(n)),
             Action::Meet(p, q, trouble) => {
                 let (p, q) = (self.person(p), self.person(q));
                 if p != q {
@@ -664,6 +695,8 @@ impl World {
 
     /// Checked after every action.
     fn look(&mut self) {
+        // What each set of messages looked like to the first person who had exactly those.
+        let mut orders = BTreeMap::new();
         for who in 0..self.people.len() {
             let engine = self.see(who);
             assert!(engine.keys_match_members().unwrap(), "keys match members");
@@ -683,6 +716,10 @@ impl World {
             assert!(used.is_empty(), "a key was used twice");
             let texts: Vec<_> = engine.messages().unwrap();
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
+            let order: Vec<_> = texts.iter().map(|m| m.text.clone()).collect();
+            let same = once.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            let seen = orders.entry(same).or_insert_with(|| order.clone());
+            assert_eq!(*seen, order, "the same messages in another order");
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
             for text in once {
                 assert!(!text.starts_with("lost"), "{who} has a message that failed");
@@ -886,10 +923,16 @@ fn the_rules_hold_whatever_happens() {
     );
     // Otherwise a pass would say very little.
     assert!(keys > 0 && checked > 0, "too little was checked");
+    let loose = MOST_LOOSE_ENDS.load(Relaxed);
+    println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.
     assert!(
         checked + excused < 400 || checked > excused * 2,
         "too many were excused"
+    );
+    assert!(
+        checked + excused < 400 || loose > 8,
+        "never more than one message can name"
     );
 }
 

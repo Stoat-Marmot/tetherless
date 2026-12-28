@@ -16,6 +16,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2026-12-27 | Fixes for what two audits of the whole app found ([13](https://github.com/Stoat-Marmot/tetherless/pull/13)) |
 | 2026-12-27 | Tests for gaps found by breaking the code on purpose ([14](https://github.com/Stoat-Marmot/tetherless/pull/14)) |
 | 2026-12-28 | A first desktop window that can chat, without buttons for making or joining a group yet, and fixes for what a review of it found ([15](https://github.com/Stoat-Marmot/tetherless/pull/15)) |
+| 2026-12-28 | Messages are in the same order for everyone, late ones are marked, and older ones load as you scroll up. Profiles have a new format, so old test groups do not open ([17](https://github.com/Stoat-Marmot/tetherless/pull/17)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 
@@ -29,6 +30,7 @@ The bugs found along the way are listed in the [review checklist](REVIEW.md#when
 | Optional updates | Old versions may have known security problems ([0005](decisions/0005-updates-from-github.md)) |
 | A Windows publisher certificate | The cost. Windows may warn about the app or block it ([0005](decisions/0005-updates-from-github.md)) |
 | Hiding restricted channels without separate keys | A modified app could read them ([0007](decisions/0007-restricted-channels.md)) |
+| Ordering messages by when they arrive | It is different on every PC ([0012](decisions/0012-message-order.md)) |
 | Internet time services | They see IP addresses, and ordinary internet time can be faked ([0008](decisions/0008-named-successor.md)) |
 | A VPN built into the app | It adds little over an ordinary VPN, and a gap would leak an address the user thinks is hidden ([0010](decisions/0010-relays-and-ip-addresses.md)) |
 | A second voice codec, or codec plugins | More code that reads untrusted data, for little gain ([0011](decisions/0011-replaceable-voice-codec.md)) |

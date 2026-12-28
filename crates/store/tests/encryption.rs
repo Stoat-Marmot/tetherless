@@ -83,33 +83,25 @@ fn a_planted_wal_file_is_refused() {
     ));
 }
 
-/// Profiles made before some columns existed still open, and gain them.
+/// Its messages do not say what they come after, and its friends' apps would not understand ours. The
+/// version that made it must still be able to use it.
 #[test]
-fn a_profile_from_an_older_version_is_updated() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = tetherless_store::open(dir.path(), None).unwrap();
-    db.execute_batch(
-        "DROP INDEX posts_by_author;
-         ALTER TABLE posts DROP COLUMN author;
-         ALTER TABLE answered DROP COLUMN lacking;
-         ALTER TABLE requests DROP COLUMN lacking;
-         INSERT INTO answered VALUES (x'01', x'02', 3);
-         INSERT INTO requests VALUES (x'01', x'02');
-         INSERT INTO posts (id, step, received, state) VALUES (x'01', x'02', 3, 1);",
-    )
-    .unwrap();
-    drop(db);
-    for _ in 0..2 {
+fn a_profile_from_another_version_is_left_alone() {
+    for (format, old) in [(0, true), (1, true), (3, false)] {
+        let dir = tempfile::tempdir().unwrap();
         let db = tetherless_store::open(dir.path(), None).unwrap();
-        let old: bool = db
-            .query_row("SELECT author IS NULL FROM posts", [], |r| r.get(0))
-            .unwrap();
-        assert!(old);
-        for table in ["answered", "requests"] {
-            let lacking = format!("SELECT lacking FROM {table}");
-            let lacking: i64 = db.query_row(&lacking, [], |r| r.get(0)).unwrap();
-            assert_eq!(lacking, 0, "{table}");
+        db.pragma_update(None, "user_version", format).unwrap();
+        db.execute_batch("DROP TABLE messages").unwrap();
+        drop(db);
+        let before = fs::read(dir.path().join("profile.db")).unwrap();
+        for _ in 0..2 {
+            match tetherless_store::open(dir.path(), None) {
+                Err(Error::OldFormat) => assert!(old),
+                Err(Error::NewerFormat) => assert!(!old),
+                other => panic!("{other:?}"),
+            }
         }
+        assert!(before == fs::read(dir.path().join("profile.db")).unwrap());
     }
 }
 

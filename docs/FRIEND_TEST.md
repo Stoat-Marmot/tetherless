@@ -4,6 +4,8 @@ About 20 minutes, with both of you on different home connections and on a call i
 
 This is an experimental text window, not the finished app. Send only throwaway messages. The relay company, n0, can see both your IP addresses and when you connect, but not your messages.
 
+Both of you need the same version of the program.
+
 ## Start
 
 1. Put `tetherless.exe` in a new folder and double-click it.
@@ -25,7 +27,7 @@ This is an experimental text window, not the finished app. Send only throwaway m
 | 6 | Friend | `/quit` | The window closes |
 | 7 | Host | Send a message, then `/history` | It says `waiting` |
 | 8 | Friend | Open the program again | The message arrives, and `waiting` goes away for the host. `/members` still shows the host as `(verified)` |
-| 9 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive. Note how long it takes |
+| 9 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive. `/history` shows them in the same order for both of you, and may say `(arrived late)`. Note how long it takes |
 | 10 | Host | `/remove WHO`, then send a message | The friend is told, and does not see the message |
 
 ## Measure the speed

@@ -10,7 +10,7 @@ use tetherless_client::{Engine, Marks, Node};
 use tetherless_net::Relays;
 use tokio::time::sleep;
 
-use crate::view::{Link, State, chat, home};
+use crate::view::{Link, PAGE, State, chat, home};
 
 async fn open(dir: &TempDir, relays: &RelayMap) -> Node {
     let marks = Marks::Folder(dir.path().join("marks"));
@@ -29,7 +29,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn texts(node: &Node) -> Vec<String> {
-    chat(node)
+    chat(node, None)
         .unwrap()
         .lines
         .into_iter()
@@ -38,7 +38,7 @@ fn texts(node: &Node) -> Vec<String> {
 }
 
 fn last_state(node: &Node) -> Option<State> {
-    chat(node).unwrap().lines.last().unwrap().state
+    chat(node, None).unwrap().lines.last().unwrap().state
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -102,6 +102,21 @@ async fn two_windows_chat() {
     until("the missed message", || texts(&b).len() == 3).await;
     until("a hears so", || last_state(&a) == Some(State::Reached)).await;
 
+    // A clock that is an hour ahead must not make a message look like it came from the future.
+    b.with(|e| e.clock_offset = 3600);
+    b.send("from the future").unwrap();
+    until("it arrives", || texts(&a).len() == 4).await;
+    let marked = |n: &Node| -> Vec<bool> {
+        let lines = chat(n, None).unwrap().lines;
+        lines.iter().map(|l| l.clocks_differ).collect()
+    };
+    assert_eq!(marked(&a), [false, false, false, true]);
+    assert_eq!(
+        marked(&b),
+        [false; 4],
+        "it arrived there when it was written"
+    );
+
     // Removed: they can still read, but the box to write in goes away.
     a.with(|e| e.remove(bob)).unwrap();
     until("b is told", || !home(&b).unwrap().can_write).await;
@@ -112,26 +127,36 @@ async fn two_windows_chat() {
             .unwrap()
             .contains("no longer in this group")
     );
-    assert_eq!(texts(&b).len(), 3);
+    assert_eq!(texts(&b).len(), 4);
     a.stop().await;
     b.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_long_chat_shows_its_end() {
+async fn a_long_chat_loads_a_page_at_a_time() {
     let (relays, _url, _relay) = run_relay_server().await.unwrap();
     let dir = TempDir::new().unwrap();
     let a = open(&dir, &relays).await;
     a.with(|e| e.create_community()).unwrap();
-    let last = crate::view::MAX_LINES + 2;
+    let last = 4 * PAGE;
     for n in 0..=last {
         a.send(&n.to_string()).unwrap();
     }
-    let shown = chat(&a).unwrap();
-    assert_eq!(shown.lines.len(), crate::view::MAX_LINES);
-    assert_eq!(shown.older, 3);
-    assert_eq!(shown.lines[0].text, "3");
-    assert_eq!(shown.lines.last().unwrap().text, last.to_string());
+    // However far up they go, the window never gets the whole chat.
+    let mut around = None;
+    for (first, length, older, newer) in [
+        (3 * PAGE + 1, PAGE, true, false),
+        (2 * PAGE + 1, 2 * PAGE, true, false),
+        (PAGE + 1, 2 * PAGE + 1, true, true),
+        (1, 2 * PAGE + 1, true, true),
+        (0, PAGE + 2, false, true),
+    ] {
+        let shown = chat(&a, around).unwrap();
+        assert_eq!(shown.lines[0].text, first.to_string());
+        assert_eq!(shown.lines.len(), length);
+        assert_eq!((shown.older, shown.newer), (older, newer));
+        around = Some(shown.lines[0].number);
+    }
     a.stop().await;
 }
 
@@ -193,6 +218,7 @@ fn the_window_may_do_very_little() {
         serde_json::json!([
             "allow-home",
             "allow-messages",
+            "allow-saw-late",
             "allow-send",
             "core:event:allow-listen",
             "core:event:allow-unlisten"

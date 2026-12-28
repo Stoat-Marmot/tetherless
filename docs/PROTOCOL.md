@@ -95,6 +95,31 @@ After a split, someone who comes back may ask for a copy of a message they have 
 
 Someone who really missed the message therefore waits for one more exchange with the author. The author says this once for as long as it can still reach them. An app that needs the message repeats its request each week for up to seven weeks, in case the author has gone offline. If it was closed for longer than that, it asks once more when it opens.
 
+### Message order
+Apps that have the same messages show them in the same order, whatever order they arrived in ([decision](decisions/0012-message-order.md)).
+
+- Each message names up to 8 of the latest messages its author's app had. It is always shown below those, so an answer never appears above its question. The names are hashes of whole messages, so two messages can never each claim to come after the other.
+- A message's time is when it was written, by its author's clock. If a message it comes after has a later time, it takes that time instead, and goes just below.
+- If two messages would be in the same place, the date their authors gave decides, and then the hash. Both are the same everywhere.
+- When a message arrived never affects the order, since that differs between devices.
+- If something a message names arrives later, the message moves below it, and so does whatever follows.
+- A message is marked as late if it goes above one that was here at least a minute earlier.
+
+Each message also says the latest time its author's app had seen in anyone else's message, or when their invite was made if there was none. Whoever made the group may have neither. Then a wrong date counts as the earliest time there is, since theirs were the first messages. If someone who had a message wrote more than 7 days before its date, that date is wrong, and what its author had seen is used instead. Someone who wrote from before what the author had seen proves nothing, since their own clock is slow. The date the author gave is still saved, and is shown as before.
+
+A clock that is ahead still puts messages in the wrong place if:
+
+- it is up to 7 days ahead,
+- two people's clocks are ahead at once, or
+- nobody has answered yet.
+
+An altered app can also avoid the rule by lying about what it has seen. Even then, the order is the same for everyone with the same messages.
+
+An altered app can send two different messages with one ID. Everyone keeps both, so nobody sees a different one from the rest.
+
+### Messages from a newer version
+What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again after an update. Other damaged contents are ignored.
+
 ### Limits
 - Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that.
 - Messages a device cannot read have no known author, so they share one limit of 10,000. Messages from before someone joined, or while they were out, have a separate limit of the same size.
@@ -126,7 +151,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - If the inviter has not heard about a change that outranks theirs, the invite is on the losing side of a split and does not count, so the new person needs another one.
 
 ## Storage
-- One SQLCipher database per profile, with a random key. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- One SQLCipher database per profile, with a random key. It says which version of the format it uses, and an app leaves a profile from another version unchanged. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
@@ -147,11 +172,8 @@ Message keys must never be used twice, which an old copy of a profile could do.
 A first window exists. It can chat in a group that the command-line client made or joined. The rest of this section is still planned.
 
 ### Message order and late messages
-For now, the command-line client and the first desktop window both show messages in the order they arrive. The desktop app will do this instead:
+The order, marking late messages and loading older ones are [built](#message-order). Still to come:
 
-- Each message names the latest messages its sender had seen. It is always shown after those, so a reply never appears above what it answers.
-- Otherwise messages are ordered by the time they were written. Clocks can be wrong or faked, so a time in the future counts as the time it arrived.
-- A message that arrives late goes where it belongs, marked with both times. A notice at the bottom of the chat points to it, so nobody misses it.
 - After being away, a person sees a divider above what they missed.
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
 
@@ -172,7 +194,7 @@ There are no accounts: a person is their identity key.
 ### Profiles and versions
 - Encrypted backups, and moving to another PC ([decision](decisions/0006-backup-and-recovery.md)).
 - Apps tell each other their version when they connect, and an old one gets a clear answer.
-- Everything signed, saved or sent says which version and encryption it uses, so the group can move to stronger encryption later. It can never move back to weaker.
+- Message contents, saved profiles, steps and invites already say which version they are. Everything signed, saved or sent will say which version and encryption it uses, so the group can move to stronger encryption later. It can never move back to weaker.
 
 ## Direct connections (M3)
 - Each app gets a second endpoint, **direct**, with an unrelated key. Its ID is given only to verified contacts, inside an encrypted message.

@@ -15,6 +15,8 @@ use rusqlite::Connection;
 pub use mark::{Mark, Marks, lock};
 pub use rusqlite;
 
+/// Goes up when saved data changes in a way that other versions of the app cannot use.
+const FORMAT: i64 = 2;
 const DATABASE: &str = "profile.db";
 const KEY: &str = "profile.key";
 const NEW_KEY: &str = "profile.key.new";
@@ -39,6 +41,12 @@ pub enum Error {
     BadKey,
     #[error("an unexpected {WAL} file is next to the profile, so it may have been tampered with")]
     UnexpectedWal,
+    #[error(
+        "this profile was made by an older test version, which can still open it. This version needs a new profile"
+    )]
+    OldFormat,
+    #[error("this profile was made by a newer version of the app. Update to open it")]
+    NewerFormat,
     #[error("the database library was built without encryption")]
     NotEncrypted,
     #[error("this profile, or a copy of it, is already open")]
@@ -73,27 +81,6 @@ pub fn mls_storage(db: &Connection) -> MlsStorage<'_> {
 /// Throws away unused joining keys, so nobody can add us with one that an old copy already used.
 pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
     db.execute("DELETE FROM openmls_key_packages", [])?;
-    Ok(())
-}
-
-/// Adds what profiles made by older versions lack.
-fn add_columns(db: &Connection) -> Result<(), Error> {
-    for (table, column, kind) in [
-        ("posts", "author", "BLOB"),
-        ("answered", "lacking", "INTEGER NOT NULL DEFAULT 0"),
-        ("requests", "lacking", "INTEGER NOT NULL DEFAULT 0"),
-        ("contacts", "since", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        let missing: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1))
-             AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-            [table, column],
-            |r| r.get(0),
-        )?;
-        if missing {
-            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-        }
-    }
     Ok(())
 }
 
@@ -133,8 +120,16 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
     if version.is_none_or(|v| v.is_empty()) {
         return Err(Error::NotEncrypted);
     }
-    db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+    let tables: i64 = db
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
         .map_err(|_| Error::Locked)?;
+    // Before anything is changed, so the version that made it can still use it.
+    match db.pragma_query_value(None, "user_version", |r| r.get(0))? {
+        FORMAT => {}
+        0 if tables == 0 => db.pragma_update(None, "user_version", FORMAT)?,
+        i64::MIN..FORMAT => return Err(Error::OldFormat),
+        _ => return Err(Error::NewerFormat),
+    }
     // Overwrite deleted rows, so used-up message keys do not linger in free pages.
     db.pragma_update(None, "secure_delete", "ON")?;
     // Reuses one journal file, because creating and deleting it for every save is slow.
@@ -145,7 +140,6 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
     SqliteStorageProvider::<Json, _>::new(&mut db)
         .run_migrations()
         .map_err(|_| Error::Migration)?;
-    add_columns(&db)?;
     db.execute_batch(include_str!("schema.sql"))?;
     Ok(db)
 }

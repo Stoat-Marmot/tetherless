@@ -1,0 +1,754 @@
+//! Where each message goes in the chat.
+//!
+//! Devices with the same messages must show them in the same order, whatever order they arrived in.
+//! So a message's place depends only on the messages themselves, and never on when or how they came.
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use tetherless_core::MemberId;
+use tetherless_store::rusqlite;
+
+/// How many of the latest messages each new one names. It goes below the last of them, and so below
+/// everything else its sender had.
+pub const MAX_AFTER: usize = 8;
+
+/// A message counts as late if something below it was already here this many seconds earlier.
+const LATE_SECONDS: i64 = 60;
+
+/// A date is wrong if someone who had the message wrote this many seconds before it. With less,
+/// someone whose own clock is a few days slow would seem to prove that everyone else's is wrong.
+const WRONG_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// Names one message. It covers everything in it, including what it names itself, so no two messages
+/// can ever each claim to come after the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Tag(pub [u8; 32]);
+
+/// A text message as its author wrote it. The ID must stay first: the database finds copies of a
+/// message by how it starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Text {
+    pub id: [u8; 16],
+    pub sent: u64,
+    /// The latest time among other people's messages that the author's app had, or when they were
+    /// invited if it had none. If `sent` turns out to be wrong, this is used instead. Whoever made
+    /// the group may have neither, and then their message was one of the first.
+    pub seen: Option<u64>,
+    /// The latest messages the author's app had.
+    pub after: Vec<Tag>,
+    pub text: String,
+}
+
+impl Text {
+    pub fn tag(&self, author: MemberId) -> Tag {
+        let whole = postcard::to_allocvec(self).expect("a message always encodes");
+        let hash = Sha256::new_with_prefix(b"tetherless/message/0\0")
+            .chain_update(author.0)
+            .chain_update(whole);
+        Tag(hash.finalize().into())
+    }
+}
+
+/// Messages are shown from the lowest place to the highest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    /// When it was written, or the time of a message it comes after if that is later.
+    pub at: i64,
+    /// Counts up along messages that got their time from the one before.
+    pub turn: i64,
+    /// Both of these only settle ties.
+    pub sent: i64,
+    pub tag: Tag,
+}
+
+impl Place {
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            at: row.get(0)?,
+            turn: row.get(1)?,
+            sent: row.get(2)?,
+            tag: Tag(row.get(3)?),
+        })
+    }
+
+    /// Moves down, if needed, to be below `other`.
+    fn go_below(&mut self, other: &Self) {
+        (self.at, self.turn) = (self.at, self.turn).max((other.at, other.turn + 1));
+    }
+}
+
+/// What a message says about time.
+#[derive(Clone, Copy, Debug)]
+struct Dates {
+    sent: i64,
+    seen: Option<i64>,
+    /// Someone who had it wrote long before `sent`.
+    wrong: bool,
+}
+
+impl Dates {
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            sent: row.get(0)?,
+            seen: row.get(1)?,
+            wrong: row.get(2)?,
+        })
+    }
+
+    /// When it counts as written.
+    fn at(&self) -> i64 {
+        if self.wrong {
+            self.seen.unwrap_or(0)
+        } else {
+            self.sent
+        }
+    }
+
+    /// Whether this one, which names `other`, shows that the date of `other` is wrong.
+    ///
+    /// Not if it is from before what the author of `other` had seen. Then its own clock is slow.
+    fn disproves(&self, other: &Self) -> bool {
+        let by = |time: i64| {
+            time < other.sent.saturating_sub(WRONG_SECONDS) && time >= other.seen.unwrap_or(0)
+        };
+        // Someone whose clock is ahead may write several in a row, so what is known about the last
+        // of them counts for those before it. `sent` still counts too, or what one message shows
+        // could change, and then the order would depend on what arrived first.
+        by(self.sent) || by(self.at())
+    }
+}
+
+/// Where a new message was put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Added {
+    pub number: i64,
+    pub late: bool,
+}
+
+/// The latest messages that no other one names yet. A new message names these.
+pub fn newest(db: &Connection) -> rusqlite::Result<Vec<Tag>> {
+    db.prepare_cached(
+        "SELECT tag FROM messages WHERE newest = 1
+         ORDER BY at DESC, turn DESC, sent DESC, tag DESC LIMIT ?1",
+    )?
+    .query_map([MAX_AFTER as i64], |r| r.get(0).map(Tag))?
+    .collect()
+}
+
+/// The latest time among messages from anyone but `me`.
+pub fn seen(db: &Connection, me: MemberId) -> rusqlite::Result<Option<u64>> {
+    // Looks up each author in turn, so it does not read the messages of someone who wrote thousands.
+    let latest: Option<i64> = db
+        .prepare_cached(
+            "WITH RECURSIVE who (person) AS (
+                 SELECT min(author) FROM messages
+                 UNION ALL
+                 SELECT (SELECT min(author) FROM messages WHERE author > person)
+                 FROM who WHERE person IS NOT NULL)
+             SELECT max((SELECT max(at) FROM messages WHERE author = person))
+             FROM who WHERE person IS NOT NULL AND person != ?1",
+        )?
+        .query_row([me.0], |r| r.get(0))?;
+    Ok(latest.map(|at| at as u64))
+}
+
+/// Saves a message in its place. Returns nothing if we already had it.
+///
+/// An altered app can send two different messages with one ID. Both are kept, or people would see
+/// whichever reached them first.
+pub fn add(
+    db: &Connection,
+    author: MemberId,
+    message: &Text,
+    arrived: u64,
+) -> rusqlite::Result<Option<Added>> {
+    let tag = message.tag(author);
+    let have = "SELECT EXISTS (SELECT 1 FROM messages WHERE tag = ?1)";
+    if db.query_row(have, [tag.0], |r| r.get(0))? {
+        return Ok(None);
+    }
+    for before in &message.after {
+        db.prepare_cached("INSERT OR IGNORE INTO follows (before, tag) VALUES (?1, ?2)")?
+            .execute([before.0, tag.0])?;
+        db.prepare_cached("UPDATE messages SET newest = 0 WHERE tag = ?1 AND newest = 1")?
+            .execute([before.0])?;
+    }
+    let time = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+    let mut dates = Dates {
+        sent: time(message.sent),
+        seen: message.seen.map(time),
+        wrong: false,
+    };
+    dates.wrong = db
+        .prepare_cached(
+            "SELECT sent, seen, wrong FROM follows
+             JOIN messages ON messages.tag = follows.tag WHERE before = ?1",
+        )?
+        .query_map([tag.0], Dates::read)?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|follower| follower.disproves(&dates));
+    // Before this one has a place, so that all the others are still in order among themselves.
+    let corrected = correct_dates(db, tag, dates)?;
+    place_again(db, corrected)?;
+
+    let place = work_out(db, tag, dates)?;
+    let arrived = time(arrived);
+    db.prepare_cached(
+        "INSERT INTO messages
+             (author, id, sent, seen, wrong, text, tag, at, turn, arrived, newest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+             NOT EXISTS (SELECT 1 FROM follows WHERE before = ?7))",
+    )?
+    .execute(params![
+        author.0,
+        message.id,
+        dates.sent,
+        dates.seen,
+        dates.wrong,
+        message.text,
+        tag.0,
+        place.at,
+        place.turn,
+        arrived
+    ])?;
+    let number = db.last_insert_rowid();
+    place_again(db, followers(db, tag)?.into_iter().collect())?;
+
+    // Only now, since the messages below it may have been above it before they moved.
+    let late: bool = db
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             WHERE (at, turn, sent, tag) > (?1, ?2, ?3, ?4) AND arrived <= ?5)",
+        )?
+        .query_row(
+            params![
+                place.at,
+                place.turn,
+                place.sent,
+                tag.0,
+                arrived.saturating_sub(LATE_SECONDS)
+            ],
+            |r| r.get(0),
+        )?;
+    if late {
+        db.prepare_cached("UPDATE messages SET late = 1 WHERE seq = ?1")?
+            .execute([number])?;
+    }
+    Ok(Some(Added { number, late }))
+}
+
+/// Marks the messages whose date is shown to be wrong by a new one, or by another of these. Returns
+/// where they are now.
+fn correct_dates(db: &Connection, tag: Tag, dates: Dates) -> rusqlite::Result<BTreeSet<Place>> {
+    let mut corrected = BTreeSet::new();
+    let mut check = vec![(tag, dates)];
+    while let Some((tag, dates)) = check.pop() {
+        let named: Vec<(Dates, Place)> = db
+            .prepare_cached(
+                "SELECT at, turn, sent, messages.tag, seen FROM follows
+                 JOIN messages ON messages.tag = before WHERE follows.tag = ?1 AND wrong = 0",
+            )?
+            .query_map([tag.0], |r| {
+                let place = Place::read(r)?;
+                let dates = Dates {
+                    sent: place.sent,
+                    seen: r.get(4)?,
+                    wrong: false,
+                };
+                Ok((dates, place))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (mut named, place) in named {
+            if dates.disproves(&named) {
+                named.wrong = true;
+                db.prepare_cached("UPDATE messages SET wrong = 1 WHERE tag = ?1")?
+                    .execute([place.tag.0])?;
+                corrected.insert(place);
+                check.push((place.tag, named));
+            }
+        }
+    }
+    Ok(corrected)
+}
+
+/// Its place, below everything it names that we have.
+fn work_out(db: &Connection, tag: Tag, dates: Dates) -> rusqlite::Result<Place> {
+    let mut place = Place {
+        at: dates.at(),
+        turn: 0,
+        sent: dates.sent,
+        tag,
+    };
+    let mut named = db.prepare_cached(
+        "SELECT at, turn, sent, messages.tag FROM follows
+         JOIN messages ON messages.tag = before WHERE follows.tag = ?1",
+    )?;
+    for before in named.query_map([tag.0], Place::read)? {
+        place.go_below(&before?);
+    }
+    Ok(place)
+}
+
+/// Where the messages that name this one are now.
+fn followers(db: &Connection, tag: Tag) -> rusqlite::Result<Vec<Place>> {
+    db.prepare_cached(
+        "SELECT at, turn, sent, messages.tag FROM follows
+         JOIN messages ON messages.tag = follows.tag WHERE before = ?1",
+    )?
+    .query_map([tag.0], Place::read)?
+    .collect()
+}
+
+/// Works out the places of these again, then of whatever names those that moved, and so on.
+fn place_again(db: &Connection, mut waiting: BTreeSet<Place>) -> rusqlite::Result<()> {
+    // Highest first, by where they are now. Whatever names a message is below it, so by the time we
+    // reach one, everything it comes after has been moved, and each moves only once.
+    while let Some(old) = waiting.pop_first() {
+        let dates = db
+            .prepare_cached("SELECT sent, seen, wrong FROM messages WHERE tag = ?1")?
+            .query_row([old.tag.0], Dates::read)?;
+        let new = work_out(db, old.tag, dates)?;
+        if new != old {
+            db.prepare_cached("UPDATE messages SET at = ?2, turn = ?3 WHERE tag = ?1")?
+                .execute(params![new.tag.0, new.at, new.turn])?;
+            waiting.extend(followers(db, old.tag)?);
+        }
+    }
+    Ok(())
+}
+
+/// Part of the chat: where it starts and how long it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub first: Place,
+    pub length: usize,
+    /// Whether there are any before it.
+    pub older: bool,
+}
+
+/// Finds up to `before` messages before number `around`, then that one and up to `after` more.
+/// Without `around`, finds the last `before` messages.
+pub fn part(
+    db: &Connection,
+    around: Option<i64>,
+    before: usize,
+    after: usize,
+) -> rusqlite::Result<Option<Part>> {
+    let around = match around {
+        Some(number) => db
+            .query_row(
+                "SELECT at, turn, sent, tag FROM messages WHERE seq = ?1",
+                [number],
+                Place::read,
+            )
+            .optional()?,
+        None => None,
+    };
+    let sql = |which| {
+        format!(
+            "SELECT at, turn, sent, tag FROM messages {which}
+             ORDER BY at DESC, turn DESC, sent DESC, tag DESC LIMIT ?1"
+        )
+    };
+    let limit = i64::try_from(before).unwrap_or(i64::MAX).saturating_add(1);
+    let mut found: Vec<Place> = match &around {
+        Some(p) => db
+            .prepare_cached(&sql("WHERE (at, turn, sent, tag) < (?2, ?3, ?4, ?5)"))?
+            .query_map(params![limit, p.at, p.turn, p.sent, p.tag.0], Place::read)?
+            .collect::<Result<_, _>>()?,
+        None => db
+            .prepare_cached(&sql(""))?
+            .query_map([limit], Place::read)?
+            .collect::<Result<_, _>>()?,
+    };
+    let older = found.len() > before;
+    found.truncate(before);
+    let rest = around.map_or(0, |_| after.saturating_add(1));
+    Ok(found.last().copied().or(around).map(|first| Part {
+        first,
+        length: found.len().saturating_add(rest),
+        older,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    const ANN: MemberId = MemberId([1; 32]);
+    const BEN: MemberId = MemberId([2; 32]);
+
+    /// Only the tables, in memory, since the random test makes hundreds.
+    fn new() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../store/src/schema.sql"))
+            .unwrap();
+        db
+    }
+
+    fn write(n: u32, sent: u64, after: Vec<Tag>) -> Text {
+        let mut id = [0; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        let text = n.to_string();
+        Text {
+            id,
+            sent,
+            seen: None,
+            after,
+            text,
+        }
+    }
+
+    /// Follows what these say, and has seen all of it.
+    fn answer(n: u32, sent: u64, seen: u64, after: &[&Text]) -> Text {
+        Text {
+            seen: Some(seen),
+            ..write(n, sent, after.iter().map(|m| m.tag(ANN)).collect())
+        }
+    }
+
+    /// Adds them in every order, and checks that the chat is the same each time.
+    fn in_any_order(messages: &[Text]) -> Vec<String> {
+        fn each(left: &[&Text], done: &mut Vec<Text>, chats: &mut Vec<Vec<String>>) {
+            if left.is_empty() {
+                let db = new();
+                for m in &*done {
+                    add(&db, ANN, m, 0).unwrap();
+                }
+                chats.push(shown(&db));
+            }
+            for (i, m) in left.iter().enumerate() {
+                let rest = [&left[..i], &left[i + 1..]].concat();
+                done.push((*m).clone());
+                each(&rest, done, chats);
+                done.pop();
+            }
+        }
+        let mut chats = Vec::new();
+        let all: Vec<&Text> = messages.iter().collect();
+        each(&all, &mut Vec::new(), &mut chats);
+        assert!(chats.iter().all(|c| *c == chats[0]), "{chats:?}");
+        chats.remove(0)
+    }
+
+    /// Two in a row from someone ten years ahead, then a normal answer. Someone who had none of it
+    /// wrote last.
+    #[test]
+    fn a_wrong_date_does_not_spoil_what_comes_later() {
+        let early = write(1, 100 * DAY, vec![]);
+        let fast = answer(2, 4000 * DAY, 100 * DAY, &[&early]);
+        let again = answer(3, 4000 * DAY + 5, 100 * DAY, &[&fast]);
+        let normal = answer(4, 101 * DAY, 4000 * DAY, &[&again]);
+        let newcomer = write(5, 103 * DAY, vec![]);
+        let chat = [early, fast, again, normal, newcomer];
+        assert_eq!(in_any_order(&chat), ["1", "2", "3", "4", "5"]);
+        assert_eq!(in_any_order(&chat[..3]), ["1", "2", "3"]);
+    }
+
+    /// Nobody had written before them, and nobody invited them, so nothing says when it was.
+    #[test]
+    fn whoever_made_the_group_can_have_a_wrong_date_too() {
+        let first = write(1, 4000 * DAY, vec![]);
+        let second = write(2, 4000 * DAY + 5, vec![first.tag(ANN)]);
+        let answer = answer(3, 101 * DAY, 4000 * DAY, &[&second]);
+        let newcomer = write(4, 103 * DAY, vec![]);
+        let chat = [first, second, answer, newcomer];
+        assert_eq!(in_any_order(&chat), ["1", "2", "3", "4"]);
+    }
+
+    /// Whoever is slow follows a message with a good date, and must not seem to correct it.
+    #[test]
+    fn a_slow_clock_does_not_move_other_messages() {
+        for (seen, slow) in [(98, 20), (92, 94), (92, 93)] {
+            let early = write(1, seen * DAY, vec![]);
+            let good = answer(2, 100 * DAY, seen * DAY, &[&early]);
+            let slow = answer(3, slow * DAY, 100 * DAY, &[&good]);
+            let other = write(4, 99 * DAY, vec![]);
+            let order = in_any_order(&[early, good, slow, other]);
+            assert_eq!(order, ["1", "4", "2", "3"]);
+        }
+        // One second more than seven days, and it is the other clock that is wrong.
+        for (sent, wrong) in [(93 * DAY, false), (93 * DAY - 1, true)] {
+            let good = Dates {
+                sent: 100 * DAY as i64,
+                seen: Some(0),
+                wrong: false,
+            };
+            let by = Dates {
+                sent: sent as i64,
+                seen: None,
+                wrong: false,
+            };
+            assert_eq!(by.disproves(&good), wrong);
+        }
+    }
+
+    #[test]
+    fn what_others_wrote_counts_as_seen() {
+        let db = new();
+        assert_eq!(seen(&db, ANN).unwrap(), None);
+        add(&db, ANN, &write(1, 900, vec![]), 0).unwrap();
+        assert_eq!(seen(&db, ANN).unwrap(), None, "only our own");
+        add(&db, BEN, &write(2, 500, vec![]), 0).unwrap();
+        add(&db, MemberId([3; 32]), &write(3, 400, vec![]), 0).unwrap();
+        assert_eq!(seen(&db, ANN).unwrap(), Some(500));
+        assert_eq!(seen(&db, BEN).unwrap(), Some(900));
+    }
+
+    /// The answer, by a slightly slower clock, was above its question until the question came.
+    #[test]
+    fn a_late_question_is_marked() {
+        let question = write(1, 1030, vec![]);
+        let reply = write(2, 1010, vec![question.tag(ANN)]);
+        let db = new();
+        add(&db, BEN, &reply, 1010).unwrap();
+        let added = add(&db, ANN, &question, 1010 + 3600).unwrap().unwrap();
+        assert_eq!(shown(&db), ["1", "2"]);
+        assert!(added.late);
+    }
+
+    /// Only an altered app would do this. Everyone must still see the same.
+    #[test]
+    fn two_versions_of_one_message_are_both_shown() {
+        let one = write(1, 100, vec![]);
+        let other = Text {
+            sent: 900,
+            text: "other".into(),
+            ..one.clone()
+        };
+        assert_eq!(
+            in_any_order(&[one, other, write(2, 500, vec![])]),
+            ["1", "2", "other"]
+        );
+    }
+
+    #[test]
+    fn a_new_message_names_the_latest_ones() {
+        let db = new();
+        let all: Vec<_> = (0..MAX_AFTER as u32 + 3)
+            .map(|n| write(n, n.into(), vec![]))
+            .collect();
+        for m in &all {
+            add(&db, ANN, m, 0).unwrap();
+        }
+        let latest: Vec<_> = all
+            .iter()
+            .rev()
+            .take(MAX_AFTER)
+            .map(|m| m.tag(ANN))
+            .collect();
+        assert_eq!(newest(&db).unwrap(), latest);
+        let next = write(99, 0, latest);
+        add(&db, ANN, &next, 0).unwrap();
+        assert_eq!(shown(&db).last().unwrap(), "99", "below everything it had");
+    }
+
+    fn shown(db: &Connection) -> Vec<String> {
+        db.prepare("SELECT text FROM messages ORDER BY at, turn, sent, tag")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Both wrote in the same second, before either had the other's.
+    #[test]
+    fn a_tie_is_settled_the_same_way_everywhere() {
+        let messages = [(ANN, write(1, 100, vec![])), (BEN, write(2, 100, vec![]))];
+        let (a, b) = (new(), new());
+        for (author, m) in &messages {
+            add(&a, *author, m, 100).unwrap().unwrap();
+        }
+        for (author, m) in messages.iter().rev() {
+            add(&b, *author, m, 100).unwrap().unwrap();
+        }
+        assert_eq!(shown(&a), shown(&b));
+    }
+
+    /// The clock of whoever answers is an hour slow, and the question arrives last.
+    #[test]
+    fn an_answer_goes_below_its_question() {
+        let question = write(1, 5000, vec![]);
+        let answer = write(2, 1400, vec![question.tag(ANN)]);
+        let later = write(3, 1400, vec![answer.tag(BEN)]);
+        let db = new();
+        add(&db, BEN, &later, 1).unwrap();
+        add(&db, BEN, &answer, 1).unwrap();
+        add(&db, ANN, &question, 1).unwrap();
+        assert_eq!(shown(&db), ["1", "2", "3"]);
+        assert_eq!(newest(&db).unwrap(), [later.tag(BEN)]);
+    }
+
+    #[test]
+    fn only_what_went_above_older_arrivals_is_late() {
+        let db = new();
+        let put = |n, sent, arrived| {
+            let m = write(n, sent, vec![]);
+            add(&db, ANN, &m, arrived).unwrap().unwrap().late
+        };
+        assert!(!put(1, 1000, 1000));
+        assert!(!put(2, 990, 1059), "arrived within a minute");
+        assert!(put(3, 995, 1060));
+        assert!(!put(4, 1001, 9000), "nothing is below it");
+    }
+
+    #[test]
+    fn a_message_counts_once() {
+        let db = new();
+        let m = write(1, 5, vec![]);
+        assert!(add(&db, ANN, &m, 5).unwrap().is_some());
+        assert!(add(&db, ANN, &m, 6).unwrap().is_none());
+        assert!(add(&db, BEN, &m, 6).unwrap().is_some(), "someone else's");
+    }
+
+    /// A wrong or false time must not overflow anything, or move what does not follow it.
+    #[test]
+    fn a_time_at_the_end_of_the_calendar_is_safe() {
+        let db = new();
+        let far = write(1, u64::MAX, vec![]);
+        add(&db, ANN, &far, 10).unwrap();
+        add(&db, BEN, &write(2, u64::MAX, vec![far.tag(ANN)]), 11).unwrap();
+        add(&db, BEN, &write(3, 12, vec![]), 12).unwrap();
+        assert_eq!(shown(&db), ["3", "1", "2"]);
+    }
+
+    #[test]
+    fn pages_join_up_with_nothing_missing_or_repeated() {
+        let db = new();
+        for n in 0..25 {
+            // Several share a time.
+            add(&db, ANN, &write(n, u64::from(n / 4), vec![]), 0).unwrap();
+        }
+        let all: Vec<(i64, Place)> = db
+            .prepare("SELECT at, turn, sent, tag, seq FROM messages ORDER BY at, turn, sent, tag")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(4)?, Place::read(r)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let place = |wanted: Place| all.iter().position(|(_, p)| *p == wanted).unwrap();
+        let mut around = None;
+        for (at, length, older) in [(15, 10, true), (5, 13, true), (0, 8, false), (0, 3, false)] {
+            let part = part(&db, around, 10, 2).unwrap().unwrap();
+            assert_eq!(
+                (place(part.first), part.length, part.older),
+                (at, length, older)
+            );
+            around = Some(all[at].0);
+        }
+        let everything = part(&db, None, usize::MAX, usize::MAX).unwrap().unwrap();
+        assert_eq!((place(everything.first), everything.older), (0, false));
+        assert_eq!(part(&new(), None, 10, 10).unwrap(), None);
+    }
+
+    /// Each names the two before it, and the first arrives last. Otherwise a long chat could take
+    /// very long to rearrange.
+    #[test]
+    fn each_message_moves_only_once() {
+        let mut all: Vec<Text> = Vec::new();
+        for n in 0..12 {
+            let after = all.iter().rev().take(2).map(|m| m.tag(ANN)).collect();
+            all.push(write(n, if n == 0 { 1000 } else { n.into() }, after));
+        }
+        let db = new();
+        for m in &all[1..] {
+            add(&db, ANN, m, 0).unwrap();
+        }
+        let before = db.total_changes();
+        add(&db, ANN, &all[0], 0).unwrap();
+        assert_eq!(db.total_changes() - before, 12, "one added and 11 moved");
+    }
+
+    /// The same places, worked out in the simplest way: all of them again until nothing changes.
+    fn expected(all: &[Text]) -> Vec<String> {
+        let dates = |m: &Text, wrong| Dates {
+            sent: m.sent as i64,
+            seen: m.seen.map(|s| s as i64),
+            wrong,
+        };
+        let tags: Vec<Tag> = all.iter().map(|m| m.tag(ANN)).collect();
+        let mut wrong = vec![false; all.len()];
+        // Each message only names earlier ones, so going back once finds every wrong date.
+        for n in (0..all.len()).rev() {
+            wrong[n] = (n + 1..all.len()).any(|f| {
+                all[f].after.contains(&tags[n])
+                    && dates(&all[f], wrong[f]).disproves(&dates(&all[n], false))
+            });
+        }
+        let mut places: Vec<Place> = Vec::new();
+        for (n, m) in all.iter().enumerate() {
+            let dates = dates(m, wrong[n]);
+            let mut place = Place {
+                at: dates.at(),
+                turn: 0,
+                sent: dates.sent,
+                tag: tags[n],
+            };
+            for before in 0..n {
+                if m.after.contains(&tags[before]) {
+                    place.go_below(&places[before]);
+                }
+            }
+            places.push(place);
+        }
+        places.sort();
+        let text = |p: &Place| {
+            all[tags.iter().position(|t| *t == p.tag).unwrap()]
+                .text
+                .clone()
+        };
+        places.iter().map(text).collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        /// Each message follows some that came before it, with any clock at all. Whatever order they
+        /// arrive in, everyone ends up with the same chat, and nothing is above what it follows.
+        #[test]
+        fn any_order_of_arrival_gives_the_same_chat(
+            chat in prop::collection::vec(
+                // Times are in steps of four days, so some are close and others prove dates wrong.
+                (0u64..6, prop::option::of(0u64..6),
+                    prop::collection::vec(any::<prop::sample::Index>(), 0..3)), 1..14),
+            mix in any::<[u32; 14]>(),
+        ) {
+            let mut all: Vec<Text> = Vec::new();
+            for (n, (sent, seen, after)) in chat.iter().enumerate() {
+                let after = after.iter().filter(|_| n > 0);
+                let after = after.map(|i| all[i.index(n)].tag(ANN)).collect();
+                let seen = seen.map(|s| s * 4 * DAY);
+                all.push(Text { seen, ..write(n as u32, sent * 4 * DAY, after) });
+            }
+            let mut mixed: Vec<_> = all.iter().collect();
+            mixed.sort_by_key(|m| mix[m.text.parse::<usize>().unwrap()]);
+            let (a, b) = (new(), new());
+            for m in &all {
+                add(&a, ANN, m, 0).unwrap();
+            }
+            for m in mixed {
+                add(&b, ANN, m, 0).unwrap();
+            }
+            let order = shown(&a);
+            prop_assert_eq!(&order, &expected(&all));
+            prop_assert_eq!(&order, &shown(&b));
+            prop_assert_eq!(newest(&a).unwrap(), newest(&b).unwrap());
+            let at = |t: &Tag| {
+                let of = all.iter().find(|m| m.tag(ANN) == *t).unwrap();
+                order.iter().position(|o| *o == of.text).unwrap()
+            };
+            for m in &all {
+                for before in &m.after {
+                    prop_assert!(at(before) < at(&m.tag(ANN)));
+                }
+            }
+        }
+    }
+}

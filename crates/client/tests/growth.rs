@@ -140,6 +140,13 @@ fn everyday(a: &mut Peer, b: &mut Peer) -> Times {
     // In the order they were sent.
     arriving.reverse();
     time(&mut times, "receiving", || take(a, arriving.pop().unwrap()));
+    time(&mut times, "showing the last page", || {
+        a.engine.page(None, 100, 0).unwrap()
+    });
+    let first = a.engine.page(None, usize::MAX, 0).unwrap().messages[0].number;
+    time(&mut times, "showing the first page", || {
+        a.engine.page(Some(first), 100, 100).unwrap()
+    });
     let mut have = a.engine.post_ids().unwrap();
     for _ in 0..3 {
         have.pop_first().unwrap();
@@ -169,18 +176,20 @@ fn add_history(peer: &Peer, ids: std::ops::Range<u32>, still_carried: bool) {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO messages (author, id, sent, text, held) VALUES (?1, ?2, ?3, ?4, 1)",
+            "INSERT INTO messages (author, id, sent, text, held, tag, at, turn, arrived, newest)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?3, 0, ?3, 0)",
             params![
                 peer.id().0,
                 &id[..16],
                 received as i64,
-                "An ordinary message."
+                "An ordinary message.",
+                id
             ],
         )
         .unwrap();
         db.execute(
             "INSERT INTO sent (post, message, step) VALUES (?1, ?2, ?3)",
-            params![id, [&[0], &id[..], &[7; 27]].concat(), step.0],
+            params![id, [&[1, 0], &id[..], &[7; 27]].concat(), step.0],
         )
         .unwrap();
     }
@@ -214,18 +223,11 @@ fn this_weeks_messages_do_not_slow_down_new_ones() {
     let after = everyday(a, b);
     // Finding what a peer lacks reads every ID, so eight times as many may take eight times as
     // long, or a bit more once they no longer fit in memory close to the processor.
-    compare(
-        "messages this week",
-        &before[..2].to_vec(),
-        &after[..2].to_vec(),
-        3,
-    );
-    compare(
-        "messages this week",
-        &before[2..].to_vec(),
-        &after[2..].to_vec(),
-        20,
-    );
+    let slower = |(job, _): &(&str, Duration)| ["finding", "cleaning up"].contains(job);
+    for (all, times) in [(false, 3), (true, 20)] {
+        let pick = |t: &Times| t.iter().copied().filter(|t| slower(t) == all).collect();
+        compare("messages this week", &pick(&before), &pick(&after), times);
+    }
 }
 
 #[test]

@@ -9,12 +9,28 @@ use tetherless_fuzz::{damage, variant};
 
 static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let real = vec![
-        variant(0, &([7u8; 16], 1_800_000_000u64, "hello")),
+        variant(
+            0,
+            &(
+                [7u8; 16],
+                1_800_000_000u64,
+                Some(1_700_000_000u64),
+                vec![[6u8; 32]; 2],
+                "hello",
+            ),
+        ),
         variant(1, &([7u8; 32], "https://relay.example/", 1_800_000_000u64)),
         variant(2, &vec![[7u8; 32]; 3]),
         variant(
             3,
-            &([7u8; 16], 1_800_000_000u64, "hello", vec![[7u8; 32]; 2]),
+            &(
+                [7u8; 16],
+                1_800_000_000u64,
+                None::<u64>,
+                vec![[6u8; 32]; 2],
+                "hello",
+                vec![[7u8; 32]; 2],
+            ),
         ),
         variant(
             4,
@@ -26,6 +42,8 @@ static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         ),
         variant(5, &([7u8; 32], vec![[7u8; 32]; 2])),
     ];
+    // Each starts with the version of the format.
+    let real: Vec<Vec<u8>> = real.into_iter().map(|c| [vec![1], c].concat()).collect();
     for content in &real {
         assert_eq!(reencode_content(content).as_ref(), Some(content));
     }
