@@ -135,3 +135,4 @@ Fix it, add a test, and add a line here.
 | An older refresh of the window could replace a newer one, so a new message vanished until the next | Two things at once |
 | The window could go on saying a message had reached someone after a split was repaired, though it was waiting again | Fails quietly |
 | The window said a message was waiting for up to 2 seconds after it had arrived | Arrives late |
+| A crash of the desktop window left a report on the disk, which may hold chat text, until the app was next closed normally | Stops halfway |

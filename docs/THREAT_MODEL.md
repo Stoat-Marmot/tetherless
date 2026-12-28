@@ -52,6 +52,7 @@ One group of friends, not a public service. No independent audit has been arrang
 - A PC clock that is far ahead can delete undelivered messages and old keys early. One that stays far behind for over a day can too, once it is corrected.
 - Old group keys are kept for 7 days after they are replaced, or longer if the app is closed, up to the last 30 epochs, so members can recover from splits. This weakens forward secrecy.
 - Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but is not expected to be able to forge group messages, which use ML-DSA-44.
-- The desktop app, which is still being built, draws its window with Microsoft's WebView2. The app blocks its web traffic, but it still makes a short connection of its own when it starts, so Microsoft can probably tell that this PC opened something. Its crash reporter is also still on, and a crash report could contain chat text.
+- The desktop app, which is still being built, draws its window with Microsoft's WebView2. The app blocks its web traffic, crash reports and usage reports. But now and then, when a window opens, WebView2 asks Microsoft for the name and picture of the account signed in to Windows. So Microsoft can tell that this account opened something that uses WebView2.
+- If the desktop app crashes or is forced to close, a crash report that may hold chat text can stay on the disk, unencrypted, until the app is next opened.
 - The post-quantum MLS suites follow an IETF draft and may change.
 - ML-DSA-44 is used without a classical signature beside it, and its implementation is young.

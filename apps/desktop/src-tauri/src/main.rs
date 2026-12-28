@@ -27,11 +27,16 @@ const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save i
 
 /// The browser part contacts Microsoft by itself, so its web traffic is blocked: no name can be
 /// looked up, and anything else goes to a proxy that is not there. Our page comes from inside the
-/// app, and the chat has its own connections. The first option is what Tauri sets.
+/// app, and the chat has its own connections. `disable-features` is what Tauri sets.
 ///
-/// This does not stop everything. Its main process still makes a short connection when it starts,
-/// and its crash reporter still runs.
-const BROWSER_OPTIONS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+/// `disable-crash-reporting` is what WebView2's own `IsCustomCrashReportingEnabled` setting adds, so
+/// reports are not sent. They are still written to our folder, see `clear`. `metrics-recording-only`
+/// keeps its usage reports from being sent.
+///
+/// This does not stop everything. Now and then it asks Microsoft for the name and picture of the
+/// account that is signed in to Windows. We found no setting that stops that.
+const BROWSER_OPTIONS: &str = "--edge-webview-disable-crash-reporting=1 --metrics-recording-only \
+    --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
     --disable-background-networking --disable-component-update --disable-quic \
     --host-resolver-rules=\"MAP * ~NOTFOUND\" --proxy-server=http://127.0.0.1:9";
 
@@ -153,6 +158,23 @@ fn window(app: &tauri::App, files: PathBuf) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
+/// report can hold what was on the screen.
+///
+/// Another window may be using the same folder. It cannot be renamed then, so nothing in it is lost.
+fn clear(files: &Path) {
+    let old = files.with_extension("old");
+    let _ = std::fs::remove_dir_all(&old);
+    // After a crash, the browser part takes a moment to close.
+    for _ in 0..20 {
+        if !files.exists() || std::fs::rename(files, &old).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+}
+
 /// Closes the profile properly, then removes the browser part's files.
 fn stop(app: &AppHandle, files: &Path) {
     let state = app.state::<App>();
@@ -189,6 +211,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![home, messages, send])
         .setup(move |app| {
+            clear(&window_files);
             window(app, window_files)?;
             async_runtime::spawn(start(app.handle().clone(), folder));
             Ok(())

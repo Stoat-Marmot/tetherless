@@ -161,6 +161,48 @@ fn the_window_may_do_very_little() {
     assert_eq!(outside, ["http://ipc.localhost"], "Tauri's own channel");
 }
 
+/// Without these, Microsoft gets crash reports, which can hold messages, and usage reports.
+#[test]
+fn the_browser_part_sends_no_reports() {
+    let options: Vec<_> = crate::BROWSER_OPTIONS.split_whitespace().collect();
+    assert!(options.contains(&"--edge-webview-disable-crash-reporting=1"));
+    assert!(options.contains(&"--metrics-recording-only"));
+}
+
+#[test]
+fn what_a_crash_left_behind_is_deleted() {
+    let dir = TempDir::new().unwrap();
+    let files = dir.path().join("window");
+    let left = || std::fs::read_dir(dir.path()).unwrap().count();
+    crate::clear(&files);
+    // The second time, the last clean-up was cut short as well.
+    for folders in [&["window"][..], &["window", "window.old"]] {
+        for folder in folders {
+            let reports = dir.path().join(folder).join("reports");
+            std::fs::create_dir_all(&reports).unwrap();
+            std::fs::write(reports.join("crash.dmp"), "hello").unwrap();
+        }
+        crate::clear(&files);
+        assert_eq!(left(), 0);
+    }
+}
+
+/// Two windows on one profile. The second cannot open it, and must not harm the first.
+#[cfg(windows)]
+#[test]
+fn files_another_window_is_using_are_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let files = dir.path().join("window");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::write(files.join("a"), "kept").unwrap();
+    let in_use = std::fs::File::create(files.join("b")).unwrap();
+    crate::clear(&files);
+    assert_eq!(std::fs::read_to_string(files.join("a")).unwrap(), "kept");
+    drop(in_use);
+    crate::clear(&files);
+    assert!(!files.exists());
+}
+
 #[test]
 fn only_our_own_page_can_open() {
     let ours = |url: &str| crate::is_ours(&url.parse().unwrap());
