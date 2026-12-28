@@ -136,6 +136,9 @@ fn compare(what: &str, before: &Times, after: &Times, times: u32) {
 fn everyday(a: &mut Peer, b: &mut Peer) -> Times {
     let mut times = Times::new();
     time(&mut times, "sending", || a.engine.send("hello").unwrap());
+    time(&mut times, "showing the last page", || {
+        a.engine.page(None, 100).unwrap()
+    });
     let mut arriving: Vec<_> = (0..TRIES).map(|_| b.say()).collect();
     // In the order they were sent.
     arriving.reverse();
@@ -169,18 +172,20 @@ fn add_history(peer: &Peer, ids: std::ops::Range<u32>, still_carried: bool) {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO messages (author, id, sent, text, held) VALUES (?1, ?2, ?3, ?4, 1)",
+            "INSERT INTO messages (author, id, sent, text, held, tag, at, turn, arrived, newest)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?3, 0, ?3, 0)",
             params![
                 peer.id().0,
                 &id[..16],
                 received as i64,
-                "An ordinary message."
+                "An ordinary message.",
+                id
             ],
         )
         .unwrap();
         db.execute(
             "INSERT INTO sent (post, message, step) VALUES (?1, ?2, ?3)",
-            params![id, [&[0], &id[..], &[7; 27]].concat(), step.0],
+            params![id, [&[1, 0], &id[..], &[7; 27]].concat(), step.0],
         )
         .unwrap();
     }

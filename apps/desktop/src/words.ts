@@ -1,6 +1,27 @@
+import type { Line } from "./api";
+
 /** How far one of our own messages has got. We only know who confirmed it, not who has it. */
 export const STATES = {
   waiting: "Waiting for a friend's app",
   reached: "Reached a friend's app",
   stopped: "Nobody confirmed this, and it is no longer being sent",
 };
+
+function when(seconds: number) {
+  const date = new Date(seconds * 1000);
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const today = date.toDateString() === new Date().toDateString();
+  return today ? time : `${date.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}, ${time}`;
+}
+
+/** When a message was written, and when it came if that explains where it is. */
+export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_differ">) {
+  // A time that has not come yet cannot be true, so it is not shown.
+  if (line.clocks_differ) return `Arrived ${when(line.arrived)}, but its sender's clock says later than yours`;
+  return line.late ? `${when(line.sent)}, arrived late: ${when(line.arrived)}` : when(line.sent);
+}
+
+export const lateNotice = (count: number) =>
+  count === 1
+    ? "A message arrived late. It is further up, where it belongs."
+    : `${count} messages arrived late. They are further up, where they belong.`;

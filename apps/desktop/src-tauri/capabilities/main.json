@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "All the window may do: read the chat, send a message, and hear that something changed.",
+  "description": "All the window may do: read the chat, send a message, note that a late one was seen, and hear that something changed.",
   "windows": ["main"],
-  "permissions": ["allow-home", "allow-messages", "allow-send", "core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": ["allow-home", "allow-messages", "allow-saw-late", "allow-send", "core:event:allow-listen", "core:event:allow-unlisten"]
 }

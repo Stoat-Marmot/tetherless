@@ -153,3 +153,10 @@ Fix it, add a test, and add a line here.
 | The test that a message is announced at once could fail on a slow machine | Compared with a fixed time |
 | Messages written after one that was never answered left the box, but were never sent or saved | Stops halfway |
 | Tests covered a new function, but not that its answer was used | Watch each new test fail |
+| Two people who wrote in the same minute each saw their own message first | Two things at once |
+| A message from a newer version would have been dropped without a word, and confirmed as received | Fails quietly |
+| Extra bytes at the end of a message were ignored | Fails quietly |
+| Every change made the window read the whole history again | Is huge |
+| A message with a date in the future was shown as if that were true | Has the wrong time |
+| When a missing message arrived, those that follow it could each be moved many times | Is huge |
+| A test could not see swapped messages, because everyone wrote the same words | Watch each new test fail |

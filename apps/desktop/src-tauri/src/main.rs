@@ -67,10 +67,23 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
 }
 
 #[tauri::command]
-async fn messages(app: State<'_, App>) -> Result<view::Chat, String> {
+async fn messages(
+    app: State<'_, App>,
+    from: Option<i64>,
+    more: bool,
+) -> Result<view::Chat, String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => view::chat(node).map_err(|e| e.to_string()),
+        Stage::Open(node) => view::chat(node, from, more).map_err(|e| e.to_string()),
         _ => Ok(view::Chat::default()),
+    }
+}
+
+/// The person has been shown a message that arrived late.
+#[tauri::command]
+async fn saw_late(app: State<'_, App>, number: i64) -> Result<(), String> {
+    match &*app.stage.read().await {
+        Stage::Open(node) => node.with(|e| e.saw_late(number)).map_err(|e| e.to_string()),
+        _ => Ok(()),
     }
 }
 
@@ -217,7 +230,7 @@ fn main() {
         .manage(App {
             stage: RwLock::new(Stage::Starting),
         })
-        .invoke_handler(tauri::generate_handler![home, messages, send])
+        .invoke_handler(tauri::generate_handler![home, messages, saw_late, send])
         .setup(move |app| {
             window(app, window_files.clone())?;
             if let Some(profile) = ours {

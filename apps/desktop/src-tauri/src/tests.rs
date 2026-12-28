@@ -10,7 +10,7 @@ use tetherless_client::{Engine, Marks, Node};
 use tetherless_net::Relays;
 use tokio::time::sleep;
 
-use crate::view::{Link, State, chat, home};
+use crate::view::{Link, PAGE, State, chat, home};
 
 async fn open(dir: &TempDir, relays: &RelayMap) -> Node {
     let marks = Marks::Folder(dir.path().join("marks"));
@@ -29,7 +29,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn texts(node: &Node) -> Vec<String> {
-    chat(node)
+    chat(node, None, false)
         .unwrap()
         .lines
         .into_iter()
@@ -38,7 +38,7 @@ fn texts(node: &Node) -> Vec<String> {
 }
 
 fn last_state(node: &Node) -> Option<State> {
-    chat(node).unwrap().lines.last().unwrap().state
+    chat(node, None, false).unwrap().lines.last().unwrap().state
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -102,6 +102,21 @@ async fn two_windows_chat() {
     until("the missed message", || texts(&b).len() == 3).await;
     until("a hears so", || last_state(&a) == Some(State::Reached)).await;
 
+    // A clock that is an hour ahead must not make a message look like it came from the future.
+    b.with(|e| e.clock_offset = 3600);
+    b.send("from the future").unwrap();
+    until("it arrives", || texts(&a).len() == 4).await;
+    let marked = |n: &Node| -> Vec<bool> {
+        let lines = chat(n, None, false).unwrap().lines;
+        lines.iter().map(|l| l.clocks_differ).collect()
+    };
+    assert_eq!(marked(&a), [false, false, false, true]);
+    assert_eq!(
+        marked(&b),
+        [false; 4],
+        "it arrived there when it was written"
+    );
+
     // Removed: they can still read, but the box to write in goes away.
     a.with(|e| e.remove(bob)).unwrap();
     until("b is told", || !home(&b).unwrap().can_write).await;
@@ -112,26 +127,33 @@ async fn two_windows_chat() {
             .unwrap()
             .contains("no longer in this group")
     );
-    assert_eq!(texts(&b).len(), 3);
+    assert_eq!(texts(&b).len(), 4);
     a.stop().await;
     b.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_long_chat_shows_its_end() {
+async fn a_long_chat_loads_a_page_at_a_time() {
     let (relays, _url, _relay) = run_relay_server().await.unwrap();
     let dir = TempDir::new().unwrap();
     let a = open(&dir, &relays).await;
     a.with(|e| e.create_community()).unwrap();
-    let last = crate::view::MAX_LINES + 2;
+    let last = 2 * PAGE + 2;
     for n in 0..=last {
         a.send(&n.to_string()).unwrap();
     }
-    let shown = chat(&a).unwrap();
-    assert_eq!(shown.lines.len(), crate::view::MAX_LINES);
-    assert_eq!(shown.older, 3);
-    assert_eq!(shown.lines[0].text, "3");
-    assert_eq!(shown.lines.last().unwrap().text, last.to_string());
+    let mut from = None;
+    for (first, older) in [(PAGE + 3, true), (3, true), (0, false)] {
+        let shown = chat(&a, from, true).unwrap();
+        assert_eq!(shown.lines[0].text, first.to_string());
+        assert_eq!(shown.lines.len(), last + 1 - first);
+        assert_eq!(shown.older, older);
+        from = Some(shown.lines[0].number);
+    }
+    // Reading the same part again loads no more.
+    let end = chat(&a, None, false).unwrap();
+    let again = chat(&a, Some(end.lines[0].number), false).unwrap();
+    assert_eq!((again.lines.len(), again.older), (PAGE, true));
     a.stop().await;
 }
 
@@ -193,6 +215,7 @@ fn the_window_may_do_very_little() {
         serde_json::json!([
             "allow-home",
             "allow-messages",
+            "allow-saw-late",
             "allow-send",
             "core:event:allow-listen",
             "core:event:allow-unlisten"

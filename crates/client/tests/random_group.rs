@@ -664,6 +664,8 @@ impl World {
 
     /// Checked after every action.
     fn look(&mut self) {
+        // What each set of messages looked like to the first person who had exactly those.
+        let mut orders = BTreeMap::new();
         for who in 0..self.people.len() {
             let engine = self.see(who);
             assert!(engine.keys_match_members().unwrap(), "keys match members");
@@ -683,6 +685,10 @@ impl World {
             assert!(used.is_empty(), "a key was used twice");
             let texts: Vec<_> = engine.messages().unwrap();
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
+            let order: Vec<_> = texts.iter().map(|m| m.text.clone()).collect();
+            let same = once.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            let seen = orders.entry(same).or_insert_with(|| order.clone());
+            assert_eq!(*seen, order, "the same messages in another order");
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
             for text in once {
                 assert!(!text.starts_with("lost"), "{who} has a message that failed");

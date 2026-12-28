@@ -1366,7 +1366,7 @@ fn one_member_cannot_take_more_than_their_share() {
     d.wait(8 * DAY);
     assert!(d.engine.take_ask_again(), "asks peers what we lack");
     d.engine.receive(extra).unwrap();
-    assert_eq!(d.texts(), ["hello", "too many"]);
+    assert_eq!(sorted(d.texts()), ["hello", "too many"]);
     assert!(d.engine.reused_keys.is_empty());
 }
 
@@ -1604,7 +1604,7 @@ fn asking_for_old_messages_cannot_silence_their_author() {
     for item in a.engine.take_outbox() {
         d.engine.receive(item).unwrap();
     }
-    assert_eq!(d.texts(), ["new", "old"]);
+    assert_eq!(d.texts(), ["old", "new"]);
 }
 
 /// Everything from before someone joined reaches them too, though they can never read it.
@@ -1674,7 +1674,7 @@ fn a_message_that_is_read_late_is_confirmed_then() {
     assert!(!a.engine.unconfirmed_posts().unwrap().contains(&id));
     // Finding one person must not make the next one wait.
     d.engine.receive(b.write("also real")).unwrap();
-    assert_eq!(d.texts(), ["real", "also real"]);
+    assert_eq!(sorted(d.texts()), ["also real", "real"]);
 }
 
 /// After a week we can no longer look for it, but its author can send it again.
@@ -1727,8 +1727,8 @@ fn restart_with_many_requests(a: Peer, count: u32, who: MemberId) -> Peer {
     for n in 0..count {
         let mut id = [8; 32];
         id[..4].copy_from_slice(&n.to_be_bytes());
-        // A text message: its kind, ID, time and text.
-        let message = [&[0][..], &id[..16], &[1, 2, b'h', b'i']].concat();
+        // A text message: its version, kind, ID, time, what it follows (nothing) and text.
+        let message = [&[1, 0][..], &id[..16], &[1, 0, 2, b'h', b'i']].concat();
         let insert = "INSERT INTO sent VALUES (?1, ?2, ?3)";
         tx.execute(insert, params![id, message, step.0]).unwrap();
         let insert = "INSERT INTO requests VALUES (?1, ?2, 1)";
@@ -2599,7 +2599,7 @@ fn what_carried_a_message_is_said_again_only_if_needed() {
         b.engine.catch_up().unwrap();
         let after = b.engine.post_ids().unwrap();
         // What we said, by its kind. The address may be sent as well.
-        let kind = "SELECT hex(substr(message, 1, 1)) FROM sent WHERE post = ?1";
+        let kind = "SELECT hex(substr(message, 2, 1)) FROM sent WHERE post = ?1";
         let kind = |id: &PostId| -> String { db.query_row(kind, [id.0], |r| r.get(0)).unwrap() };
         let new: Vec<_> = after.difference(&before).copied().collect();
         assert!(new.iter().all(|id| kind(id) != "00"), "not the text");
@@ -2759,7 +2759,7 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
         let db = tetherless_store::open(b.dir.path(), None).unwrap();
         // As if what Bob said before had expired.
         let expire = "UPDATE posts SET body = NULL WHERE id IN (
-                          SELECT post FROM sent WHERE hex(substr(message, 1, 1)) = '05')";
+                          SELECT post FROM sent WHERE hex(substr(message, 2, 1)) = '05')";
         db.execute(expire, []).unwrap();
         let ask = "INSERT INTO requests VALUES (?1, ?2, 0)";
         db.execute(ask, params![d.id().0, missed.0]).unwrap();
@@ -2785,7 +2785,7 @@ fn a_waiting_request_still_says_that_someone_needs_a_message() {
     d.engine.clock_offset += 60;
     d.engine.catch_up().unwrap();
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
-    let request = "SELECT post FROM sent WHERE hex(substr(message, 1, 1)) = '02'";
+    let request = "SELECT post FROM sent WHERE hex(substr(message, 2, 1)) = '02'";
     let request = PostId(dave.query_row(request, [], |r| r.get(0)).unwrap());
     let mut items = d
         .engine
@@ -3363,15 +3363,19 @@ fn a_step_may_not_change_the_same_person_twice() {
 impl Peer {
     /// Encrypts anything at all as a message, whatever this person's app allows.
     fn craft(&self, content: &impl serde::Serialize) -> Item {
+        let content = postcard::to_allocvec(content).unwrap();
+        self.craft_bytes(&[&[1], &content[..]].concat())
+    }
+
+    fn craft_bytes(&self, content: &[u8]) -> Item {
         let db = tetherless_store::open(self.dir.path(), None).unwrap();
         let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
         let find = "SELECT value FROM meta WHERE name = 'group'";
         let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
         let mut group = Group::load(&mls, &id).unwrap().unwrap();
         let step = self.engine.log_tip().unwrap();
-        let content = postcard::to_allocvec(content).unwrap();
         let me = self.engine.identity();
-        let body = group.encrypt(&mls, me, step, &content).unwrap();
+        let body = group.encrypt(&mls, me, step, content).unwrap();
         Item::Post { step, body }
     }
 }
@@ -3385,7 +3389,7 @@ fn messages_that_are_too_long_and_strange_addresses_are_ignored() {
         let bob = known.into_iter().find(|k| k.member == b.id());
         bob.unwrap().relay
     };
-    let text = |n: u8, text: String| (0u8, [n; 16], 0u64, text);
+    let text = |n: u8, text: String| (0u8, [n; 16], 0u64, Vec::<[u8; 32]>::new(), text);
     let address = |relay: String| (1u8, [9u8; 32], relay, u64::MAX >> 1);
     a.engine
         .receive(b.craft(&text(1, "x".repeat(MAX_TEXT + 1))))
@@ -3768,4 +3772,154 @@ fn the_address_is_right_after_an_old_profile_was_put_back() {
         known.iter().find(|k| k.member == b.id()).unwrap().relay,
         RELAY
     );
+}
+
+/// Each used to see their own message first.
+#[test]
+fn two_messages_from_the_same_second_have_one_order() {
+    let [mut a, mut b, _c, _d] = four();
+    let sent = |p: &Peer| p.engine.messages().unwrap().last().unwrap().sent;
+    loop {
+        a.say("from a");
+        b.say("from b");
+        if sent(&a) == sent(&b) {
+            break;
+        }
+        // The second changed in between, so they try again later.
+        a.engine.clock_offset += 2;
+        b.engine.clock_offset += 2;
+    }
+    give(&a, &mut b);
+    give(&b, &mut a);
+    assert_eq!(a.texts(), b.texts());
+}
+
+/// Each writes before hearing from the others, with clocks that are wrong. Then they meet in
+/// different orders.
+#[test]
+fn everyone_sees_the_same_order() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.engine.clock_offset = 40 * 60;
+    c.engine.clock_offset = 0;
+    for (p, name) in [(&mut a, "a"), (&mut b, "b"), (&mut c, "c"), (&mut d, "d")] {
+        p.say(&format!("first from {name}"));
+        p.say(&format!("second from {name}"));
+    }
+    give(&a, &mut b);
+    b.say("an answer from someone whose clock is ahead");
+    give(&d, &mut c);
+    give(&b, &mut c);
+    c.say("an answer to that, with an earlier time");
+    give(&c, &mut a);
+    give(&d, &mut a);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let shown = a.texts();
+    for p in [&b, &c, &d] {
+        assert_eq!(p.texts(), shown);
+    }
+    assert_eq!(shown.len(), 10);
+    let place = |start: &str| shown.iter().position(|t| t.starts_with(start)).unwrap();
+    assert!(place("an answer to that") > place("an answer from"));
+    assert_eq!(a.restart().texts(), shown);
+}
+
+/// A copy that is sent again must say the same as the first, or some would show it elsewhere.
+#[test]
+fn a_message_sent_again_keeps_its_place() {
+    let [mut a, mut b, _c, mut d] = four();
+    // So the time alone would put the answer above the question.
+    a.engine.clock_offset = 60 * 60;
+    a.say("question");
+    give(&a, &mut b);
+    let answer = b.say_and_find("answer");
+    let first = b.engine.post_ids().unwrap();
+    let mut b = b.restart_with_requests(&[d.id()], answer);
+    b.engine.catch_up().unwrap();
+    let again = b.engine.post_ids().unwrap();
+    for id in again.difference(&first) {
+        let copy = b.engine.carried(*id).unwrap().unwrap();
+        d.engine.receive(copy).unwrap();
+    }
+    assert_eq!(d.texts(), ["answer"], "only the copy arrived");
+    give(&a, &mut d);
+    assert_eq!(d.texts(), ["question", "answer"]);
+}
+
+/// Someone was offline while they wrote, and it goes above what the others wrote meanwhile.
+#[test]
+fn a_late_message_is_marked_until_it_is_seen() {
+    let [mut a, mut b, ..] = four();
+    b.say("written early");
+    a.engine.clock_offset = 60 * 60;
+    a.say("written later");
+    a.engine.clock_offset += 60 * 60;
+    give(&b, &mut a);
+    assert_eq!(a.texts(), ["written early", "written later"]);
+    let all = a.engine.messages().unwrap();
+    assert_eq!([all[0].late, all[1].late], [true, false]);
+    assert!(all[0].arrived >= all[0].sent + 2 * 60 * 60);
+    assert_eq!(a.engine.unseen_late().unwrap(), [all[0].number]);
+    let mut a = a.restart();
+    a.engine.saw_late(all[0].number).unwrap();
+    assert!(a.engine.unseen_late().unwrap().is_empty());
+    assert!(
+        a.engine.messages().unwrap()[0].late,
+        "still explains itself"
+    );
+}
+
+/// Bob has a newer app. Alice must not lose what he sends, or tell him that she has it.
+#[test]
+fn what_only_a_newer_version_understands_is_kept_and_not_confirmed() {
+    let [mut a, b, ..] = four();
+    let newer = [&[2u8, 0, 9, 9][..], &[1, 200, 1]];
+    for (n, content) in newer.into_iter().enumerate() {
+        a.engine.take_events();
+        let item = b.craft_bytes(content);
+        assert_eq!(a.engine.receive(item.clone()).unwrap(), None);
+        assert_eq!(a.engine.receive(item).unwrap(), None, "nor the second time");
+        let told = a.engine.take_events().contains(&Event::NeedsUpdate(b.id()));
+        assert_eq!(told, n == 0, "said once");
+        assert_eq!(a.engine.needs_update_for().unwrap(), [b.id()]);
+    }
+    assert!(a.texts().is_empty());
+
+    // The same app, updated. It understands one of the two now.
+    let text = (1u8, 0u8, [7u8; 16], 5u64, Vec::<[u8; 32]>::new(), "a poll");
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let change = "UPDATE posts SET newer = ?1 WHERE seq = (SELECT max(seq) FROM posts)";
+    db.execute(change, [postcard::to_allocvec(&text).unwrap()])
+        .unwrap();
+    let find = "SELECT id FROM posts WHERE seq = (SELECT max(seq) FROM posts)";
+    let id = PostId(db.query_row(find, [], |r| r.get(0)).unwrap());
+    drop(db);
+    let mut a = a.restart();
+    assert_eq!(a.texts(), ["a poll"]);
+    let item = a.engine.carried(id).unwrap().unwrap();
+    assert_eq!(a.engine.receive(item).unwrap(), Some(id), "confirmed now");
+    assert_eq!(a.engine.needs_update_for().unwrap(), [b.id()], "the other");
+}
+
+/// Nobody's app would write these, so they are not from a newer one either.
+#[test]
+fn damaged_messages_do_not_ask_for_an_update() {
+    let [mut a, b, ..] = four();
+    let text = |after: usize| (0u8, [7u8; 16], 5u64, vec![[1u8; 32]; after], "hi");
+    let packed = |after| postcard::to_allocvec(&(1u8, text(after))).unwrap();
+    let mut left_over = packed(0);
+    left_over.push(0);
+    for bad in [
+        vec![],
+        vec![0, 0],
+        vec![1],
+        vec![1, 0, 3],
+        left_over,
+        packed(9),
+    ] {
+        let _ = a.engine.receive(b.craft_bytes(&bad)).unwrap();
+    }
+    assert!(a.texts().is_empty());
+    assert!(a.engine.needs_update_for().unwrap().is_empty());
+    a.engine.receive(b.craft_bytes(&packed(8))).unwrap();
+    assert_eq!(a.texts(), ["hi"], "control");
 }

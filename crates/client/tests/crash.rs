@@ -198,6 +198,7 @@ fn an_old_copy_cannot_send_until_it_has_fresh_keys() {
     meet(&mut a, &mut b);
     assert!(matches!(b.send("clash"), Err(Error::OldCopy)));
     a.clock_offset += 60;
+    b.clock_offset += 60;
     a.repair().unwrap();
     meet(&mut a, &mut b);
     b.send("four").unwrap();
@@ -276,7 +277,10 @@ fn an_old_copy_stays_one_if_adding_it_back_fails() {
     meet(&mut a, &mut b);
     b.send("two").unwrap();
     meet(&mut a, &mut b);
-    assert_eq!(texts(&a), ["one", "two"]);
+    // Their app no longer knows about the first, and both have the same time, so either may be first.
+    let mut texts = texts(&a);
+    texts.sort();
+    assert_eq!(texts, ["one", "two"]);
 }
 
 /// The request to be added back is lost in a panic, so it has to be made again.

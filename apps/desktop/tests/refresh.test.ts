@@ -61,7 +61,7 @@ function watch(limit?: number) {
       getHome: () => act(does.home, people),
       getMessages: () => {
         seen.reads += 1;
-        return act(does.messages, { lines: does.lines, older: 0 });
+        return act(does.messages, { lines: does.lines, older: false, late: [] });
       },
       showHome: () => {},
       showChat: (chat) => (seen.lines = chat.lines.length),

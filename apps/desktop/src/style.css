@@ -233,7 +233,19 @@ main.no-members {
   flex-direction: column;
   flex: 1;
   overflow-y: auto;
+  /* App.tsx keeps the place itself, which also works at the very top. */
+  overflow-anchor: none;
   padding: 16px;
+}
+
+.chat li.found {
+  border-radius: 10px;
+  background: var(--field);
+}
+
+.notice.late button {
+  margin-left: 8px;
+  text-decoration: underline;
 }
 
 /* Keeps a short chat at the bottom, beside the box you write in. */

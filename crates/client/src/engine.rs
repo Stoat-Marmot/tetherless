@@ -26,6 +26,7 @@ use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage
 use crate::{
     Error,
     backoff::Backoff,
+    order::{self, MAX_AFTER, Text},
     stats::{Confirmations, Timings},
 };
 
@@ -116,14 +117,12 @@ impl Item {
     }
 }
 
-/// What is inside an encrypted post.
+/// What is inside an encrypted post, after one byte that says which version of this list it uses.
+///
+/// New kinds go at the end, and `KINDS` counts them. Changing an existing kind needs a new version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Content {
-    Text {
-        id: [u8; 16],
-        sent: u64,
-        text: String,
-    },
+    Text(Text),
     /// Where to reach the author: always their relay-only endpoint. `since` is when they moved there.
     Presence {
         endpoint: [u8; 32],
@@ -134,9 +133,7 @@ enum Content {
     Missing(Vec<PostId>),
     /// Text that was sent before, and the posts that carried it then.
     TextAgain {
-        id: [u8; 16],
-        sent: u64,
-        text: String,
+        text: Text,
         replaces: Vec<PostId>,
     },
     /// Like `Missing`, with who says they have already answered, by position in the list. Anyone
@@ -149,16 +146,51 @@ enum Content {
     },
     /// Which posts carried the same message as `post`. Whoever has read one of them does not need
     /// it again. Sent first if someone who joined since would be able to read another copy.
-    Copies { post: PostId, all: Vec<PostId> },
+    Copies {
+        post: PostId,
+        all: Vec<PostId>,
+    },
+}
+
+const CONTENT_VERSION: u8 = 1;
+const KINDS: u8 = 6;
+
+/// How a text message starts, before its ID. The queries below look for `x'0100'`.
+const TEXT_START: [u8; 2] = [CONTENT_VERSION, 0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unusable {
+    /// A newer version of the app may understand it, so it must not be lost or confirmed.
+    Newer,
+    /// No version would ever write this.
+    Invalid,
+}
+
+fn pack(content: &Content) -> Vec<u8> {
+    let mut out = vec![CONTENT_VERSION];
+    out.extend(encode(content));
+    out
+}
+
+fn unpack(bytes: &[u8]) -> Result<Content, Unusable> {
+    match bytes {
+        [CONTENT_VERSION, kind, ..] if *kind < KINDS => {}
+        [CONTENT_VERSION, _, ..] => return Err(Unusable::Newer),
+        [version, ..] if *version > CONTENT_VERSION => return Err(Unusable::Newer),
+        _ => return Err(Unusable::Invalid),
+    }
+    // Anything left over would have been ignored without a word.
+    match postcard::take_from_bytes(&bytes[1..]) {
+        Ok((content, [])) => Ok(content),
+        _ => Err(Unusable::Invalid),
+    }
 }
 
 /// Lets the fuzz tests reach the parser for what is inside a post. Returns it encoded again, if it
 /// was valid.
 #[doc(hidden)]
 pub fn reencode_content(bytes: &[u8]) -> Option<Vec<u8>> {
-    postcard::from_bytes::<Content>(bytes)
-        .ok()
-        .map(|c| encode(&c))
+    unpack(bytes).ok().map(|c| pack(&c))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +203,9 @@ pub enum Event {
     Joined,
     Removed,
     MembersChanged,
+    /// This person sent something that only a newer version of the app understands. Reported for the
+    /// first one.
+    NeedsUpdate(MemberId),
     /// Old messages or keys could not be deleted. Reported once, and it keeps trying.
     CleanupFailed,
     /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
@@ -184,7 +219,12 @@ pub struct Message {
     /// other numbers.
     pub number: i64,
     pub author: MemberId,
+    /// When it was written, by its author's clock. That can be wrong.
     pub sent: u64,
+    /// When it reached this device.
+    pub arrived: u64,
+    /// It went above messages that were already here.
+    pub late: bool,
     pub text: String,
     /// For our own messages: someone else's app says it stored a copy, so we can go offline.
     pub held: bool,
@@ -204,6 +244,14 @@ type Visible = (
     Option<(usize, HeaderId)>,
     BTreeMap<MemberId, BTreeSet<HeaderId>>,
 );
+
+/// Part of the chat, in order, up to its end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub messages: Vec<Message>,
+    /// Whether there are more before these.
+    pub older: bool,
+}
 
 /// Someone asked for one of our posts, because they could not read it.
 struct Request {
@@ -355,10 +403,10 @@ fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> 
         // even if it is the same as this.
         if let Some(Ok(Content::Presence {
             endpoint, since, ..
-        })) = meta(db, ANNOUNCED)?.map(|b| postcard::from_bytes(&b))
+        })) = meta(db, ANNOUNCED)?.map(|b| unpack(&b))
         {
             let relay = String::new();
-            let unknown = encode(&Content::Presence {
+            let unknown = pack(&Content::Presence {
                 endpoint,
                 relay,
                 since,
@@ -554,12 +602,116 @@ fn note_copies(
     Ok(())
 }
 
+/// Does what a post says. Returns the message, if it carried one that is new to us.
+fn act_on(
+    db: &Connection,
+    me: MemberId,
+    author: MemberId,
+    mut content: Content,
+    now: u64,
+) -> Result<Option<Message>, Error> {
+    if let Content::TextAgain { text, replaces } = content {
+        // Even with no room for more. Otherwise we would go on asking for what we have just read.
+        for post in replaces.iter().take(MAX_COPIES) {
+            db.execute(
+                "UPDATE answered SET lacking = 0 WHERE post = ?1 AND author = ?2",
+                params![post.0, author.0],
+            )?;
+        }
+        let noted: i64 = db.query_row(
+            "SELECT count(*) FROM answered WHERE author = ?1 AND lacking = 0",
+            [author.0],
+            |r| r.get(0),
+        )?;
+        let room = MAX_CLAIMS.saturating_sub(noted as u64) as usize;
+        for post in replaces.iter().take(MAX_COPIES.min(room)) {
+            db.execute(
+                "INSERT INTO answered (post, author, received) SELECT ?1, ?2, ?3
+                 WHERE NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?4)
+                 ON CONFLICT DO NOTHING",
+                params![post.0, author.0, now as i64, READ],
+            )?;
+        }
+        content = Content::Text(text);
+    }
+    let content = match content {
+        Content::Missing(posts) => Content::MissingAgain {
+            posts,
+            answered: Vec::new(),
+            lacking: Vec::new(),
+        },
+        other => other,
+    };
+    match content {
+        Content::Text(message)
+            if message.text.len() <= MAX_TEXT && message.after.len() <= MAX_AFTER =>
+        {
+            let added = order::add(db, author, &message, now)?;
+            return Ok(added.map(|added| Message {
+                number: added.number,
+                author,
+                sent: i64::try_from(message.sent).unwrap_or(i64::MAX) as u64,
+                arrived: now,
+                late: added.late,
+                text: message.text,
+                held: false,
+                carried: false,
+            }));
+        }
+        Content::Presence {
+            endpoint,
+            relay,
+            since,
+        } if relay.len() <= 256 && relay.starts_with("https://") => {
+            // Different people can carry an old and a new one, so they may arrive in any order.
+            db.execute(
+                "INSERT INTO contacts (member, endpoint, relay, since) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3, since = ?4
+                 WHERE ?4 >= since",
+                params![author.0, endpoint, relay, since as i64],
+            )?;
+        }
+        Content::Copies { post, all } => {
+            note_copies(db, author, post, &all, now)?;
+        }
+        Content::MissingAgain {
+            posts,
+            answered,
+            lacking,
+        } => {
+            let waiting: i64 = db.query_row(
+                "SELECT count(*) FROM requests WHERE member = ?1",
+                [author.0],
+                |r| r.get(0),
+            )?;
+            // Whoever needs more than that asks again later.
+            let room = (MAX_AGAIN as usize).saturating_sub(waiting as usize);
+            let ours = |list: Vec<(u16, MemberId)>| -> BTreeSet<usize> {
+                let ours = list.into_iter().filter(|(_, who)| *who == me);
+                ours.map(|(at, _)| at as usize).collect()
+            };
+            let (by_us, lacking) = (ours(answered), ours(lacking));
+            let posts = posts.iter().enumerate().take(MAX_MISSING);
+            let unanswered = posts.filter(|(at, _)| !by_us.contains(at));
+            for (at, id) in unanswered.take(room) {
+                db.execute(
+                    "INSERT INTO requests SELECT ?1, post, ?3 FROM sent WHERE post = ?2
+                     ON CONFLICT DO UPDATE SET lacking = max(lacking, excluded.lacking)",
+                    params![author.0, id.0, lacking.contains(&at)],
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
 /// The posts that carried one of our messages, oldest first.
 fn copies_of(db: &Connection, message: &[u8]) -> Result<Vec<PostId>, Error> {
     let posts = db
         .prepare_cached(
             "SELECT post FROM sent
-             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+             WHERE substr(message, 1, 18) = substr(?1, 1, 18) AND message = ?1
              ORDER BY rowid LIMIT ?2",
         )?
         .query_map(params![message, MAX_COPIES as i64], |r| {
@@ -572,19 +724,14 @@ fn copies_of(db: &Connection, message: &[u8]) -> Result<Vec<PostId>, Error> {
 /// Adds which posts already carried this text, so whoever could not read those can tell that this
 /// answers their request.
 fn naming_copies(db: &Connection, content: &[u8]) -> Result<Vec<u8>, Error> {
-    let Ok(Content::Text { id, sent, text }) = postcard::from_bytes(content) else {
+    let Ok(Content::Text(text)) = unpack(content) else {
         return Ok(content.to_vec());
     };
     let replaces = copies_of(db, content)?;
     if replaces.is_empty() {
         return Ok(content.to_vec());
     }
-    Ok(encode(&Content::TextAgain {
-        id,
-        sent,
-        text,
-        replaces,
-    }))
+    Ok(pack(&Content::TextAgain { text, replaces }))
 }
 
 /// Encrypts and stores one post of our own.
@@ -670,6 +817,7 @@ impl Engine {
         // Finishes anything left over, such as a step whose keys turned out to be missing.
         let start = |engine: &mut Self| {
             engine.sort_out_old_posts()?;
+            engine.read_newer()?;
             engine.settle()
         };
         match engine.together(start) {
@@ -830,9 +978,9 @@ impl Engine {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         Ok(rows.into_iter().any(|(message, step)| {
-            let content = postcard::from_bytes(&message);
+            let content = unpack(&message);
             let there = self.log.as_ref().and_then(|l| l.roster_at(HeaderId(step)));
-            matches!(content, Ok(Content::Text { text, .. }) if text == wanted)
+            matches!(content, Ok(Content::Text(t)) if t.text == wanted)
                 && there.is_some_and(|r| r.members().contains(&member))
         }))
     }
@@ -864,7 +1012,7 @@ impl Engine {
         };
         let mut found = Vec::new();
         for (message, copies) in copies {
-            let Ok(Content::Text { text, .. }) = postcard::from_bytes(&message) else {
+            let Ok(Content::Text(Text { text, .. })) = unpack(&message) else {
                 continue;
             };
             // Everyone an earlier copy was for. They may have lost it since.
@@ -1266,17 +1414,15 @@ impl Engine {
             return Err(self.why_not_current());
         }
         let (id, now) = (random_id()?, self.now());
-        let content = Content::Text {
+        let message = Text {
             id,
             sent: now,
+            after: order::newest(&self.db)?,
             text: text.into(),
         };
-        let me = self.me();
-        self.post(&encode(&content), |tx| {
-            tx.execute(
-                "INSERT INTO messages (author, id, sent, text) VALUES (?1, ?2, ?3, ?4)",
-                params![me.0, id, now as i64, text],
-            )?;
+        let (me, arrived) = (self.me(), self.date()?);
+        self.post(&pack(&Content::Text(message.clone())), |tx| {
+            order::add(tx, me, &message, arrived)?;
             Ok(())
         })?;
         self.timings.sent(id, started);
@@ -1323,26 +1469,102 @@ impl Engine {
         Ok(())
     }
 
+    /// Everything we have saved, in the order to show it.
     pub fn messages(&self) -> Result<Vec<Message>, Error> {
-        let me = self.me();
-        let copies = self.waiting_copies()?;
-        let carried: BTreeSet<_> = copies.into_iter().map(|(id, ..)| id).collect();
-        let rows = self
+        Ok(self.page(None, usize::MAX >> 1)?.messages)
+    }
+
+    /// Reads from `more` messages before number `from` up to the newest. Without `from`, reads only
+    /// the newest.
+    pub fn page(&self, from: Option<i64>, more: usize) -> Result<Page, Error> {
+        let (Some(start), older) = order::start(&self.db, from, more)? else {
+            return Ok(Page::default());
+        };
+        let messages = self
             .db
-            .prepare("SELECT author, sent, text, held, id, seq FROM messages ORDER BY seq")?
-            .query_map([], |r| {
-                let author = MemberId(r.get(0)?);
-                Ok(Message {
-                    number: r.get(5)?,
-                    author,
-                    sent: r.get::<_, i64>(1)? as u64,
-                    text: r.get(2)?,
-                    held: r.get(3)?,
-                    carried: author == me && carried.contains(&r.get::<_, [u8; 16]>(4)?),
-                })
-            })?
+            .prepare_cached(
+                "SELECT author, sent, text, held, seq, arrived, late,
+                     author = ?5 AND held = 0 AND EXISTS (
+                         SELECT 1 FROM sent JOIN posts ON posts.id = sent.post
+                         WHERE substr(message, 1, 18) = CAST(x'0100' || messages.id AS BLOB)
+                         AND body IS NOT NULL)
+                 FROM messages
+                 WHERE (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
+                 ORDER BY at, turn, sent, tag",
+            )?
+            // Looking the place up inside the query would make it read every message with that time.
+            .query_map(
+                params![start.at, start.turn, start.sent, start.tag.0, self.me().0],
+                |r| {
+                    Ok(Message {
+                        number: r.get(4)?,
+                        author: MemberId(r.get(0)?),
+                        sent: r.get::<_, i64>(1)? as u64,
+                        arrived: r.get::<_, i64>(5)? as u64,
+                        late: r.get::<_, i64>(6)? != 0,
+                        text: r.get(2)?,
+                        held: r.get(3)?,
+                        carried: r.get(7)?,
+                    })
+                },
+            )?
             .collect::<Result<_, _>>()?;
-        Ok(rows)
+        Ok(Page { messages, older })
+    }
+
+    /// Late messages that the person has not been shown yet, in order.
+    pub fn unseen_late(&self) -> Result<Vec<i64>, Error> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT seq FROM messages WHERE late = 1 ORDER BY at, turn, sent, tag")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn saw_late(&mut self, number: i64) -> Result<(), Error> {
+        self.get_in_step()?;
+        self.db.execute(
+            "UPDATE messages SET late = 2 WHERE seq = ?1 AND late = 1",
+            [number],
+        )?;
+        Ok(())
+    }
+
+    /// Members who sent something that only a newer version of the app understands.
+    pub fn needs_update_for(&self) -> Result<Vec<MemberId>, Error> {
+        let mut who: Vec<MemberId> = self
+            .db
+            .prepare_cached("SELECT DISTINCT author FROM posts WHERE newer IS NOT NULL")?
+            .query_map([], |r| r.get(0).map(MemberId))?
+            .collect::<Result<_, _>>()?;
+        who.retain(|id| self.is_member(*id));
+        Ok(who)
+    }
+
+    /// Reads what an older version of this app saved without understanding it.
+    fn read_newer(&mut self) -> Result<(), Error> {
+        let saved: Vec<(i64, [u8; 32], Vec<u8>)> = self
+            .db
+            .prepare(
+                "SELECT seq, author, newer FROM posts INDEXED BY posts_newer
+                 WHERE newer IS NOT NULL ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let now = self.date()?;
+        for (seq, author, plain) in saved {
+            let content = unpack(&plain);
+            if content == Err(Unusable::Newer) {
+                continue;
+            }
+            self.db
+                .execute("UPDATE posts SET newer = NULL WHERE seq = ?1", [seq])?;
+            if let Ok(content) = content {
+                let new = act_on(&self.db, self.me.id(), MemberId(author), content, now)?;
+                self.events.extend(new.map(Event::Message));
+            }
+        }
+        Ok(())
     }
 
     /// Another member says they stored this post. `at` is when we heard, and `connected` when the
@@ -1380,7 +1602,7 @@ impl Engine {
         let Some((content, step)) = found else {
             return Ok(None);
         };
-        let Ok(Content::Text { id, .. }) = postcard::from_bytes(&content) else {
+        let Ok(Content::Text(Text { id, .. })) = unpack(&content) else {
             return Ok(None);
         };
         // Every member confirms, but only the first one changes anything.
@@ -1430,7 +1652,7 @@ impl Engine {
             return Ok(());
         };
         // The same words each time we say the same, so that it counts as one message.
-        let last = match meta(&self.db, ANNOUNCED)?.map(|b| postcard::from_bytes(&b)) {
+        let last = match meta(&self.db, ANNOUNCED)?.map(|b| unpack(&b)) {
             Some(Ok(Content::Presence {
                 endpoint: old_endpoint,
                 relay: old_relay,
@@ -1444,7 +1666,7 @@ impl Engine {
             Some((since, false)) => self.now().max(since.saturating_add(1)),
             None => self.now(),
         };
-        let content = encode(&Content::Presence {
+        let content = pack(&Content::Presence {
             endpoint,
             relay,
             since,
@@ -1682,15 +1904,15 @@ impl Engine {
     fn waiting_copies(&self) -> Result<Vec<([u8; 16], PostId, HeaderId)>, Error> {
         // Starts from what we still carry, not from what is waiting. A message that nobody ever
         // confirmed waits for good, so there are more of those each year. A message starts with
-        // which kind it is, then its ID.
+        // its version and kind, then its ID.
         let copies = self
             .db
             .prepare(
                 "SELECT messages.id, sent.post, sent.step
                  FROM posts CROSS JOIN sent ON sent.post = posts.id
                  CROSS JOIN messages ON messages.author = ?1
-                     AND messages.id = substr(message, 2, 16) AND held = 0
-                 WHERE posts.author = ?1 AND body IS NOT NULL AND substr(message, 1, 1) = x'00'
+                     AND messages.id = substr(message, 3, 16) AND held = 0
+                 WHERE posts.author = ?1 AND body IS NOT NULL AND substr(message, 1, 2) = x'0100'
                  AND received >= (SELECT min(received) FROM posts WHERE body IS NOT NULL)
                  ORDER BY posts.seq",
             )?
@@ -1755,9 +1977,11 @@ impl Engine {
                     Ok(false) => {}
                     Err(e) => return Err(e),
                 }
-                // Otherwise its author must not think that we have it.
+                // Otherwise its author must not think that we have it. That includes something that
+                // only a newer version understands.
                 let read: bool = self.db.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?2)",
+                    "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?2
+                     AND newer IS NULL)",
                     params![id.0, READ],
                     |r| r.get(0),
                 )?;
@@ -2155,107 +2379,27 @@ impl Engine {
             "UPDATE posts SET state = ?2, author = ?3 WHERE seq = ?1",
             params![seq, READ, author.0],
         )?;
-        let mut content = postcard::from_bytes(&plain).ok();
-        if let Some(Content::TextAgain {
-            id,
-            sent,
-            text,
-            replaces,
-        }) = content
-        {
-            // Even with no room for more. Otherwise we would go on asking for what we have just read.
-            for post in replaces.iter().take(MAX_COPIES) {
-                tx.execute(
-                    "UPDATE answered SET lacking = 0 WHERE post = ?1 AND author = ?2",
-                    params![post.0, author.0],
-                )?;
+        match unpack(&plain) {
+            Ok(content) => {
+                let new = act_on(&tx, self.me.id(), author, content, now)?;
+                self.events.extend(new.map(Event::Message));
             }
-            let noted: i64 = tx.query_row(
-                "SELECT count(*) FROM answered WHERE author = ?1 AND lacking = 0",
-                [author.0],
-                |r| r.get(0),
-            )?;
-            let room = MAX_CLAIMS.saturating_sub(noted as u64) as usize;
-            for post in replaces.iter().take(MAX_COPIES.min(room)) {
-                tx.execute(
-                    "INSERT INTO answered (post, author, received) SELECT ?1, ?2, ?3
-                     WHERE NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?4)
-                     ON CONFLICT DO NOTHING",
-                    params![post.0, author.0, now as i64, READ],
-                )?;
-            }
-            content = Some(Content::Text { id, sent, text });
-        }
-        let content = match content {
-            Some(Content::Missing(posts)) => Some(Content::MissingAgain {
-                posts,
-                answered: Vec::new(),
-                lacking: Vec::new(),
-            }),
-            other => other,
-        };
-        match content {
-            Some(Content::Text { id, sent, text }) if text.len() <= MAX_TEXT => {
-                let new = tx.execute(
-                    "INSERT OR IGNORE INTO messages (author, id, sent, text) VALUES (?1, ?2, ?3, ?4)",
-                    params![author.0, id, sent as i64, text],
-                )?;
-                if new == 1 {
-                    self.events.push(Event::Message(Message {
-                        number: tx.last_insert_rowid(),
-                        author,
-                        sent,
-                        text,
-                        held: false,
-                        carried: false,
-                    }));
-                }
-            }
-            Some(Content::Presence {
-                endpoint,
-                relay,
-                since,
-            }) if relay.len() <= 256 && relay.starts_with("https://") => {
-                // Different people can carry an old and a new one, so they may arrive in any order.
-                tx.execute(
-                    "INSERT INTO contacts (member, endpoint, relay, since) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3, since = ?4
-                     WHERE ?4 >= since",
-                    params![author.0, endpoint, relay, since as i64],
-                )?;
-            }
-            Some(Content::Copies { post, all }) => {
-                note_copies(&tx, author, post, &all, now)?;
-            }
-            Some(Content::MissingAgain {
-                posts,
-                answered,
-                lacking,
-            }) => {
-                let waiting: i64 = tx.query_row(
-                    "SELECT count(*) FROM requests WHERE member = ?1",
+            Err(Unusable::Newer) => {
+                let first: bool = tx.query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM posts
+                     WHERE author = ?1 AND newer IS NOT NULL)",
                     [author.0],
                     |r| r.get(0),
                 )?;
-                // Whoever needs more than that asks again later.
-                let room = (MAX_AGAIN as usize).saturating_sub(waiting as usize);
-                let me = self.me.id();
-                let ours = |list: Vec<(u16, MemberId)>| -> BTreeSet<usize> {
-                    let ours = list.into_iter().filter(|(_, who)| *who == me);
-                    ours.map(|(at, _)| at as usize).collect()
-                };
-                let (by_us, lacking) = (ours(answered), ours(lacking));
-                let posts = posts.iter().enumerate().take(MAX_MISSING);
-                let unanswered = posts.filter(|(at, _)| !by_us.contains(at));
-                for (at, id) in unanswered.take(room) {
-                    tx.execute(
-                        "INSERT INTO requests SELECT ?1, post, ?3 FROM sent WHERE post = ?2
-                         ON CONFLICT DO UPDATE SET lacking = max(lacking, excluded.lacking)",
-                        params![author.0, id.0, lacking.contains(&at)],
-                    )?;
-                }
+                // Its key is gone once it has been decrypted, so this is the only way to read it later.
+                tx.execute(
+                    "UPDATE posts SET newer = ?2 WHERE seq = ?1",
+                    params![seq, plain.as_slice()],
+                )?;
+                self.events
+                    .extend(first.then_some(Event::NeedsUpdate(author)));
             }
-            _ => {}
+            Err(Unusable::Invalid) => {}
         }
         tx.commit()?;
         self.compare_again = true;
@@ -2376,7 +2520,7 @@ impl Engine {
         if !entitled || !self.is_member(to) {
             return Ok(());
         }
-        match postcard::from_bytes(&message) {
+        match unpack(&message) {
             _ if again => {}
             // An old address would replace the current one.
             Ok(Content::Presence { .. }) => *announce = true,
@@ -2394,13 +2538,13 @@ impl Engine {
             }
             // If so, `resend_from_losing_side` sends it once they are gone.
             _ if self.would_reach_someone_removed(step) => {}
-            Ok(Content::Text { .. }) if !lacking && self.someone_new_would_read(&message)? => {
+            Ok(Content::Text(_)) if !lacking && self.someone_new_would_read(&message)? => {
                 if !self.told_about_copies(post, to)? {
                     let all = copies_of(&self.db, &message)?;
-                    self.post(&encode(&Content::Copies { post, all }), |_| Ok(()))?;
+                    self.post(&pack(&Content::Copies { post, all }), |_| Ok(()))?;
                 }
             }
-            Ok(Content::Text { id, .. }) => {
+            Ok(Content::Text(Text { id, .. })) => {
                 self.post(&message, |_| Ok(()))?;
                 self.timings.sent_again(id);
                 // We may have said that it is no longer being sent.
@@ -2420,7 +2564,7 @@ impl Engine {
             .db
             .prepare_cached(
                 "SELECT DISTINCT step FROM sent
-                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1",
+                 WHERE substr(message, 1, 18) = substr(?1, 1, 18) AND message = ?1",
             )?
             .query_map([message], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
@@ -2439,7 +2583,7 @@ impl Engine {
             return Err(Error::NotMember);
         };
         // It starts with its kind and the post, and there is an index on that.
-        let start = encode(&Content::Copies {
+        let start = pack(&Content::Copies {
             post,
             all: Vec::new(),
         });
@@ -2447,7 +2591,7 @@ impl Engine {
             .db
             .prepare_cached(
                 "SELECT sent.step FROM sent JOIN posts ON id = sent.post
-                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND body IS NOT NULL",
+                 WHERE substr(message, 1, 18) = substr(?1, 1, 18) AND body IS NOT NULL",
             )?
             .query_map([start], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
@@ -2473,10 +2617,10 @@ impl Engine {
                  SELECT 1 FROM posts INDEXED BY posts_carried
                  WHERE id = post AND body IS NOT NULL
              ) FROM sent
-             WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+             WHERE substr(message, 1, 18) = substr(?1, 1, 18) AND message = ?1
              AND rowid > (
                  SELECT rowid FROM sent
-                 WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1
+                 WHERE substr(message, 1, 18) = substr(?1, 1, 18) AND message = ?1
                  ORDER BY rowid LIMIT 1
              ) ORDER BY rowid DESC",
         )?;
@@ -2518,14 +2662,14 @@ impl Engine {
                 .query_map([step], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             for message in messages {
-                let Ok(Content::Text { id, .. }) = postcard::from_bytes(&message) else {
+                let Ok(Content::Text(Text { id, .. })) = unpack(&message) else {
                     continue;
                 };
                 let copies: Vec<[u8; 32]> = self
                     .db
                     .prepare_cached(
                         "SELECT step FROM sent
-                         WHERE substr(message, 1, 17) = substr(?1, 1, 17) AND message = ?1",
+                         WHERE substr(message, 1, 18) = substr(?1, 1, 18) AND message = ?1",
                     )?
                     .query_map([&message], |r| r.get(0))?
                     .collect::<Result<_, _>>()?;
@@ -2570,7 +2714,7 @@ impl Engine {
             .collect();
         let mut all = true;
         for (message, step) in rows {
-            let is_text = matches!(postcard::from_bytes(&message), Ok(Content::Text { .. }));
+            let is_text = message.starts_with(&TEXT_START);
             if !is_text || !done.insert(message.clone()) {
                 continue;
             }
@@ -2658,7 +2802,7 @@ impl Engine {
                 lacking,
             },
         };
-        self.post(&encode(&content), |_| Ok(()))
+        self.post(&pack(&content), |_| Ok(()))
     }
 
     // Repairing after a split

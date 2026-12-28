@@ -106,9 +106,15 @@ fn label(engine: &Engine, id: MemberId) -> String {
 fn describe(engine: &Engine, event: &Event) -> Option<String> {
     match event {
         Event::Message(m) => Some(format!(
-            "<{}> {}",
+            "<{}> {}{}",
             label(engine, m.author),
-            one_line(&m.text)
+            one_line(&m.text),
+            late(m)
+        )),
+        Event::NeedsUpdate(who) => Some(format!(
+            "{} sent something that this version cannot show. It will appear once you have a newer \
+             version of Tetherless.",
+            label(engine, *who)
         )),
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
@@ -123,6 +129,10 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
                 .into(),
         ),
     }
+}
+
+fn late(m: &Message) -> &'static str {
+    if m.late { " (arrived late)" } else { "" }
 }
 
 /// Keeps a message from faking extra lines.
@@ -169,7 +179,12 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                     (true, false) => " (nobody confirmed it, and it is no longer being sent)",
                     _ => "",
                 };
-                format!("<{}> {}{state}", label(e, m.author), one_line(&m.text))
+                format!(
+                    "<{}> {}{}{state}",
+                    label(e, m.author),
+                    one_line(&m.text),
+                    late(m)
+                )
             };
             Ok::<_, Error>(
                 e.messages()?
