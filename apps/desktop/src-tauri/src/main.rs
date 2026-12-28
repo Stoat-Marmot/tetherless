@@ -6,24 +6,25 @@ mod tests;
 mod view;
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder,
     async_runtime::{self, RwLock},
+    utils::config::WindowConfig,
     webview::NewWindowResponse,
 };
-use tetherless_client::{Engine, Event, Node};
+use tetherless_client::{Engine, Node};
 use tetherless_net::Relays;
 use tokio::sync::broadcast::error::RecvError;
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
-const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the disk full?";
-const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save it first. Is the \
-                           disk full? It keeps trying.";
+
+/// How the name of each folder with the browser part's files starts. Nobody else would use it.
+const FILES: &str = "tetherless-window-";
 
 /// The browser part contacts Microsoft by itself, so its web traffic is blocked: no name can be
 /// looked up, and anything else goes to a proxy that is not there. Our page comes from inside the
@@ -49,13 +50,6 @@ enum Stage {
 
 struct App {
     stage: RwLock<Stage>,
-    notices: Mutex<Vec<&'static str>>,
-}
-
-impl App {
-    fn notices(&self) -> std::sync::MutexGuard<'_, Vec<&'static str>> {
-        self.notices.lock().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 #[tauri::command]
@@ -64,14 +58,12 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
         problem: Some(text.into()),
         ..Default::default()
     };
-    let mut home = match &*app.stage.read().await {
+    Ok(match &*app.stage.read().await {
         Stage::Starting => problem("Opening your profile…"),
         Stage::Closed => problem("Closing…"),
         Stage::Failed(why) => problem(&format!("Tetherless could not start: {why}")),
         Stage::Open(node) => view::home(node).map_err(|e| e.to_string())?,
-    };
-    home.notices.clone_from(&app.notices());
-    Ok(home)
+    })
 }
 
 #[tauri::command]
@@ -91,23 +83,22 @@ async fn send(app: State<'_, App>, text: String) -> Result<(), String> {
 }
 
 /// The usual profile is left alone until this app is ready for real use, so there is no default.
-fn profile() -> Option<PathBuf> {
-    let mut args = std::env::args_os().skip(1);
+///
+/// The browser part would take a relative folder to be beside the program, not where we are.
+fn profile(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
     match (args.next()?.to_str()?, args.next(), args.next()) {
-        ("--profile", Some(folder), None) => Some(folder.into()),
+        ("--profile", Some(folder), None) => std::path::absolute(folder).ok(),
         _ => None,
     }
 }
 
-async fn open(folder: &Path) -> Result<Node, tetherless_client::Error> {
-    let engine = Engine::open(folder, None)?;
-    Node::start(engine, Relays::Public).await
-}
-
-async fn start(app: AppHandle, folder: Option<PathBuf>) {
-    let opened = match &folder {
-        Some(folder) => open(folder).await.map_err(|e| e.to_string()),
-        None => Err(NO_PROFILE.into()),
+async fn start(app: AppHandle, engine: Result<Engine, String>) {
+    let opened = match engine {
+        Ok(engine) => {
+            let node = Node::start(engine, Relays::Public).await;
+            node.map_err(|e| e.to_string())
+        }
+        Err(why) => Err(why),
     };
     let state = app.state::<App>();
     let mut events = None;
@@ -127,8 +118,6 @@ async fn start(app: AppHandle, folder: Option<PathBuf>) {
     let Some(mut events) = events else { return };
     loop {
         match events.recv().await {
-            Ok(Event::CleanupFailed) => state.notices().push(CLEANUP_FAILED),
-            Ok(Event::CannotSend) => state.notices().push(CANNOT_SEND),
             Err(RecvError::Closed) => return,
             // After missing some, the window reads everything again anyway.
             Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -141,55 +130,47 @@ fn is_ours(url: &Url) -> bool {
     url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
 }
 
-fn window(app: &tauri::App, files: PathBuf) -> tauri::Result<()> {
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Tetherless")
-        .inner_size(1100.0, 720.0)
-        .min_inner_size(640.0, 420.0)
+fn settings() -> WindowConfig {
+    WindowConfig {
+        label: "main".into(),
+        url: WebviewUrl::App("index.html".into()),
+        title: "Tetherless".into(),
+        width: 1100.0,
+        height: 720.0,
+        min_width: Some(640.0),
+        min_height: Some(420.0),
         // The browser part must not keep chats, or what was typed, in files of its own.
-        .incognito(true)
-        .general_autofill_enabled(false)
+        incognito: true,
+        general_autofill_enabled: false,
+        additional_browser_args: Some(BROWSER_OPTIONS.into()),
+        devtools: Some(false),
+        // F5 would lose what was typed. Copying and pasting still work.
+        browser_accelerator_keys: false,
+        ..Default::default()
+    }
+}
+
+fn window(app: &tauri::App, files: PathBuf) -> tauri::Result<()> {
+    WebviewWindowBuilder::from_config(app, &settings())?
         .data_directory(files)
-        .additional_browser_args(BROWSER_OPTIONS)
-        .devtools(false)
         .on_navigation(is_ours)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
     Ok(())
 }
 
-/// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
-/// report can hold what was on the screen.
-///
-/// Another window may be using the same folder. It cannot be renamed then, so nothing in it is lost.
-fn clear(files: &Path) {
-    let old = files.with_extension("old");
-    let _ = std::fs::remove_dir_all(&old);
-    // After a crash, the browser part takes a moment to close.
-    for _ in 0..20 {
-        if !files.exists() || std::fs::rename(files, &old).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = std::fs::remove_dir_all(&old);
+/// Where the browser part keeps its files this time. No two windows share a folder, so closing one
+/// cannot harm another. If the profile is not ours to use, they go elsewhere.
+fn browser_files(profile: Option<&Path>) -> PathBuf {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let started = since.map_or(0, |d| d.as_millis());
+    let parent = profile.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    parent.join(format!("{FILES}{}-{started}", std::process::id()))
 }
 
-/// Closes the profile properly, then removes the browser part's files.
-fn stop(app: &AppHandle, files: &Path) {
-    let state = app.state::<App>();
-    let last = async_runtime::block_on(async {
-        let last = std::mem::replace(&mut *state.stage.write().await, Stage::Closed);
-        match last {
-            Stage::Open(node) => {
-                node.stop().await;
-                true
-            }
-            _ => false,
-        }
-    });
-    // If it never opened, another window may be using the same profile and files.
-    for _ in 0..if last { 20 } else { 0 } {
+/// Deletes the folder, waiting a moment for the browser part to close.
+fn delete(files: &Path) {
+    for _ in 0..20 {
         if std::fs::remove_dir_all(files).is_ok() || !files.exists() {
             return;
         }
@@ -197,23 +178,52 @@ fn stop(app: &AppHandle, files: &Path) {
     }
 }
 
+/// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
+/// report can hold what was on the screen.
+///
+/// Only for whoever has the profile open, since nobody else can be using these folders then.
+fn clear(profile: &Path, ours: &Path) {
+    for entry in std::fs::read_dir(profile).into_iter().flatten().flatten() {
+        let named = entry.file_name().to_string_lossy().starts_with(FILES);
+        let folder = entry.file_type().is_ok_and(|t| t.is_dir());
+        if named && folder && entry.path() != ours {
+            delete(&entry.path());
+        }
+    }
+}
+
+/// Closes the profile properly, then removes the browser part's files.
+fn stop(app: &AppHandle, files: &Path) {
+    let state = app.state::<App>();
+    async_runtime::block_on(async {
+        let last = std::mem::replace(&mut *state.stage.write().await, Stage::Closed);
+        if let Stage::Open(node) = last {
+            node.stop().await;
+        }
+    });
+    delete(files);
+}
+
 fn main() {
-    let folder = profile();
-    let files = match &folder {
-        Some(folder) => folder.join("window"),
-        None => std::env::temp_dir().join("tetherless-window"),
+    let folder = profile(std::env::args_os().skip(1));
+    let engine = match &folder {
+        Some(folder) => Engine::open(folder, None).map_err(|e| e.to_string()),
+        None => Err(NO_PROFILE.into()),
     };
+    let ours = folder.filter(|_| engine.is_ok());
+    let files = browser_files(ours.as_deref());
     let window_files = files.clone();
     tauri::Builder::default()
         .manage(App {
             stage: RwLock::new(Stage::Starting),
-            notices: Mutex::default(),
         })
         .invoke_handler(tauri::generate_handler![home, messages, send])
         .setup(move |app| {
-            clear(&window_files);
-            window(app, window_files)?;
-            async_runtime::spawn(start(app.handle().clone(), folder));
+            window(app, window_files.clone())?;
+            if let Some(profile) = ours {
+                std::thread::spawn(move || clear(&profile, &window_files));
+            }
+            async_runtime::spawn(start(app.handle().clone(), engine));
             Ok(())
         })
         .build(tauri::generate_context!())

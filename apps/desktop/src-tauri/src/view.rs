@@ -7,6 +7,11 @@ use tetherless_client::{
 };
 use tetherless_core::{MemberId, Rank};
 
+const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the disk full? It \
+                              keeps trying.";
+const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save it first. Is the \
+                           disk full? It keeps trying.";
+
 /// Until the window can load older pages.
 pub const MAX_LINES: usize = 500;
 
@@ -14,6 +19,7 @@ pub const MAX_LINES: usize = 500;
 pub struct Home {
     /// Something that stops this person from chatting, in plain words.
     pub problem: Option<String>,
+    /// What is wrong at the moment. Each goes away once it works again.
     pub notices: Vec<&'static str>,
     pub can_write: bool,
     pub on_relay: bool,
@@ -70,7 +76,9 @@ pub enum State {
 }
 
 fn name(engine: &tetherless_client::Engine, id: MemberId) -> Result<String, Error> {
-    let name = engine.name(id)?.map(|n| printable(&n).replace('\n', " "));
+    let name = engine
+        .name(id)?
+        .map(|n| printable(&n).replace(['\n', '\t'], " "));
     Ok(match name {
         _ if id == engine.me() => "You".into(),
         Some(name) if !name.trim().is_empty() => name,
@@ -81,10 +89,17 @@ fn name(engine: &tetherless_client::Engine, id: MemberId) -> Result<String, Erro
 pub fn home(node: &Node) -> Result<Home, Error> {
     let connections = node.stats().connections;
     let on_relay = node.on_relay();
+    let cannot_clean = node.cannot_clean();
     node.with(|e| {
         let me = e.me();
         let problem = if e.roster().is_none() {
             Some("You are not in a group yet. Buttons for making and joining one come next.")
+        } else if e.will_be_added_back() {
+            Some(
+                "The group was changed in two places at once, which left you out for now. You can \
+                 read, but not send until the app of an admin who is online adds you back. That \
+                 happens by itself.",
+            )
         } else if !e.is_member(me) {
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if e.is_old_copy() {
@@ -95,6 +110,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         } else {
             None
         };
+        let mut notices = Vec::new();
+        if e.cannot_send() {
+            notices.push(CANNOT_SEND);
+        }
+        if cannot_clean {
+            notices.push(CLEANUP_FAILED);
+        }
         let mut people = Vec::new();
         if let Some(roster) = e.roster() {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
@@ -124,7 +146,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         Ok(Home {
             can_write: problem.is_none(),
             problem: problem.map(Into::into),
-            notices: Vec::new(),
+            notices,
             on_relay,
             people,
         })

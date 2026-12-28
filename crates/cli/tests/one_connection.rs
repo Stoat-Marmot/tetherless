@@ -172,29 +172,37 @@ async fn nobody_is_called_again_while_connected() {
     assert!(replaced <= 1, "replaced {replaced} times");
 }
 
-/// Compares when the app knew with when it said so. The clean-up each second would say so too, but
-/// half a second late on average.
+/// Compares sending a message and waiting for the announcement with sending one and asking the app.
+/// The clean-up each second would announce it too, but far later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_reaching_someone_is_announced_at_once() {
     let (relays, _url, _server) = run_relay_server().await.unwrap();
     let all = group(&relays, 2).await;
     let owner = &all[0].1;
-    let mut late = Vec::new();
+    let (mut announced, mut asked) = (Vec::new(), Vec::new());
     for _ in 0..9 {
+        // Lets out what is left of the round before, so it is not taken for this one.
+        owner.with(|_| ());
         let mut events = owner.events();
+        let started = Instant::now();
         owner.send("hello").unwrap();
-        // Unlike `with`, asking for these does not send out anything new.
-        until("arrives", || owner.stats().messages.waiting == 0).await;
-        let knew = Instant::now();
         while timeout(Duration::from_secs(20), events.recv())
             .await
             .expect("announced")
             .unwrap()
             != Event::StatusChanged
         {}
-        late.push(knew.elapsed());
+        announced.push(started.elapsed());
+
+        let started = Instant::now();
+        owner.send("hello").unwrap();
+        // Unlike `with`, asking for these does not send out anything new.
+        until("arrives", || owner.stats().messages.waiting == 0).await;
+        asked.push(started.elapsed());
+        // So that they do not all start at the same point in the second.
         sleep(Duration::from_millis(130)).await;
     }
-    late.sort();
-    assert!(late[4] < Duration::from_millis(100), "{late:?}");
+    announced.sort();
+    asked.sort();
+    assert!(announced[4] < 3 * asked[4], "{announced:?} {asked:?}");
 }

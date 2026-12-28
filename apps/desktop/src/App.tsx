@@ -1,13 +1,9 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type Chat, getHome, getMessages, type Home, type Line, onChange, type Person, send } from "./api";
 import { Dunes } from "./Dunes";
-import { oneAtATime } from "./refresh";
-
-const STATES = {
-  waiting: "Waiting for a friend's app",
-  reached: "Reached a friend's app",
-  stopped: "Nobody got this, and it is no longer being sent",
-};
+import { refresher } from "./refresh";
+import { STATES } from "./words";
+import { type Draft, writer } from "./write";
 
 const LINKS = {
   off: "Not connected",
@@ -61,32 +57,12 @@ function Member({ person }: { person: Person }) {
   );
 }
 
-function Write({ sent }: { sent: () => void }) {
-  const [text, setText] = useState("");
-  const [error, setError] = useState("");
-  const busy = useRef(false);
-
-  async function submit() {
-    if (busy.current || !text.trim()) return;
-    busy.current = true;
-    try {
-      await send(text);
-      setText("");
-      setError("");
-      sent();
-    } catch (why) {
-      // Keep what they wrote, so nothing is lost.
-      setError(`Not sent: ${why}.`);
-    } finally {
-      busy.current = false;
-    }
-  }
-
+function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => void; submit: () => void }) {
   function key(event: KeyboardEvent) {
     // While choosing a character in Japanese and similar, Enter only accepts it.
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      void submit();
+      submit();
     }
   }
 
@@ -94,21 +70,21 @@ function Write({ sent }: { sent: () => void }) {
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        void submit();
+        submit();
       }}
     >
       <p className="error" role="alert">
-        {error}
+        {draft.error}
       </p>
       <div className="write">
         <textarea
           aria-label="Message"
           placeholder="Write a message"
           rows={1}
-          value={text}
+          value={draft.text}
           autoFocus
           spellCheck={false}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => type(event.target.value)}
           onKeyDown={key}
         />
         <button className="send" aria-label="Send">
@@ -125,24 +101,20 @@ export function App() {
   const [home, setHome] = useState<Home>();
   const [chat, setChat] = useState<Chat>({ lines: [], older: 0 });
   const [failed, setFailed] = useState("");
+  const [draft, setDraft] = useState<Draft>({ text: "", error: "" });
   const [members, setMembers] = useState(true);
   const list = useRef<HTMLOListElement>(null);
   const atBottom = useRef(true);
-  const waiting = useRef(false);
 
-  const load = useRef(oneAtATime(async (everything) => {
-    try {
-      setHome(await getHome());
-      if (everything || waiting.current) {
-        const next = await getMessages();
-        waiting.current = next.lines.some((line) => line.state === "waiting");
-        setChat(next);
-      }
-      setFailed("");
-    } catch (why) {
-      setFailed(`Something went wrong: ${why}.`);
-    }
-  })).current;
+  const [load] = useState(() =>
+    refresher({ getHome, getMessages, showHome: setHome, showChat: setChat, showProblem: setFailed }),
+  );
+  const [writing] = useState(() =>
+    writer(send, setDraft, () => {
+      atBottom.current = true;
+      void load(true);
+    }),
+  );
 
   useEffect(() => {
     const stop = onChange(() => void load(true));
@@ -155,6 +127,16 @@ export function App() {
       void stop.then((end) => end());
     };
   }, [load]);
+
+  // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
+  useEffect(() => {
+    const menu = (event: MouseEvent) => {
+      const writing = event.target instanceof HTMLTextAreaElement;
+      if (!writing && !getSelection()?.toString()) event.preventDefault();
+    };
+    document.addEventListener("contextmenu", menu);
+    return () => document.removeEventListener("contextmenu", menu);
+  }, []);
 
   // Follow new messages, unless they scrolled up to read.
   useLayoutEffect(() => {
@@ -210,14 +192,7 @@ export function App() {
             ))}
           </ol>
           {problem && <p className="notice">{problem}</p>}
-          {home?.can_write && (
-            <Write
-              sent={() => {
-                atBottom.current = true;
-                void load(true);
-              }}
-            />
-          )}
+          {home?.can_write && <Write draft={draft} type={writing.type} submit={() => void writing.submit()} />}
         </section>
 
         {members && (

@@ -6534,6 +6534,7 @@ version = "0.1.0"
 dependencies = [
  "iroh",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tempfile",

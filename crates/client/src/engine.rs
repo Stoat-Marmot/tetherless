@@ -166,7 +166,7 @@ pub enum Event {
     /// A relay accepted us for the first time since starting.
     Online,
     Message(Message),
-    /// Some of our own messages reached someone, or turned out not to have.
+    /// Some of our own messages reached someone, turned out not to have, or are being sent again.
     StatusChanged,
     Joined,
     Removed,
@@ -1012,6 +1012,11 @@ impl Engine {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Whether `Event::CannotSend` still holds.
+    pub fn cannot_send(&self) -> bool {
+        self.said_cannot_send
+    }
+
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
@@ -1083,7 +1088,7 @@ impl Engine {
         if let Some(log) = &self.log
             && (log.community() != invite.community
                 || self.is_member(me)
-                || log.carry_over().add.contains(&me))
+                || self.will_be_added_back())
         {
             return Err(Error::AlreadyInCommunity);
         }
@@ -1278,12 +1283,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether we are out of the group only because we were added on a version of the log that lost.
+    /// An admin's app adds us back by itself, and a new invite would not work.
+    pub fn will_be_added_back(&self) -> bool {
+        let me = self.me();
+        let waits = |log: &Log| log.carry_over().add.contains(&me);
+        !self.is_member(me) && self.log.as_ref().is_some_and(waits)
+    }
+
     /// Trying again only helps if we are still in the group, or an admin's app will add us back.
     fn why_not_current(&self) -> Error {
-        let me = self.me();
         match &self.log {
             None => Error::NotMember,
-            Some(log) if self.is_member(me) || log.carry_over().add.contains(&me) => Error::Behind,
+            Some(_) if self.is_member(self.me()) || self.will_be_added_back() => Error::Behind,
             Some(_) => Error::Removed,
         }
     }
@@ -1334,13 +1346,20 @@ impl Engine {
     }
 
     /// Another member says they stored this post. `at` is when we heard, and `connected` when the
-    /// connection that brought it was made. They are only for `/stats`.
-    pub fn confirm(&mut self, post: PostId, at: Instant, connected: Instant) -> Result<(), Error> {
-        if let Some(message) = self.mark_held(post)? {
-            self.timings.confirmed(message, at, connected);
-            self.events.push(Event::StatusChanged);
-        }
-        Ok(())
+    /// connection that brought it was made. They are only for `/stats`. Returns whether it is the
+    /// first to say so.
+    pub fn confirm(
+        &mut self,
+        post: PostId,
+        at: Instant,
+        connected: Instant,
+    ) -> Result<bool, Error> {
+        let Some(message) = self.mark_held(post)? else {
+            return Ok(false);
+        };
+        self.timings.confirmed(message, at, connected);
+        self.events.push(Event::StatusChanged);
+        Ok(true)
     }
 
     /// How fast our messages were confirmed since we started.
@@ -2384,6 +2403,8 @@ impl Engine {
             Ok(Content::Text { id, .. }) => {
                 self.post(&message, |_| Ok(()))?;
                 self.timings.sent_again(id);
+                // We may have said that it is no longer being sent.
+                self.events.push(Event::StatusChanged);
             }
             _ => self.post(&message, |_| Ok(()))?,
         }

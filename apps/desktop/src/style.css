@@ -277,7 +277,12 @@ time,
 }
 
 .error {
+  max-height: 120px;
   padding: 0 16px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .write {
