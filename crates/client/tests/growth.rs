@@ -136,13 +136,17 @@ fn compare(what: &str, before: &Times, after: &Times, times: u32) {
 fn everyday(a: &mut Peer, b: &mut Peer) -> Times {
     let mut times = Times::new();
     time(&mut times, "sending", || a.engine.send("hello").unwrap());
-    time(&mut times, "showing the last page", || {
-        a.engine.page(None, 100).unwrap()
-    });
     let mut arriving: Vec<_> = (0..TRIES).map(|_| b.say()).collect();
     // In the order they were sent.
     arriving.reverse();
     time(&mut times, "receiving", || take(a, arriving.pop().unwrap()));
+    time(&mut times, "showing the last page", || {
+        a.engine.page(None, 100, 0).unwrap()
+    });
+    let first = a.engine.page(None, usize::MAX, 0).unwrap().messages[0].number;
+    time(&mut times, "showing the first page", || {
+        a.engine.page(Some(first), 100, 100).unwrap()
+    });
     let mut have = a.engine.post_ids().unwrap();
     for _ in 0..3 {
         have.pop_first().unwrap();
@@ -219,18 +223,11 @@ fn this_weeks_messages_do_not_slow_down_new_ones() {
     let after = everyday(a, b);
     // Finding what a peer lacks reads every ID, so eight times as many may take eight times as
     // long, or a bit more once they no longer fit in memory close to the processor.
-    compare(
-        "messages this week",
-        &before[..2].to_vec(),
-        &after[..2].to_vec(),
-        3,
-    );
-    compare(
-        "messages this week",
-        &before[2..].to_vec(),
-        &after[2..].to_vec(),
-        20,
-    );
+    let slower = |(job, _): &(&str, Duration)| ["finding", "cleaning up"].contains(job);
+    for (all, times) in [(false, 3), (true, 20)] {
+        let pick = |t: &Times| t.iter().copied().filter(|t| slower(t) == all).collect();
+        compare("messages this week", &pick(&before), &pick(&after), times);
+    }
 }
 
 #[test]

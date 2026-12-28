@@ -29,7 +29,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn texts(node: &Node) -> Vec<String> {
-    chat(node, None, false)
+    chat(node, None)
         .unwrap()
         .lines
         .into_iter()
@@ -38,7 +38,7 @@ fn texts(node: &Node) -> Vec<String> {
 }
 
 fn last_state(node: &Node) -> Option<State> {
-    chat(node, None, false).unwrap().lines.last().unwrap().state
+    chat(node, None).unwrap().lines.last().unwrap().state
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -107,7 +107,7 @@ async fn two_windows_chat() {
     b.send("from the future").unwrap();
     until("it arrives", || texts(&a).len() == 4).await;
     let marked = |n: &Node| -> Vec<bool> {
-        let lines = chat(n, None, false).unwrap().lines;
+        let lines = chat(n, None).unwrap().lines;
         lines.iter().map(|l| l.clocks_differ).collect()
     };
     assert_eq!(marked(&a), [false, false, false, true]);
@@ -138,22 +138,25 @@ async fn a_long_chat_loads_a_page_at_a_time() {
     let dir = TempDir::new().unwrap();
     let a = open(&dir, &relays).await;
     a.with(|e| e.create_community()).unwrap();
-    let last = 2 * PAGE + 2;
+    let last = 4 * PAGE;
     for n in 0..=last {
         a.send(&n.to_string()).unwrap();
     }
-    let mut from = None;
-    for (first, older) in [(PAGE + 3, true), (3, true), (0, false)] {
-        let shown = chat(&a, from, true).unwrap();
+    // However far up they go, the window never gets the whole chat.
+    let mut around = None;
+    for (first, length, older, newer) in [
+        (3 * PAGE + 1, PAGE, true, false),
+        (2 * PAGE + 1, 2 * PAGE, true, false),
+        (PAGE + 1, 2 * PAGE + 1, true, true),
+        (1, 2 * PAGE + 1, true, true),
+        (0, PAGE + 2, false, true),
+    ] {
+        let shown = chat(&a, around).unwrap();
         assert_eq!(shown.lines[0].text, first.to_string());
-        assert_eq!(shown.lines.len(), last + 1 - first);
-        assert_eq!(shown.older, older);
-        from = Some(shown.lines[0].number);
+        assert_eq!(shown.lines.len(), length);
+        assert_eq!((shown.older, shown.newer), (older, newer));
+        around = Some(shown.lines[0].number);
     }
-    // Reading the same part again loads no more.
-    let end = chat(&a, None, false).unwrap();
-    let again = chat(&a, Some(end.lines[0].number), false).unwrap();
-    assert_eq!((again.lines.len(), again.older), (PAGE, true));
     a.stop().await;
 }
 

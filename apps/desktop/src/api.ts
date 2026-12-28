@@ -37,18 +37,23 @@ export type Line = {
   state: "waiting" | "reached" | "stopped" | null;
 };
 
+/** Late messages the person has not been shown: how many, the one furthest up, and the last to come. */
+export type Late = { count: number; first: number; last: number };
+
 export type Chat = {
-  /** From some message up to the newest one. */
+  /** Part of the chat, in order. */
   lines: Line[];
   /** Whether there are more before these. */
   older: boolean;
-  /** Late messages that have not been looked at yet, from the top. */
-  late: number[];
+  /** Whether there are more after these. */
+  newer: boolean;
+  late: Late | null;
 };
 
 export const getHome = () => invoke<Home>("home");
-/** Reads from message `from`, or a page before it if `more`. Without `from`, reads the last page. */
-export const getMessages = (from: number | null, more: boolean) => invoke<Chat>("messages", { from, more });
-export const sawLate = (number: number) => invoke<void>("saw_late", { number });
+/** Reads the messages around one of them. Without `around`, reads the last ones. */
+export const getMessages = (around: number | null) => invoke<Chat>("messages", { around });
+/** The person has been told about every late message up to `last`. */
+export const sawLate = (last: number) => invoke<void>("saw_late", { last });
 export const send = (text: string) => invoke<void>("send", { text });
 export const onChange = (work: () => void) => listen("changed", work);

@@ -1,55 +1,104 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Chat, Line } from "../src/api.ts";
-import { pager } from "../src/pages.ts";
+import { pager, stayed } from "../src/pages.ts";
 import { times } from "../src/words.ts";
 
 /** A chat with messages 1 to `last`, read the way the app does, two to a page. */
 function saved(last: number) {
-  const chat = { last, fail: false };
-  const pages = pager(async (from, more) => {
-    if (chat.fail) throw "the disk is full";
-    const start = Math.max(1, (from ?? chat.last + 1) - (more || from === null ? 2 : 0));
-    const numbers = Array.from({ length: chat.last - start + 1 }, (_, i) => start + i);
-    return { lines: numbers.map((number) => ({ number }) as Line), older: start > 1, late: [] } satisfies Chat;
-  });
-  const get = async (following: boolean) => (await pages.get(following)).lines.map((line) => line.number);
+  const chat = { last, fail: false, top: null as number | null, reads: 0, meanwhile: () => {} };
+  const pages = pager(
+    async (around) => {
+      chat.reads += 1;
+      if (chat.fail) throw "the disk is full";
+      const start = Math.max(1, (around ?? chat.last + 1) - 2);
+      const end = around === null ? chat.last : Math.min(chat.last, around + 2);
+      const lines = Array.from({ length: end - start + 1 }, (_, i) => ({ number: start + i })) as Line[];
+      chat.meanwhile();
+      return { lines, older: start > 1, newer: end < chat.last, late: null } satisfies Chat;
+    },
+    () => chat.top,
+  );
+  const get = async () => (await pages.get()).lines.map((line) => line.number);
   return { chat, pages, get };
 }
 
 test("only the last page is read while following new messages", async () => {
   const { chat, get } = saved(9);
-  assert.deepEqual(await get(true), [8, 9]);
+  assert.deepEqual(await get(), [8, 9]);
   chat.last = 10;
-  assert.deepEqual(await get(true), [9, 10]);
+  assert.deepEqual(await get(), [9, 10]);
 });
 
-test("what someone scrolled up to stays when new messages come", async () => {
-  const { chat, pages, get } = saved(9);
-  await get(true);
-  pages.older();
-  assert.deepEqual(await get(false), [6, 7, 8, 9]);
+test("someone who scrolled up gets what is around them, and never the whole chat", async () => {
+  const { chat, get } = saved(9);
+  await get();
+  chat.top = 8;
+  assert.deepEqual(await get(), [6, 7, 8, 9]);
+  chat.top = 6;
+  assert.deepEqual(await get(), [4, 5, 6, 7, 8]);
   chat.last = 10;
-  assert.deepEqual(await get(false), [6, 7, 8, 9, 10], "one page, not one more each time");
-  assert.deepEqual(await get(true), [9, 10], "back at the bottom");
+  assert.deepEqual(await get(), [4, 5, 6, 7, 8], "new messages change nothing here");
+  chat.top = null;
+  assert.deepEqual(await get(), [9, 10], "back at the bottom");
 });
 
 test("a late message further up is loaded with what is around it", async () => {
-  const { pages, get } = saved(9);
-  await get(true);
+  const { chat, pages, get } = saved(9);
+  await get();
+  chat.top = 9;
   pages.show(4);
-  assert.deepEqual(await get(false), [2, 3, 4, 5, 6, 7, 8, 9]);
-  assert.deepEqual(await get(false), [2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(await get(), [2, 3, 4, 5, 6]);
+  chat.top = 4;
+  assert.deepEqual(await get(), [2, 3, 4, 5, 6]);
+  chat.top = 5;
+  assert.deepEqual(await get(), [3, 4, 5, 6, 7], "asked for once");
+});
+
+test("a late message asked for during a load is not forgotten", async () => {
+  const { chat, pages, get } = saved(9);
+  chat.meanwhile = () => {
+    chat.meanwhile = () => {};
+    pages.show(4);
+  };
+  assert.deepEqual(await get(), [2, 3, 4, 5, 6]);
+});
+
+test("what they scrolled to during a load does not disappear", async () => {
+  const { chat, get } = saved(9);
+  chat.meanwhile = () => (chat.top = 5);
+  assert.deepEqual(await get(), [3, 4, 5, 6, 7]);
+  assert.equal(chat.reads, 2);
+  // Someone who scrolled up as the last page was read must not be left with only that.
+  chat.top = null;
+  chat.meanwhile = () => (chat.top = 8);
+  assert.deepEqual(await get(), [8, 9]);
+});
+
+test("someone who never stops scrolling still gets an answer", async () => {
+  const { chat, get } = saved(90);
+  chat.top = 80;
+  chat.meanwhile = () => (chat.top = (chat.top ?? 0) - 9);
+  assert.equal((await get()).length, 5);
+  assert.ok(chat.reads < 10);
 });
 
 test("a failure does not forget what was asked for", async () => {
   const { chat, pages, get } = saved(9);
-  await get(true);
+  await get();
   chat.fail = true;
-  pages.older();
-  await assert.rejects(get(false));
+  pages.show(4);
+  await assert.rejects(get());
   chat.fail = false;
-  assert.deepEqual(await get(false), [6, 7, 8, 9]);
+  assert.deepEqual(await get(), [2, 3, 4, 5, 6]);
+});
+
+test("someone who has just scrolled up is not pulled back down", () => {
+  const at = { scrollTop: 900, scrollHeight: 1000, clientHeight: 100 };
+  assert.ok(stayed(at, 900));
+  assert.ok(stayed({ ...at, scrollHeight: 5000 }, 900), "new messages came");
+  assert.ok(stayed({ scrollTop: 700, scrollHeight: 1000, clientHeight: 300 }, 900), "the window grew");
+  assert.ok(!stayed({ ...at, scrollTop: 800 }, 900));
 });
 
 test("a time that cannot be true is never shown as when it was written", () => {

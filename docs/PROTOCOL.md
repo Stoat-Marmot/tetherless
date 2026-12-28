@@ -105,10 +105,14 @@ Apps that have the same messages show them in the same order, whatever order the
 - If something a message names arrives later, the message moves below it, and so does whatever follows.
 - A message is marked as late if it goes above one that was here at least a minute earlier.
 
-A clock that is far ahead can put a message in the wrong place, but it is the same place for everyone. Messages that follow it stay in a sensible order among themselves, but their own times count for less until that time has passed.
+Each message also says the latest time its author's app had seen in anyone else's message, or when their invite was made if there was none. If someone who had a message wrote more than 7 days before its date, that date is wrong, and what its author had seen is used instead. Someone who wrote from before what the author had seen proves nothing, since their own clock is slow. The date the author gave is still saved, and is shown as before.
+
+This leaves three cases where a clock that is ahead still puts messages too low: it is up to 7 days ahead, two people's clocks are ahead at once, or nobody has answered yet. The order is the same for everyone with the same messages.
+
+An altered app can send two different messages with one ID. Everyone keeps both, so nobody sees a different one from the rest.
 
 ### Messages from a newer version
-What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept. Other damaged contents are ignored.
+What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again the next time it starts. Other damaged contents are ignored.
 
 ### Limits
 - Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that.

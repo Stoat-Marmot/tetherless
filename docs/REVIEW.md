@@ -160,3 +160,20 @@ Fix it, add a test, and add a line here.
 | A message with a date in the future was shown as if that were true | Has the wrong time |
 | When a missing message arrived, those that follow it could each be moved many times | Is huge |
 | A test could not see swapped messages, because everyone wrote the same words | Watch each new test fail |
+| One message from a clock that was years ahead put every newcomer's messages above it for good | Has the wrong time |
+| Many late messages each had to be clicked away one at a time | Is huge |
+| Going to a late message loaded the whole chat after it, again every 2 seconds while a message was waiting | Is huge |
+| A question that arrived after its answer was not marked as late | Arrives late |
+| Two versions of a message with one ID: each person saw whichever came first | Is hostile |
+| One altered app could fill everyone's disk with contents "from a newer version" | Is hostile |
+| After going to a late message in a short chat, the window no longer followed new messages | Is old |
+| The window lost its place if the first message it had loaded moved | Is old |
+| Adding a job to the growth test gave the ones after it a much looser limit | Break the code and see if a test fails |
+| The terminal said only once that an update was needed | Fails quietly |
+| After a clock that was ahead was put right, late messages were not marked | Has the wrong time |
+| What an older version had kept was not read until the next start if the disk was full | Stops halfway |
+| After an update, requests from months ago would have been answered | Is old |
+| If the notice about late messages could not be dismissed, nothing said why | Fails quietly |
+| The random group test never had more messages at the end than one can name, or false times | Break the code and see if a test fails |
+| A query meant a person's ID but got a message's, and never ended | Watch each new test fail |
+| Scrolling just as new messages were drawn was undone, or jumped to the bottom | Two things at once |

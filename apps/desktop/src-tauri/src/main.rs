@@ -67,22 +67,18 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
 }
 
 #[tauri::command]
-async fn messages(
-    app: State<'_, App>,
-    from: Option<i64>,
-    more: bool,
-) -> Result<view::Chat, String> {
+async fn messages(app: State<'_, App>, around: Option<i64>) -> Result<view::Chat, String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => view::chat(node, from, more).map_err(|e| e.to_string()),
+        Stage::Open(node) => view::chat(node, around).map_err(|e| e.to_string()),
         _ => Ok(view::Chat::default()),
     }
 }
 
-/// The person has been shown a message that arrived late.
+/// The person has been told about the messages that arrived late, up to number `last`.
 #[tauri::command]
-async fn saw_late(app: State<'_, App>, number: i64) -> Result<(), String> {
+async fn saw_late(app: State<'_, App>, last: i64) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => node.with(|e| e.saw_late(number)).map_err(|e| e.to_string()),
+        Stage::Open(node) => node.with(|e| e.saw_late(last)).map_err(|e| e.to_string()),
         _ => Ok(()),
     }
 }

@@ -54,8 +54,19 @@ pub struct Chat {
     pub lines: Vec<Line>,
     /// Whether there are more before these.
     pub older: bool,
-    /// Messages that went above others and have not been looked at yet, from the top.
-    pub late: Vec<i64>,
+    /// Whether there are more after these.
+    pub newer: bool,
+    /// Messages that went above others, if the person has not been shown them yet.
+    pub late: Option<Late>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Late {
+    pub count: u64,
+    /// The one furthest up.
+    pub first: i64,
+    /// The last one that came. Seeing the notice covers all up to this.
+    pub last: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,13 +182,12 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     })
 }
 
-/// Reads up to the newest message, starting at number `from`, or a page before it if `more`. Without
-/// `from`, reads the last page.
-pub fn chat(node: &Node, from: Option<i64>, more: bool) -> Result<Chat, Error> {
+/// Reads the last page. With `around`, reads that message with a page before it and a page after it,
+/// so what the window holds never grows with the chat.
+pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
     node.with(|e| {
         let me = e.me();
-        let page = if more || from.is_none() { PAGE } else { 0 };
-        let found = e.page(from, page)?;
+        let found = e.page(around, PAGE, PAGE)?;
         let lines = found.messages.into_iter().map(|m| {
             Ok(Line {
                 number: m.number,
@@ -200,7 +210,12 @@ pub fn chat(node: &Node, from: Option<i64>, more: bool) -> Result<Chat, Error> {
         Ok(Chat {
             lines,
             older: found.older,
-            late: e.unseen_late()?,
+            newer: found.newer,
+            late: e.unseen_late()?.map(|l| Late {
+                count: l.count,
+                first: l.first,
+                last: l.last,
+            }),
         })
     })
 }

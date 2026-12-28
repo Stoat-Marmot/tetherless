@@ -206,3 +206,31 @@ async fn a_message_reaching_someone_is_announced_at_once() {
     asked.sort();
     assert!(announced[4] < 3 * asked[4], "{announced:?} {asked:?}");
 }
+
+/// The event comes only once, so whoever missed it would never know why something is not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_says_at_every_start_that_an_update_is_needed() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (dir, node) = start(&relays).await;
+    node.with(|e| e.create_community()).unwrap();
+    let said = async || {
+        let mut output = std::io::Cursor::new(Vec::new());
+        tetherless_cli::run(&node, &b"/quit\n"[..], &mut output)
+            .await
+            .unwrap();
+        String::from_utf8(output.into_inner()).unwrap()
+    };
+    assert!(!said().await.contains("newer version"));
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute(
+        "INSERT INTO posts (id, step, received, state, author, newer)
+         VALUES (randomblob(32), randomblob(32), 0, 1, ?1, x'02')",
+        [node.with(|e| e.me()).0],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let said = said().await;
+        assert_eq!(said.matches("sent something").count(), 1, "{said}");
+    }
+    node.stop().await;
+}

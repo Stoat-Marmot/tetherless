@@ -152,6 +152,10 @@ enum Content {
     },
 }
 
+/// How much we keep from one person that only a newer version of the app understands. Enough for
+/// tens of thousands of ordinary messages.
+const MAX_NEWER: usize = 8 * 1024 * 1024;
+
 const CONTENT_VERSION: u8 = 1;
 const KINDS: u8 = 6;
 
@@ -245,12 +249,24 @@ type Visible = (
     BTreeMap<MemberId, BTreeSet<HeaderId>>,
 );
 
-/// Part of the chat, in order, up to its end.
+/// Part of the chat, in order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
     pub messages: Vec<Message>,
     /// Whether there are more before these.
     pub older: bool,
+    /// Whether there are more after these.
+    pub newer: bool,
+}
+
+/// Late messages that the person has not been shown yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Late {
+    pub count: u64,
+    /// The number of the one furthest up.
+    pub first: i64,
+    /// The number of the last one that came.
+    pub last: i64,
 }
 
 /// Someone asked for one of our posts, because they could not read it.
@@ -305,6 +321,8 @@ pub struct Engine {
     said_cannot_send: bool,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
     out_of_step: bool,
+    /// Set until what an older version kept for us has been read. A full disk can prevent that.
+    newer_unread: bool,
     /// Which steps people who are not members may see, for one version of the log.
     visible: RefCell<Visible>,
     /// Tests set this so that undoing a failed change fails too.
@@ -356,6 +374,8 @@ const ASKED_AGAIN: &str = "asked_again";
 const CLOCK_BACK: &str = "clock_back";
 /// The latest time we have seen, unless the clock turned out to be ahead.
 const LATEST: &str = "latest";
+/// When the invite we last used was made.
+const INVITED: &str = "invited";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -809,6 +829,7 @@ impl Engine {
             reused_keys: BTreeSet::new(),
             said_cannot_send: false,
             out_of_step: false,
+            newer_unread: true,
             visible: RefCell::default(),
             undo_fails: false,
             _only_one: only_one,
@@ -821,10 +842,12 @@ impl Engine {
             engine.settle()
         };
         match engine.together(start) {
-            // Old messages can still be read. It tries again when the next item arrives.
-            Err(e) if !e.is_storage() => Err(e),
-            _ => Ok(engine),
+            Ok(()) => engine.newer_unread = false,
+            // Old messages can still be read. It tries again when the next item arrives, or soon.
+            Err(e) if e.is_storage() => {}
+            Err(e) => return Err(e),
         }
+        Ok(engine)
     }
 
     /// Older versions did not mark posts that were never meant for us, and would ask for them.
@@ -1245,6 +1268,8 @@ impl Engine {
         }
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, "joining", &invite.community.0)?;
+        let invited = invite.expires.saturating_sub(INVITE_SECONDS);
+        set_meta(&tx, INVITED, &invited.to_le_bytes())?;
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
         Ok(package)
@@ -1413,20 +1438,58 @@ impl Engine {
         if !self.is_current() {
             return Err(self.why_not_current());
         }
-        let (id, now) = (random_id()?, self.now());
-        let message = Text {
+        let seen = match order::seen(&self.db, self.me())? {
+            None => meta_number(&self.db, INVITED)?,
+            seen => seen,
+        };
+        let id = random_id()?;
+        self.send_text(&Text {
             id,
-            sent: now,
+            sent: self.now(),
+            seen,
             after: order::newest(&self.db)?,
             text: text.into(),
-        };
-        let (me, arrived) = (self.me(), self.date()?);
-        self.post(&pack(&Content::Text(message.clone())), |tx| {
-            order::add(tx, me, &message, arrived)?;
-            Ok(())
         })?;
         self.timings.sent(id, started);
         Ok(())
+    }
+
+    fn send_text(&mut self, message: &Text) -> Result<(), Error> {
+        let (me, arrived) = (self.me(), self.date()?);
+        self.post(&pack(&Content::Text(message.clone())), |tx| {
+            order::add(tx, me, message, arrived)?;
+            Ok(())
+        })
+    }
+
+    /// For tests: sends a message with any time at all. An `altered` app also hides what it has seen.
+    #[doc(hidden)]
+    pub fn send_strange(&mut self, text: &str, sent: u64, altered: bool) -> Result<(), Error> {
+        self.check_may_encrypt()?;
+        if !self.is_current() {
+            return Err(self.why_not_current());
+        }
+        let (seen, after) = match altered {
+            true => (Some(0), Vec::new()),
+            false => (order::seen(&self.db, self.me())?, order::newest(&self.db)?),
+        };
+        self.send_text(&Text {
+            id: random_id()?,
+            sent,
+            seen,
+            after,
+            text: text.into(),
+        })
+    }
+
+    /// For tests: how many of our messages nobody has followed yet.
+    #[doc(hidden)]
+    pub fn loose_ends(&self) -> Result<usize, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM messages WHERE newest = 1", [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize)
     }
 
     /// Whether we are out of the group only because we were added on a version of the log that lost.
@@ -1471,16 +1534,18 @@ impl Engine {
 
     /// Everything we have saved, in the order to show it.
     pub fn messages(&self) -> Result<Vec<Message>, Error> {
-        Ok(self.page(None, usize::MAX >> 1)?.messages)
+        Ok(self.page(None, usize::MAX, 0)?.messages)
     }
 
-    /// Reads from `more` messages before number `from` up to the newest. Without `from`, reads only
-    /// the newest.
-    pub fn page(&self, from: Option<i64>, more: usize) -> Result<Page, Error> {
-        let (Some(start), older) = order::start(&self.db, from, more)? else {
+    /// Reads up to `before` messages before number `around`, then that one and up to `after` more.
+    /// Without `around`, reads the last `before` messages.
+    pub fn page(&self, around: Option<i64>, before: usize, after: usize) -> Result<Page, Error> {
+        let Some(part) = order::part(&self.db, around, before, after)? else {
             return Ok(Page::default());
         };
-        let messages = self
+        let start = part.first;
+        let limit = i64::try_from(part.length).unwrap_or(i64::MAX);
+        let mut messages: Vec<Message> = self
             .db
             .prepare_cached(
                 "SELECT author, sent, text, held, seq, arrived, late,
@@ -1490,11 +1555,18 @@ impl Engine {
                          AND body IS NOT NULL)
                  FROM messages
                  WHERE (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
-                 ORDER BY at, turn, sent, tag",
+                 ORDER BY at, turn, sent, tag LIMIT ?6",
             )?
             // Looking the place up inside the query would make it read every message with that time.
             .query_map(
-                params![start.at, start.turn, start.sent, start.tag.0, self.me().0],
+                params![
+                    start.at,
+                    start.turn,
+                    start.sent,
+                    start.tag.0,
+                    self.me().0,
+                    limit.saturating_add(1)
+                ],
                 |r| {
                     Ok(Message {
                         number: r.get(4)?,
@@ -1509,23 +1581,43 @@ impl Engine {
                 },
             )?
             .collect::<Result<_, _>>()?;
-        Ok(Page { messages, older })
+        let newer = messages.len() > part.length;
+        messages.truncate(part.length);
+        Ok(Page {
+            messages,
+            older: part.older,
+            newer,
+        })
     }
 
-    /// Late messages that the person has not been shown yet, in order.
-    pub fn unseen_late(&self) -> Result<Vec<i64>, Error> {
-        Ok(self
+    pub fn unseen_late(&self) -> Result<Option<Late>, Error> {
+        let first = self
             .db
-            .prepare_cached("SELECT seq FROM messages WHERE late = 1 ORDER BY at, turn, sent, tag")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?)
+            .prepare_cached(
+                "SELECT seq FROM messages WHERE late = 1 ORDER BY at, turn, sent, tag LIMIT 1",
+            )?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let Some(first) = first else { return Ok(None) };
+        let late = self
+            .db
+            .prepare_cached("SELECT count(*), max(seq) FROM messages WHERE late = 1")?
+            .query_row([], |r| {
+                Ok(Late {
+                    count: r.get::<_, i64>(0)? as u64,
+                    first,
+                    last: r.get(1)?,
+                })
+            })?;
+        Ok(Some(late))
     }
 
-    pub fn saw_late(&mut self, number: i64) -> Result<(), Error> {
+    /// The person has been told about every late message up to number `last`.
+    pub fn saw_late(&mut self, last: i64) -> Result<(), Error> {
         self.get_in_step()?;
         self.db.execute(
-            "UPDATE messages SET late = 2 WHERE seq = ?1 AND late = 1",
-            [number],
+            "UPDATE messages SET late = 2 WHERE late = 1 AND seq <= ?1",
+            [last],
         )?;
         Ok(())
     }
@@ -1543,22 +1635,38 @@ impl Engine {
 
     /// Reads what an older version of this app saved without understanding it.
     fn read_newer(&mut self) -> Result<(), Error> {
-        let saved: Vec<(i64, [u8; 32], Vec<u8>)> = self
+        let saved: Vec<(i64, [u8; 32], Vec<u8>, i64)> = self
             .db
             .prepare(
-                "SELECT seq, author, newer FROM posts INDEXED BY posts_newer
+                "SELECT seq, author, newer, received FROM posts INDEXED BY posts_newer
                  WHERE newer IS NOT NULL ORDER BY seq",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let now = self.date()?;
-        for (seq, author, plain) in saved {
+        for (seq, author, plain, received) in saved {
+            if plain.is_empty() {
+                // There was no room for it. Its author may still be able to send it again.
+                self.db.execute(
+                    "UPDATE posts SET newer = NULL, state = ?2 WHERE seq = ?1",
+                    params![seq, UNREADABLE],
+                )?;
+                continue;
+            }
             let content = unpack(&plain);
             if content == Err(Unusable::Newer) {
                 continue;
             }
             self.db
                 .execute("UPDATE posts SET newer = NULL WHERE seq = ?1", [seq])?;
+            // Whoever asked for something that long ago has it by now, or has asked again.
+            let request = matches!(
+                content,
+                Ok(Content::Missing(_) | Content::MissingAgain { .. })
+            );
+            if request && received < now.saturating_sub(CARRY_SECONDS) as i64 {
+                continue;
+            }
             if let Ok(content) = content {
                 let new = act_on(&self.db, self.me.id(), MemberId(author), content, now)?;
                 self.events.extend(new.map(Event::Message));
@@ -2113,6 +2221,10 @@ impl Engine {
 
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
+        if self.newer_unread {
+            self.together(Self::read_newer)?;
+            self.newer_unread = false;
+        }
         if self.answering && self.is_current() {
             self.together(Self::answer_requests)?;
         }
@@ -2391,10 +2503,19 @@ impl Engine {
                     [author.0],
                     |r| r.get(0),
                 )?;
-                // Its key is gone once it has been decrypted, so this is the only way to read it later.
+                let kept: i64 = tx.query_row(
+                    "SELECT coalesce(sum(length(newer)), 0) FROM posts
+                     WHERE author = ?1 AND newer IS NOT NULL",
+                    [author.0],
+                    |r| r.get(0),
+                )?;
+                // Its key is gone once it has been decrypted, so this is the only way to read it
+                // later. With no room, only the fact that it came is kept.
+                let room = kept as usize + plain.len() <= MAX_NEWER;
+                let keep = if room { plain.as_slice() } else { &[] };
                 tx.execute(
                     "UPDATE posts SET newer = ?2 WHERE seq = ?1",
-                    params![seq, plain.as_slice()],
+                    params![seq, keep],
                 )?;
                 self.events
                     .extend(first.then_some(Event::NeedsUpdate(author)));
@@ -3053,6 +3174,9 @@ impl Engine {
             "UPDATE answered SET received = ?1 WHERE received > ?1",
             [now],
         )?;
+        // Late messages are found by comparing these.
+        self.db
+            .execute("UPDATE messages SET arrived = ?1 WHERE arrived > ?1", [now])?;
         self.db.execute(
             "UPDATE invites SET expires = ?1 WHERE expires > ?1",
             [invites],

@@ -16,7 +16,7 @@ pub use mark::{Mark, Marks, lock};
 pub use rusqlite;
 
 /// Goes up when saved data changes in a way that other versions of the app cannot use.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 const DATABASE: &str = "profile.db";
 const KEY: &str = "profile.key";
 const NEW_KEY: &str = "profile.key.new";

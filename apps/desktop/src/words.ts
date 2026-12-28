@@ -24,4 +24,4 @@ export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_dif
 export const lateNotice = (count: number) =>
   count === 1
     ? "A message arrived late. It is further up, where it belongs."
-    : `${count} messages arrived late. They are further up, where they belong.`;
+    : `${count} messages arrived late. They are further up, where they belong, and each one is marked.`;

@@ -3389,7 +3389,16 @@ fn messages_that_are_too_long_and_strange_addresses_are_ignored() {
         let bob = known.into_iter().find(|k| k.member == b.id());
         bob.unwrap().relay
     };
-    let text = |n: u8, text: String| (0u8, [n; 16], 0u64, Vec::<[u8; 32]>::new(), text);
+    let text = |n: u8, text: String| {
+        (
+            0u8,
+            [n; 16],
+            0u64,
+            None::<u64>,
+            Vec::<[u8; 32]>::new(),
+            text,
+        )
+    };
     let address = |relay: String| (1u8, [9u8; 32], relay, u64::MAX >> 1);
     a.engine
         .receive(b.craft(&text(1, "x".repeat(MAX_TEXT + 1))))
@@ -3858,10 +3867,12 @@ fn a_late_message_is_marked_until_it_is_seen() {
     let all = a.engine.messages().unwrap();
     assert_eq!([all[0].late, all[1].late], [true, false]);
     assert!(all[0].arrived >= all[0].sent + 2 * 60 * 60);
-    assert_eq!(a.engine.unseen_late().unwrap(), [all[0].number]);
+    let late = a.engine.unseen_late().unwrap().unwrap();
+    let number = all[0].number;
+    assert_eq!((late.count, late.first, late.last), (1, number, number));
     let mut a = a.restart();
-    a.engine.saw_late(all[0].number).unwrap();
-    assert!(a.engine.unseen_late().unwrap().is_empty());
+    a.engine.saw_late(number).unwrap();
+    assert_eq!(a.engine.unseen_late().unwrap(), None);
     assert!(
         a.engine.messages().unwrap()[0].late,
         "still explains itself"
@@ -3885,7 +3896,8 @@ fn what_only_a_newer_version_understands_is_kept_and_not_confirmed() {
     assert!(a.texts().is_empty());
 
     // The same app, updated. It understands one of the two now.
-    let text = (1u8, 0u8, [7u8; 16], 5u64, Vec::<[u8; 32]>::new(), "a poll");
+    let nothing = (None::<u64>, Vec::<[u8; 32]>::new());
+    let text = (1u8, 0u8, [7u8; 16], 5u64, nothing, "a poll");
     let db = tetherless_store::open(a.dir.path(), None).unwrap();
     let change = "UPDATE posts SET newer = ?1 WHERE seq = (SELECT max(seq) FROM posts)";
     db.execute(change, [postcard::to_allocvec(&text).unwrap()])
@@ -3904,7 +3916,16 @@ fn what_only_a_newer_version_understands_is_kept_and_not_confirmed() {
 #[test]
 fn damaged_messages_do_not_ask_for_an_update() {
     let [mut a, b, ..] = four();
-    let text = |after: usize| (0u8, [7u8; 16], 5u64, vec![[1u8; 32]; after], "hi");
+    let text = |after: usize| {
+        (
+            0u8,
+            [7u8; 16],
+            5u64,
+            None::<u64>,
+            vec![[1u8; 32]; after],
+            "hi",
+        )
+    };
     let packed = |after| postcard::to_allocvec(&(1u8, text(after))).unwrap();
     let mut left_over = packed(0);
     left_over.push(0);
@@ -3922,4 +3943,173 @@ fn damaged_messages_do_not_ask_for_an_update() {
     assert!(a.engine.needs_update_for().unwrap().is_empty());
     a.engine.receive(b.craft_bytes(&packed(8))).unwrap();
     assert_eq!(a.texts(), ["hi"], "control");
+}
+
+/// Bob writes one line while he is offline, and then gets everything he missed.
+#[test]
+fn many_late_messages_are_dealt_with_at_once() {
+    let [mut a, mut b, ..] = four();
+    for n in 0..5 {
+        a.say(&n.to_string());
+    }
+    b.engine.clock_offset = 60;
+    b.say("are you all there?");
+    b.engine.clock_offset = 180;
+    give(&a, &mut b);
+    let all = b.engine.messages().unwrap();
+    let late = b.engine.unseen_late().unwrap().unwrap();
+    assert_eq!((late.count, late.first), (5, all[0].number));
+    // Another comes just before they press the button, so nobody has been told about it.
+    a.say("one more");
+    give(&a, &mut b);
+    b.engine.saw_late(late.last).unwrap();
+    let left = b.engine.unseen_late().unwrap().unwrap();
+    assert_eq!(left.count, 1);
+    assert_ne!(left.first, late.last);
+}
+
+/// Carol's clock is ten years ahead for one message. New people must not appear above the chat.
+#[test]
+fn a_clock_that_was_far_ahead_does_not_spoil_the_order() {
+    let [mut a, mut b, mut c, mut d] = four();
+    // The first thing she ever writes, so only her invite says when that was.
+    c.engine.clock_offset = 3650 * DAY;
+    c.say("ten years ahead");
+    c.engine.clock_offset = 0;
+    let mut e = Peer::new(5);
+    for day in 1..=3 {
+        for p in [&mut a, &mut b, &mut c, &mut d, &mut e] {
+            p.engine.clock_offset = day * DAY;
+        }
+        give(&c, &mut a);
+        a.say(&format!("day {day}"));
+        give(&a, &mut b);
+    }
+    admit(&mut a, &mut [&mut e]);
+    e.engine.clock_offset += 60;
+    e.say("hi, I just joined");
+    give(&e, &mut a);
+    let shown = [
+        "ten years ahead",
+        "day 1",
+        "day 2",
+        "day 3",
+        "hi, I just joined",
+    ];
+    assert_eq!(a.texts(), shown);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    for p in [&b, &c, &d] {
+        assert_eq!(p.texts(), shown);
+    }
+}
+
+/// Once the clock is right again, what came while it was ahead must not hide late messages.
+#[test]
+fn messages_are_late_even_after_the_clock_was_ahead() {
+    let [mut a, mut b, mut c, _d] = four();
+    c.say("very old");
+    a.engine.clock_offset = 365 * DAY;
+    b.engine.clock_offset = 60;
+    b.say("newer");
+    give(&b, &mut a);
+    a.engine.expire().unwrap();
+    for offset in [60, DAY + 120] {
+        a.engine.clock_offset = offset;
+        a.engine.expire().unwrap();
+    }
+    let arrived = a.engine.messages().unwrap()[0].arrived;
+    assert!(arrived <= a.engine.now(), "nothing came in the future");
+    a.engine.clock_offset += 120;
+    give(&c, &mut a);
+    assert_eq!(a.texts(), ["very old", "newer"]);
+    assert!(a.engine.messages().unwrap()[0].late);
+}
+
+impl Peer {
+    /// As if an update to the app now understood what it kept last.
+    fn now_understands(self, content: &impl serde::Serialize, days_ago: u64) -> Self {
+        let db = tetherless_store::open(self.dir.path(), None).unwrap();
+        let content = postcard::to_allocvec(content).unwrap();
+        let received = (self.engine.now() - days_ago * DAY) as i64;
+        db.execute(
+            "UPDATE posts SET newer = ?1, received = ?2
+             WHERE seq = (SELECT max(seq) FROM posts WHERE newer IS NOT NULL)",
+            params![content, received],
+        )
+        .unwrap();
+        self
+    }
+}
+
+#[test]
+fn what_was_kept_is_read_even_if_the_disk_was_full_at_first() {
+    let [mut a, b, ..] = four();
+    a.engine.receive(b.craft_bytes(&[2, 0, 9])).unwrap();
+    let nothing = (None::<u64>, Vec::<[u8; 32]>::new());
+    let a = a.now_understands(&(1u8, 0u8, [7u8; 16], 5u64, nothing, "a poll"), 0);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE OF newer ON posts
+         BEGIN SELECT raise(ABORT, 'no space'); END",
+    )
+    .unwrap();
+    let mut a = a.restart();
+    assert!(a.texts().is_empty());
+    assert!(a.engine.catch_up().is_err(), "still full");
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    a.engine.catch_up().unwrap();
+    assert_eq!(a.texts(), ["a poll"]);
+    assert!(a.engine.needs_update_for().unwrap().is_empty());
+}
+
+/// Whoever updates months late must not send everything that was asked for back then.
+#[test]
+fn an_old_request_from_a_newer_version_is_not_answered() {
+    for (days, answered) in [(1, true), (8, false)] {
+        let [mut a, b, ..] = four();
+        let post = a.say_and_find("hello");
+        a.engine.receive(b.craft_bytes(&[2, 0, 9])).unwrap();
+        let request = (1u8, 2u8, vec![post.0]);
+        let had = a.engine.post_ids().unwrap();
+        let mut a = a.now_understands(&request, days).restart();
+        a.engine.catch_up().unwrap();
+        let sent = a.engine.post_ids().unwrap() != had;
+        assert_eq!(sent, answered, "{days} days");
+        assert!(a.engine.needs_update_for().unwrap().is_empty());
+    }
+}
+
+/// Otherwise one altered app could fill everyone's disk for good.
+#[test]
+fn only_so_much_from_a_newer_version_is_kept() {
+    let [mut a, b, c, _d] = four();
+    let large = |n: u16| [&[2, 0][..], &n.to_be_bytes(), &[7; 28_000]].concat();
+    let fits = (8 * 1024 * 1024 / 28_004) as u16;
+    let mut last = None;
+    for n in 0..fits + 2 {
+        let item = b.craft_bytes(&large(n));
+        last = item.post_id();
+        assert_eq!(a.engine.receive(item).unwrap(), None);
+    }
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let kept = |who: &Peer| -> i64 {
+        let sql = "SELECT count(*) FROM posts WHERE author = ?1 AND length(newer) > 0";
+        db.query_row(sql, [who.id().0], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(kept(&b), i64::from(fits));
+    a.engine.receive(c.craft_bytes(&large(0))).unwrap();
+    assert_eq!(kept(&c), 1, "someone else still has room");
+    // What did not fit is never confirmed, and is asked for again after an update.
+    let last = last.unwrap();
+    let again = a.engine.carried(last).unwrap().unwrap();
+    assert_eq!(a.engine.receive(again).unwrap(), None);
+    let state = |id: PostId| -> (i64, bool) {
+        let sql = "SELECT state, newer IS NULL FROM posts WHERE id = ?1";
+        db.query_row(sql, [id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    assert_eq!(state(last), (1, false));
+    let mut a = a.restart();
+    a.engine.catch_up().unwrap();
+    assert!(matches!(state(last), (2 | 3, true)), "{:?}", state(last));
 }
