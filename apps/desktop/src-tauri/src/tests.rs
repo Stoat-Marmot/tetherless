@@ -163,6 +163,27 @@ async fn a_warning_is_shown_once_and_goes_away() {
     a.stop().await;
 }
 
+/// Keys that should be gone but are not must never go unnoticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_clean_up_is_shown() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    open(&dir, &relays).await.stop().await;
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute_batch(
+        "INSERT INTO invites VALUES (randomblob(32), 0);
+         CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let a = open(&dir, &relays).await;
+    until("a warning", || !home(&a).unwrap().notices.is_empty()).await;
+    let notices = home(&a).unwrap().notices;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].starts_with("Old messages and keys could not be deleted"));
+    a.stop().await;
+}
+
 /// Anything more needs thought, so adding it must fail here first.
 #[test]
 fn the_window_may_do_very_little() {
@@ -181,6 +202,14 @@ fn the_window_may_do_very_little() {
     assert!(allowed.get("remote").is_none());
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "no others");
+
+    // Tauri adds files like `tauri.windows.conf.json` to the main settings.
+    let files = std::fs::read_dir(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    let settings: Vec<_> = names
+        .filter(|n| n.to_lowercase().starts_with("tauri."))
+        .collect();
+    assert_eq!(settings, ["tauri.conf.json"]);
 
     let settings: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let app = &settings["app"];
@@ -216,6 +245,25 @@ fn the_window_keeps_nothing_and_has_no_browser_keys() {
     assert!(!settings.browser_accelerator_keys, "F5 loses a draft");
     let options = settings.additional_browser_args.unwrap();
     assert_eq!(options, crate::BROWSER_OPTIONS);
+}
+
+/// Tauri cannot say what a window was made with, so this reads the code. Whatever is set after
+/// `settings` could switch a protection off.
+#[test]
+fn nothing_is_changed_after_the_settings() {
+    let code = include_str!("main.rs");
+    let (_, code) = code.split_once("\nfn window(").unwrap();
+    let (code, _) = code.split_once("\n}").unwrap();
+    let code: String = code.split_whitespace().collect();
+    assert_eq!(
+        code,
+        "app:&tauri::App,files:PathBuf)->tauri::Result<()>{\
+         WebviewWindowBuilder::from_config(app,&settings())?\
+         .data_directory(files)\
+         .on_navigation(is_ours)\
+         .on_new_window(|_,_|NewWindowResponse::Deny)\
+         .build()?;Ok(())"
+    );
 }
 
 /// Its own web traffic has nowhere to go.

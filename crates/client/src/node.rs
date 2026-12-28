@@ -628,9 +628,7 @@ async fn read_all(
                 }
             }
             Frame::Stored(id) => {
-                if stored(&inner.engine, peer, id)? {
-                    inner.pump(None);
-                }
+                stored(&inner.engine, peer, id, || inner.pump(None))?;
             }
             Frame::Hello { .. } | Frame::Ready { .. } | Frame::Join { .. } => {
                 return Err(Error::BadItem);
@@ -639,12 +637,22 @@ async fn read_all(
     }
 }
 
-/// Someone says they stored one of our posts. Returns whether that changed anything. Anyone who was
-/// ever a member can say so any number of times, so otherwise nothing more is done.
-fn stored(engine: &Mutex<Engine>, peer: &Peer, id: PostId) -> Result<bool, Error> {
+/// Someone says they stored one of our posts. Anyone who was ever a member can say so any number of
+/// times, so `pump` only runs if that changed something.
+fn stored(
+    engine: &Mutex<Engine>,
+    peer: &Peer,
+    id: PostId,
+    pump: impl FnOnce(),
+) -> Result<(), Error> {
     let now = Instant::now();
     let mut engine = lock_engine(engine);
-    Ok(engine.is_member(peer.member) && engine.confirm(id, now, peer.since)?)
+    let changed = engine.is_member(peer.member) && engine.confirm(id, now, peer.since)?;
+    drop(engine);
+    if changed {
+        pump();
+    }
+    Ok(())
 }
 
 /// Keeps trying to reach every member we are not connected to.
@@ -985,7 +993,9 @@ mod tests {
         let engine = Mutex::new(engine);
         let changes = |member, post| {
             let from = Peer { member, ..peer(1) };
-            stored(&engine, &from, post).unwrap()
+            let mut pumped = false;
+            stored(&engine, &from, post, || pumped = true).unwrap();
+            pumped
         };
         assert!(!changes(MemberId([1; 32]), post), "not a member");
         assert!(!changes(me, PostId([1; 32])), "no such post");

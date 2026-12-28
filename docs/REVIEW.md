@@ -151,3 +151,5 @@ Fix it, add a test, and add a line here.
 | Each confirmation from someone who was removed made us read the database | Is hostile |
 | The tests of what the window may do passed with most of its protections switched off | Break the code and see if a test fails |
 | The test that a message is announced at once could fail on a slow machine | Compared with a fixed time |
+| Messages written after one that was never answered left the box, but were never sent or saved | Stops halfway |
+| Tests covered a new function, but not that its answer was used | Watch each new test fail |

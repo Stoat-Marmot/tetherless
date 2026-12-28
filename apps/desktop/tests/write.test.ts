@@ -68,6 +68,25 @@ test("it says so if the app does not answer, and what may be lost", async () => 
   assert.equal(now.draft.error, "");
 });
 
+test("nothing disappears behind a message that the app never answers", async () => {
+  const { asked, now, writing, write } = box(10);
+  write("one");
+  write("two");
+  writing.type("three");
+  await sleep(50);
+  assert.equal(now.draft.text, "two\nthree");
+  void writing.submit();
+  assert.equal(now.draft.text, "two\nthree", "it stays in the box");
+  assert.match(now.draft.error, /not answering.*one/);
+  // It answers after all.
+  asked[0]?.save();
+  await turn();
+  assert.equal(now.draft.error, "");
+  void writing.submit();
+  assert.deepEqual(asked.map((a) => a.text), ["one", "two\nthree"]);
+  assert.equal(now.draft.text, "");
+});
+
 test("it does not claim that nobody has a message", () => {
   assert.match(STATES.stopped, /^Nobody confirmed/);
 });
