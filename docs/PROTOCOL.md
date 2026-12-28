@@ -140,12 +140,14 @@ Message keys must never be used twice, which an old copy of a profile could do.
 
 # Part 2: planned
 
-**Nothing in this part is built.** Numbers are proposals.
+**Nothing in this part is built, except where it says so.** Numbers are proposals.
 
 ## Desktop app (M2a)
 
+A first window exists. It can chat in a group that the command-line client made or joined. The rest of this section is still planned.
+
 ### Message order and late messages
-The test client shows messages in the order they arrive. The desktop app will do this instead:
+For now, the command-line client and the first desktop window both show messages in the order they arrive. The desktop app will do this instead:
 
 - Each message names the latest messages its sender had seen. It is always shown after those, so a reply never appears above what it answers.
 - Otherwise messages are ordered by the time they were written. Clocks can be wrong or faked, so a time in the future counts as the time it arrived.
@@ -153,12 +155,17 @@ The test client shows messages in the order they arrive. The desktop app will do
 - After being away, a person sees a divider above what they missed.
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
 
+### How long messages are kept
+- Messages will wait 30 days for someone who is away, instead of 7.
+- Each PC will keep readable text history for 6 months. Today it is kept for good.
+- Both numbers may change after testing.
+
 ### Names and pictures
 There are no accounts: a person is their identity key.
 
 - Each person picks a display name and, optionally, a small picture. Both are sent encrypted, and only to their communities.
 - Names are not unique. The app warns when two members' names look alike, and always shows who is verified. A name never proves who someone is.
-- A private nickname that you set for someone replaces their chosen name on your screen. The test client has only these nicknames.
+- A private nickname that you set for someone replaces their chosen name on your screen. For now, there are only these nicknames.
 - A picture comes from a file on the person's own PC. The app shrinks it and removes hidden details such as location before sending. It never loads one from a web address.
 - Received pictures are treated as unsafe: a fixed size limit, and still images only.
 
@@ -240,5 +247,5 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 
 ## Open questions
 - How to sign forwarded video cheaply, for example one signature covering a short run of frames.
-- How long members keep readable history, and whether channels can expire it.
+- Whether each person or channel can change how long readable history is kept.
 - How a bot's audio is encrypted for listeners without giving it the group's media keys.

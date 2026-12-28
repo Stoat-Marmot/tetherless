@@ -38,7 +38,7 @@ pub enum Error {
 /// Which relays to use.
 #[derive(Clone, Debug)]
 pub enum Relays {
-    /// iroh's public relays. For development only: they carry no guarantee.
+    /// iroh's public relays, which the app uses for now. They are free and carry no guarantee.
     Public,
     #[cfg(feature = "test-relay")]
     Test(iroh::RelayMap),
