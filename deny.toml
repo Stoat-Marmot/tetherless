@@ -31,6 +31,12 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-libcrux" },
+    # Tauri uses these in the desktop app.
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
     # Both place no conditions on use.
     { allow = ["blessing", "WTFPL"], crate = "sqlcipher-src" },
 ]

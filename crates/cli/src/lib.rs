@@ -4,6 +4,7 @@ use std::{io, time::Duration};
 
 use tetherless_client::{
     Engine, Error, Event, Message, Node, Stats,
+    show::{printable, short},
     stats::{MAX_COUNTED, Times},
 };
 use tetherless_core::{MemberId, Rank};
@@ -89,19 +90,6 @@ async fn say(output: &mut (impl AsyncWrite + Unpin), text: &str) -> io::Result<(
     output.flush().await
 }
 
-/// Other people's text could control the terminal or change the direction of a line.
-fn printable(text: &str) -> String {
-    let reorders = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars()
-        .filter(|c| *c == '\n' || !(c.is_control() || reorders(*c)))
-        .collect()
-}
-
-/// Long enough that nobody can make an identity that looks the same.
-fn short(id: MemberId) -> String {
-    id.0[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn label(engine: &Engine, id: MemberId) -> String {
     let name = engine.name(id).ok().flatten();
     let mark = if engine.is_verified(id).unwrap_or(false) {
@@ -125,7 +113,7 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some("You were removed from the community.".into()),
-        Event::MembersChanged => None,
+        Event::MembersChanged | Event::StatusChanged => None,
         Event::CleanupFailed => {
             Some("Old messages and keys could not be deleted. Is the disk full?".into())
         }

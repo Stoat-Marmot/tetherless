@@ -166,6 +166,8 @@ pub enum Event {
     /// A relay accepted us for the first time since starting.
     Online,
     Message(Message),
+    /// Some of our own messages reached someone, turned out not to have, or are being sent again.
+    StatusChanged,
     Joined,
     Removed,
     MembersChanged,
@@ -178,6 +180,9 @@ pub enum Event {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
+    /// Tells it apart from every other message on this device, and never changes. Other devices use
+    /// other numbers.
+    pub number: i64,
     pub author: MemberId,
     pub sent: u64,
     pub text: String,
@@ -1007,6 +1012,11 @@ impl Engine {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Whether `Event::CannotSend` still holds.
+    pub fn cannot_send(&self) -> bool {
+        self.said_cannot_send
+    }
+
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
@@ -1078,7 +1088,7 @@ impl Engine {
         if let Some(log) = &self.log
             && (log.community() != invite.community
                 || self.is_member(me)
-                || log.carry_over().add.contains(&me))
+                || self.will_be_added_back())
         {
             return Err(Error::AlreadyInCommunity);
         }
@@ -1273,12 +1283,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether we are out of the group only because we were added on a version of the log that lost.
+    /// An admin's app adds us back by itself, and a new invite would not work.
+    pub fn will_be_added_back(&self) -> bool {
+        let me = self.me();
+        let waits = |log: &Log| log.carry_over().add.contains(&me);
+        !self.is_member(me) && self.log.as_ref().is_some_and(waits)
+    }
+
     /// Trying again only helps if we are still in the group, or an admin's app will add us back.
     fn why_not_current(&self) -> Error {
-        let me = self.me();
         match &self.log {
             None => Error::NotMember,
-            Some(log) if self.is_member(me) || log.carry_over().add.contains(&me) => Error::Behind,
+            Some(_) if self.is_member(self.me()) || self.will_be_added_back() => Error::Behind,
             Some(_) => Error::Removed,
         }
     }
@@ -1312,10 +1329,11 @@ impl Engine {
         let carried: BTreeSet<_> = copies.into_iter().map(|(id, ..)| id).collect();
         let rows = self
             .db
-            .prepare("SELECT author, sent, text, held, id FROM messages ORDER BY seq")?
+            .prepare("SELECT author, sent, text, held, id, seq FROM messages ORDER BY seq")?
             .query_map([], |r| {
                 let author = MemberId(r.get(0)?);
                 Ok(Message {
+                    number: r.get(5)?,
                     author,
                     sent: r.get::<_, i64>(1)? as u64,
                     text: r.get(2)?,
@@ -1328,12 +1346,20 @@ impl Engine {
     }
 
     /// Another member says they stored this post. `at` is when we heard, and `connected` when the
-    /// connection that brought it was made. They are only for `/stats`.
-    pub fn confirm(&mut self, post: PostId, at: Instant, connected: Instant) -> Result<(), Error> {
-        if let Some(message) = self.mark_held(post)? {
-            self.timings.confirmed(message, at, connected);
-        }
-        Ok(())
+    /// connection that brought it was made. They are only for `/stats`. Returns whether it is the
+    /// first to say so.
+    pub fn confirm(
+        &mut self,
+        post: PostId,
+        at: Instant,
+        connected: Instant,
+    ) -> Result<bool, Error> {
+        let Some(message) = self.mark_held(post)? else {
+            return Ok(false);
+        };
+        self.timings.confirmed(message, at, connected);
+        self.events.push(Event::StatusChanged);
+        Ok(true)
     }
 
     /// How fast our messages were confirmed since we started.
@@ -2176,6 +2202,7 @@ impl Engine {
                 )?;
                 if new == 1 {
                     self.events.push(Event::Message(Message {
+                        number: tx.last_insert_rowid(),
                         author,
                         sent,
                         text,
@@ -2376,6 +2403,8 @@ impl Engine {
             Ok(Content::Text { id, .. }) => {
                 self.post(&message, |_| Ok(()))?;
                 self.timings.sent_again(id);
+                // We may have said that it is no longer being sent.
+                self.events.push(Event::StatusChanged);
             }
             _ => self.post(&message, |_| Ok(()))?,
         }
@@ -2481,6 +2510,7 @@ impl Engine {
         let steps: Vec<[u8; 32]> = steps
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
+        let mut changed = 0;
         for step in steps.into_iter().filter(|s| !ours.contains(&HeaderId(*s))) {
             let messages: Vec<Vec<u8>> = self
                 .db
@@ -2502,12 +2532,15 @@ impl Engine {
                 if copies.iter().any(|s| ours.contains(&HeaderId(*s))) {
                     continue;
                 }
-                self.db.execute(
+                changed += self.db.execute(
                     "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
                     params![self.me().0, id],
                 )?;
                 self.timings.waiting_again(id);
             }
+        }
+        if changed > 0 {
+            self.events.push(Event::StatusChanged);
         }
         Ok(())
     }

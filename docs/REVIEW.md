@@ -132,3 +132,24 @@ Fix it, add a test, and add a line here.
 | The random group test called a message sent again needless, though someone had lost it by putting back an old profile | Is old |
 | No test noticed if the key that locks a profile stopped being random, or if a forged request to be added back was accepted | Break the code and see if a test fails |
 | The random group test judged who was an admin by a change that a full disk had kept from being saved | Stops halfway |
+| An older refresh of the window could replace a newer one, so a new message vanished until the next | Two things at once |
+| The window could go on saying a message had reached someone after a split was repaired, though it was waiting again | Fails quietly |
+| The window said a message was waiting for up to 2 seconds after it had arrived | Arrives late |
+| A crash of the desktop window left a report on the disk, which may hold chat text, until the app was next closed normally | Stops halfway |
+| With a relative profile folder, the window left its files beside the program and never deleted them | Stops halfway |
+| What someone typed while a message was being saved was erased | Two things at once |
+| Opening the window on a mistyped folder deleted a folder named `window` in it | Runs with a folder that is not ours |
+| Someone left out by a split was told to get a new invite, which was then refused | Fails quietly |
+| One failed read hid a new message until something else changed | Fails quietly |
+| One request that was never answered froze the window without a sign | Stops halfway |
+| The warning that nothing can be sent stayed after it worked again, and could be shown twice | Is old |
+| A half-written message was lost when the box went away for a moment, or on F5 | Stops halfway |
+| Closing a window could delete files that a newer window was using | Two things at once |
+| The window said that nobody got a message, when it only knew that nobody confirmed it | Fails quietly |
+| The window was not told when an old message was being sent again | Is old |
+| Tabs were removed from messages, which joined words and numbers together | Fails quietly |
+| Each confirmation from someone who was removed made us read the database | Is hostile |
+| The tests of what the window may do passed with most of its protections switched off | Break the code and see if a test fails |
+| The test that a message is announced at once could fail on a slow machine | Compared with a fixed time |
+| Messages written after one that was never answered left the box, but were never sent or saved | Stops halfway |
+| Tests covered a new function, but not that its answer was used | Watch each new test fail |

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Contact, Engine, Marks, Node};
+use tetherless_client::{Contact, Engine, Event, Marks, Node};
 use tetherless_core::HeaderId;
 use tetherless_crypto::{Identity, Side};
 use tetherless_net::{Net, Relays};
@@ -170,4 +170,39 @@ async fn nobody_is_called_again_while_connected() {
     }
     // Once is possible, if both called at the same moment and one of those has just ended.
     assert!(replaced <= 1, "replaced {replaced} times");
+}
+
+/// Compares sending a message and waiting for the announcement with sending one and asking the app.
+/// The clean-up each second would announce it too, but far later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaching_someone_is_announced_at_once() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let owner = &all[0].1;
+    let (mut announced, mut asked) = (Vec::new(), Vec::new());
+    for _ in 0..9 {
+        // Lets out what is left of the round before, so it is not taken for this one.
+        owner.with(|_| ());
+        let mut events = owner.events();
+        let started = Instant::now();
+        owner.send("hello").unwrap();
+        while timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("announced")
+            .unwrap()
+            != Event::StatusChanged
+        {}
+        announced.push(started.elapsed());
+
+        let started = Instant::now();
+        owner.send("hello").unwrap();
+        // Unlike `with`, asking for these does not send out anything new.
+        until("arrives", || owner.stats().messages.waiting == 0).await;
+        asked.push(started.elapsed());
+        // So that they do not all start at the same point in the second.
+        sleep(Duration::from_millis(130)).await;
+    }
+    announced.sort();
+    asked.sort();
+    assert!(announced[4] < 3 * asked[4], "{announced:?} {asked:?}");
 }

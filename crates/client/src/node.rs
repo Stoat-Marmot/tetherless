@@ -173,6 +173,7 @@ struct Inner {
     events: broadcast::Sender<Event>,
     next: AtomicUsize,
     started: Instant,
+    cannot_clean: AtomicBool,
 }
 
 /// A running client. Dropping it stops everything.
@@ -210,6 +211,7 @@ impl Node {
             events: broadcast::channel(1024).0,
             next: AtomicUsize::new(0),
             started: Instant::now(),
+            cannot_clean: AtomicBool::new(false),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(share_address(inner.clone()));
@@ -261,6 +263,16 @@ impl Node {
                 return Err(Error::NotAdmitted);
             }
         }
+    }
+
+    /// Whether a relay is connected to us right now. `Engine::is_online` stays true once it was.
+    pub fn on_relay(&self) -> bool {
+        self.inner.net.on_relay()
+    }
+
+    /// Whether `Event::CleanupFailed` still holds.
+    pub fn cannot_clean(&self) -> bool {
+        self.inner.cannot_clean.load(Ordering::Relaxed)
     }
 
     pub fn connected(&self) -> BTreeSet<MemberId> {
@@ -616,17 +628,31 @@ async fn read_all(
                 }
             }
             Frame::Stored(id) => {
-                let now = Instant::now();
-                let mut engine = lock_engine(&inner.engine);
-                if engine.is_member(peer.member) {
-                    engine.confirm(id, now, peer.since)?;
-                }
+                stored(&inner.engine, peer, id, || inner.pump(None))?;
             }
             Frame::Hello { .. } | Frame::Ready { .. } | Frame::Join { .. } => {
                 return Err(Error::BadItem);
             }
         }
     }
+}
+
+/// Someone says they stored one of our posts. Anyone who was ever a member can say so any number of
+/// times, so `pump` only runs if that changed something.
+fn stored(
+    engine: &Mutex<Engine>,
+    peer: &Peer,
+    id: PostId,
+    pump: impl FnOnce(),
+) -> Result<(), Error> {
+    let now = Instant::now();
+    let mut engine = lock_engine(engine);
+    let changed = engine.is_member(peer.member) && engine.confirm(id, now, peer.since)?;
+    drop(engine);
+    if changed {
+        pump();
+    }
+    Ok(())
 }
 
 /// Keeps trying to reach every member we are not connected to.
@@ -752,6 +778,8 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
             }
             let now = inner.started.elapsed().as_secs();
             cleaning.run(now, &inner.engine, &inner.events);
+            let failing = cleaning.is_failing();
+            inner.cannot_clean.store(failing, Ordering::Relaxed);
             // It may have asked for something again.
             inner.pump(None);
         }
@@ -773,6 +801,10 @@ impl Cleaning {
         }
     }
 
+    fn is_failing(&self) -> bool {
+        self.wait != CLEAN_AGAIN
+    }
+
     /// Cleans up if it is time to. Says so if it cannot, but not again until it has worked.
     fn run(&mut self, now: u64, engine: &Mutex<Engine>, events: &broadcast::Sender<Event>) {
         if now < self.next {
@@ -782,7 +814,7 @@ impl Cleaning {
             (self.next, self.wait) = (now + CLEAN_EVERY, CLEAN_AGAIN);
             return;
         }
-        if self.wait == CLEAN_AGAIN {
+        if !self.is_failing() {
             let _ = events.send(Event::CleanupFailed);
         }
         self.next = now + self.wait;
@@ -949,6 +981,28 @@ mod tests {
         }
     }
 
+    /// Someone who was removed may still connect, and confirmations are cheap to send.
+    #[test]
+    fn a_confirmation_that_changes_nothing_costs_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        engine.create_community().unwrap();
+        engine.send("hello").unwrap();
+        let (me, post) = (engine.me(), engine.unconfirmed_posts().unwrap()[0]);
+        let engine = Mutex::new(engine);
+        let changes = |member, post| {
+            let from = Peer { member, ..peer(1) };
+            let mut pumped = false;
+            stored(&engine, &from, post, || pumped = true).unwrap();
+            pumped
+        };
+        assert!(!changes(MemberId([1; 32]), post), "not a member");
+        assert!(!changes(me, PostId([1; 32])), "no such post");
+        assert!(changes(me, post), "the first");
+        assert!(!changes(me, post), "said already");
+    }
+
     /// Keys that should be gone but are not must never go unnoticed.
     #[test]
     fn a_failed_cleanup_is_reported() {
@@ -965,7 +1019,9 @@ mod tests {
             for now in from..to {
                 cleaning.run(now, &engine, &events);
             }
-            std::iter::from_fn(|| seen.try_recv().ok()).count()
+            let said = std::iter::from_fn(|| seen.try_recv().ok()).count();
+            // The window shows a warning for as long as it is failing.
+            (said, cleaning.is_failing())
         };
         let old = "INSERT INTO invites VALUES (randomblob(32), 0)";
         let left = || -> i64 {
@@ -974,12 +1030,16 @@ mod tests {
         };
         set("CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END");
         set(old);
-        assert_eq!(failures(0, CLEAN_EVERY), 0, "not due yet");
-        assert_eq!(failures(CLEAN_EVERY, CLEAN_EVERY + 100), 1, "said once");
+        assert_eq!(failures(0, CLEAN_EVERY), (0, false), "not due yet");
+        assert_eq!(
+            failures(CLEAN_EVERY, CLEAN_EVERY + 100),
+            (1, true),
+            "said once"
+        );
         set("DROP TRIGGER full");
         assert_eq!(
             (failures(CLEAN_EVERY + 100, CLEAN_EVERY + 200), left()),
-            (0, 0)
+            ((0, false), 0)
         );
 
         // Back to once an hour, and a new problem is reported again.
@@ -987,7 +1047,7 @@ mod tests {
         failures(CLEAN_EVERY + 200, 2 * CLEAN_EVERY);
         assert_eq!(left(), 1, "not due again yet");
         set("CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END");
-        assert_eq!(failures(2 * CLEAN_EVERY, 3 * CLEAN_EVERY), 1);
+        assert_eq!(failures(2 * CLEAN_EVERY, 3 * CLEAN_EVERY), (1, true));
     }
 
     /// A panic half-way through a change must not leave later changes unsaved.

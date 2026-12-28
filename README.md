@@ -4,7 +4,7 @@ Text chat for a small group of friends, with post-quantum end-to-end encryption 
 
 > **Experimental and unaudited.** Do not rely on it for sensitive conversations.
 
-What works today is a **command-line text client for Windows**. There is no desktop app yet.
+What works today is a **command-line text client for Windows**. A first **desktop window** can also chat, but it cannot make or join a group yet and is not ready for real use.
 
 ## What works, and what is planned
 
@@ -15,7 +15,8 @@ What works today is a **command-line text client for Windows**. There is no desk
 | Friends carrying messages for people who are offline | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app, backups and moving to another PC | Planned next (M2a) |
+| Desktop app | Being built (M2a). A first window can chat |
+| Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Channels only some members can read | Planned (M2b, after voice) |
 | Files and GIFs | Planned (M4) |
@@ -85,6 +86,16 @@ AI assistants, mainly Claude, write most of the code and documents, directed by 
 ```
 cargo test --workspace --locked
 ```
+
+The page inside the desktop window has its own tests. They need [Node.js](https://nodejs.org) 26:
+
+```
+cd apps/desktop
+npm ci
+npm test
+```
+
+`npm run app`, in the same folder, builds the window as `tetherless-desktop.exe`. Start it with `--profile some-folder`. Use the command-line client to make or join a group in that profile first, without a passphrase, and close it before opening the window.
 
 Install [gitleaks](https://github.com/gitleaks/gitleaks), then turn on the commit checks once per clone:
 

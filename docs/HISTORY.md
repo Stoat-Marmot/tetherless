@@ -14,6 +14,8 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2026-12-26 | Limits on stored messages ([8](https://github.com/Stoat-Marmot/tetherless/pull/8)), safer requests for missed messages ([9](https://github.com/Stoat-Marmot/tetherless/pull/9)), and a check before sending a message again when someone new could read it ([10](https://github.com/Stoat-Marmot/tetherless/pull/10)) |
 | 2026-12-26 | Documents say plainly what is built and what is planned ([11](https://github.com/Stoat-Marmot/tetherless/pull/11)). `/stats` shows connection quality and how fast messages are confirmed ([12](https://github.com/Stoat-Marmot/tetherless/pull/12)) |
 | 2026-12-27 | Fixes for what two audits of the whole app found ([13](https://github.com/Stoat-Marmot/tetherless/pull/13)) |
+| 2026-12-27 | Tests for gaps found by breaking the code on purpose ([14](https://github.com/Stoat-Marmot/tetherless/pull/14)) |
+| 2026-12-28 | A first desktop window that can chat, without buttons for making or joining a group yet, and fixes for what a review of it found |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 

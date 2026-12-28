@@ -899,6 +899,13 @@ fn newcomer_on_the_losing_side_is_kept() {
     let mut e = Peer::new(5);
     admit(&mut c, &mut [&mut e]);
     a.engine.remove(d.id()).unwrap();
+    assert!(!e.engine.will_be_added_back());
+    sync(&mut [&mut a, &mut b, &mut c, &mut e]);
+    // Asking for a new invite would be wrong advice, since it is refused.
+    assert!(e.engine.will_be_added_back());
+    let mut out = d;
+    give_steps(&a, &mut out);
+    assert!(!out.engine.is_member(out.id()) && !out.engine.will_be_added_back());
     for _ in 0..3 {
         sync(&mut [&mut a, &mut b, &mut c, &mut e]);
         if a.engine.needs_repair().unwrap() {
@@ -906,6 +913,7 @@ fn newcomer_on_the_losing_side_is_kept() {
         }
     }
     assert_together(&[&a, &b, &c, &e]);
+    assert!(!e.engine.will_be_added_back());
     e.say("made it");
     sync(&mut [&mut a, &mut b, &mut c, &mut e]);
     assert_eq!(b.texts(), ["made it"]);
@@ -2944,6 +2952,7 @@ fn a_confirmation_from_the_losing_side_does_not_count_however_late() {
             all.iter().map(|m| m.held).collect()
         };
         assert_eq!(held(&b), [true, true]);
+        b.engine.take_events();
         for p in [&mut a, &mut b, &mut c, &mut d] {
             p.engine.clock_offset = days * DAY;
             p.engine.expire().unwrap();
@@ -2952,8 +2961,77 @@ fn a_confirmation_from_the_losing_side_does_not_count_however_late() {
         assert_together(&[&a, &b, &d]);
         assert_eq!(a.texts(), ["before the split"]);
         assert_eq!(held(&b), [true, false], "after {days} days");
+        let told = b.engine.take_events().contains(&Event::StatusChanged);
+        assert!(told, "the window must not go on saying it arrived");
         assert_eq!(held(&b.restart()), [true, false]);
     }
+}
+
+/// Otherwise the window goes on saying it is waiting.
+#[test]
+fn a_message_reaching_someone_is_announced_once() {
+    let [mut a, ..] = four();
+    let post = a.say_and_find("hello");
+    a.engine.take_events();
+    a.confirmed(post);
+    assert_eq!(a.engine.take_events(), [Event::StatusChanged]);
+    a.confirmed(post);
+    assert_eq!(a.engine.take_events(), [], "said already");
+}
+
+/// Otherwise the window goes on saying that it is no longer being sent.
+#[test]
+fn sending_a_message_again_is_announced() {
+    let [mut a, mut b, _c, mut d] = four();
+    b.say("early");
+    give(&b, &mut a);
+    // Too many changes for Dave to read it.
+    for n in 0..31 {
+        let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
+        a.engine.set_admins(admins).unwrap();
+    }
+    // Bob is away.
+    for day in 0..=9 {
+        for p in [&mut a, &mut b, &mut d] {
+            p.engine.clock_offset = day * DAY;
+            p.engine.expire().unwrap();
+        }
+        sync(&mut [&mut a, &mut d]);
+    }
+    let carried = |p: &Peer| p.engine.messages().unwrap()[0].carried;
+    assert!(!carried(&b), "no longer being sent");
+    b.engine.take_events();
+    sync(&mut [&mut a, &mut b, &mut d]);
+    assert_eq!(d.texts(), ["early"]);
+    assert!(carried(&b), "being sent again");
+    assert!(b.engine.take_events().contains(&Event::StatusChanged));
+}
+
+/// Two messages can have the same author, text and time.
+#[test]
+fn a_message_keeps_its_own_number() {
+    let [mut a, mut b, ..] = four();
+    a.say("same");
+    a.say("same");
+    let numbers = |p: &Peer| -> Vec<i64> {
+        let all = p.engine.messages().unwrap();
+        all.iter().map(|m| m.number).collect()
+    };
+    let before = numbers(&a);
+    assert_ne!(before[0], before[1]);
+    b.engine.take_events();
+    give(&a, &mut b);
+    let events = b.engine.take_events().into_iter();
+    let announced: Vec<_> = events
+        .filter_map(|e| match e {
+            Event::Message(m) => Some(m.number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, numbers(&b));
+    give(&b, &mut a);
+    let a = a.restart();
+    assert_eq!(numbers(&a)[..2], before);
 }
 
 /// The inviter's app was closed, so nothing came of it.
@@ -3053,8 +3131,10 @@ fn we_are_told_once_if_nothing_can_be_sent() {
         assert_eq!(a.engine.take_events(), [Event::CannotSend]);
         assert!(a.engine.take_outbox().is_empty());
         assert_eq!(a.engine.take_events(), [], "said already");
+        assert!(a.engine.cannot_send());
         std::fs::remove_dir(&in_the_way).unwrap();
         assert_eq!(a.engine.take_outbox().len(), 1, "sent after all");
+        assert!(!a.engine.cannot_send(), "the warning goes away");
     }
 }
 

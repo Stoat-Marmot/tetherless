@@ -1,0 +1,421 @@
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use iroh::{RelayMap, test_utils::run_relay_server};
+use serde_json::Value;
+use tempfile::TempDir;
+use tetherless_client::{Engine, Marks, Node};
+use tetherless_net::Relays;
+use tokio::time::sleep;
+
+use crate::view::{Link, State, chat, home};
+
+async fn open(dir: &TempDir, relays: &RelayMap) -> Node {
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+    Node::start(engine, Relays::Test(relays.clone()))
+        .await
+        .unwrap()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(60), "never: {what}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn texts(node: &Node) -> Vec<String> {
+    chat(node)
+        .unwrap()
+        .lines
+        .into_iter()
+        .map(|l| l.text)
+        .collect()
+}
+
+fn last_state(node: &Node) -> Option<State> {
+    chat(node).unwrap().lines.last().unwrap().state
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_windows_chat() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let a = open(&at_a, &relays).await;
+    let b = open(&at_b, &relays).await;
+
+    let alone = home(&a).unwrap();
+    assert!(alone.problem.unwrap().contains("not in a group"));
+    assert!(!alone.can_write && alone.people.is_empty());
+
+    until("a relay", || home(&a).unwrap().on_relay).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    let invite = a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite).await.unwrap();
+    let bob = b.with(|e| e.me());
+    a.with(|e| e.set_name(bob, "Bo\u{202e}b\n\tB.")).unwrap();
+    until("both connected", || {
+        let links = |n: &Node| {
+            home(n)
+                .unwrap()
+                .people
+                .get(1)
+                .map(|p| p.link == Link::Relay)
+        };
+        links(&a) == Some(true) && links(&b) == Some(true)
+    })
+    .await;
+
+    let seen = home(&a).unwrap();
+    assert!(seen.can_write && seen.problem.is_none());
+    let names: Vec<_> = seen.people.iter().map(|p| p.name.trim()).collect();
+    assert_eq!(
+        names,
+        ["You", "Bob  B."],
+        "a name cannot turn or shift text"
+    );
+    assert_eq!(seen.people[0].role, Some("owner"));
+    assert_eq!(seen.people[1].role, None);
+
+    a.send("one\u{202e}\u{7}\ntwo\t3").unwrap();
+    until("it arrives", || texts(&b) == ["one\ntwo\t3"]).await;
+    until("a hears so", || last_state(&a) == Some(State::Reached)).await;
+    assert_eq!(last_state(&b), None, "only our own messages have a state");
+    b.send("back").unwrap();
+    until("the answer", || texts(&a) == ["one\ntwo\t3", "back"]).await;
+
+    // One window closes, and the other writes meanwhile.
+    b.stop().await;
+    until("b is gone", || {
+        home(&a).unwrap().people[1].link == Link::Off
+    })
+    .await;
+    a.send("while you were out").unwrap();
+    assert_eq!(last_state(&a), Some(State::Waiting));
+    let b = open(&at_b, &relays).await;
+    assert_eq!(texts(&b)[..2], ["one\ntwo\t3", "back"], "history was saved");
+    until("the missed message", || texts(&b).len() == 3).await;
+    until("a hears so", || last_state(&a) == Some(State::Reached)).await;
+
+    // Removed: they can still read, but the box to write in goes away.
+    a.with(|e| e.remove(bob)).unwrap();
+    until("b is told", || !home(&b).unwrap().can_write).await;
+    assert!(
+        home(&b)
+            .unwrap()
+            .problem
+            .unwrap()
+            .contains("no longer in this group")
+    );
+    assert_eq!(texts(&b).len(), 3);
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_chat_shows_its_end() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = open(&dir, &relays).await;
+    a.with(|e| e.create_community()).unwrap();
+    let last = crate::view::MAX_LINES + 2;
+    for n in 0..=last {
+        a.send(&n.to_string()).unwrap();
+    }
+    let shown = chat(&a).unwrap();
+    assert_eq!(shown.lines.len(), crate::view::MAX_LINES);
+    assert_eq!(shown.older, 3);
+    assert_eq!(shown.lines[0].text, "3");
+    assert_eq!(shown.lines.last().unwrap().text, last.to_string());
+    a.stop().await;
+}
+
+/// Otherwise people learn to ignore the one warning that matters.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warning_is_shown_once_and_goes_away() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = open(&dir, &relays).await;
+    a.with(|e| e.create_community()).unwrap();
+    let marks = dir.path().join("marks");
+    let mark = std::fs::read_dir(&marks)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_none())
+        .unwrap();
+    // Takes the place of the file that the mark is written to first.
+    let in_the_way = mark.with_extension("new");
+    for _ in 0..2 {
+        assert!(home(&a).unwrap().notices.is_empty());
+        std::fs::create_dir(&in_the_way).unwrap();
+        a.send("hello").unwrap();
+        let notices = home(&a).unwrap().notices;
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].starts_with("Nothing can be sent"));
+        std::fs::remove_dir(&in_the_way).unwrap();
+        until("it works again", || home(&a).unwrap().notices.is_empty()).await;
+    }
+    a.stop().await;
+}
+
+/// Keys that should be gone but are not must never go unnoticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_clean_up_is_shown() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    open(&dir, &relays).await.stop().await;
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute_batch(
+        "INSERT INTO invites VALUES (randomblob(32), 0);
+         CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let a = open(&dir, &relays).await;
+    until("a warning", || !home(&a).unwrap().notices.is_empty()).await;
+    let notices = home(&a).unwrap().notices;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].starts_with("Old messages and keys could not be deleted"));
+    a.stop().await;
+}
+
+/// Anything more needs thought, so adding it must fail here first.
+#[test]
+fn the_window_may_do_very_little() {
+    let allowed: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+    assert_eq!(
+        allowed["permissions"],
+        serde_json::json!([
+            "allow-home",
+            "allow-messages",
+            "allow-send",
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+        ])
+    );
+    assert_eq!(allowed["windows"], serde_json::json!(["main"]));
+    assert!(allowed.get("remote").is_none());
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "no others");
+
+    // Tauri adds files like `tauri.windows.conf.json` to the main settings.
+    let files = std::fs::read_dir(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    let settings: Vec<_> = names
+        .filter(|n| n.to_lowercase().starts_with("tauri."))
+        .collect();
+    assert_eq!(settings, ["tauri.conf.json"]);
+
+    let settings: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let app = &settings["app"];
+    let security = &app["security"];
+    assert_eq!(security["capabilities"], serde_json::json!(["main"]));
+    assert_eq!(security["freezePrototype"], true);
+    // A window made there would not have what `settings` in `main.rs` sets.
+    assert_eq!(app["windows"], serde_json::json!([]));
+    assert!(app.get("withGlobalTauri").is_none());
+    assert!(
+        security
+            .get("dangerousDisableAssetCspModification")
+            .is_none()
+    );
+    let csp = security["csp"].as_str().unwrap();
+    assert!(csp.starts_with("default-src 'none';"));
+    assert!(!csp.contains("unsafe") && !csp.contains('*') && !csp.contains("https:"));
+    let outside: Vec<_> = csp
+        .split([' ', ';'])
+        .filter(|s| s.contains("://"))
+        .collect();
+    assert_eq!(outside, ["http://ipc.localhost"], "Tauri's own channel");
+}
+
+/// What the browser part keeps, and what the person can do with it by accident.
+#[test]
+fn the_window_keeps_nothing_and_has_no_browser_keys() {
+    let settings = crate::settings();
+    assert_eq!(settings.label, "main", "what it may do goes by this name");
+    assert!(settings.incognito);
+    assert!(!settings.general_autofill_enabled);
+    assert_eq!(settings.devtools, Some(false));
+    assert!(!settings.browser_accelerator_keys, "F5 loses a draft");
+    let options = settings.additional_browser_args.unwrap();
+    assert_eq!(options, crate::BROWSER_OPTIONS);
+}
+
+/// Tauri cannot say what a window was made with, so this reads the code. Whatever is set after
+/// `settings` could switch a protection off.
+#[test]
+fn nothing_is_changed_after_the_settings() {
+    let code = include_str!("main.rs");
+    let (_, code) = code.split_once("\nfn window(").unwrap();
+    let (code, _) = code.split_once("\n}").unwrap();
+    let code: String = code.split_whitespace().collect();
+    assert_eq!(
+        code,
+        "app:&tauri::App,files:PathBuf)->tauri::Result<()>{\
+         WebviewWindowBuilder::from_config(app,&settings())?\
+         .data_directory(files)\
+         .on_navigation(is_ours)\
+         .on_new_window(|_,_|NewWindowResponse::Deny)\
+         .build()?;Ok(())"
+    );
+}
+
+/// Its own web traffic has nowhere to go.
+#[test]
+fn the_browser_part_cannot_reach_the_web() {
+    for option in [
+        "--host-resolver-rules=\"MAP * ~NOTFOUND\"",
+        "--proxy-server=http://127.0.0.1:9",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-quic",
+    ] {
+        assert!(crate::BROWSER_OPTIONS.contains(option), "{option}");
+    }
+}
+
+/// Without these, Microsoft gets crash reports, which can hold messages, and usage reports.
+#[test]
+fn the_browser_part_sends_no_reports() {
+    let options: Vec<_> = crate::BROWSER_OPTIONS.split_whitespace().collect();
+    assert!(options.contains(&"--edge-webview-disable-crash-reporting=1"));
+    assert!(options.contains(&"--metrics-recording-only"));
+}
+
+/// Files the browser part left, with a crash report in them.
+fn leave(files: &Path) {
+    let reports = files.join("reports");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(reports.join("crash.dmp"), "hello").unwrap();
+}
+
+#[test]
+fn what_a_crash_left_behind_is_deleted() {
+    let dir = TempDir::new().unwrap();
+    let before = crate::browser_files(Some(dir.path()));
+    leave(&before);
+    // The next start is a different program at a later time.
+    let ours = dir.path().join(format!("{}0-0", crate::FILES));
+    leave(&ours);
+    crate::clear(dir.path(), &ours);
+    assert!(!before.exists());
+    assert!(ours.exists(), "in use");
+    crate::delete(&ours);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Someone may mistype which folder to open.
+#[test]
+fn nothing_else_in_the_folder_is_deleted() {
+    let dir = TempDir::new().unwrap();
+    for theirs in ["window", "window.old", "tetherless"] {
+        leave(&dir.path().join(theirs));
+    }
+    std::fs::write(dir.path().join(format!("{}notes", crate::FILES)), "x").unwrap();
+    crate::clear(dir.path(), &crate::browser_files(Some(dir.path())));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+/// The browser part looks for a relative folder beside the program, so we would never find it.
+#[test]
+fn the_profile_folder_is_where_we_were_started() {
+    let read = |args: &[&str]| crate::profile(args.iter().map(Into::into));
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(read(&["--profile", "mine"]), Some(here.join("mine")));
+    let files = crate::browser_files(read(&["--profile", "mine"]).as_deref());
+    assert!(files.starts_with(here.join("mine")));
+    assert_eq!(read(&["--profile"]), None);
+    assert_eq!(read(&["--profile", "a", "b"]), None);
+}
+
+/// Closing one deletes its files, and another may have just opened. If the profile is not ours, its
+/// folder is left alone.
+#[test]
+fn no_two_windows_share_files() {
+    let dir = TempDir::new().unwrap();
+    let first = crate::browser_files(Some(dir.path()));
+    std::thread::sleep(Duration::from_millis(5));
+    let second = crate::browser_files(Some(dir.path()));
+    assert_ne!(first, second);
+    leave(&first);
+    leave(&second);
+    crate::delete(&first);
+    assert!(!first.exists() && second.join("reports/crash.dmp").exists());
+    assert!(crate::browser_files(None).starts_with(std::env::temp_dir()));
+}
+
+#[test]
+fn only_our_own_page_can_open() {
+    let ours = |url: &str| crate::is_ours(&url.parse().unwrap());
+    assert!(ours("http://tauri.localhost/index.html"));
+    assert!(ours("tauri://localhost/"));
+    for other in [
+        "https://example.com/",
+        "http://tauri.localhost.example.com/",
+        "http://localhost/",
+        "file:///C:/x.html",
+        "data:text/html,x",
+        "about:blank",
+    ] {
+        assert!(!ours(other), "{other}");
+    }
+}
+
+/// Gives everything the other lacks and may have.
+fn give(from: &Engine, to: &mut Engine) {
+    let steps = from.steps_missing_from(&to.step_ids().unwrap()).unwrap();
+    let posts = from.posts_missing_from(&to.post_ids().unwrap()).unwrap();
+    for item in steps.into_iter().chain(posts) {
+        if from.may_send(to.me(), &item) {
+            let _ = to.receive(item);
+        }
+    }
+}
+
+/// Bob adds Cara while Alice changes something else, and Alice's version wins. A new invite would
+/// be refused, so the window must not tell Cara to get one.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_left_out_by_a_split_is_told_to_wait() {
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.set_address([1; 32], "https://relay.example/".into())
+            .unwrap();
+        e
+    });
+    let admit = |inviter: &mut Engine, joiner: &mut Engine| {
+        let invite = inviter.create_invite().unwrap();
+        let package = joiner.start_join(&invite).unwrap();
+        let newcomer = inviter
+            .check_join(joiner.me(), &invite.secret, &package)
+            .unwrap();
+        inviter.admit(vec![newcomer]).unwrap();
+        give(inviter, joiner);
+    };
+    a.create_community().unwrap();
+    admit(&mut a, &mut b);
+    a.set_admins(vec![b.me()]).unwrap();
+    give(&a, &mut b);
+    a.set_admins(vec![b.me()]).unwrap();
+    admit(&mut b, &mut c);
+    assert!(c.is_current());
+    give(&a, &mut b);
+    give(&b, &mut c);
+    let invite = a.create_invite().unwrap();
+    assert!(c.start_join(&invite).is_err());
+
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let c = Node::start(c, Relays::Test(relays)).await.unwrap();
+    let seen = home(&c).unwrap();
+    let problem = seen.problem.unwrap();
+    assert!(!seen.can_write);
+    assert!(problem.contains("by itself") && !problem.contains("invite"));
+    c.stop().await;
+}
