@@ -493,4 +493,34 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!${notice("If you close now")}`);
     await p.get("app.answer()");
   });
+
+  page("an invite that comes after the question does not cover it", {}, async (p) => {
+    await p.get(`(app.can_invite = true, app.hold.add("send"), app.fire("changed"))`);
+    await p.write("hello");
+    await p.until("app.unsent");
+    await p.get(`app.hold.add("invite")`);
+    await p.press("Invite someone");
+    await p.until("app.held.length === 2");
+    await p.get(`app.fire("closing")`);
+    await p.until(notice("If you close now, it may be lost."));
+    // Only the invite is answered.
+    await p.get(`(app.hold.delete("invite"), app.held.splice(1)[0]())`);
+    await p.until(`app.asked.includes("forget_invite")`);
+    assert.equal(await p.get(`document.querySelector("dialog")`), null);
+    await p.get("app.answer()");
+  });
+
+  page("the keyboard is not lost when something in front of the chat goes away", { group: "removed" }, async (p) => {
+    const has = `document.activeElement.innerText`;
+    await p.press("Use a new invite");
+    await p.press("Back");
+    await p.until(`${has} === "Use a new invite"`);
+    await p.get(`(Object.assign(app, { group: "in", can_write: true, can_invite: true }), app.fire("changed"))`);
+    await p.press("Invite someone");
+    await p.until(shows("Invite copied"));
+    await p.until(`document.querySelector(".invites li")`);
+    await p.get(`(app.invites = [], app.fire("changed"))`);
+    await p.until(`!document.querySelector("dialog")`);
+    assert.equal(await p.get(has), "Invite someone");
+  });
 });

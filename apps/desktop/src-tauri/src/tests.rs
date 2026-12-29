@@ -706,6 +706,13 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
     assert!(c.start_join(&invite).is_err());
 
     let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    // Bob is still on the member list, as an admin, but not up to date until Alice's app repairs it.
+    assert!(b.is_member(b.me()) && !b.is_current());
+    let b = Node::start(b, Relays::Test(relays.clone())).await.unwrap();
+    let seen = home(&b).unwrap();
+    assert!(!seen.can_invite && !seen.can_write && seen.group == Group::In);
+    assert!(seen.problem.unwrap().contains("still catching up"));
+    b.stop().await;
     let c = Node::start(c, Relays::Test(relays)).await.unwrap();
     let seen = home(&c).unwrap();
     let problem = seen.problem.unwrap();

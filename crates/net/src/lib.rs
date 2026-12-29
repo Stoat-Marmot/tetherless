@@ -17,8 +17,6 @@ use tokio::time::timeout;
 
 const ALPN: &[u8] = b"tetherless/1";
 const CHANNEL_LABEL: &[u8] = b"tetherless/identity/0";
-/// Tells whoever connected that we will not have them, so they can stop waiting.
-const REFUSED: u32 = 1;
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
@@ -220,18 +218,30 @@ pub struct Quality {
     pub lost: u64,
 }
 
+/// Why someone who wants to join was turned away. Older apps see that the connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Refusal {
+    /// The invite does not work, so trying again is no use.
+    BadInvite = 1,
+    /// It still works, but something went wrong on our side.
+    NotNow = 2,
+}
+
 impl Monitor {
-    /// Ends the connection, and tells the other side that it was on purpose.
-    pub fn refuse(&self) {
-        self.0.close(REFUSED.into(), b"");
+    /// Ends the connection, and tells the other side why, so they can stop waiting.
+    pub fn refuse(&self, why: Refusal) {
+        self.0.close((why as u32).into(), b"");
     }
 
-    /// Whether the other side ended it with `refuse`, and did not just go away.
-    pub fn was_refused(&self) -> bool {
-        matches!(
-            self.0.close_reason(),
-            Some(ConnectionError::ApplicationClosed(why)) if why.error_code == REFUSED.into()
-        )
+    /// Why the other side ended it with `refuse`. `None` if it just went away.
+    pub fn refusal(&self) -> Option<Refusal> {
+        let Some(ConnectionError::ApplicationClosed(why)) = self.0.close_reason() else {
+            return None;
+        };
+        let all = [Refusal::BadInvite, Refusal::NotNow];
+        all.into_iter()
+            .find(|r| why.error_code == (*r as u32).into())
     }
 
     /// `None` if no route is in use right now.
@@ -294,7 +304,7 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        // Closing again would replace why it ended, which `was_refused` needs.
+        // Closing again would replace why it ended, which `refusal` needs.
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"");
         }

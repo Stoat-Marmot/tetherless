@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import {
   type Chat,
   close,
+  forgetInvite,
   getHome,
   getMessages,
   type Home,
@@ -347,6 +348,7 @@ export function App() {
 
   async function invite() {
     const made = await makeInvite();
+    if (asking.current) return void forgetInvite(made.id).catch(() => {});
     listed.current = false;
     setMade(made);
     void load(false);
@@ -358,6 +360,11 @@ export function App() {
   }
 
   const unsent = isUnsent(draft);
+  /** The question about closing is on the screen, and a popup would cover it. */
+  const asking = useRef(false);
+  useLayoutEffect(() => {
+    asking.current = closing && unsent;
+  });
   useEffect(() => {
     void setUnsent(unsent).catch(() => {});
     if (!unsent) setClosing(false);
@@ -371,6 +378,13 @@ export function App() {
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
+
+  // Whatever had the keyboard in front of the chat is gone, and it would be left nowhere.
+  useEffect(() => {
+    if (away || document.activeElement !== document.body) return;
+    const next = document.querySelector<HTMLElement>(".notice.problem button") ?? list.current;
+    next?.focus({ preventScroll: true });
+  }, [away]);
 
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {

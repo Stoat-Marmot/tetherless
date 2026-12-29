@@ -210,6 +210,15 @@ Fix it, add a test, and add a line here.
 | The first fix for that took the word of any member, and that could be the person who was removed. The test passed because everyone else was there too | Is hostile |
 | If the connection ended just after someone was let in, they could never finish joining | Stops halfway |
 | Joining gave the same error for a used invite and for a friend's app that was not open | Fails quietly |
+| An invite still worked for someone else after a member had used it to finish joining | Runs twice |
+| Someone who had stopped joining was let in up to 10 seconds later | Stops halfway |
+| If the inviter's app could not let someone in, they were told it was not open | Fails quietly |
+| An admin whose app was catching up after a split was told that only admins can invite | Fails quietly |
+| One person could fill an app's memory with requests to join in its first seconds | Is hostile |
+| The popup for a new invite could cover the question about an unsent message | Two things at once |
+| When a popup closed by itself, what someone typed went nowhere | Two things at once |
+| The terminal did not say that invites were cancelled when another admin removed someone | Fails quietly |
+| Someone who was left out by a split for a moment was announced as if they had joined again | Runs twice |
 | If the test browser did not start, the tests never ended and did not say why | Stops halfway |
 | Cleaning up after a test browser that crashed could fail at random on Linux | Run it many times |
 | A random test failed by bad luck, because a short run never happened to do one of the things it counts | Run it many times |

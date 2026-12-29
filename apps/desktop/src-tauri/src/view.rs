@@ -187,6 +187,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 "This profile was replaced with an older copy. You can read, but not send until \
                  the app of an admin who is online adds you back. That happens by itself.",
             )
+        } else if !e.is_current() {
+            // They are on the member list, but do not have the group's keys.
+            Some(
+                "The group was changed in two places at once, and your app is still catching up. \
+                 You can read, but not send or invite anyone yet. That happens by itself once an \
+                 admin is online.",
+            )
         } else {
             None
         };

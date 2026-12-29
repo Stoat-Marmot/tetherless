@@ -6,11 +6,15 @@ import type { Home } from "./api";
  */
 export function arrivals() {
   let before: Home | undefined;
+  /** Everyone who was in the group since the window opened. */
+  const known = new Set<string>();
   return (home: Home): string[] => {
     const last = before;
     // Nothing is known while the profile is opening.
     if (home.group === "unknown") return [];
     before = home;
+    const [were, wasHere] = [new Set(last?.people.map((person) => person.id)), new Set(known)];
+    for (const person of home.people) known.add(person.id);
     if (!last || home.group !== "in") return [];
     if (last.group === "removed") {
       return ["You are back in the group. You will not see messages from while you were out."];
@@ -23,8 +27,9 @@ export function arrivals() {
           : "You are in the group. You can see messages from now on, not older ones.",
       ];
     }
-    const were = new Set(last.people.map((person) => person.id));
-    return home.people.filter((person) => !person.you && !were.has(person.id)).map(({ name, invited_by: by }) => {
+    // Someone who was left out by a split for a moment did not join again. Nobody invited them.
+    const joined = home.people.filter(({ id, you, invited_by: by }) => !you && !were.has(id) && (by || !wasHere.has(id)));
+    return joined.map(({ name, invited_by: by }) => {
       if (!by) return `${name} joined.`;
       return `${name} joined. ${by} invited them.`;
     });

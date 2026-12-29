@@ -4388,6 +4388,12 @@ fn being_added_back_cancels_invites() {
     a.engine.set_admins(vec![b.id()]).unwrap();
     let invite = b.engine.create_invite().unwrap();
     sync(&mut [&mut a, &mut b]);
+    assert!(b.engine.is_member(b.id()) && !b.engine.is_current());
+    let refused = b.engine.create_invite();
+    assert!(
+        matches!(refused, Err(Error::Behind)),
+        "he is still an admin"
+    );
     a.engine.repair().unwrap();
     sync(&mut [&mut a, &mut b]);
     assert_together(&[&a, &b]);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { cancelInvite, copyInvite, forgetInvite, type Invite, type Made } from "./api";
 import { until } from "./words";
 
@@ -10,10 +10,14 @@ export function InvitePopup({ made, done }: { made: Made; done: () => void }) {
   const [copied, setCopied] = useState(made.copied);
   const [again, setAgain] = useState(false);
   const [error, setError] = useState(made.copied ? "" : NOT_COPIED);
-  useEffect(() => {
-    box.current?.showModal();
-    // However it goes away.
-    return () => void forgetInvite(made.id).catch(() => {});
+  useLayoutEffect(() => {
+    const dialog = box.current;
+    dialog?.showModal();
+    // However it goes away. Closing it first gives the keyboard back to where it was.
+    return () => {
+      dialog?.close();
+      void forgetInvite(made.id).catch(() => {});
+    };
   }, [made.id]);
 
   async function copy() {

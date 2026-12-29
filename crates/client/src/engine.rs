@@ -1289,7 +1289,10 @@ impl Engine {
     pub fn create_invite(&mut self) -> Result<Invite, Error> {
         let community = self.community().ok_or(Error::NotMember)?;
         self.check_may_encrypt()?;
-        if !self.is_current() || self.my_rank() == Rank::NONE {
+        if !self.is_current() {
+            return Err(self.why_not_current());
+        }
+        if self.my_rank() == Rank::NONE {
             return Err(Error::NotAdmin);
         }
         let (endpoint, relay) = self.address.clone().ok_or(Error::Offline)?;

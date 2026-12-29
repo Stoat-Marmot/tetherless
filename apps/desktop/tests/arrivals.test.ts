@@ -25,6 +25,15 @@ test("it says who joined and who invited them", () => {
   assert.deepEqual(news(home("in", me, sam)), []);
 });
 
+test("someone a split left out for a moment did not join again", () => {
+  const news = arrivals();
+  news(home("in", me, sam));
+  assert.deepEqual(news(home("in", me)), []);
+  assert.deepEqual(news(home("in", me, person("sam"))), []);
+  assert.deepEqual(news(home("in", me)), []);
+  assert.deepEqual(news(home("in", me, sam)), ["sam joined. You invited them."], "invited back");
+});
+
 test("it says what happened to us, and not that everyone else joined", () => {
   const news = arrivals();
   news(home("none"));
