@@ -2,23 +2,26 @@ import { Fragment, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useSt
 import { flushSync } from "react-dom";
 import {
   type Chat,
+  close,
   getHome,
   getMessages,
   type Home,
   type Late,
   type Line,
   onChange,
+  onClosing,
   type Person,
   readUpTo,
   sawLate,
   send,
+  setUnsent,
 } from "./api";
 import { Dunes } from "./Dunes";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
-import { reader } from "./reader";
-import { refresher } from "./refresh";
-import { lateNotice, newBelow, STATES, times } from "./words";
-import { type Draft, writer } from "./write";
+import { reader, SEEN_AFTER, saver } from "./reader";
+import { refresher, watcher } from "./refresh";
+import { lateNotice, newBelow, sending, STATES, times } from "./words";
+import { type Draft, isUnsent, writer } from "./write";
 
 const LINKS = {
   off: "Not connected",
@@ -73,6 +76,16 @@ function Member({ person }: { person: Person }) {
 }
 
 function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => void; submit: () => void }) {
+  const busy = draft.waiting > 0 && !draft.error;
+  /** Nearly always it is sent at once, and then this would only flicker. */
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!busy) return;
+    const timer = setTimeout(() => setSlow(true), 500);
+    return () => clearTimeout(timer);
+  }, [busy]);
+
   function key(event: KeyboardEvent) {
     // While choosing a character in Japanese and similar, Enter only accepts it.
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -90,6 +103,9 @@ function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => 
     >
       <p className="error" role="alert">
         {draft.error}
+      </p>
+      <p className="sending" role="status">
+        {busy && slow && sending(draft.waiting)}
       </p>
       <div className="write">
         <textarea
@@ -123,9 +139,13 @@ export function App() {
     news: null,
   });
   const [failed, setFailed] = useState("");
-  const [draft, setDraft] = useState<Draft>({ text: "", error: "" });
+  const [deaf, setDeaf] = useState(false);
+  const [draft, setDraft] = useState<Draft>({ text: "", error: "", waiting: 0 });
+  /** They tried to close the window while a message was unsent. */
+  const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
   const list = useRef<HTMLOListElement>(null);
+  /** Whether the chat follows new messages. */
   const atBottom = useRef(true);
   /** Where the list was scrolled to when it was last at the bottom. */
   const bottom = useRef(0);
@@ -140,16 +160,29 @@ export function App() {
   const [told, setTold] = useState(0);
   const [untold, setUntold] = useState("");
   const [reading] = useState(() => reader());
+  const [unsaved, setUnsaved] = useState("");
+  const [saving] = useState(() =>
+    saver(readUpTo, (why) =>
+      setUnsaved(why && `This could not be saved, so messages you have read may say "New" again later: ${why}`),
+    ),
+  );
   /** The message that the line saying "New" is above. */
   const [newLine, setNewLine] = useState<number | null>(null);
-  /** Whether to go to that line, and which one was asked for since it was not loaded. */
-  const toLine = useRef(false);
+  /** The first unseen message, if it was asked for since it was not loaded. */
   const asked = useRef<number>(undefined);
   /** Where we last scrolled to. Anything else is them. */
   const put = useRef(0);
+  /** How big the list was then. If that changed, the browser may have moved it, and not them. */
+  const size = useRef("");
+  const sizeOf = (at: HTMLElement) => `${at.clientHeight} ${at.scrollHeight}`;
   /** How many new messages are below the screen, or null at the end of the chat. */
   const [unseen, setUnseen] = useState<number | null>(null);
-  const [pages] = useState(() => pager(getMessages, () => (isFollowing() ? null : topLine()?.number ?? null)));
+  const [pages] = useState(() =>
+    pager(
+      (around) => getMessages(around, reading.read()),
+      () => (isFollowing() ? null : (topLine()?.number ?? null)),
+    ),
+  );
 
   /** The first message on the screen, and how far down it is. */
   function topLine() {
@@ -167,12 +200,11 @@ export function App() {
       getMessages: pages.get,
       showHome: setHome,
       showChat: (chat) => {
-        toLine.current = reading.look(chat, isFollowing());
-        const line = reading.line();
-        if (toLine.current && line !== null && !chat.lines.some((l) => l.number === line) && asked.current !== line) {
+        const first = reading.look(chat, isFollowing());
+        if (first !== null && !chat.lines.some((l) => l.number === first) && asked.current !== first) {
           // It is too far up, so read that part instead of showing this one.
-          asked.current = line;
-          pages.show(line);
+          asked.current = first;
+          pages.show(first);
           void load(true);
           return;
         }
@@ -180,10 +212,11 @@ export function App() {
         // At once, or whatever they scroll in between would be undone.
         kept.current = topLine();
         wasAtEnd.current = !!list.current && below(list.current) < NEAR;
-        reading.shown();
+        pages.shown(chat);
+        reading.shown(chat);
         flushSync(() => {
           setChat(chat);
-          setNewLine(line);
+          setNewLine(reading.line());
         });
       },
       showProblem: setFailed,
@@ -196,44 +229,76 @@ export function App() {
     }),
   );
 
+  /** Only the last thing they asked for counts, so this forgets any other place we were going to. */
   function toTheEnd() {
+    goTo.current = undefined;
+    asked.current = undefined;
+    pages.forget();
     atBottom.current = true;
     bottom.current = 0;
     put.current = list.current?.scrollTop ?? 0;
     void load(true);
   }
 
-  /** Works out what is below the screen, and notes that they have read everything if nothing is. */
+  const lineOf = (number: number) => list.current?.querySelector<HTMLElement>(`li[data-number="${number}"]`);
+
+  /**
+   * How far down the list the first unseen message starts, if following new messages would push it
+   * off the top of the screen.
+   */
+  function pushedOff(at: HTMLElement) {
+    const number = reading.first();
+    const line = number !== null && lineOf(number);
+    if (!line) return null;
+    const above = line.previousElementSibling;
+    const start = above?.classList.contains("new") ? above : line;
+    const top = at.scrollTop + start.getBoundingClientRect().top - at.getBoundingClientRect().top;
+    return chat.newer || top < at.scrollHeight - at.clientHeight - 1 ? { number: number as number, top } : null;
+  }
+
+  /** Works out what is below the screen, and what they have read. */
   function lookBelow() {
     const at = list.current;
     if (!at || (atBottom.current && chat.newer)) return;
-    if (!atBottom.current) {
-      const end = at.getBoundingClientRect().bottom;
-      const fresh = chat.lines.filter((l) => reading.isNew(chat, l));
-      const line = (number: number) => at.querySelector(`li[data-number="${number}"]`)!.getBoundingClientRect();
-      setUnseen(fresh.filter((l) => line(l.number).bottom > end + 1).length + reading.below(chat));
-      return;
-    }
-    setUnseen(null);
-    const last = reading.atEnd(chat);
-    if (last === null) return;
-    readUpTo(last).then(
-      () => setUntold(""),
-      (why) => setUntold(`This could not be saved, so messages you have read may say "New" again later: ${why}`),
+    const box = at.getBoundingClientRect();
+    const fresh = chat.lines
+      .filter((l) => reading.isNew(chat, l))
+      .map((l) => ({ number: l.number, is: lineOf(l.number)!.getBoundingClientRect() }));
+    const end = atEnd(at, chat.newer);
+    setUnseen(end ? null : fresh.filter((l) => l.is.bottom > box.bottom + 1).length + reading.below(chat));
+    // Whoever sees the end of a message that is taller than the screen has seen it.
+    const whole = fresh.filter(
+      ({ is }) => is.bottom <= box.bottom + 1 && (is.top >= box.top - 1 || is.height > box.height),
     );
+    const before = saving.wanted();
+    const again = reading.onScreen(end ? whole.map((l) => l.number) : []);
+    if (reading.read() > chat.read) saving.want(reading.read());
+    // What is still new depends on it.
+    if (saving.wanted() > before) void load(true);
+    if (again) timer.current ??= setTimeout(lookAgain, SEEN_AFTER);
+  }
+
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  function lookAgain() {
+    timer.current = undefined;
+    latest.current.lookBelow();
   }
 
   useEffect(() => {
-    const stop = onChange(() => void load(true));
-    // It may have changed before we were listening.
-    void stop.then(() => load(true));
-    // Connections, and messages that are too old to send, are not announced.
-    const timer = setInterval(() => void load(false), 2000);
+    const changes = watcher(() => onChange(changed), (everything) => void load(everything), setDeaf);
+    function changed() {
+      void load(true);
+    }
+    const tick = setInterval(() => {
+      changes.tick();
+      saving.retry();
+    }, 2000);
     return () => {
-      clearInterval(timer);
-      void stop.then((end) => end());
+      clearInterval(tick);
+      clearTimeout(timer.current);
+      changes.stop();
     };
-  }, [load]);
+  }, [load, saving]);
 
   // The page knows whether they are using the window. Tauri's `is_focused` says no while the page has
   // the keyboard.
@@ -251,6 +316,16 @@ export function App() {
     };
   }, [load, reading]);
 
+  const unsent = isUnsent(draft);
+  useEffect(() => {
+    void setUnsent(unsent).catch(() => {});
+    if (!unsent) setClosing(false);
+  }, [unsent]);
+  useEffect(() => {
+    const stop = onClosing(() => setClosing(true)).catch(() => undefined);
+    return () => void stop.then((end) => end?.());
+  }, []);
+
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {
     const menu = (event: MouseEvent) => {
@@ -261,21 +336,19 @@ export function App() {
     return () => document.removeEventListener("contextmenu", menu);
   }, []);
 
-  // Follow new messages, unless they scrolled up to read. Then what they read stays where it is,
-  // whatever was added above it.
-  useLayoutEffect(() => {
+  /**
+   * Puts the list where it should be. It follows new messages, but not past one they have not seen.
+   * If they scrolled up to read, what they read stays where it is, whatever was added above it.
+   */
+  function settle() {
     const at = list.current;
     if (!at) return;
-    const line = (number: number) => at.querySelector<HTMLElement>(`li[data-number="${number}"]`);
     const late = goTo.current;
-    const wanted = late && line(late.first);
-    const start = toLine.current && at.querySelector("li.new");
-    const same = kept.current && line(kept.current.number);
+    const wanted = late && lineOf(late.first);
+    const following = isFollowing();
+    const stop = !wanted && following ? pushedOff(at) : null;
     if (wanted) {
       wanted.scrollIntoView({ block: "center" });
-      // In a short chat nothing scrolls, so nothing else would notice that this is the end.
-      atBottom.current = atEnd(at, chat.newer);
-      bottom.current = at.scrollTop;
       goTo.current = undefined;
       setFound(late.first);
       setTold(late.last);
@@ -286,44 +359,60 @@ export function App() {
         },
         (why) => setUntold(`This could not be saved, so the notice may come back later: ${why}`),
       );
-    } else if (start) {
-      // With a little of what they have read above it. If all of it fits, this is the end.
-      at.scrollTop += start.getBoundingClientRect().top - at.getBoundingClientRect().top - 70;
-      atBottom.current = atEnd(at, chat.newer);
-      bottom.current = at.scrollTop;
-    } else if (isFollowing() && chat.newer) {
+    } else if (stop) {
+      // With a little of what they have read above it.
+      at.scrollTop = stop.top - 70;
+      reading.stop(stop.number);
+      setNewLine(stop.number);
+    } else if (following && chat.newer) {
       // They are going to the end, which is still loading. Scrolling to the end of what is here would
       // look as if they had scrolled there themselves.
+      size.current = sizeOf(at);
       return;
-    } else if (isFollowing()) {
+    } else if (following) {
       at.scrollTop = at.scrollHeight;
-      bottom.current = at.scrollTop;
     } else {
+      const same = kept.current && lineOf(kept.current.number);
       if (kept.current && same) {
         at.scrollTop += same.getBoundingClientRect().top - at.getBoundingClientRect().top - kept.current.top;
       }
-      // Worked out again, since keeping the place can move the list further down than the bottom was,
-      // and the last messages can be added without anyone scrolling.
-      atBottom.current = atEnd(at, chat.newer, wasAtEnd.current);
-      if (atBottom.current) at.scrollTop = at.scrollHeight;
-      bottom.current = at.scrollTop;
     }
+    if (!following || wanted || stop) {
+      // Worked out again, since in a short chat nothing scrolls, and the last messages can be added
+      // without anyone scrolling.
+      atBottom.current = atEnd(at, chat.newer, !wanted && wasAtEnd.current) && !pushedOff(at);
+      if (atBottom.current && !wanted) at.scrollTop = at.scrollHeight;
+    }
+    bottom.current = at.scrollTop;
     kept.current = undefined;
     wasAtEnd.current = false;
-    toLine.current = false;
     put.current = at.scrollTop;
+    size.current = sizeOf(at);
     lookBelow();
-  }, [chat, home, load, newLine]);
+  }
 
-  // How much fits on the screen changed.
-  useEffect(() => {
-    addEventListener("resize", lookBelow);
-    return () => removeEventListener("resize", lookBelow);
+  const latest = useRef({ settle, lookBelow });
+  useLayoutEffect(() => {
+    latest.current = { settle, lookBelow };
   });
+  useLayoutEffect(settle, [chat, home, load, newLine]);
+
+  // How much fits on the screen changed. The browser may then move the list, which is not them.
+  useEffect(() => {
+    const change = () => latest.current.settle();
+    const sizes = new ResizeObserver(change);
+    sizes.observe(list.current!);
+    addEventListener("resize", change);
+    return () => {
+      sizes.disconnect();
+      removeEventListener("resize", change);
+    };
+  }, []);
 
   function showLate() {
     if (!chat.late) return;
     reading.moved();
+    asked.current = undefined;
     atBottom.current = false;
     goTo.current = chat.late;
     pages.show(chat.late.first);
@@ -370,11 +459,22 @@ export function App() {
               aria-label="Messages"
               onScroll={({ currentTarget: at }) => {
                 // It can say so again without having moved, which must not stop us from going to the end.
-                if (Math.abs(at.scrollTop - put.current) > 1) {
+                if (size.current !== sizeOf(at)) {
+                  settle();
+                  put.current = at.scrollTop;
+                } else if (Math.abs(at.scrollTop - put.current) > 1) {
                   put.current = at.scrollTop;
                   reading.moved();
+                  if (asked.current !== undefined) {
+                    // They want to be here, not at the line.
+                    asked.current = undefined;
+                    pages.forget();
+                  }
                   atBottom.current = atEnd(at, chat.newer);
-                  if (atBottom.current) bottom.current = at.scrollTop;
+                  if (atBottom.current) {
+                    bottom.current = at.scrollTop;
+                    reading.reachedEnd();
+                  }
                 }
                 lookBelow();
                 if ((chat.older && at.scrollTop < 300) || (chat.newer && below(at) < 300)) void load(true);
@@ -394,7 +494,7 @@ export function App() {
                 className={unseen ? "jump" : "jump bare"}
                 aria-label={unseen ? `${newBelow(unseen)}, go to the newest` : "Go to the newest message"}
                 onClick={() => {
-                  reading.moved();
+                  reading.goToEnd();
                   toTheEnd();
                   // The button is about to go away, and the keyboard would be left nowhere.
                   list.current?.focus({ preventScroll: true });
@@ -407,13 +507,31 @@ export function App() {
               </button>
             )}
           </div>
+          {unsaved && <p className="notice">{unsaved}</p>}
           {untold && <p className="notice">{untold}</p>}
+          {deaf && <p className="notice">New messages may take a few seconds to show up here.</p>}
           {chat.late && chat.late.last > told && (
             <p className="notice late">
               {lateNotice(chat.late.count)} <button onClick={showLate}>Show</button>
             </p>
           )}
           {problem && <p className="notice">{problem}</p>}
+          {closing && unsent && (
+            <p className="notice closing" role="alert">
+              A message you wrote has not been sent. If you close now, it may be lost.{" "}
+              <button
+                autoFocus
+                onClick={() => {
+                  setClosing(false);
+                  // So it asks again next time.
+                  void setUnsent(true);
+                }}
+              >
+                Keep open
+              </button>
+              <button onClick={() => void close()}>Close anyway</button>
+            </p>
+          )}
           {home?.can_write && <Write draft={draft} type={writing.type} submit={() => void writing.submit()} />}
         </section>
 

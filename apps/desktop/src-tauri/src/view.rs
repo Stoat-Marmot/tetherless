@@ -66,10 +66,8 @@ pub struct Chat {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct News {
-    /// The first one in the chat, when it was written by its author's clock, and when it came.
+    /// The first one in the chat.
     pub first: i64,
-    pub sent: u64,
-    pub arrived: u64,
     /// The last one that came. Reading to the end of the chat covers all up to this.
     pub last: i64,
     /// How many come after `lines`.
@@ -200,9 +198,12 @@ pub fn home(node: &Node) -> Result<Home, Error> {
 
 /// Reads the last page. With `around`, reads that message with a page before it and a page after it,
 /// so what the window holds never grows with the chat.
-pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
+///
+/// `read` is the last message that the window knows they have read. It may not be saved yet.
+pub fn chat(node: &Node, around: Option<i64>, read: i64) -> Result<Chat, Error> {
     node.with(|e| {
         let me = e.me();
+        let read = read.max(e.read()?);
         let found = e.page(around, PAGE, PAGE)?;
         let lines = found.messages.into_iter().map(|m| {
             Ok(Line {
@@ -223,7 +224,7 @@ pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
             })
         });
         let lines = lines.collect::<Result<Vec<Line>, Error>>()?;
-        let news = e.news(lines.last().map(|l| l.number))?;
+        let news = e.news_after(read, lines.last().map(|l| l.number))?;
         Ok(Chat {
             lines,
             older: found.older,
@@ -233,11 +234,9 @@ pub fn chat(node: &Node, around: Option<i64>) -> Result<Chat, Error> {
                 first: l.first,
                 last: l.last,
             }),
-            read: e.read()?,
+            read,
             news: news.map(|n| News {
                 first: n.first,
-                sent: n.sent,
-                arrived: n.arrived,
                 last: n.last,
                 below: n.below,
             }),

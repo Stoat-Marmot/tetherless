@@ -306,7 +306,8 @@ main.no-members {
   background: var(--field);
 }
 
-.notice.late button {
+.notice.late button,
+.notice.closing button {
   margin-left: 8px;
   text-decoration: underline;
 }
@@ -358,6 +359,13 @@ time,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+/* Takes no room while empty. */
+.sending {
+  padding: 0 16px;
+  font-size: 12px;
+  color: var(--soft);
 }
 
 .write {

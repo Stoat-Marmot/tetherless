@@ -17,9 +17,14 @@ function when(seconds: number) {
 /** When a message was written, and when it came if that explains where it is. */
 export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_differ">) {
   // A time that has not come yet cannot be true, so it is not shown.
+  if (line.clocks_differ && line.late) {
+    return `Arrived late: ${when(line.arrived)}. Its sender's clock says later than yours`;
+  }
   if (line.clocks_differ) return `Arrived ${when(line.arrived)}, but its sender's clock says later than yours`;
   return line.late ? `${when(line.sent)}, arrived late: ${when(line.arrived)}` : when(line.sent);
 }
+
+export const sending = (count: number) => (count === 1 ? "Sending a message…" : `Sending ${count} messages…`);
 
 export const newBelow = (count: number) => (count === 1 ? "1 new message" : `${count} new messages`);
 

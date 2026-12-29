@@ -10,7 +10,11 @@ use tetherless_client::{Engine, Marks, Node};
 use tetherless_net::Relays;
 use tokio::time::sleep;
 
-use crate::view::{Link, PAGE, State, chat, home};
+use crate::view::{Chat, Link, PAGE, State, home};
+
+fn chat(node: &Node, around: Option<i64>) -> Result<Chat, tetherless_client::Error> {
+    crate::view::chat(node, around, 0)
+}
 
 async fn open(dir: &TempDir, relays: &RelayMap) -> Node {
     let marks = Marks::Folder(dir.path().join("marks"));
@@ -94,7 +98,7 @@ async fn two_windows_chat() {
         let shown = chat(n, around).unwrap();
         let text = |number| shown.lines.iter().find(|l| l.number == number).unwrap();
         let new = shown.news.as_ref()?;
-        assert!(shown.read < new.first && new.arrived >= new.sent);
+        assert!(shown.read < new.first);
         Some((text(new.first).text.clone(), new.last, new.below))
     };
     let (_, last, below) = new(&b, None).unwrap();
@@ -201,6 +205,15 @@ async fn new_messages_beyond_what_is_loaded_are_counted() {
     assert_eq!(shown.lines[0].number, first);
     assert_eq!((shown.lines.len(), shown.newer), (PAGE + 1, true));
     assert_eq!(shown.news.unwrap().below, 4);
+
+    // The window has read some, and that could not be saved.
+    let ahead = crate::view::chat(&a, Some(first), first + 1).unwrap();
+    assert_eq!(
+        (ahead.read, ahead.news.unwrap().first),
+        (first + 1, first + 2)
+    );
+    let older = crate::view::chat(&a, None, 0).unwrap();
+    assert_eq!(older.news.unwrap().first, first);
     a.stop().await;
 }
 
@@ -265,6 +278,8 @@ fn the_window_may_do_very_little() {
             "allow-saw-late",
             "allow-read-up-to",
             "allow-send",
+            "allow-unsent",
+            "allow-close",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
         ])
@@ -346,6 +361,20 @@ fn the_page_says_if_the_window_is_in_use() {
     assert!(page.contains("reading.here(document.hasFocus())"));
 }
 
+/// A message that waits behind a slow one is only in the window.
+#[test]
+fn closing_asks_once_if_something_is_unsent() {
+    let closing = crate::Closing::default();
+    assert!(closing.now());
+    closing.set(true);
+    assert!(!closing.now());
+    assert!(closing.now(), "or a stuck window could not be closed");
+    closing.set(true);
+    assert!(!closing.now(), "they kept it open, so it asks again");
+    closing.set(false);
+    assert!(closing.now());
+}
+
 /// Its own web traffic has nowhere to go.
 #[test]
 fn the_browser_part_cannot_reach_the_web() {
@@ -394,12 +423,26 @@ fn what_a_crash_left_behind_is_deleted() {
 #[test]
 fn nothing_else_in_the_folder_is_deleted() {
     let dir = TempDir::new().unwrap();
-    for theirs in ["window", "window.old", "tetherless"] {
-        leave(&dir.path().join(theirs));
+    let theirs = ["window", "window.old", "tetherless"].map(String::from);
+    let alike = [
+        "notes",
+        "",
+        "1",
+        "1-",
+        "-1",
+        "2026-12-29",
+        "1-2-old",
+        "1-2 old",
+    ];
+    let alike = alike.map(|end| format!("{}{end}", crate::FILES));
+    for name in theirs.iter().chain(&alike) {
+        leave(&dir.path().join(name));
     }
-    std::fs::write(dir.path().join(format!("{}notes", crate::FILES)), "x").unwrap();
+    std::fs::write(dir.path().join(format!("{}1-3", crate::FILES)), "x").unwrap();
+    let before = std::fs::read_dir(dir.path()).unwrap().count();
     crate::clear(dir.path(), &crate::browser_files(Some(dir.path())));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    let after = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(after, before);
 }
 
 /// The browser part looks for a relative folder beside the program, so we would never find it.

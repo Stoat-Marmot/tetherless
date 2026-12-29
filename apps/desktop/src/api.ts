@@ -42,10 +42,8 @@ export type Late = { count: number; first: number; last: number };
 
 /** Other people's messages that this person has not read, without the late ones. */
 export type News = {
-  /** The first one in the chat, when it was written by its author's clock, and when it came. */
+  /** The first one in the chat. */
   first: number;
-  sent: number;
-  arrived: number;
   /** The last one that came. Reading to the end of the chat covers all up to this. */
   last: number;
   /** How many come after `lines`. */
@@ -66,11 +64,19 @@ export type Chat = {
 };
 
 export const getHome = () => invoke<Home>("home");
-/** Reads the messages around one of them. Without `around`, reads the last ones. */
-export const getMessages = (around: number | null) => invoke<Chat>("messages", { around });
+/**
+ * Reads the messages around one of them. Without `around`, reads the last ones. They have read
+ * everything up to `read`, even if that is not saved yet.
+ */
+export const getMessages = (around: number | null, read: number) => invoke<Chat>("messages", { around, read });
 /** The person has been told about every late message up to `last`. */
 export const sawLate = (last: number) => invoke<void>("saw_late", { last });
 /** The person has read every message up to `last`. Nobody else is told. */
 export const readUpTo = (last: number) => invoke<void>("read_up_to", { last });
 export const send = (text: string) => invoke<void>("send", { text });
+/** Whether this window still has a message that they sent. Then the app asks before closing. */
+export const setUnsent = (any: boolean) => invoke<void>("unsent", { any });
+export const close = () => invoke<void>("close");
+/** They want to close the window, but a message is still unsent. */
+export const onClosing = (work: () => void) => listen("closing", work);
 export const onChange = (work: () => void) => listen("changed", work);

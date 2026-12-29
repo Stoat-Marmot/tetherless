@@ -8,6 +8,8 @@ fn main() {
         "saw_late",
         "read_up_to",
         "send",
+        "unsent",
+        "close",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(ours))
         .expect("the window's settings are valid");

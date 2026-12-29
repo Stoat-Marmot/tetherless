@@ -242,7 +242,8 @@ fn years_of_history_do_not_slow_down_everyday_use() {
         };
         let mut times = everyday(a, b);
         a.engine.read_up_to(i64::MAX).unwrap();
-        b.say();
+        take(a, b.say());
+        assert!(a.engine.news(None).unwrap().is_some());
         time(&mut times, "finding what is new", || {
             a.engine.news(None).unwrap()
         });
@@ -268,6 +269,16 @@ fn years_of_history_do_not_slow_down_everyday_use() {
     let before = measure(0..1_000);
     let after = measure(1_000..years);
     compare("years of history", &before, &after, 3);
+
+    // Someone who has read none of it. This does get slower, so it is here to be compared later.
+    let mut times = Times::new();
+    let engine = &group[0].engine;
+    time(&mut times, "finding what is new", || {
+        engine.news_after(0, None).unwrap()
+    });
+    let new = engine.news_after(0, None).unwrap().unwrap();
+    assert!(new.last > i64::from(years) / 2, "nearly all of it");
+    println!("years of unread messages: {times:?}");
 }
 
 /// Someone who is often alone online has many messages that nobody ever confirmed. They stay that way.

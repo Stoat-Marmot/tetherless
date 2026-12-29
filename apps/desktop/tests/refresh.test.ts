@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
 import type { Line } from "../src/api.ts";
-import { oneAtATime, refresher } from "../src/refresh.ts";
+import { oneAtATime, refresher, watcher } from "../src/refresh.ts";
 
 test("an older answer cannot replace a newer one", async () => {
   let saved = "old";
@@ -100,4 +100,43 @@ test("messages are read again for as long as one is waiting", async () => {
   await refresh(false);
   await refresh(false);
   assert.equal(seen.reads, 2);
+});
+
+/** Listens as it is told, and notes what was asked for and whether they were warned. */
+function hearing(listen: () => Promise<() => void>) {
+  const now = { loads: [] as boolean[], deaf: false };
+  const watching = watcher(listen, (everything) => now.loads.push(everything), (is) => (now.deaf = is));
+  return { now, watching };
+}
+
+test("while it cannot hear of changes, it reads everything each time", async () => {
+  let works = false;
+  let ended = 0;
+  const { now, watching } = hearing(async () => {
+    if (!works) throw "no";
+    return () => (ended += 1);
+  });
+  await turn();
+  assert.ok(now.deaf);
+  watching.tick();
+  assert.deepEqual(now.loads, [true, true]);
+  await turn();
+  works = true;
+  watching.tick();
+  await turn();
+  assert.ok(!now.deaf);
+  assert.deepEqual(now.loads.splice(0), [true, true, true, true], "once more, since it may have missed one");
+  watching.tick();
+  assert.deepEqual(now.loads, [false], "now it is told");
+  watching.stop();
+  assert.equal(ended, 1);
+});
+
+test("the same if it is never told whether it can listen", async () => {
+  const { now, watching } = hearing(() => new Promise(() => {}));
+  watching.tick();
+  assert.ok(!now.deaf, "it may only be slow");
+  watching.tick();
+  assert.ok(now.deaf);
+  assert.deepEqual(now.loads, [true, true, true]);
 });

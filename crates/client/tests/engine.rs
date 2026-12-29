@@ -3934,6 +3934,77 @@ fn what_is_new_goes_by_when_it_arrived() {
     assert_eq!(news(&a, None), Some(("three".into(), "three".into(), 0)));
 }
 
+/// A wrong date can put a message at the end at first. Once someone answers, it moves up, perhaps to
+/// the very top. The line would follow it there.
+#[test]
+fn a_message_that_moves_up_is_late_and_not_new() {
+    const DAY: u64 = 24 * 60 * 60;
+    for (altered, read) in [(true, false), (false, false), (true, true)] {
+        let [mut a, mut b, mut c, _d] = four();
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.clock_offset = 100 * DAY;
+        }
+        a.say("old");
+        give(&a, &mut b);
+        give(&a, &mut c);
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.clock_offset += 3 * DAY;
+        }
+        c.say("read");
+        give(&c, &mut a);
+        a.engine.read_up_to(i64::MAX).unwrap();
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.clock_offset += 60 * 60;
+        }
+        let ahead = b.engine.now() + 10 * DAY;
+        b.engine.send_strange("wrong", ahead, altered).unwrap();
+        give(&b, &mut a);
+        assert_eq!(news(&a, None).unwrap().0, "wrong", "nobody knows yet");
+        if read {
+            a.engine.read_up_to(i64::MAX).unwrap();
+        }
+        give(&b, &mut c);
+        c.say("honest");
+        give(&c, &mut a);
+        assert_ne!(a.texts()[2], "wrong", "it moved");
+        let honest = Some(("honest".into(), "honest".into(), 0));
+        assert_eq!(news(&a, None), honest);
+        // They are told, but not about something they had read.
+        assert_eq!(a.engine.unseen_late().unwrap().is_some(), !read);
+        let all = a.engine.messages().unwrap();
+        let late: Vec<_> = all.iter().filter(|m| m.late).map(|m| &m.text).collect();
+        assert_eq!(late, ["wrong"], "and it explains itself");
+        // Whoever's own message shows it, as Cleo's did, sees the same.
+        assert!(c.engine.messages().unwrap().iter().any(|m| m.late));
+    }
+}
+
+/// If the disk is full just then, it must try again, or all that comes until the next start would
+/// count as read.
+#[test]
+fn an_older_profile_opened_with_a_full_disk_still_points_out_what_is_new() {
+    let [mut a, mut b, ..] = four();
+    b.say("old");
+    give(&b, &mut a);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "DELETE FROM meta WHERE name = 'read';
+         CREATE TRIGGER full BEFORE INSERT ON meta WHEN NEW.name = 'read'
+         BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let mut a = a.restart();
+    assert_eq!(news(&a, None), None);
+    b.say("new");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None).unwrap().0, "new");
+    assert!(a.engine.catch_up().is_err());
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    a.engine.catch_up().unwrap();
+    let a = a.restart();
+    assert_eq!(news(&a, None).unwrap().0, "new");
+}
+
 /// Someone who updates must not find years of old messages marked as new.
 #[test]
 fn everything_in_an_older_profile_counts_as_read() {

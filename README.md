@@ -90,7 +90,7 @@ AI assistants, mainly Claude, write most of the code and documents, directed by 
 cargo test --workspace --locked
 ```
 
-The page inside the desktop window has its own tests. They need [Node.js](https://nodejs.org) 26:
+The page inside the desktop window has its own tests. They need [Node.js](https://nodejs.org) 26, and Edge or Chrome, which they open without a window:
 
 ```
 cd apps/desktop

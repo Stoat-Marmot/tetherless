@@ -1,0 +1,174 @@
+// Opens the built page in the Edge or Chrome that is already on this PC, and tells it what to do.
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { extname, join, normalize } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { build } from "vite";
+
+const PLACES = [
+  process.env.BROWSER_PATH,
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+];
+const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+const root = join(import.meta.dirname, "../..");
+
+export type Setup = { count?: number; read?: number; front?: boolean; fail?: string[]; height?: number };
+export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
+
+export async function start() {
+  const path = PLACES.find((place) => place && existsSync(place));
+  // Not skipped, or these tests could stop running without anyone noticing.
+  if (!path) throw new Error("These tests need Edge or Chrome. BROWSER_PATH can say where it is.");
+  const folder = mkdtempSync(join(tmpdir(), "tetherless-page-test-"));
+  const dist = join(folder, "dist");
+  await build({ root, logLevel: "error", build: { outDir: dist } });
+  const server = createServer((request, response) => {
+    const file = normalize(join(dist, request.url === "/" ? "index.html" : (request.url ?? "")));
+    if (!file.startsWith(dist) || !existsSync(file)) return void response.writeHead(404).end();
+    response.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" });
+    response.end(readFileSync(file));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+  const browser: ChildProcess = spawn(
+    path,
+    [
+      "--headless=new",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${join(folder, "profile")}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-sync",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      // Nothing but our own page can be reached.
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  const socket = await new Promise<WebSocket>((done, fail) => {
+    let said = "";
+    const timer = setTimeout(() => fail(new Error(`The browser did not start: ${said}`)), 30_000);
+    browser.on("error", fail);
+    browser.on("exit", () => fail(new Error(`The browser stopped: ${said}`)));
+    browser.stderr!.on("data", (part) => {
+      said += part;
+      const found = /DevTools listening on (ws:\S+)/.exec(said);
+      if (!found) return;
+      clearTimeout(timer);
+      const socket = new WebSocket(found[1]!);
+      socket.onopen = () => done(socket);
+      socket.onerror = () => fail(new Error("The browser does not answer"));
+    });
+  });
+
+  let next = 1;
+  const waiting = new Map<number, { done: (value: any) => void; fail: (why: Error) => void }>();
+  const problems: { session: string; text: string }[] = [];
+  socket.onmessage = ({ data }) => {
+    const { id, result, error, method, params, sessionId } = JSON.parse(String(data));
+    if (method === "Runtime.exceptionThrown") {
+      const { text, exception } = params.exceptionDetails;
+      problems.push({ session: sessionId, text: exception?.description ?? text });
+    }
+    const asked = waiting.get(id);
+    waiting.delete(id);
+    if (error) asked?.fail(new Error(error.message));
+    else asked?.done(result);
+  };
+  function tell(method: string, params: object, sessionId?: string): Promise<any> {
+    const id = next++;
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
+    return new Promise((done, fail) => waiting.set(id, { done, fail }));
+  }
+
+  const app = readFileSync(join(import.meta.dirname, "app.js"), "utf8");
+  return {
+    async open({ height = 700, ...setup }: Setup = {}) {
+      const { targetId } = await tell("Target.createTarget", { url: "about:blank", newWindow: true });
+      const { sessionId } = await tell("Target.attachToTarget", { targetId, flatten: true });
+      const ask = (method: string, params: object = {}) => tell(method, params, sessionId);
+      const size = (height: number) =>
+        ask("Emulation.setDeviceMetricsOverride", { width: 1100, height, deviceScaleFactor: 1, mobile: false });
+      await Promise.all([ask("Page.enable"), ask("Runtime.enable"), size(height)]);
+      await ask("Page.addScriptToEvaluateOnNewDocument", { source: `window.setup = ${JSON.stringify(setup)};${app}` });
+      await ask("Page.navigate", { url: address });
+
+      /** Works out something in the page. */
+      async function get<T = any>(what: string): Promise<T> {
+        const { result, exceptionDetails } = await ask("Runtime.evaluate", {
+          expression: what,
+          returnByValue: true,
+          awaitPromise: true,
+        });
+        if (exceptionDetails) throw new Error(`${what}: ${exceptionDetails.exception?.description}`);
+        return result.value;
+      }
+      async function until(what: string, limit = 8000) {
+        const end = performance.now() + limit;
+        while (!(await get<boolean>(`Boolean(${what})`).catch(() => false))) {
+          if (performance.now() > end) {
+            const text = await get(`document.querySelector(".chat")?.innerText.slice(-600)`);
+            throw new Error(`Never: ${what}\n${text}`);
+          }
+          await sleep(25);
+        }
+      }
+      await until(`document.querySelector("li[data-number]")`);
+      return {
+        get,
+        until,
+        size,
+        /** Turns the mouse wheel over the messages, as a person would. */
+        async wheel(by: number) {
+          await ask("Input.dispatchMouseEvent", { type: "mouseWheel", x: 500, y: 300, deltaX: 0, deltaY: by });
+          await sleep(300);
+        },
+        async click(what: string) {
+          const at = await get<{ x: number; y: number }>(
+            `(() => { const r = ${what}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+          );
+          for (const type of ["mousePressed", "mouseReleased"]) {
+            await ask("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+          }
+        },
+        async write(text: string) {
+          await get(`document.querySelector("textarea").focus()`);
+          await ask("Input.insertText", { text });
+          for (const type of ["keyDown", "keyUp"]) {
+            await ask("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+          }
+        },
+        async close() {
+          await tell("Target.closeTarget", { targetId });
+          const found = problems.filter((problem) => problem.session === sessionId);
+          if (found.length) throw new Error(`The page had an error: ${found[0]!.text}`);
+        },
+      };
+    },
+    async stop() {
+      const gone = new Promise((done) => browser.once("exit", done));
+      await tell("Browser.close", {}).catch(() => {});
+      await Promise.race([gone, sleep(5000)]);
+      browser.kill();
+      socket.close();
+      server.close();
+      rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    },
+  };
+}

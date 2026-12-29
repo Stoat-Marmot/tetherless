@@ -1,7 +1,10 @@
 import { PATIENCE } from "./refresh.ts";
 
-/** What is in the box, and why the last message was not sent. */
-export type Draft = { text: string; error: string };
+/** What is in the box, why the last message was not sent, and how many are still being sent. */
+export type Draft = { text: string; error: string; waiting: number };
+
+/** Whether closing now would lose something they sent. */
+export const isUnsent = (draft: Draft) => draft.waiting > 0 || (draft.error !== "" && draft.text.trim() !== "");
 
 /**
  * Sends messages in the order they were written. It lives outside the box, so a draft is still there
@@ -13,13 +16,13 @@ export function writer(
   sent: () => void,
   limit = PATIENCE,
 ) {
-  let draft: Draft = { text: "", error: "" };
+  let draft: Draft = { text: "", error: "", waiting: 0 };
   const queue: string[] = [];
   let busy = false;
   let stuck = false;
 
   function change(to: Partial<Draft>) {
-    draft = { ...draft, ...to };
+    draft = { ...draft, ...to, waiting: queue.length };
     show(draft);
   }
 

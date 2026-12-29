@@ -103,7 +103,7 @@ Apps that have the same messages show them in the same order, whatever order the
 - If two messages would be in the same place, the date their authors gave decides, and then the hash. Both are the same everywhere.
 - When a message arrived never affects the order, since that differs between devices.
 - If something a message names arrives later, the message moves below it, and so does whatever follows.
-- A message is marked as late if it goes above one that was here at least a minute earlier.
+- A message is marked as late if it goes above one that was here at least a minute earlier. That can also happen to a message that is already here, when its date turns out to be wrong.
 
 Each message also says the latest time its author's app had seen in anyone else's message, or when their invite was made if there was none. Whoever made the group may have neither. Then a wrong date counts as the earliest time there is, since theirs were the first messages. If someone who had a message wrote more than 7 days before its date, that date is wrong, and what its author had seen is used instead. Someone who wrote from before what the author had seen proves nothing, since their own clock is slow. The date the author gave is still saved, and is shown as before.
 
@@ -118,11 +118,14 @@ An altered app can also avoid the rule by lying about what it has seen. Even the
 An altered app can send two different messages with one ID. Everyone keeps both, so nobody sees a different one from the rest.
 
 ### What is new
-The window draws a line above the first message that came since you last had the end of the chat on the screen, in the window you were using.
+The window draws a line above the first message you have not read, if you missed it. A message counts as read once it has been on the screen for 2 seconds at the end of the chat, in the window you are using.
 
 - The profile saves the number of the last message you have read. It is never sent, so nobody learns what you have read.
 - This goes by when messages arrived, not by their place. Late messages have a notice of their own, and are not counted.
-- When you open the window or come back to it, the chat goes to the line. What was written before you came counts as missed, even if it arrives a little later. That goes by its author's clock, so a clock that is slow can draw a line above a message that was just written.
+- When you open the window or come back to it, the chat goes to the line.
+- The chat follows new messages, but never pushes one you have not seen off the top of the screen. It stops there and draws the line. So a very busy chat stops following. No clock decides any of this, since one that is wrong could then hide messages or move the chat.
+- Going to the end yourself counts as reading everything there: by scrolling, with the button, or by sending a message. With the button or by sending, that covers what had come by then, and only once the end is on the screen.
+- If you walk away with the window in front, new messages that fit on the screen still count as read.
 - A profile from before this was saved starts with everything read. In the command-line client, `/history` counts as reading everything.
 
 ### Messages from a newer version

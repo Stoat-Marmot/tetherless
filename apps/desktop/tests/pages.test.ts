@@ -19,7 +19,12 @@ function saved(last: number) {
     },
     () => chat.top,
   );
-  const get = async () => (await pages.get()).lines.map((line) => line.number);
+  /** Reads it and shows it, as the window does. */
+  const get = async () => {
+    const answer = await pages.get();
+    pages.shown(answer);
+    return answer.lines.map((line) => line.number);
+  };
   return { chat, pages, get };
 }
 
@@ -93,6 +98,22 @@ test("a failure does not forget what was asked for", async () => {
   assert.deepEqual(await get(), [2, 3, 4, 5, 6]);
 });
 
+test("an answer that came too late to be shown does not count", async () => {
+  const { pages, get } = saved(9);
+  await get();
+  pages.show(4);
+  await pages.get();
+  assert.deepEqual(await get(), [2, 3, 4, 5, 6], "still asked for");
+  assert.deepEqual(await get(), [8, 9], "and only once");
+});
+
+test("whoever goes somewhere else is not taken to what they asked for before", async () => {
+  const { pages, get } = saved(9);
+  pages.show(4);
+  pages.forget();
+  assert.deepEqual(await get(), [8, 9]);
+});
+
 test("someone who has just scrolled up is not pulled back down", () => {
   const at = { scrollTop: 900, scrollHeight: 1000, clientHeight: 100 };
   assert.ok(stayed(at, 900));
@@ -121,4 +142,6 @@ test("a time that cannot be true is never shown as when it was written", () => {
   assert.ok(late.startsWith(written) && late.includes("arrived late"));
   const wrong = times({ ...line, sent: noon + 9 * day, clocks_differ: true });
   assert.ok(wrong.startsWith("Arrived") && !wrong.includes("14"), wrong);
+  const both = times({ ...line, sent: noon + 9 * day, clocks_differ: true, late: true });
+  assert.ok(/late/.test(both) && /clock/.test(both) && !both.includes("14"), both);
 });

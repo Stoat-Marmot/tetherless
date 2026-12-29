@@ -8,11 +8,13 @@ mod view;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
     utils::config::WindowConfig,
     webview::NewWindowResponse,
@@ -23,7 +25,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
 
-/// How the name of each folder with the browser part's files starts. Nobody else would use it.
+/// How the name of each folder with the browser part's files starts. The rest is two numbers.
 const FILES: &str = "tetherless-window-";
 
 /// The browser part contacts Microsoft by itself, so its web traffic is blocked: no name can be
@@ -50,6 +52,39 @@ enum Stage {
 
 struct App {
     stage: RwLock<Stage>,
+    closing: Closing,
+}
+
+/// Asks before closing if a message they sent has not been taken over from the window yet.
+#[derive(Default)]
+struct Closing {
+    unsent: AtomicBool,
+    asked: AtomicBool,
+}
+
+impl Closing {
+    fn set(&self, unsent: bool) {
+        self.unsent.store(unsent, Relaxed);
+        self.asked.store(false, Relaxed);
+    }
+
+    /// Whether to close now. The second time it always does, or a window that does not answer could
+    /// never be closed.
+    fn now(&self) -> bool {
+        !self.unsent.load(Relaxed) || self.asked.swap(true, Relaxed)
+    }
+}
+
+/// The window says whether it still has messages that they sent.
+#[tauri::command]
+fn unsent(app: State<'_, App>, any: bool) {
+    app.closing.set(any);
+}
+
+/// They want to close it anyway.
+#[tauri::command]
+fn close(window: WebviewWindow) -> Result<(), String> {
+    window.destroy().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -67,9 +102,13 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
 }
 
 #[tauri::command]
-async fn messages(app: State<'_, App>, around: Option<i64>) -> Result<view::Chat, String> {
+async fn messages(
+    app: State<'_, App>,
+    around: Option<i64>,
+    read: i64,
+) -> Result<view::Chat, String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => view::chat(node, around).map_err(|e| e.to_string()),
+        Stage::Open(node) => view::chat(node, around, read).map_err(|e| e.to_string()),
         _ => Ok(view::Chat::default()),
     }
 }
@@ -196,13 +235,22 @@ fn delete(files: &Path) {
     }
 }
 
+/// Whether `browser_files` gives out names like this. A person could have a folder whose name only
+/// starts the same.
+fn is_browser_files(name: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(FILES)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(program, started)| number(program) && number(started))
+}
+
 /// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
 /// report can hold what was on the screen.
 ///
 /// Only for whoever has the profile open, since nobody else can be using these folders then.
 fn clear(profile: &Path, ours: &Path) {
     for entry in std::fs::read_dir(profile).into_iter().flatten().flatten() {
-        let named = entry.file_name().to_string_lossy().starts_with(FILES);
+        let named = entry.file_name().to_str().is_some_and(is_browser_files);
         let folder = entry.file_type().is_ok_and(|t| t.is_dir());
         if named && folder && entry.path() != ours {
             delete(&entry.path());
@@ -234,9 +282,18 @@ fn main() {
     tauri::Builder::default()
         .manage(App {
             stage: RwLock::new(Stage::Starting),
+            closing: Closing::default(),
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && !window.state::<App>().closing.now()
+            {
+                api.prevent_close();
+                let _ = window.emit("closing", ());
+            }
         })
         .invoke_handler(tauri::generate_handler![
-            home, messages, saw_late, read_up_to, send
+            home, messages, saw_late, read_up_to, send, unsent, close
         ])
         .setup(move |app| {
             window(app, window_files.clone())?;
