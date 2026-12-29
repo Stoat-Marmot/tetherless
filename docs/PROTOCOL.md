@@ -188,9 +188,11 @@ The order, marking late messages, loading older ones and [showing what is new](#
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
 
 ### How long messages are kept
-- Messages will wait 30 days for someone who is away, instead of 7.
-- Each PC will keep readable text history for 6 months. Today it is kept for good.
-- Both numbers may change after testing.
+- Messages wait 7 days for someone who is away, as they do today.
+- Each PC will delete readable text history after 60 days. This comes once direct connections and voice work. Until then it is kept for good.
+- Files and GIFs will be deleted after 7 days (M4). Only the app's own copies: whatever someone saved to a folder of their own is never touched.
+- Only the owner will be able to change these times, for the whole group. They may change after testing.
+- A modified app could keep everything for longer.
 
 ### Names and pictures
 There are no accounts: a person is their identity key.
@@ -230,8 +232,10 @@ flowchart TD
 - 20 ms frames, or 10 ms where a 20 ms frame would not fit in a datagram.
 - One frame per QUIC datagram, encrypted with SFrame using keys from the MLS exporter.
 - Packets keep the same size and pace while someone is quiet or muted, so their size and timing should not show when someone talks. They still show that a call is happening, and for how long.
-- Up to 8 people get the channel's chosen bitrate. Up to 12 can join, and the app lowers the bitrate if someone's upload cannot keep up.
-- Voice and music have separate bitrates. The suggested voice default is 96 to 128 kbps.
+- Up to 15 people can be in a call. The owner and admins choose the bitrate for each channel, and it is the same for everyone in it, however many there are. The suggested voice default is 96 to 128 kbps.
+- The app never lowers the bitrate because someone's connection is slow. It may tell that person that their connection is poor.
+- Speech is mono. Music and shared PC sound are stereo. They are separate streams with their own bitrates, mixed on each listener's PC.
+- Deafening also mutes the microphone, and everyone in the call sees who is muted or deafened. A deafened person's app still receives the others' voices without playing them, or a relay could see when someone deafens.
 - Optional noise suppression on the speaker's own PC, before encoding and encryption. Never applied to music or bots.
 
 ## Restricted channels (M2b, after voice)
@@ -249,7 +253,7 @@ Optional. A mutual friend can carry a sealed direct message. They are padded to 
 - Files never open or unpack automatically. Downloads are marked as coming from the internet so Windows can check them.
 
 ## Screen sharing (M5)
-- Quality: 720p, 1080p, 1440p or 4K, each at 30 or 60 fps. The default is 1080p60. Quality is never raised above the source.
+- Quality: 1080p, 1440p or 4K at 30 or 60 fps, or 720p at 60 fps. The default is 1080p60. Quality is never raised above the source.
 - Hardware encoding only at 1440p and above. The app picks the first of AV1, H.265 and H.264 that the sharer can encode and every viewer can decode in hardware. H.264 is always available as the last choice.
 - H.265 uses only the support in Windows and the graphics card. The app never bundles its own H.265 software.
 - Video goes only to members who choose to watch.
@@ -263,7 +267,7 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 
 | | 30 fps | 60 fps |
 |---|---|---|
-| 720p | 3 Mbps | 5 Mbps |
+| 720p | Not offered | 5 Mbps |
 | 1080p | 5 Mbps | 8 Mbps |
 | 1440p | 9 Mbps | 15 Mbps |
 | 4K | 20 Mbps | 35 Mbps |
@@ -279,5 +283,4 @@ Estimated H.264 upload per viewer, to be replaced by measurements in M5:
 
 ## Open questions
 - How to sign forwarded video cheaply, for example one signature covering a short run of frames.
-- Whether each person or channel can change how long readable history is kept.
 - How a bot's audio is encrypted for listeners without giving it the group's media keys.
