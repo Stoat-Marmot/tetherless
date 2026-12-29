@@ -24,7 +24,7 @@ Opus is the only codec. Everything that knows about Opus sits in one small modul
 
 ## Costs
 
-- Sending silence uses about 1 Mbps of upload in an 8-person call at 128 kbps.
+- Sending silence uses about 1 Mbps of upload in an 8-person call at 128 kbps, and about 2 Mbps with 15 people.
 - Changing codec later would apply to a whole channel, since each person sends the same stream to everyone.
 
 ## Still to check

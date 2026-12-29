@@ -19,6 +19,8 @@ What works today is a **command-line text client for Windows**. A first **deskto
 | Desktop app | Being built (M2a). A first window can chat |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
+| Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
+| Direct messages between two people | Planned (M2b, after voice) |
 | Channels only some members can read | Planned (M2b, after voice) |
 | Files and GIFs | Planned (M4) |
 | Screen sharing | Planned (M5) |
@@ -57,10 +59,12 @@ If the code is in a synced folder such as OneDrive, set `CARGO_TARGET_DIR` to a 
 cargo run --release --locked -p tetherless-cli -- --profile some-folder
 ```
 
+Without `--profile`, it uses the `Tetherless` folder in `%LOCALAPPDATA%`. To lock a new profile with a passphrase as well, add `--passphrase` the first time you open it, and every time after that. A forgotten passphrase cannot be reset.
+
 | Type | To |
 |---|---|
 | `/create` | Start a group |
-| `/invite` | Make an invite for one person, valid for 24 hours. Send it privately, and keep the program open until they have joined |
+| `/invite` | Make an invite for one person, valid for 24 hours. Only the owner and admins can. Send it privately, and keep the program open until they have joined |
 | `/join INVITE` | Join a group |
 | `/verify WHO` | Show the safety number to compare with someone |
 | `/stats` | See the delay to each friend, and how fast your messages are confirmed |

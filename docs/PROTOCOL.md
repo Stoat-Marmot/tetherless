@@ -132,6 +132,7 @@ The window draws a line above the first message you have not read, if you missed
 What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again after an update. Other damaged contents are ignored.
 
 ### Limits
+- A message can hold up to 8 KiB of text, and a community up to 256 people.
 - Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that.
 - Messages a device cannot read have no known author, so they share one limit of 10,000. Messages from before someone joined, or while they were out, have a separate limit of the same size.
 - Refused messages are asked for again once a tenth of that limit is free, since peers then send all of them.

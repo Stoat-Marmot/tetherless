@@ -4,7 +4,7 @@ About 20 minutes, with both of you on different home connections and on a call i
 
 This is an experimental text window, not the finished app. Send only throwaway messages. The relay company, n0, can see both your IP addresses and when you connect, but not your messages.
 
-Both of you need the same version of the program.
+Both of you need the same version of the program. There is no download yet, so one of you builds it, as the [README](../README.md#try-it) explains, and sends the other `tetherless.exe` from the `target\release` folder. A program built this way can contain the Windows user name of whoever built it.
 
 ## Start
 
@@ -51,4 +51,4 @@ Never post an invite code or a screenshot of one.
 
 ## Afterwards
 
-Type `/quit`. To remove everything, delete the program and the `Tetherless` folder in `%LOCALAPPDATA%`. That also deletes the test identity and messages for good.
+Type `/quit`. To remove everything, delete the program and the `Tetherless` folder in `%LOCALAPPDATA%`. That also deletes the test identity and messages for good. One number stays in the Windows registry, under `HKEY_CURRENT_USER\Software\Tetherless\Profiles`. It does not show whose profile it was.
