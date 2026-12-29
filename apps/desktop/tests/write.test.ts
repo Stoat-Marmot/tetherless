@@ -8,14 +8,18 @@ import { type Draft, isUnsent, writer } from "../src/write.ts";
 function box(limit?: number) {
   const asked: { text: string; save: () => void; fail: () => void }[] = [];
   const now = { draft: { text: "", error: "", waiting: 0 } as Draft, sent: 0 };
+  const known: (number | null)[] = [];
   const send = (text: string) =>
     new Promise<void>((save, fail) => asked.push({ text, save, fail: () => fail("the disk is full") }));
-  const writing = writer(send, (draft) => (now.draft = draft), () => (now.sent += 1), limit);
+  const writing = writer(send, (draft) => (now.draft = draft), (at) => {
+    now.sent += 1;
+    known.push(at);
+  }, limit);
   const write = (text: string) => {
     writing.type(text);
     void writing.submit();
   };
-  return { asked, now, writing, write };
+  return { asked, now, known, writing, write };
 }
 
 test("what is typed while a message is being saved stays", async () => {
@@ -40,6 +44,19 @@ test("messages sent quickly go one at a time and in order", async () => {
   await turn();
   assert.equal(now.sent, 2);
   assert.equal(asked.length, 2, "spaces are not a message");
+});
+
+test("each message says what there was when Enter was pressed", async () => {
+  const { asked, known, writing } = box();
+  writing.type("one");
+  void writing.submit(5);
+  writing.type("two");
+  void writing.submit(8);
+  for (const _ of [1, 2]) {
+    asked.at(-1)?.save();
+    await turn();
+  }
+  assert.deepEqual(known, [5, 8]);
 });
 
 test("nothing is lost if a message cannot be saved", async () => {

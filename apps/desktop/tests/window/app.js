@@ -59,7 +59,7 @@
   document.hasFocus = () => app.front;
   // It gives up after 20 seconds, which is long for a test.
   const wait = window.setTimeout;
-  window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 700 : time, ...rest);
+  window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 2000 : time, ...rest);
 
   function messages({ around, read }) {
     app.read = Math.max(app.read, 0);

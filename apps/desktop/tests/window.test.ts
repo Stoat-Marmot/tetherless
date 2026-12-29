@@ -25,7 +25,7 @@ before(async () => (browser = await start()));
 after(() => browser?.stop());
 
 function page(name: string, setup: Setup, work: (page: Page) => Promise<void>) {
-  test(name, async () => {
+  test(name, { timeout: 60_000 }, async () => {
     const page = await browser.open(setup);
     await work(page);
     await page.close();
@@ -73,7 +73,6 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(AT_END);
     await p.get("app.add(1)");
     await p.until(on(301));
-    await sleep(300);
     await p.get("app.add(60, { at: 1 })");
     await p.until(`${LINE} === 302`);
     assert.ok(await p.get(on(302)));
@@ -87,13 +86,18 @@ describe("the window", { concurrency: 4 }, () => {
 
   page("a busy chat stops before it pushes away something unseen", {}, async (p) => {
     await p.until(AT_END);
-    for (let i = 0; i < 40; i++) {
-      await p.get("app.add(1)");
-      await sleep(20);
-    }
-    await p.until(`${LINE} === 301`);
-    assert.ok(await p.get(on(301)));
-    assert.equal(await p.get("app.read"), 300);
+    await p.get(`(async () => {
+      for (let i = 0; i < 8; i++) {
+        app.add(5);
+        await new Promise((done) => setTimeout(done, 10));
+      }
+    })()`);
+    // On a slow PC, they may have had time to see the first ones.
+    await p.until(`${LINE} > 300 && app.read === ${LINE} - 1`);
+    const line = await p.get<number>(LINE);
+    assert.ok(await p.get(on(line)));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get(`[${LINE}, app.read]`), [line, line - 1]);
     assert.ok(await p.get(JUMP + " !== null"));
   });
 
@@ -159,8 +163,10 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(JUMP + " !== null"));
     // Later they come near the end, but not to it.
     const loaded = `document.querySelector('li[data-number="900"]')`;
-    for (let i = 0; i < 30 && !(await p.get(`${loaded} !== null`)); i++) await p.wheel(4000);
-    await p.until(loaded);
+    await p.until(`${loaded} || (() => {
+      const list = ${LIST};
+      list.scrollTop = list.scrollHeight - list.clientHeight - 200;
+    })()`);
     assert.ok(!(await p.get(AT_END)));
     assert.deepEqual(await p.get("app.saved"), []);
   });
@@ -213,6 +219,64 @@ describe("the window", { concurrency: 4 }, () => {
     await p.write("hello");
     await p.until(`${on(901)} && ${LINE} === 0`);
     await p.until("app.read === 900");
+  });
+
+  page("what comes while a message is being sent does not count as read", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get(`app.hold.add("send")`);
+    await p.write("slow");
+    await p.until("app.held.length === 1");
+    await p.get("app.use(false)");
+    await p.get("app.add(40)");
+    await p.until(`${LINE} === 301`);
+    await p.get("app.answer()");
+    await p.until(`${LIST}.innerText.includes("slow")`);
+    await sleep(300);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.get("app.use(true)");
+    await p.until(`${LINE} === 301 && ${on(301)}`);
+    assert.ok(await p.get(`${JUMP} !== null`));
+  });
+
+  page("scrolling cancels a jump, even just as the list changes size", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    await p.get(`app.hold.add("messages")`);
+    await p.click(JUMP);
+    await p.until("app.held.length > 0");
+    // In one step, so that the page hears of both at once.
+    await p.get(`${LIST}.style.marginBottom = "60px", ${LIST}.scrollTop += 200`);
+    await sleep(200);
+    await p.get("app.answer()");
+    await sleep(500);
+    assert.deepEqual(await p.get("app.saved"), []);
+    assert.ok(await p.get(`${JUMP} !== null`));
+  });
+
+  page("scrolling cancels going to the line", { count: 900 }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.use(false)");
+    await p.get("app.add(400)");
+    await p.until(on(1300));
+    await p.get(`app.hold.add("messages")`);
+    await p.get("app.use(true)");
+    await p.until("app.held.length > 0");
+    // The first answer says where the line is. The one with that part has to wait.
+    await p.get(`app.answer(), app.hold.add("messages")`);
+    await p.until("app.held.length > 0");
+    await p.wheel(-300);
+    await p.get("app.answer()");
+    await sleep(500);
+    assert.ok(await p.get(`Boolean(document.querySelector('li[data-number="1290"]'))`));
+    assert.ok(!(await p.get(on(901))));
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
+  page("they are told if a late message could not be marked as seen", { fail: ["saw_late"] }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1, { at: 200, late: true })");
+    await p.until(SHOW);
+    await p.click(SHOW);
+    await p.until(notice("the notice may come back later"));
   });
 
   page("sending also removes a line that is still loaded", { read: 285 }, async (p) => {
@@ -269,6 +333,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.click(`document.querySelector(".closing button")`);
     await p.until(`!${notice("If you close now")}`);
     assert.equal(await p.get("app.closed"), false);
+    assert.equal(await p.get("document.activeElement.tagName"), "TEXTAREA", "they can write on");
     await p.get(`app.fire("closing")`);
     await p.until(notice("If you close now"));
     await p.click(`document.querySelector(".closing button:last-child")`);

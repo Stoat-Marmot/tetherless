@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setImmediate as turn } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as sleep } from "node:timers/promises";
 import type { News } from "../src/api.ts";
 import { reader, SEEN_AFTER, saver } from "../src/reader.ts";
 
@@ -93,6 +93,16 @@ test("nothing counts as read while they use another window", () => {
   reading.here(false);
   assert.equal(watch([10]), false);
   assert.equal(reading.first(), null, "so it goes on following");
+  // Away and back at once: the two seconds start again.
+  const quick = opened();
+  quick.show(quick.chat(10));
+  quick.watch([10], SEEN_AFTER - 1);
+  quick.reading.here(false);
+  quick.reading.here(true);
+  quick.show(quick.chat(10));
+  quick.clock.now += 1;
+  quick.reading.onScreen([10]);
+  assert.equal(quick.reading.read(), 9);
   reading.here(true);
   watch([10]);
   assert.equal(reading.read(), 9, "that is still from before they came back");
@@ -134,7 +144,8 @@ test("going to the end counts only once the end is on the screen", () => {
   for (const act of ["goToEnd", "sent"] as const) {
     const { reading, chat, show } = opened();
     show(chat(50), false);
-    reading[act]();
+    if (act === "sent") reading.sent(reading.last());
+    else reading.goToEnd();
     assert.equal(reading.read(), 9, "nothing has loaded yet");
     show({ ...chat(50), newer: true }, false);
     assert.equal(reading.read(), 9, "this is not the end");
@@ -142,6 +153,23 @@ test("going to the end counts only once the end is on the screen", () => {
     assert.equal(show(chat(51)), 51);
     assert.equal(reading.read(), 50);
   }
+});
+
+test("what came while a message was being sent is not read", () => {
+  const { reading, chat, show } = opened();
+  show(chat(12), false);
+  const known = reading.last();
+  reading.here(false);
+  show(chat(50), false);
+  reading.sent(known);
+  show(chat(50));
+  assert.equal(reading.read(), 12);
+  assert.equal(reading.line(), 13);
+  // Nothing was new to them when they pressed Enter.
+  const other = opened();
+  other.reading.sent(null);
+  other.show(other.chat(50));
+  assert.equal(other.reading.read(), 9);
 });
 
 test("a jump that they replaced with something else marks nothing as read", () => {
@@ -192,4 +220,22 @@ test("what they read is saved again until that works", async () => {
   saving.retry();
   await turn();
   assert.deepEqual([tried, told], [[5, 5], ["the disk is full", ""]]);
+});
+
+test("a save that is never answered is tried again too, and they are told", async () => {
+  const [tried, told]: [number[], string[]] = [[], []];
+  const saving = saver(
+    (last) => {
+      tried.push(last);
+      return tried.length === 1 ? new Promise(() => {}) : Promise.resolve();
+    },
+    (why) => told.push(why),
+    10,
+  );
+  saving.want(5);
+  await sleep(50);
+  assert.match(told[0] ?? "", /not answering/);
+  saving.retry();
+  await turn();
+  assert.deepEqual([tried, told[1]], [[5, 5], ""]);
 });

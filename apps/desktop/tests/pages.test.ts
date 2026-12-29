@@ -107,6 +107,15 @@ test("an answer that came too late to be shown does not count", async () => {
   assert.deepEqual(await get(), [8, 9], "and only once");
 });
 
+test("showing an older answer does not forget what was asked for since", async () => {
+  const { pages, get } = saved(9);
+  pages.show(4);
+  const older = await pages.get();
+  pages.show(6);
+  pages.shown(older);
+  assert.deepEqual(await get(), [4, 5, 6, 7, 8]);
+});
+
 test("whoever goes somewhere else is not taken to what they asked for before", async () => {
   const { pages, get } = saved(9);
   pages.show(4);

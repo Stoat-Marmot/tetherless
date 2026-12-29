@@ -27,6 +27,8 @@ const NO_PROFILE: &str = "This test version needs to be told which profile to op
 
 /// How the name of each folder with the browser part's files starts. The rest is two numbers.
 const FILES: &str = "tetherless-window-";
+/// What WebView2 calls the only folder it puts in there.
+const BROWSER_FOLDER: &str = "EBWebView";
 
 /// The browser part contacts Microsoft by itself, so its web traffic is blocked: no name can be
 /// looked up, and anything else goes to a proxy that is not there. Our page comes from inside the
@@ -235,13 +237,19 @@ fn delete(files: &Path) {
     }
 }
 
-/// Whether `browser_files` gives out names like this. A person could have a folder whose name only
-/// starts the same.
-fn is_browser_files(name: &str) -> bool {
+/// Whether the app made this folder. `browser_files` gives out names like this, and WebView2 puts
+/// one folder in it and nothing else. A person could have a folder with a name like it, and what is
+/// deleted here is gone for good, so anything else stays.
+fn is_browser_files(folder: &Path) -> bool {
     let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix(FILES)
-        .and_then(|rest| rest.split_once('-'))
-        .is_some_and(|(program, started)| number(program) && number(started))
+    let name = folder.file_name().and_then(|name| name.to_str());
+    let named = name
+        .and_then(|name| name.strip_prefix(FILES)?.split_once('-'))
+        .is_some_and(|(program, started)| number(program) && number(started));
+    let is_theirs = |entry: std::io::Result<std::fs::DirEntry>| {
+        entry.is_ok_and(|e| e.file_name() == BROWSER_FOLDER && e.path().is_dir())
+    };
+    named && std::fs::read_dir(folder).is_ok_and(|mut inside| inside.all(is_theirs))
 }
 
 /// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
@@ -250,9 +258,8 @@ fn is_browser_files(name: &str) -> bool {
 /// Only for whoever has the profile open, since nobody else can be using these folders then.
 fn clear(profile: &Path, ours: &Path) {
     for entry in std::fs::read_dir(profile).into_iter().flatten().flatten() {
-        let named = entry.file_name().to_str().is_some_and(is_browser_files);
         let folder = entry.file_type().is_ok_and(|t| t.is_dir());
-        if named && folder && entry.path() != ours {
+        if folder && entry.path() != ours && is_browser_files(&entry.path()) {
             delete(&entry.path());
         }
     }

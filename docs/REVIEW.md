@@ -197,3 +197,8 @@ Fix it, add a test, and add a line here.
 | Closing the window lost a message that was waiting behind another, without a word | Stops halfway |
 | If the window could not listen for changes, new messages did not show up | Fails quietly |
 | A message that was both late and from a wrong clock did not say that it was late | Has the wrong time |
+| Messages that came while one was being sent counted as read, because the moment it was sent was used and not the moment Enter was pressed | Two things at once |
+| Someone scrolling just as the list changed size was taken for the browser moving it | Two things at once |
+| Correcting a long chain of wrong dates read the whole chain again for each message | Is huge |
+| Saving what was read was not tried again if the app never answered | Stops halfway |
+| Nothing tested that the app itself keeps the window open to ask about an unsent message | Break the code and see if a test fails |

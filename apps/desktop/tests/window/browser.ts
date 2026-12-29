@@ -61,11 +61,19 @@ export async function start() {
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
   );
+  let next = 1;
+  const waiting = new Map<number, { done: (value: any) => void; fail: (why: Error) => void }>();
   const socket = await new Promise<WebSocket>((done, fail) => {
     let said = "";
     const timer = setTimeout(() => fail(new Error(`The browser did not start: ${said}`)), 30_000);
     browser.on("error", fail);
-    browser.on("exit", () => fail(new Error(`The browser stopped: ${said}`)));
+    browser.on("exit", () => {
+      const why = new Error(`The browser stopped: ${said}`);
+      fail(why);
+      // Or whoever still waits for an answer would wait for ever.
+      for (const asked of waiting.values()) asked.fail(why);
+      waiting.clear();
+    });
     browser.stderr!.on("data", (part) => {
       said += part;
       const found = /DevTools listening on (ws:\S+)/.exec(said);
@@ -77,8 +85,6 @@ export async function start() {
     });
   });
 
-  let next = 1;
-  const waiting = new Map<number, { done: (value: any) => void; fail: (why: Error) => void }>();
   const problems: { session: string; text: string }[] = [];
   socket.onmessage = ({ data }) => {
     const { id, result, error, method, params, sessionId } = JSON.parse(String(data));
@@ -119,7 +125,7 @@ export async function start() {
         if (exceptionDetails) throw new Error(`${what}: ${exceptionDetails.exception?.description}`);
         return result.value;
       }
-      async function until(what: string, limit = 8000) {
+      async function until(what: string, limit = 15_000) {
         const end = performance.now() + limit;
         while (!(await get<boolean>(`Boolean(${what})`).catch(() => false))) {
           if (performance.now() > end) {

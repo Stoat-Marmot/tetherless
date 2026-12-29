@@ -373,6 +373,16 @@ fn closing_asks_once_if_something_is_unsent() {
     assert!(!closing.now(), "they kept it open, so it asks again");
     closing.set(false);
     assert!(closing.now());
+
+    // Only a real window can be closed, so this checks that the answer above is used, and the page
+    // is told.
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    let used = ".on_window_event(|window,event|{\
+                ifletWindowEvent::CloseRequested{api,..}=event\
+                &&!window.state::<App>().closing.now()\
+                {api.prevent_close();let_=window.emit(\"closing\",());}})";
+    assert!(code.contains(used));
+    assert!(include_str!("../../src/api.ts").contains("listen(\"closing\", work)"));
 }
 
 /// Its own web traffic has nowhere to go.
@@ -399,7 +409,7 @@ fn the_browser_part_sends_no_reports() {
 
 /// Files the browser part left, with a crash report in them.
 fn leave(files: &Path) {
-    let reports = files.join("reports");
+    let reports = files.join(crate::BROWSER_FOLDER);
     std::fs::create_dir_all(&reports).unwrap();
     std::fs::write(reports.join("crash.dmp"), "hello").unwrap();
 }
@@ -439,6 +449,13 @@ fn nothing_else_in_the_folder_is_deleted() {
         leave(&dir.path().join(name));
     }
     std::fs::write(dir.path().join(format!("{}1-3", crate::FILES)), "x").unwrap();
+    // Named just like ours, but with something of theirs in it.
+    let photos = dir.path().join(format!("{}2026-12", crate::FILES));
+    std::fs::create_dir(&photos).unwrap();
+    std::fs::write(photos.join("photo.jpg"), "x").unwrap();
+    let both = dir.path().join(format!("{}2026-11", crate::FILES));
+    leave(&both);
+    std::fs::write(both.join("photo.jpg"), "x").unwrap();
     let before = std::fs::read_dir(dir.path()).unwrap().count();
     crate::clear(dir.path(), &crate::browser_files(Some(dir.path())));
     let after = std::fs::read_dir(dir.path()).unwrap().count();
@@ -469,7 +486,7 @@ fn no_two_windows_share_files() {
     leave(&first);
     leave(&second);
     crate::delete(&first);
-    assert!(!first.exists() && second.join("reports/crash.dmp").exists());
+    assert!(!first.exists() && second.join("EBWebView/crash.dmp").exists());
     assert!(crate::browser_files(None).starts_with(std::env::temp_dir()));
 }
 

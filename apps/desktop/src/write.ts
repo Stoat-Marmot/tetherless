@@ -13,11 +13,11 @@ export const isUnsent = (draft: Draft) => draft.waiting > 0 || (draft.error !== 
 export function writer(
   send: (text: string) => Promise<void>,
   show: (draft: Draft) => void,
-  sent: () => void,
+  sent: (known: number | null) => void,
   limit = PATIENCE,
 ) {
   let draft: Draft = { text: "", error: "", waiting: 0 };
-  const queue: string[] = [];
+  const queue: { text: string; known: number | null }[] = [];
   let busy = false;
   let stuck = false;
 
@@ -28,7 +28,7 @@ export function writer(
 
   /** Takes back what was not handed to the app yet, so nothing waits where nobody can see it. */
   function takeBack(from: number) {
-    const text = [...queue.splice(from), draft.text].filter((part) => part).join("\n");
+    const text = [...queue.splice(from).map((message) => message.text), draft.text].filter((part) => part).join("\n");
     return { text };
   }
 
@@ -48,20 +48,21 @@ export function writer(
 
   return {
     type: (text: string) => change({ text }),
-    async submit() {
+    /** `known` is the last message there was when they pressed Enter. `sent` gets it back. */
+    async submit(known: number | null = null) {
       // While it does not answer, what they write stays in the box.
       if (stuck || !draft.text.trim()) return;
-      queue.push(draft.text);
+      queue.push({ text: draft.text, known });
       // Now, not once it is sent, or it would take what they type meanwhile with it.
       change({ text: "" });
       if (busy) return;
       busy = true;
       try {
-        for (let text = queue[0]; text !== undefined; text = queue[0]) {
-          await sendOne(text);
+        for (let next = queue[0]; next; next = queue[0]) {
+          await sendOne(next.text);
           queue.shift();
           change({ error: "" });
-          sent();
+          sent(next.known);
         }
       } catch (why) {
         change({ ...takeBack(0), error: `Not sent: ${why}.` });

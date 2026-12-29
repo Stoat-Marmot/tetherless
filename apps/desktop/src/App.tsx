@@ -223,8 +223,8 @@ export function App() {
     }),
   );
   const [writing] = useState(() =>
-    writer(send, setDraft, () => {
-      reading.sent();
+    writer(send, setDraft, (known) => {
+      reading.sent(known);
       toTheEnd();
     }),
   );
@@ -266,10 +266,7 @@ export function App() {
       .map((l) => ({ number: l.number, is: lineOf(l.number)!.getBoundingClientRect() }));
     const end = atEnd(at, chat.newer);
     setUnseen(end ? null : fresh.filter((l) => l.is.bottom > box.bottom + 1).length + reading.below(chat));
-    // Whoever sees the end of a message that is taller than the screen has seen it.
-    const whole = fresh.filter(
-      ({ is }) => is.bottom <= box.bottom + 1 && (is.top >= box.top - 1 || is.height > box.height),
-    );
+    const whole = fresh.filter(({ is }) => is.top >= box.top - 1 && is.bottom <= box.bottom + 1);
     const before = saving.wanted();
     const again = reading.onScreen(end ? whole.map((l) => l.number) : []);
     if (reading.read() > chat.read) saving.want(reading.read());
@@ -459,7 +456,8 @@ export function App() {
               aria-label="Messages"
               onScroll={({ currentTarget: at }) => {
                 // It can say so again without having moved, which must not stop us from going to the end.
-                if (size.current !== sizeOf(at)) {
+                // If it has another size now, the browser moves it only when it would go past its end.
+                if (size.current !== sizeOf(at) && below(at) < 2) {
                   settle();
                   put.current = at.scrollTop;
                 } else if (Math.abs(at.scrollTop - put.current) > 1) {
@@ -525,6 +523,8 @@ export function App() {
                   setClosing(false);
                   // So it asks again next time.
                   void setUnsent(true);
+                  // This button is about to go away, and the keyboard would be left nowhere.
+                  document.querySelector("textarea")?.focus();
                 }}
               >
                 Keep open
@@ -532,7 +532,7 @@ export function App() {
               <button onClick={() => void close()}>Close anyway</button>
             </p>
           )}
-          {home?.can_write && <Write draft={draft} type={writing.type} submit={() => void writing.submit()} />}
+          {home?.can_write && <Write draft={draft} type={writing.type} submit={() => void writing.submit(reading.last())} />}
         </section>
 
         {members && (

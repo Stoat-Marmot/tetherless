@@ -3974,6 +3974,11 @@ fn a_message_that_moves_up_is_late_and_not_new() {
         let all = a.engine.messages().unwrap();
         let late: Vec<_> = all.iter().filter(|m| m.late).map(|m| &m.text).collect();
         assert_eq!(late, ["wrong"], "and it explains itself");
+        // Its author wrote it, so it is no news to them.
+        give(&c, &mut b);
+        assert_ne!(b.texts().last().unwrap(), "wrong");
+        let mine = b.engine.messages().unwrap();
+        assert!(!mine.iter().any(|m| m.text == "wrong" && m.late));
         // Whoever's own message shows it, as Cleo's did, sees the same.
         assert!(c.engine.messages().unwrap().iter().any(|m| m.late));
     }

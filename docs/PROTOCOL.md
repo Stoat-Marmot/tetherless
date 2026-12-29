@@ -124,7 +124,7 @@ The window draws a line above the first message you have not read, if you missed
 - This goes by when messages arrived, not by their place. Late messages have a notice of their own, and are not counted.
 - When you open the window or come back to it, the chat goes to the line.
 - The chat follows new messages, but never pushes one you have not seen off the top of the screen. It stops there and draws the line. So a very busy chat stops following. No clock decides any of this, since one that is wrong could then hide messages or move the chat.
-- Going to the end yourself counts as reading everything there: by scrolling, with the button, or by sending a message. With the button or by sending, that covers what had come by then, and only once the end is on the screen.
+- Going to the end yourself counts as reading everything there: by scrolling, with the button, or by sending a message. With the button or by sending, that covers what the window knew of when you pressed it, and only once the end is on the screen.
 - If you walk away with the window in front, new messages that fit on the screen still count as read.
 - A profile from before this was saved starts with everything read. In the command-line client, `/history` counts as reading everything.
 

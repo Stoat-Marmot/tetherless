@@ -27,7 +27,7 @@ export function oneAtATime(work: (everything: boolean) => Promise<void>) {
 }
 
 /** Gives up waiting after a while. Whatever is answered later is ignored. */
-async function inTime<T>(work: Promise<T>, limit: number): Promise<T> {
+export async function inTime<T>(work: Promise<T>, limit: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject("the app is not answering"), limit);

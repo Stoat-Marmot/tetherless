@@ -1,4 +1,5 @@
 import type { Chat, Line, News } from "./api";
+import { inTime, PATIENCE } from "./refresh.ts";
 
 type Shown = Pick<Chat, "read" | "news" | "newer"> & { lines: Pick<Line, "number" | "you" | "late">[] };
 
@@ -48,9 +49,8 @@ export function reader(now = () => performance.now()) {
     for (const [number, start] of since) if (now() - start >= SEEN_AFTER) seen.add(number);
   }
 
-  function goToEnd() {
-    goal = shown?.news?.last ?? null;
-  }
+  /** The last new message there is, as far as they can know. */
+  const last = () => shown?.news?.last ?? null;
 
   return {
     /** The message that the line goes above. */
@@ -76,11 +76,18 @@ export function reader(now = () => performance.now()) {
     },
 
     /** They asked to go to the end. What is there now counts as read, once the end has loaded. */
-    goToEnd,
+    goToEnd() {
+      goal = last();
+    },
+    last,
 
-    sent() {
+    /**
+     * Their message was sent, which goes to the end. That can take a while, so only what there was
+     * when they pressed Enter counts as read: `known`, from `last`.
+     */
+    sent(known: number | null) {
       line = null;
-      goToEnd();
+      goal = Math.max(goal ?? 0, known ?? 0) || null;
     },
 
     /**
@@ -149,8 +156,11 @@ export function reader(now = () => performance.now()) {
   };
 }
 
-/** Saves what they have read. If that fails, `retry` tries again. `tell` gets the reason, or nothing. */
-export function saver(save: (last: number) => Promise<void>, tell: (why: string) => void) {
+/**
+ * Saves what they have read. If that fails or is never answered, `retry` tries again. `tell` gets the
+ * reason, or nothing.
+ */
+export function saver(save: (last: number) => Promise<void>, tell: (why: string) => void, limit = PATIENCE) {
   let [wanted, saved] = [0, 0];
   let busy = false;
   async function retry() {
@@ -159,7 +169,7 @@ export function saver(save: (last: number) => Promise<void>, tell: (why: string)
     try {
       while (wanted > saved) {
         const last = wanted;
-        await save(last);
+        await inTime(save(last), limit);
         saved = last;
         tell("");
       }
