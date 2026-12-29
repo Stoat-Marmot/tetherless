@@ -357,6 +357,10 @@ async fn someone_who_is_joining_does_not_look_removed() {
         let node = Node::start(b, Relays::Test(relays.clone())).await.unwrap();
         let now = home(&node).unwrap();
         seen.push((now.group, now.can_write));
+        if now.group == Group::None {
+            let refused = node.with(|e| e.create_community()).unwrap_err();
+            assert!(view::why_not(&refused).contains("Choose Join a group"));
+        }
         node.stop().await;
         let marks = Marks::Folder(dirs[1].path().join("marks"));
         b = Engine::open_with(dirs[1].path(), None, marks).unwrap();
@@ -709,8 +713,8 @@ fn give(from: &Engine, to: &mut Engine) {
 /// be refused, so the window must not tell Cara to get one.
 #[tokio::test(flavor = "multi_thread")]
 async fn someone_left_out_by_a_split_is_told_to_wait() {
-    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
-    let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+    let dirs = [(); 4].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b, mut c, mut d] = dirs.each_ref().map(|dir| {
         let marks = Marks::Folder(dir.path().join("marks"));
         let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
         e.set_address([1; 32], "https://relay.example/".into())
@@ -733,8 +737,19 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
     a.set_admins(vec![b.me()]).unwrap();
     admit(&mut b, &mut c);
     assert!(c.is_current());
+    // Dave hears of it only after Alice's version, so he was never let in.
+    let invite = b.create_invite().unwrap();
+    let package = d.start_join(&invite).unwrap();
+    let asked = b.check_join(d.me(), &invite.secret, &package).unwrap();
+    b.admit(vec![asked]).unwrap();
     give(&a, &mut b);
     give(&b, &mut c);
+    // Everything Alice has, and then the step that let him in.
+    for step in a.steps_missing_from(&d.step_ids().unwrap()).unwrap() {
+        d.receive(step).unwrap();
+    }
+    give(&b, &mut d);
+    assert!(d.roster().is_some() && !d.was_let_in());
     let invite = a.create_invite().unwrap();
     assert!(c.start_join(&invite).is_err());
 
@@ -746,11 +761,15 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
     assert!(!seen.can_invite && !seen.can_write && seen.group == Group::In);
     assert!(seen.problem.unwrap().contains("still catching up"));
     b.stop().await;
-    let c = Node::start(c, Relays::Test(relays)).await.unwrap();
-    let seen = home(&c).unwrap();
-    let problem = seen.problem.unwrap();
-    assert!(!seen.can_write);
-    assert_eq!(seen.group, Group::In, "no button for a new invite");
-    assert!(problem.contains("by itself") && !problem.contains("invite"));
-    c.stop().await;
+    for left_out in [c, d] {
+        let node = Node::start(left_out, Relays::Test(relays.clone()))
+            .await
+            .unwrap();
+        let seen = home(&node).unwrap();
+        let problem = seen.problem.unwrap();
+        assert!(!seen.can_write);
+        assert_eq!(seen.group, Group::In, "no button for a new invite");
+        assert!(problem.contains("by itself") && !problem.contains("invite"));
+        node.stop().await;
+    }
 }

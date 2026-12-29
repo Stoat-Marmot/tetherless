@@ -220,6 +220,7 @@ Fix it, add a test, and add a line here.
 | The terminal did not say that invites were cancelled when another admin removed someone | Fails quietly |
 | Someone who was left out by a split for a moment was announced as if they had joined again | Runs twice |
 | Someone who was joining could look removed for a moment, and that stopped the joining | Arrives late |
+| The fix for that told someone let in during a split that they were in no group | Arrives late |
 | An invite worked again if its maker lost their role and got it back | Is old |
 | A check that a long random run reached enough messages at the end could fail by bad luck | Run it many times |
 | If the test browser did not start, the tests never ended and did not say why | Stops halfway |

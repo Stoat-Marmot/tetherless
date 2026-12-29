@@ -170,7 +170,9 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     node.with(|e| {
         let me = e.me();
         let mut group = Group::In;
-        let problem = if e.roster().is_none() || !e.was_let_in() {
+        // What we have so far is from before we were let in.
+        let joining = !e.was_let_in() && !e.is_member(me) && !e.will_be_added_back();
+        let problem = if e.roster().is_none() || joining {
             group = Group::None;
             Some("You are not in a group yet.")
         } else if e.will_be_added_back() {
@@ -303,7 +305,11 @@ pub fn why_not(error: &Error) -> String {
                 .into()
         }
         Error::NotAdmin => "Only the owner and admins can invite people.".into(),
-        Error::AlreadyInCommunity => "You are already in a group.".into(),
+        // Nobody in a group has the button, but joining may have stopped after the first steps came.
+        Error::AlreadyInCommunity => "You have already begun to join a group, so you cannot make \
+                                      one here. Choose Join a group, and use an invite to that \
+                                      group."
+            .into(),
         e if e.is_storage() => {
             format!("This could not be saved. Is the disk full? The app says: {e}")
         }
