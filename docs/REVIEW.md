@@ -202,3 +202,4 @@ Fix it, add a test, and add a line here.
 | Correcting a long chain of wrong dates read the whole chain again for each message | Is huge |
 | Saving what was read was not tried again if the app never answered | Stops halfway |
 | Nothing tested that the app itself keeps the window open to ask about an unsent message | Break the code and see if a test fails |
+| After "Keep open", what someone typed went nowhere until they clicked in the box | Try changes in the real app |
