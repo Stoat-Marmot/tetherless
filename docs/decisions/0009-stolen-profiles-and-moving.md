@@ -17,7 +17,7 @@ Date: 2026-12-26. Status: approved by the project owner. Not built. Safe moves a
 - Everyone sees a notice of the move, since a thief could make one too. Friends' apps learn nothing about the hardware or IP address.
 
 ### Owner key
-A second key for the owner only, locked with a passphrase and used only for choosing admins, removing people as the owner, naming a successor and replacing a stolen profile. A stolen everyday profile is then not enough to do those things.
+A second key for the owner only, locked with a passphrase and used only for choosing admins, removing people as the owner, naming a successor and replacing a stolen profile. A stolen everyday profile is then not enough to do those things. A group gets this key when it is made. Groups made before that do not get one, since nobody relies on the app yet.
 
 ### Warning about copies
 If a profile seems to be in use in two places, everyone sees it. An ordinary reconnection or a move must not set it off, and it must not reveal IP addresses.
@@ -39,6 +39,6 @@ Friends' apps are not put back. If one holds something this profile wrote and do
 
 ## Still to decide
 
-- How an existing group gains an owner key, and how it fits the rule that the owner's version wins ([0004](0004-community-log.md)).
+- How the owner key fits the rule that the owner's version wins ([0004](0004-community-log.md)).
 - How an app recognises its own unknown message, since the author is hidden inside the encryption.
 - What a group with only its owner does when it cannot check with a friend.

@@ -25,7 +25,7 @@ One optional setting, off by default.
 - People who want to hide their address from the relay too can use a VPN for the whole PC.
 
 ### Not depending on one company
-- Ask n0 whether voice and screen sharing may use the public relays (M3).
+- Voice and screen sharing use the public relays as they are. If the relays' limits cause problems in real tests, we look at this again.
 - People can add a relay by hand (M3). A relay named in an invite or by a member is never used by itself, because a relay sees IP addresses.
 - The built-in list can change through a signed notice, without a new version of the app (M6).
 - Keep a tested way to run our own relay (M6). Nothing has to be rented.

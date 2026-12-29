@@ -32,6 +32,20 @@ function page(name: string, setup: Setup, work: (page: Page) => Promise<void>) {
   });
 }
 
+// Otherwise the run would say nothing until its time limit.
+test("a browser that crashes ends the tests at once", { timeout: 60_000 }, async () => {
+  const other = await start();
+  try {
+    await other.crash();
+    const began = performance.now();
+    await assert.rejects(other.open(), /The browser stopped/);
+    await other.stop();
+    assert.ok(performance.now() - began < 4000, "it does not wait for a browser that is gone");
+  } finally {
+    await other.stop();
+  }
+});
+
 describe("the window", { concurrency: 4 }, () => {
   page("someone who missed messages starts at the first, and only the end counts as read", { read: 270 }, async (p) => {
     await p.until(`${LINE} === 271`);

@@ -62,6 +62,7 @@ export async function start() {
     { stdio: ["ignore", "ignore", "pipe"] },
   );
   let next = 1;
+  let stopped: Error | undefined;
   const waiting = new Map<number, { done: (value: any) => void; fail: (why: Error) => void }>();
   const socket = await new Promise<WebSocket>((done, fail) => {
     let said = "";
@@ -69,6 +70,7 @@ export async function start() {
     browser.on("error", fail);
     browser.on("exit", () => {
       const why = new Error(`The browser stopped: ${said}`);
+      stopped = why;
       fail(why);
       // Or whoever still waits for an answer would wait for ever.
       for (const asked of waiting.values()) asked.fail(why);
@@ -97,7 +99,9 @@ export async function start() {
     if (error) asked?.fail(new Error(error.message));
     else asked?.done(result);
   };
-  function tell(method: string, params: object, sessionId?: string): Promise<any> {
+  async function tell(method: string, params: object, sessionId?: string): Promise<any> {
+    // It would never answer.
+    if (stopped) throw stopped;
     const id = next++;
     socket.send(JSON.stringify({ id, method, params, sessionId }));
     return new Promise((done, fail) => waiting.set(id, { done, fail }));
@@ -105,6 +109,12 @@ export async function start() {
 
   const app = readFileSync(join(import.meta.dirname, "app.js"), "utf8");
   return {
+    /** Ends the browser at once, as a crash would. */
+    async crash() {
+      const gone = new Promise((done) => browser.once("exit", done));
+      browser.kill("SIGKILL");
+      await gone;
+    },
     async open({ height = 700, ...setup }: Setup = {}) {
       const { targetId } = await tell("Target.createTarget", { url: "about:blank", newWindow: true });
       const { sessionId } = await tell("Target.attachToTarget", { targetId, flatten: true });
@@ -168,10 +178,12 @@ export async function start() {
       };
     },
     async stop() {
-      const gone = new Promise((done) => browser.once("exit", done));
-      await tell("Browser.close", {}).catch(() => {});
-      await Promise.race([gone, sleep(5000)]);
-      browser.kill();
+      if (!stopped) {
+        const gone = new Promise((done) => browser.once("exit", done));
+        await tell("Browser.close", {}).catch(() => {});
+        await Promise.race([gone, sleep(5000)]);
+        browser.kill();
+      }
       socket.close();
       server.close();
       rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });

@@ -922,5 +922,51 @@ mod tests {
                 }
             }
         }
+
+        /// `moved_up` takes a shortcut to avoid reading the same messages many times. It must find
+        /// the same ones as asking about each message that moved up by itself.
+        #[test]
+        fn what_moved_up_is_what_is_late_when_asked_one_by_one(
+            chat in prop::collection::vec(
+                (0u64..6, prop::option::of(0u64..6),
+                    prop::collection::vec(any::<prop::sample::Index>(), 0..3)), 1..14),
+            mix in any::<[u32; 14]>(),
+            // Some within the minute that is not late, and not always in the order they were added,
+            // as when the clock is put back.
+            arrived in prop::array::uniform14(0u64..300),
+        ) {
+            let mut all: Vec<Text> = Vec::new();
+            for (n, (sent, seen, after)) in chat.iter().enumerate() {
+                let after = after.iter().filter(|_| n > 0);
+                let after = after.map(|i| all[i.index(n)].tag(ANN)).collect();
+                let seen = seen.map(|s| s * 4 * DAY);
+                all.push(Text { seen, ..write(n as u32, sent * 4 * DAY, after) });
+            }
+            all.sort_by_key(|m| mix[m.text.parse::<usize>().unwrap()]);
+            let db = new();
+            let places = || -> BTreeMap<i64, (Place, i64)> {
+                db.prepare("SELECT at, turn, sent, tag, seq, arrived FROM messages")
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get(4)?, (Place::read(r)?, r.get(5)?))))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            for (m, arrived) in all.iter().zip(arrived) {
+                let before = places();
+                let mut moved = add(&db, ANN, m, arrived).unwrap().unwrap().moved;
+                moved.sort();
+                let now = places();
+                let expected: Vec<i64> = before
+                    .iter()
+                    .filter(|(number, (old, arrived))| {
+                        let place = now[*number].0;
+                        place < *old && is_late(&db, place, *arrived).unwrap()
+                    })
+                    .map(|(number, _)| *number)
+                    .collect();
+                prop_assert_eq!(moved, expected);
+            }
+        }
     }
 }

@@ -21,4 +21,4 @@ Groups use `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44` (`0x0020`) a
 
 - Clients reject groups and key packages that use any other suite.
 - Changing suite later means recreating every group, so stored and sent formats carry a version.
-- The M6 audit must cover the ML-DSA implementation.
+- No independent audit has been arranged. If there is one, it must cover the ML-DSA implementation.
