@@ -57,5 +57,6 @@ One group of friends, not a public service. No independent audit has been arrang
 - Peer IDs are Ed25519. A future quantum attacker could impersonate a peer at the transport layer, but is not expected to be able to forge group messages, which use ML-DSA-44.
 - The desktop app, which is still being built, draws its window with Microsoft's WebView2. The app blocks its web traffic, crash reports and usage reports. But now and then, when a window opens, WebView2 asks Microsoft for the name and picture of the account signed in to Windows. So Microsoft can tell that this account opened something that uses WebView2.
 - If the desktop app crashes or is forced to close, a crash report that may hold chat text can stay on the disk, unencrypted, until the app next opens that profile.
+- Windows can save parts of memory to the disk, for example when the PC runs low on memory or hibernates. Parts of messages or keys could then be left there, outside the encrypted profile. Disk encryption, such as BitLocker, protects them while the PC is off.
 - The post-quantum MLS suites follow an IETF draft and may change.
 - ML-DSA-44 is used without a classical signature beside it, and its implementation is young.

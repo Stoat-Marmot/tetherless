@@ -3879,6 +3879,155 @@ fn a_late_message_is_marked_until_it_is_seen() {
     );
 }
 
+/// What is new to Alice: the first and last of it, and how many are below message number `than`.
+fn news(p: &Peer, than: Option<i64>) -> Option<(String, String, u64)> {
+    let all = p.engine.messages().unwrap();
+    let text = |n: i64| all.iter().find(|m| m.number == n).unwrap().text.clone();
+    let new = p.engine.news(than).unwrap()?;
+    Some((text(new.first), text(new.last), new.below))
+}
+
+#[test]
+fn what_is_new_goes_by_when_it_arrived() {
+    let [mut a, mut b, mut c, _d] = four();
+    assert_eq!(news(&a, None), None);
+    c.say("written early");
+    b.engine.clock_offset = 60 * 60;
+    b.say("one");
+    a.engine.clock_offset = 60 * 60;
+    give(&b, &mut a);
+    a.say("my own");
+    b.say("two");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None), Some(("one".into(), "two".into(), 0)));
+    let number = |p: &Peer, text: &str| {
+        let all = p.engine.messages().unwrap();
+        all.iter().find(|m| m.text == text).unwrap().number
+    };
+    let one = number(&a, "one");
+    assert_eq!(news(&a, Some(one)).unwrap().2, 1, "mine does not count");
+
+    // It goes above the rest, has a notice of its own, and must not hide the others.
+    a.engine.clock_offset += 60 * 60;
+    give(&c, &mut a);
+    assert_eq!(a.texts()[0], "written early");
+    assert_eq!(news(&a, None), Some(("one".into(), "two".into(), 0)));
+    let late = number(&a, "written early");
+    a.engine.read_up_to(one).unwrap();
+    assert_eq!(news(&a, None), Some(("two".into(), "two".into(), 0)));
+    a.engine.read_up_to(late).unwrap();
+    assert_eq!(news(&a, None), None);
+    assert!(a.engine.unseen_late().unwrap().is_some());
+
+    // Neither an old answer nor a wrong one changes that.
+    a.engine.read_up_to(one).unwrap();
+    assert_eq!(news(&a, None), None);
+    a.engine.read_up_to(i64::MAX).unwrap();
+    let mut a = a.restart();
+    assert_eq!(news(&a, None), None, "it was saved");
+    a.engine.clock_offset = 2 * 60 * 60;
+    a.say("mine, above the new one");
+    a.engine.clock_offset += 60;
+    b.engine.clock_offset = a.engine.clock_offset;
+    b.say("three");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None), Some(("three".into(), "three".into(), 0)));
+}
+
+/// A wrong date can put a message at the end at first. Once someone answers, it moves up, perhaps to
+/// the very top. The line would follow it there.
+#[test]
+fn a_message_that_moves_up_is_late_and_not_new() {
+    const DAY: u64 = 24 * 60 * 60;
+    for (altered, read) in [(true, false), (false, false), (true, true)] {
+        let [mut a, mut b, mut c, _d] = four();
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.clock_offset = 100 * DAY;
+        }
+        a.say("old");
+        give(&a, &mut b);
+        give(&a, &mut c);
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.clock_offset += 3 * DAY;
+        }
+        c.say("read");
+        give(&c, &mut a);
+        a.engine.read_up_to(i64::MAX).unwrap();
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.clock_offset += 60 * 60;
+        }
+        let ahead = b.engine.now() + 10 * DAY;
+        b.engine.send_strange("wrong", ahead, altered).unwrap();
+        give(&b, &mut a);
+        assert_eq!(news(&a, None).unwrap().0, "wrong", "nobody knows yet");
+        if read {
+            a.engine.read_up_to(i64::MAX).unwrap();
+        }
+        give(&b, &mut c);
+        c.say("honest");
+        give(&c, &mut a);
+        assert_ne!(a.texts()[2], "wrong", "it moved");
+        let honest = Some(("honest".into(), "honest".into(), 0));
+        assert_eq!(news(&a, None), honest);
+        // They are told, but not about something they had read.
+        assert_eq!(a.engine.unseen_late().unwrap().is_some(), !read);
+        let all = a.engine.messages().unwrap();
+        let late: Vec<_> = all.iter().filter(|m| m.late).map(|m| &m.text).collect();
+        assert_eq!(late, ["wrong"], "and it explains itself");
+        // Its author wrote it, so it is no news to them.
+        give(&c, &mut b);
+        assert_ne!(b.texts().last().unwrap(), "wrong");
+        let mine = b.engine.messages().unwrap();
+        assert!(!mine.iter().any(|m| m.text == "wrong" && m.late));
+        // Whoever's own message shows it, as Cleo's did, sees the same.
+        assert!(c.engine.messages().unwrap().iter().any(|m| m.late));
+    }
+}
+
+/// If the disk is full just then, it must try again, or all that comes until the next start would
+/// count as read.
+#[test]
+fn an_older_profile_opened_with_a_full_disk_still_points_out_what_is_new() {
+    let [mut a, mut b, ..] = four();
+    b.say("old");
+    give(&b, &mut a);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "DELETE FROM meta WHERE name = 'read';
+         CREATE TRIGGER full BEFORE INSERT ON meta WHEN NEW.name = 'read'
+         BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let mut a = a.restart();
+    assert_eq!(news(&a, None), None);
+    b.say("new");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None).unwrap().0, "new");
+    assert!(a.engine.catch_up().is_err());
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    a.engine.catch_up().unwrap();
+    let a = a.restart();
+    assert_eq!(news(&a, None).unwrap().0, "new");
+}
+
+/// Someone who updates must not find years of old messages marked as new.
+#[test]
+fn everything_in_an_older_profile_counts_as_read() {
+    let [mut a, mut b, ..] = four();
+    b.say("old");
+    give(&b, &mut a);
+    assert!(news(&a, None).is_some());
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let forget = "DELETE FROM meta WHERE name = 'read'";
+    assert_eq!(db.execute(forget, []).unwrap(), 1);
+    drop(db);
+    let mut a = a.restart();
+    assert_eq!(news(&a, None), None);
+    b.say("new");
+    give(&b, &mut a);
+    assert_eq!(news(&a, None).unwrap().0, "new");
+}
+
 /// Bob has a newer app. Alice must not lose what he sends, or tell him that she has it.
 #[test]
 fn what_only_a_newer_version_understands_is_kept_and_not_confirmed() {

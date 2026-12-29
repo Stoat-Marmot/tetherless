@@ -26,7 +26,7 @@ use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage
 use crate::{
     Error,
     backoff::Backoff,
-    order::{self, MAX_AFTER, Text},
+    order::{self, Added, MAX_AFTER, Text},
     stats::{Confirmations, Timings},
 };
 
@@ -259,6 +259,18 @@ pub struct Page {
     pub newer: bool,
 }
 
+/// Messages from others that the person has not read yet. Late ones are not among them, since they
+/// have a notice of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct News {
+    /// The number of the first one in the chat.
+    pub first: i64,
+    /// The number of the last one to arrive.
+    pub last: i64,
+    /// How many are further down than the message that was asked about.
+    pub below: u64,
+}
+
 /// Late messages that the person has not been shown yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Late {
@@ -323,6 +335,9 @@ pub struct Engine {
     out_of_step: bool,
     /// Set until what an older version kept for us has been read. A full disk can prevent that.
     newer_unread: bool,
+    /// The last message there was when this opened. Older profiles do not say what has been read, so
+    /// everything up to this counts as read until that is saved.
+    had: i64,
     /// Which steps people who are not members may see, for one version of the log.
     visible: RefCell<Visible>,
     /// Tests set this so that undoing a failed change fails too.
@@ -378,6 +393,8 @@ const LATEST: &str = "latest";
 const INVITED: &str = "invited";
 /// What the version that last read what was kept for later could understand.
 const UNDERSTOOD: &str = "understood";
+/// The person has read every message up to this number. It never leaves this device.
+const READ_TO: &str = "read";
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -624,6 +641,28 @@ fn note_copies(
     Ok(())
 }
 
+/// Saves a message in its place, and marks those it moved up as late. The person is told about the
+/// ones they have not read, since those are no longer where new messages are.
+fn add_message(
+    db: &Connection,
+    me: MemberId,
+    author: MemberId,
+    message: &Text,
+    now: u64,
+) -> Result<Option<Added>, Error> {
+    let added = order::add(db, author, message, now)?;
+    let moved = added.iter().flat_map(|a| &a.moved);
+    let read = meta_number(db, READ_TO)?.unwrap_or(0) as i64;
+    for number in moved {
+        db.execute(
+            "UPDATE messages SET late = iif(seq > ?2, 1, 2)
+             WHERE seq = ?1 AND late = 0 AND author != ?3",
+            params![number, read, me.0],
+        )?;
+    }
+    Ok(added)
+}
+
 /// Does what a post says. Returns the message, if it carried one that is new to us.
 fn act_on(
     db: &Connection,
@@ -668,7 +707,7 @@ fn act_on(
         Content::Text(message)
             if message.text.len() <= MAX_TEXT && message.after.len() <= MAX_AFTER =>
         {
-            let added = order::add(db, author, &message, now)?;
+            let added = add_message(db, me, author, &message, now)?;
             return Ok(added.map(|added| Message {
                 number: added.number,
                 author,
@@ -832,13 +871,16 @@ impl Engine {
             said_cannot_send: false,
             out_of_step: false,
             newer_unread: true,
+            had: 0,
             visible: RefCell::default(),
             undo_fails: false,
             _only_one: only_one,
         };
         engine.reload()?;
+        engine.had = engine.last_number()?;
         // Finishes anything left over, such as a step whose keys turned out to be missing.
         let start = |engine: &mut Self| {
+            engine.start_counting_new()?;
             engine.sort_out_old_posts()?;
             engine.read_newer()?;
             engine.settle()
@@ -1459,7 +1501,7 @@ impl Engine {
     fn send_text(&mut self, message: &Text) -> Result<(), Error> {
         let (me, arrived) = (self.me(), self.date()?);
         self.post(&pack(&Content::Text(message.clone())), |tx| {
-            order::add(tx, me, message, arrived)?;
+            add_message(tx, me, me, message, arrived)?;
             Ok(())
         })
     }
@@ -1621,6 +1663,79 @@ impl Engine {
             "UPDATE messages SET late = 2 WHERE late = 1 AND seq <= ?1",
             [last],
         )?;
+        Ok(())
+    }
+
+    /// Profiles from before this was saved: whatever they already have counts as read.
+    fn start_counting_new(&mut self) -> Result<(), Error> {
+        if meta(&self.db, READ_TO)?.is_none() {
+            set_meta(&self.db, READ_TO, &self.had.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The number of the last message to arrive, or 0.
+    fn last_number(&self) -> Result<i64, Error> {
+        let last = "SELECT coalesce(max(seq), 0) FROM messages";
+        Ok(self.db.prepare_cached(last)?.query_row([], |r| r.get(0))?)
+    }
+
+    /// The person has read every message up to this number.
+    pub fn read(&self) -> Result<i64, Error> {
+        match meta_number(&self.db, READ_TO)? {
+            Some(number) => Ok(number as i64),
+            None => Ok(self.had),
+        }
+    }
+
+    /// What the person has not read yet. Counts those further down than message number `than`.
+    ///
+    /// It goes by when they arrived here, or a message from someone who was offline could hide others.
+    pub fn news(&self, than: Option<i64>) -> Result<Option<News>, Error> {
+        self.news_after(self.read()?, than)
+    }
+
+    /// The same, for someone who has read every message up to number `read`.
+    pub fn news_after(&self, read: i64, than: Option<i64>) -> Result<Option<News>, Error> {
+        let me = self.me().0;
+        // Going by number, it looks only at what came since. Another index would read years of them.
+        let first = self
+            .db
+            .prepare_cached(
+                "SELECT seq FROM messages NOT INDEXED
+                 WHERE seq > ?1 AND author != ?2 AND late = 0
+                 ORDER BY at, turn, sent, tag LIMIT 1",
+            )?
+            .query_row(params![read, me], |r| r.get(0))
+            .optional()?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let (last, below) = self
+            .db
+            .prepare_cached(
+                "SELECT max(m.seq), count(p.seq)
+                 FROM messages m NOT INDEXED LEFT JOIN messages p
+                 ON p.seq = ?3 AND (m.at, m.turn, m.sent, m.tag) > (p.at, p.turn, p.sent, p.tag)
+                 WHERE m.seq > ?1 AND m.author != ?2 AND m.late = 0",
+            )?
+            .query_row(params![read, me, than], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?))
+            })?;
+        Ok(Some(News {
+            first,
+            last,
+            below: below as u64,
+        }))
+    }
+
+    /// The person has read every message up to number `last`. This never goes back.
+    pub fn read_up_to(&mut self, last: i64) -> Result<(), Error> {
+        self.get_in_step()?;
+        let last = last.min(self.last_number()?);
+        if last > self.read()? {
+            set_meta(&self.db, READ_TO, &last.to_le_bytes())?;
+        }
         Ok(())
     }
 
@@ -2233,7 +2348,10 @@ impl Engine {
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
         if self.newer_unread {
-            self.together(Self::read_newer)?;
+            self.together(|e| {
+                e.start_counting_new()?;
+                e.read_newer()
+            })?;
             self.newer_unread = false;
         }
         if self.answering && self.is_current() {

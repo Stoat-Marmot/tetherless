@@ -27,7 +27,7 @@ export function oneAtATime(work: (everything: boolean) => Promise<void>) {
 }
 
 /** Gives up waiting after a while. Whatever is answered later is ignored. */
-async function inTime<T>(work: Promise<T>, limit: number): Promise<T> {
+export async function inTime<T>(work: Promise<T>, limit: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject("the app is not answering"), limit);
@@ -37,6 +37,52 @@ async function inTime<T>(work: Promise<T>, limit: number): Promise<T> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Reads everything when the app says that something changed. While we cannot hear that, it reads
+ * everything at each `tick` instead, and keeps trying to listen.
+ */
+export function watcher(
+  listen: () => Promise<() => void>,
+  load: (everything: boolean) => void,
+  deaf: (is: boolean) => void,
+) {
+  let end: (() => void) | undefined;
+  let [trying, stopped] = [false, false];
+  let ticks = 0;
+  async function start() {
+    if (trying || end) return;
+    trying = true;
+    try {
+      const heard = await listen();
+      if (stopped) return heard();
+      end = heard;
+      deaf(false);
+      // It may have changed before we were listening.
+      load(true);
+    } catch {
+      deaf(true);
+    } finally {
+      trying = false;
+    }
+  }
+  load(true);
+  void start();
+  return {
+    /** Call this every few seconds. Connections, for example, are not announced. */
+    tick() {
+      ticks += 1;
+      // It may also never answer.
+      if (!end && ticks > 1) deaf(true);
+      load(!end);
+      void start();
+    },
+    stop() {
+      stopped = true;
+      end?.();
+    },
+  };
 }
 
 type Window = {

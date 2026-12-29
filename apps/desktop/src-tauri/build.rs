@@ -2,7 +2,15 @@ fn main() {
     // So the tests also build on a PC that has not packed the window's files.
     std::fs::create_dir_all("../dist").expect("the dist folder can be made");
     // The window can ask for these and nothing else.
-    let ours = tauri_build::AppManifest::new().commands(&["home", "messages", "saw_late", "send"]);
+    let ours = tauri_build::AppManifest::new().commands(&[
+        "home",
+        "messages",
+        "saw_late",
+        "read_up_to",
+        "send",
+        "unsent",
+        "close",
+    ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(ours))
         .expect("the window's settings are valid");
 }

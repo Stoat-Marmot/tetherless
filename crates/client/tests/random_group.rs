@@ -30,6 +30,9 @@ static KEYS_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_EXCUSED: AtomicUsize = AtomicUsize::new(0);
 static INVITED_BACK: AtomicUsize = AtomicUsize::new(0);
+static NEW_COMPARED: AtomicUsize = AtomicUsize::new(0);
+static SOME_BELOW: AtomicUsize = AtomicUsize::new(0);
+static READ_OLDER: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
@@ -52,6 +55,8 @@ enum Action {
     SetAdmins(Vec<u8>),
     Repair(u8),
     Restart(u8),
+    /// Someone reads up to one of their messages. Then an answer about an older one comes late.
+    Read(u8, u8),
     /// Time passes for everyone.
     Wait(u8),
     BackUp(u8),
@@ -106,6 +111,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => prop::collection::vec(who(), 0..3).prop_map(Action::SetAdmins),
         3 => who().prop_map(Action::Repair),
         2 => who().prop_map(Action::Restart),
+        4 => (who(), any::<u8>()).prop_map(|(a, n)| Action::Read(a, n)),
         1 => (1u8..24).prop_map(Action::Wait),
         3 => who().prop_map(Action::BackUp),
         3 => who().prop_map(Action::Restore),
@@ -175,6 +181,8 @@ struct Person {
     engine: Option<Engine>,
     profile: Profile,
     backed_up: bool,
+    /// The number of the last message they read, now and in the saved profile.
+    read: [i64; 2],
     restored: bool,
     /// Put back an old profile, and has not caught up since.
     stale: bool,
@@ -279,6 +287,7 @@ impl World {
             engine: None,
             profile: Profile::new(),
             backed_up: false,
+            read: [0; 2],
             restored: false,
             stale: false,
             may_be_gone: false,
@@ -520,6 +529,20 @@ impl World {
                 self.people[p].engine = None;
                 self.open(p);
             }
+            Action::Read(p, n) => {
+                let p = self.person(p);
+                let mut numbers: Vec<_> = self.see(p).messages().unwrap();
+                numbers.sort_by_key(|m| m.number);
+                if !numbers.is_empty() {
+                    let n = n as usize % numbers.len();
+                    for last in [numbers[n].number, numbers[n / 2].number] {
+                        self.at(p).read_up_to(last).unwrap();
+                        let read = &mut self.people[p].read[0];
+                        READ_OLDER.fetch_add((last < *read).into(), Relaxed);
+                        *read = last.max(*read);
+                    }
+                }
+            }
             Action::Wait(hours) => {
                 self.clock = (self.clock + u64::from(hours) * HOUR).min(LONGEST);
                 for p in 0..self.people.len() {
@@ -530,6 +553,7 @@ impl World {
                 let p = self.person(p);
                 self.people[p].profile.copy("profile", "saved");
                 self.people[p].backed_up = true;
+                self.people[p].read[1] = self.people[p].read[0];
             }
             Action::Restore(p) => {
                 let p = self.person(p);
@@ -537,6 +561,7 @@ impl World {
                     self.people[p].engine = None;
                     self.people[p].profile.copy("saved", "profile");
                     self.people[p].restored = true;
+                    self.people[p].read[0] = self.people[p].read[1];
                     self.people[p].stale = true;
                     self.open(p);
                 }
@@ -715,6 +740,24 @@ impl World {
             let used: Vec<_> = engine.reused_keys.difference(&self.fake).collect();
             assert!(used.is_empty(), "a key was used twice");
             let texts: Vec<_> = engine.messages().unwrap();
+            let read = self.people[who].read[0];
+            let unread = texts
+                .iter()
+                .filter(|m| m.number > read && m.author != engine.me() && !m.late);
+            let unread: Vec<_> = unread.map(|m| m.number).collect();
+            let news = engine.news(None).unwrap();
+            let told = news.map(|n| (n.first, n.last));
+            let expected = unread.iter().max().map(|last| (unread[0], *last));
+            assert_eq!(told, expected, "{who} is told the wrong ones are new");
+            NEW_COMPARED.fetch_add(told.is_some().into(), Relaxed);
+            // Below a message in the middle, as when they have scrolled up.
+            if let Some(m) = texts.get(texts.len() / 2) {
+                let below = texts[texts.len() / 2 + 1..].iter();
+                let below = below.filter(|m| unread.contains(&m.number)).count() as u64;
+                let news = engine.news(Some(m.number)).unwrap();
+                assert_eq!(news.map_or(0, |n| n.below), below, "{who} has more below");
+                SOME_BELOW.fetch_add((below > 0 && below < unread.len() as u64).into(), Relaxed);
+            }
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
             let order: Vec<_> = texts.iter().map(|m| m.text.clone()).collect();
             let same = once.iter().map(|t| t.to_string()).collect::<Vec<_>>();
@@ -923,6 +966,10 @@ fn the_rules_hold_whatever_happens() {
     );
     // Otherwise a pass would say very little.
     assert!(keys > 0 && checked > 0, "too little was checked");
+    let new = NEW_COMPARED.load(Relaxed);
+    let [below, older] = [&SOME_BELOW, &READ_OLDER].map(|n| n.load(Relaxed));
+    println!("{new} times something was new, {below} partly below, {older} older ones read");
+    assert!(new > 0 && below > 0 && older > 0, "too little was new");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.

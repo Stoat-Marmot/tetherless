@@ -6,7 +6,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tetherless_core::MemberId;
 use tetherless_store::rusqlite;
 
@@ -121,10 +121,13 @@ impl Dates {
 }
 
 /// Where a new message was put.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Added {
     pub number: i64,
     pub late: bool,
+    /// Messages that this one moved up past others that were here long before them, since their dates
+    /// were wrong. To the person that is the same as arriving late.
+    pub moved: Vec<i64>,
 }
 
 /// The latest messages that no other one names yet. A new message names these.
@@ -192,7 +195,8 @@ pub fn add(
         .any(|follower| follower.disproves(&dates));
     // Before this one has a place, so that all the others are still in order among themselves.
     let corrected = correct_dates(db, tag, dates)?;
-    place_again(db, corrected)?;
+    let mut moved = BTreeMap::new();
+    place_again(db, corrected, &mut moved)?;
 
     let place = work_out(db, tag, dates)?;
     let arrived = time(arrived);
@@ -215,29 +219,89 @@ pub fn add(
         arrived
     ])?;
     let number = db.last_insert_rowid();
-    place_again(db, followers(db, tag)?.into_iter().collect())?;
+    let below = followers(db, tag)?.into_iter().collect();
+    place_again(db, below, &mut moved)?;
 
     // Only now, since the messages below it may have been above it before they moved.
-    let late: bool = db
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM messages
-             WHERE (at, turn, sent, tag) > (?1, ?2, ?3, ?4) AND arrived <= ?5)",
-        )?
-        .query_row(
-            params![
-                place.at,
-                place.turn,
-                place.sent,
-                tag.0,
-                arrived.saturating_sub(LATE_SECONDS)
-            ],
-            |r| r.get(0),
-        )?;
+    let late = is_late(db, place, arrived)?;
     if late {
         db.prepare_cached("UPDATE messages SET late = 1 WHERE seq = ?1")?
             .execute([number])?;
     }
-    Ok(Some(Added { number, late }))
+    Ok(Some(Added {
+        number,
+        late,
+        moved: moved_up(db, moved)?,
+    }))
+}
+
+/// Which of these are above something now that was here well before them, and were not before.
+/// `moved` says where each was.
+fn moved_up(db: &Connection, moved: BTreeMap<Tag, Place>) -> rusqlite::Result<Vec<i64>> {
+    let mut up: Vec<(i64, i64, Place)> = Vec::new();
+    for (tag, old) in moved {
+        let (now, arrived, number) = db
+            .prepare_cached(
+                "SELECT at, turn, sent, tag, arrived, seq FROM messages WHERE tag = ?1",
+            )?
+            .query_row([tag.0], |r| Ok((Place::read(r)?, r.get(4)?, r.get(5)?)))?;
+        if now < old {
+            up.push((arrived, number, now));
+        }
+    }
+    // The last to arrive first. The lowest message that was here before one of them is then never
+    // below the one for the message before it, so nothing is read twice, however many moved.
+    up.sort_by_key(|(arrived, ..)| std::cmp::Reverse(*arrived));
+    let mut lowest = Place {
+        at: i64::MAX,
+        turn: i64::MAX,
+        sent: i64::MAX,
+        tag: Tag([u8::MAX; 32]),
+    };
+    let mut late = Vec::new();
+    for (arrived, number, now) in up {
+        let before = db
+            .prepare_cached(
+                "SELECT at, turn, sent, tag FROM messages
+                 WHERE (at, turn, sent, tag) <= (?1, ?2, ?3, ?4) AND arrived <= ?5
+                 ORDER BY at DESC, turn DESC, sent DESC, tag DESC LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    lowest.at,
+                    lowest.turn,
+                    lowest.sent,
+                    lowest.tag.0,
+                    arrived.saturating_sub(LATE_SECONDS)
+                ],
+                Place::read,
+            )
+            .optional()?;
+        let Some(before) = before else { break };
+        lowest = before;
+        if now < lowest {
+            late.push(number);
+        }
+    }
+    Ok(late)
+}
+
+/// Whether something below this place was here well before `arrived`.
+fn is_late(db: &Connection, place: Place, arrived: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM messages
+         WHERE (at, turn, sent, tag) > (?1, ?2, ?3, ?4) AND arrived <= ?5)",
+    )?
+    .query_row(
+        params![
+            place.at,
+            place.turn,
+            place.sent,
+            place.tag.0,
+            arrived.saturating_sub(LATE_SECONDS)
+        ],
+        |r| r.get(0),
+    )
 }
 
 /// Marks the messages whose date is shown to be wrong by a new one, or by another of these. Returns
@@ -302,8 +366,13 @@ fn followers(db: &Connection, tag: Tag) -> rusqlite::Result<Vec<Place>> {
     .collect()
 }
 
-/// Works out the places of these again, then of whatever names those that moved, and so on.
-fn place_again(db: &Connection, mut waiting: BTreeSet<Place>) -> rusqlite::Result<()> {
+/// Works out the places of these again, then of whatever names those that moved, and so on. Notes in
+/// `moved` where each was at first.
+fn place_again(
+    db: &Connection,
+    mut waiting: BTreeSet<Place>,
+    moved: &mut BTreeMap<Tag, Place>,
+) -> rusqlite::Result<()> {
     // Highest first, by where they are now. Whatever names a message is below it, so by the time we
     // reach one, everything it comes after has been moved, and each moves only once.
     while let Some(old) = waiting.pop_first() {
@@ -312,6 +381,7 @@ fn place_again(db: &Connection, mut waiting: BTreeSet<Place>) -> rusqlite::Resul
             .query_row([old.tag.0], Dates::read)?;
         let new = work_out(db, old.tag, dates)?;
         if new != old {
+            moved.entry(old.tag).or_insert(old);
             db.prepare_cached("UPDATE messages SET at = ?2, turn = ?3 WHERE tag = ?1")?
                 .execute(params![new.tag.0, new.at, new.turn])?;
             waiting.extend(followers(db, old.tag)?);
@@ -410,6 +480,108 @@ mod tests {
         Text {
             seen: Some(seen),
             ..write(n, sent, after.iter().map(|m| m.tag(ANN)).collect())
+        }
+    }
+
+    /// Adds these one after the other, each with when it arrived. Returns which ones the last moved
+    /// up past something that was here well before them.
+    fn moved_by_the_last(messages: &[(&Text, u64)]) -> Vec<i64> {
+        let db = new();
+        let added = messages
+            .iter()
+            .map(|(m, arrived)| add(&db, ANN, m, *arrived).unwrap().unwrap());
+        let mut moved = added.last().unwrap().moved;
+        moved.sort();
+        moved
+    }
+
+    #[test]
+    fn only_what_moved_up_past_older_ones_counts_as_moved() {
+        let old = write(1, 58 * DAY, vec![]);
+        let wrong = write(2, 60 * DAY, vec![]);
+        // It names the wrong one, so it was below that, and moves up with it.
+        let after = answer(3, 55 * DAY, 60 * DAY, &[&wrong]);
+        let honest = answer(4, 31 * DAY, 0, &[&wrong]);
+        let (first, later) = (31 * DAY, 31 * DAY + 100);
+        let all = [
+            (&old, first),
+            (&wrong, later),
+            (&after, later + 1),
+            (&honest, later + 2),
+        ];
+        assert_eq!(moved_by_the_last(&all), [2, 3]);
+        let soon = all.map(|(m, _)| (m, first));
+        assert_eq!(moved_by_the_last(&soon), [0; 0], "they came together");
+
+        // This one moves down, below what it answers, and is still above an old one.
+        let question = write(5, 20 * DAY, vec![]);
+        let reply = answer(6, 19 * DAY, 0, &[&question]);
+        let down = [(&old, first), (&reply, later), (&question, later)];
+        assert_eq!(moved_by_the_last(&down), [0; 0]);
+    }
+
+    /// Only an altered app would make one of these, but it must not keep everyone else's busy.
+    #[test]
+    fn correcting_a_long_chain_does_not_read_it_again_for_each_message() {
+        let correct = |length: u32| {
+            let db = new();
+            let now = 100 * DAY;
+            add(&db, BEN, &write(0, now, vec![]), now).unwrap();
+            let mut last: Option<Text> = None;
+            for n in 1..=length {
+                let sent = now + 10 * DAY + u64::from(n);
+                let after = last.iter().map(|m| m.tag(ANN)).collect();
+                let message = write(n, sent, after);
+                add(&db, ANN, &message, now + 100 + u64::from(n)).unwrap();
+                last = Some(message);
+            }
+            let honest = answer(length + 1, now + 200, now, &[&last.unwrap()]);
+            let started = std::time::Instant::now();
+            let added = add(&db, BEN, &honest, now + 2 * DAY).unwrap().unwrap();
+            assert_eq!(added.moved.len(), length as usize);
+            started.elapsed()
+        };
+        let fastest = |length| (0..3).map(|_| correct(length)).min().unwrap();
+        let (small, large) = (fastest(300), fastest(6_000));
+        println!("correcting a chain of 300: {small:?}, of 6000: {large:?}");
+        // Twenty times as many. Reading the chain for each of them takes well over a hundred times.
+        assert!(large < small * 60, "{small:?} became {large:?}");
+    }
+
+    /// Checking what is late reads whatever is below, so many messages that come backwards are slower.
+    /// Compare these before keeping messages for longer, since more of them can then come at once.
+    #[test]
+    fn many_at_once_in_any_order_end_up_the_same() {
+        const MANY: u32 = 2_000;
+        let messages: Vec<_> = (0..MANY)
+            .map(|n| write(n, DAY + u64::from(n), Vec::new()))
+            .collect();
+        // From two people who were away, one after the other.
+        let halves = (0..MANY).step_by(2).chain((1..MANY).step_by(2));
+        let orders: [(&str, Vec<u32>); 3] = [
+            ("in order", (0..MANY).collect()),
+            ("mixed", halves.collect()),
+            ("backwards", (0..MANY).rev().collect()),
+        ];
+        for (name, order) in orders {
+            let db = new();
+            let started = std::time::Instant::now();
+            for n in order {
+                let added = add(&db, ANN, &messages[n as usize], 2 * DAY).unwrap();
+                assert!(!added.unwrap().late, "they all came at once");
+            }
+            println!("{MANY} messages, {name}: {:?}", started.elapsed());
+            let sorted: Vec<u64> = db
+                .prepare("SELECT sent FROM messages ORDER BY at, turn, sent, tag")
+                .unwrap()
+                .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                sorted.is_sorted() && sorted.len() == MANY as usize,
+                "{name}"
+            );
         }
     }
 

@@ -17,6 +17,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2026-12-27 | Tests for gaps found by breaking the code on purpose ([14](https://github.com/Stoat-Marmot/tetherless/pull/14)) |
 | 2026-12-28 | A first desktop window that can chat, without buttons for making or joining a group yet, and fixes for what a review of it found ([15](https://github.com/Stoat-Marmot/tetherless/pull/15)) |
 | 2026-12-28 | Messages are in the same order for everyone, late ones are marked, and older ones load as you scroll up. Profiles have a new format, so old test groups do not open ([17](https://github.com/Stoat-Marmot/tetherless/pull/17)) |
+| 2026-12-29 | The window shows where you left off, a button jumps to the newest message, and closing asks first if a message is unsent. The page is tested in a real browser ([18](https://github.com/Stoat-Marmot/tetherless/pull/18)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 

@@ -20,6 +20,7 @@ Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, 
 ## Tests
 
 - Watch each new test fail without the change it is for.
+- Try changes to the window in the real app too. A browser with made-up messages cannot show everything.
 - Compare speeds with the same job on the same machine, never with a fixed time.
 - Anything that reads data from other people needs a target in `fuzz/`. If a format changes, change its example there too.
 - If the change adds something a person or an attacker can do, add it to `crates/client/tests/random_group.rs`.
@@ -180,3 +181,25 @@ Fix it, add a test, and add a line here.
 | The rule for wrong dates left out whoever made the group | Has the wrong time |
 | What there was no room to keep was asked for at every start, though it could not be read yet | Runs twice |
 | If one last message was added just as someone reached the end, the window did not follow new ones | Two things at once |
+| Coming back to the window marked everything as read before the chat had moved to what was new | Two things at once |
+| Sending, or going to the newest message, from far up could stop halfway, depending on how fast the screen was drawn | Two things at once |
+| Tauri said the window was not in use while someone was typing in it, so no new messages were ever pointed out or counted as read. Tests with a made-up window passed | Try changes in the real app |
+| Live messages that came just before the missed ones hid them, and marked them as read | Two things at once |
+| Someone's wrong clock pulled the chat back up and stopped it from following | Has the wrong time |
+| An answer that came after the window had given up made it forget where to go, and could mark everything as read | Stops halfway |
+| A message whose wrong date was put right took the line to the top of the chat | Has the wrong time |
+| Going to a late message near the end marked others as read, and a quick press on another button was overruled | Two things at once |
+| What had been read was not saved again after the disk was full, until one more message came | Stops halfway |
+| One warning that something could not be saved was cleared when something else was saved | Fails quietly |
+| A notice that went away made the list grow, and the browser moving it looked like someone scrolling to the end | Two things at once |
+| No test ran the page itself, and a speed test measured looking for new messages when there were none | Break the code and see if a test fails |
+| Cleaning up after the window deleted any folder whose name started like ours | Fails quietly |
+| Closing the window lost a message that was waiting behind another, without a word | Stops halfway |
+| If the window could not listen for changes, new messages did not show up | Fails quietly |
+| A message that was both late and from a wrong clock did not say that it was late | Has the wrong time |
+| Messages that came while one was being sent counted as read, because the moment it was sent was used and not the moment Enter was pressed | Two things at once |
+| Someone scrolling just as the list changed size was taken for the browser moving it | Two things at once |
+| Correcting a long chain of wrong dates read the whole chain again for each message | Is huge |
+| Saving what was read was not tried again if the app never answered | Stops halfway |
+| Nothing tested that the app itself keeps the window open to ask about an unsent message | Break the code and see if a test fails |
+| After "Keep open", what someone typed went nowhere until they clicked in the box | Try changes in the real app |

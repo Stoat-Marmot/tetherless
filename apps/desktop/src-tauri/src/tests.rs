@@ -10,7 +10,11 @@ use tetherless_client::{Engine, Marks, Node};
 use tetherless_net::Relays;
 use tokio::time::sleep;
 
-use crate::view::{Link, PAGE, State, chat, home};
+use crate::view::{Chat, Link, PAGE, State, home};
+
+fn chat(node: &Node, around: Option<i64>) -> Result<Chat, tetherless_client::Error> {
+    crate::view::chat(node, around, 0)
+}
 
 async fn open(dir: &TempDir, relays: &RelayMap) -> Node {
     let marks = Marks::Folder(dir.path().join("marks"));
@@ -89,6 +93,24 @@ async fn two_windows_chat() {
     b.send("back").unwrap();
     until("the answer", || texts(&a) == ["one\ntwo\t3", "back"]).await;
 
+    // What each has not read. Their own messages are not among that.
+    let new = |n: &Node, around| {
+        let shown = chat(n, around).unwrap();
+        let text = |number| shown.lines.iter().find(|l| l.number == number).unwrap();
+        let new = shown.news.as_ref()?;
+        assert!(shown.read < new.first);
+        Some((text(new.first).text.clone(), new.last, new.below))
+    };
+    let (_, last, below) = new(&b, None).unwrap();
+    assert_eq!(new(&a, None).unwrap().0, "back");
+    assert_eq!(
+        (new(&b, None).unwrap().0.as_str(), below),
+        ("one\ntwo\t3", 0)
+    );
+    b.with(|e| e.read_up_to(last)).unwrap();
+    assert_eq!(new(&b, None), None);
+    assert_eq!(chat(&b, None).unwrap().read, last);
+
     // One window closes, and the other writes meanwhile.
     b.stop().await;
     until("b is gone", || {
@@ -160,6 +182,41 @@ async fn a_long_chat_loads_a_page_at_a_time() {
     a.stop().await;
 }
 
+/// Only part of the chat is in the window, but the button counts all that is new.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_messages_beyond_what_is_loaded_are_counted() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = open(&dir, &relays).await;
+    a.with(|e| e.create_community()).unwrap();
+    for n in 0..PAGE + 5 {
+        a.send(&n.to_string()).unwrap();
+    }
+    a.stop().await;
+    // As if someone else had written them.
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute("UPDATE messages SET author = zeroblob(32)", [])
+        .unwrap();
+    drop(db);
+    let a = open(&dir, &relays).await;
+    let first = chat(&a, None).unwrap().news.unwrap().first;
+    assert_eq!(chat(&a, None).unwrap().news.unwrap().below, 0);
+    let shown = chat(&a, Some(first)).unwrap();
+    assert_eq!(shown.lines[0].number, first);
+    assert_eq!((shown.lines.len(), shown.newer), (PAGE + 1, true));
+    assert_eq!(shown.news.unwrap().below, 4);
+
+    // The window has read some, and that could not be saved.
+    let ahead = crate::view::chat(&a, Some(first), first + 1).unwrap();
+    assert_eq!(
+        (ahead.read, ahead.news.unwrap().first),
+        (first + 1, first + 2)
+    );
+    let older = crate::view::chat(&a, None, 0).unwrap();
+    assert_eq!(older.news.unwrap().first, first);
+    a.stop().await;
+}
+
 /// Otherwise people learn to ignore the one warning that matters.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warning_is_shown_once_and_goes_away() {
@@ -219,7 +276,10 @@ fn the_window_may_do_very_little() {
             "allow-home",
             "allow-messages",
             "allow-saw-late",
+            "allow-read-up-to",
             "allow-send",
+            "allow-unsent",
+            "allow-close",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
         ])
@@ -292,6 +352,39 @@ fn nothing_is_changed_after_the_settings() {
     );
 }
 
+/// Tauri's `is_focused` says no while the page has the keyboard, so nothing would count as read. Only
+/// a real window shows that, so this checks that nobody goes back to it.
+#[test]
+fn the_page_says_if_the_window_is_in_use() {
+    assert!(!include_str!("main.rs").contains("is_focused"));
+    let page = include_str!("../../src/App.tsx");
+    assert!(page.contains("reading.here(document.hasFocus())"));
+}
+
+/// A message that waits behind a slow one is only in the window.
+#[test]
+fn closing_asks_once_if_something_is_unsent() {
+    let closing = crate::Closing::default();
+    assert!(closing.now());
+    closing.set(true);
+    assert!(!closing.now());
+    assert!(closing.now(), "or a stuck window could not be closed");
+    closing.set(true);
+    assert!(!closing.now(), "they kept it open, so it asks again");
+    closing.set(false);
+    assert!(closing.now());
+
+    // Only a real window can be closed, so this checks that the answer above is used, and the page
+    // is told.
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    let used = ".on_window_event(|window,event|{\
+                ifletWindowEvent::CloseRequested{api,..}=event\
+                &&!window.state::<App>().closing.now()\
+                {api.prevent_close();let_=window.emit(\"closing\",());}})";
+    assert!(code.contains(used));
+    assert!(include_str!("../../src/api.ts").contains("listen(\"closing\", work)"));
+}
+
 /// Its own web traffic has nowhere to go.
 #[test]
 fn the_browser_part_cannot_reach_the_web() {
@@ -316,7 +409,7 @@ fn the_browser_part_sends_no_reports() {
 
 /// Files the browser part left, with a crash report in them.
 fn leave(files: &Path) {
-    let reports = files.join("reports");
+    let reports = files.join(crate::BROWSER_FOLDER);
     std::fs::create_dir_all(&reports).unwrap();
     std::fs::write(reports.join("crash.dmp"), "hello").unwrap();
 }
@@ -340,12 +433,33 @@ fn what_a_crash_left_behind_is_deleted() {
 #[test]
 fn nothing_else_in_the_folder_is_deleted() {
     let dir = TempDir::new().unwrap();
-    for theirs in ["window", "window.old", "tetherless"] {
-        leave(&dir.path().join(theirs));
+    let theirs = ["window", "window.old", "tetherless"].map(String::from);
+    let alike = [
+        "notes",
+        "",
+        "1",
+        "1-",
+        "-1",
+        "2026-12-29",
+        "1-2-old",
+        "1-2 old",
+    ];
+    let alike = alike.map(|end| format!("{}{end}", crate::FILES));
+    for name in theirs.iter().chain(&alike) {
+        leave(&dir.path().join(name));
     }
-    std::fs::write(dir.path().join(format!("{}notes", crate::FILES)), "x").unwrap();
+    std::fs::write(dir.path().join(format!("{}1-3", crate::FILES)), "x").unwrap();
+    // Named just like ours, but with something of theirs in it.
+    let photos = dir.path().join(format!("{}2026-12", crate::FILES));
+    std::fs::create_dir(&photos).unwrap();
+    std::fs::write(photos.join("photo.jpg"), "x").unwrap();
+    let both = dir.path().join(format!("{}2026-11", crate::FILES));
+    leave(&both);
+    std::fs::write(both.join("photo.jpg"), "x").unwrap();
+    let before = std::fs::read_dir(dir.path()).unwrap().count();
     crate::clear(dir.path(), &crate::browser_files(Some(dir.path())));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    let after = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(after, before);
 }
 
 /// The browser part looks for a relative folder beside the program, so we would never find it.
@@ -372,7 +486,7 @@ fn no_two_windows_share_files() {
     leave(&first);
     leave(&second);
     crate::delete(&first);
-    assert!(!first.exists() && second.join("reports/crash.dmp").exists());
+    assert!(!first.exists() && second.join("EBWebView/crash.dmp").exists());
     assert!(crate::browser_files(None).starts_with(std::env::temp_dir()));
 }
 

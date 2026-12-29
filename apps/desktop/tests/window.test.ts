@@ -1,0 +1,344 @@
+// Runs the real page in a browser, with made-up messages. The other tests here only try its parts.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { type Page, type Setup, start } from "./window/browser.ts";
+
+/** Longer than a message has to be on the screen to count as seen. */
+const SEEN = 2800;
+const NEW = `document.querySelector("li.new")`;
+const JUMP = `document.querySelector(".jump")`;
+const SHOW = `document.querySelector(".notice.late button")`;
+/** Which message is just below the line. */
+const LINE = `Number(${NEW}?.nextElementSibling.dataset.number ?? 0)`;
+const LIST = `document.querySelector("ol[aria-label=Messages]")`;
+const AT_END = `${LIST}.scrollHeight - ${LIST}.scrollTop - ${LIST}.clientHeight < 2`;
+const on = (number: number) => `(() => {
+  const line = document.querySelector('li[data-number="${number}"]')?.getBoundingClientRect();
+  const list = ${LIST}.getBoundingClientRect();
+  return Boolean(line && line.top >= list.top - 1 && line.bottom <= list.bottom + 1);
+})()`;
+const notice = (text: string) => `document.querySelector(".chat").innerText.includes(${JSON.stringify(text)})`;
+
+let browser: Awaited<ReturnType<typeof start>>;
+before(async () => (browser = await start()));
+after(() => browser?.stop());
+
+function page(name: string, setup: Setup, work: (page: Page) => Promise<void>) {
+  test(name, { timeout: 60_000 }, async () => {
+    const page = await browser.open(setup);
+    await work(page);
+    await page.close();
+  });
+}
+
+describe("the window", { concurrency: 4 }, () => {
+  page("someone who missed messages starts at the first, and only the end counts as read", { read: 270 }, async (p) => {
+    await p.until(`${LINE} === 271`);
+    assert.ok(await p.get(on(271)));
+    const [below, count] = await p.get(`[[...document.querySelectorAll("li[data-number]")].filter((l) =>
+      l.getBoundingClientRect().bottom > ${LIST}.getBoundingClientRect().bottom + 1).length, parseInt(${JUMP}.innerText)]`);
+    assert.equal(count, below);
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    for (let i = 0; i < 20 && !(await p.get(AT_END)); i++) await p.wheel(500);
+    await p.until("app.read === 300");
+    assert.equal(await p.get(JUMP), null);
+    assert.equal(await p.get(LINE), 271, "the line stays while they are here");
+  });
+
+  page("the first missed message can be far up", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    assert.ok(await p.get(on(401)));
+    assert.equal(await p.get("app.read"), 400);
+    assert.ok((await p.get(`parseInt(${JUMP}.innerText)`)) > 450);
+  });
+
+  page("new messages are followed, and count as read after two seconds", {}, async (p) => {
+    await p.until(AT_END);
+    // Its clock says whatever it likes.
+    await p.get("app.add(1, { sent: 5 })");
+    await p.until(on(301));
+    await sleep(1000);
+    assert.deepEqual(await p.get("app.saved"), [], "too soon");
+    await p.until("app.read === 301");
+    await p.get("app.add(1, { sent: 9e9, clocks_differ: true })");
+    await p.until(on(302));
+    await p.until("app.read === 302");
+    assert.equal(await p.get(LINE), 0);
+    assert.equal(await p.get(JUMP), null);
+  });
+
+  page("what they missed is not hidden by a live message that came first", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1)");
+    await p.until(on(301));
+    await p.get("app.add(60, { at: 1 })");
+    await p.until(`${LINE} === 302`);
+    assert.ok(await p.get(on(302)));
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 300);
+    assert.ok(await p.get(on(302)), "it stays there");
+    await p.get("app.add(1)");
+    await sleep(300);
+    assert.ok(await p.get(on(302)));
+  });
+
+  page("a busy chat stops before it pushes away something unseen", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get(`(async () => {
+      for (let i = 0; i < 8; i++) {
+        app.add(5);
+        await new Promise((done) => setTimeout(done, 10));
+      }
+    })()`);
+    // On a slow PC, they may have had time to see the first ones.
+    await p.until(`${LINE} > 300 && app.read === ${LINE} - 1`);
+    const line = await p.get<number>(LINE);
+    assert.ok(await p.get(on(line)));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get(`[${LINE}, app.read]`), [line, line - 1]);
+    assert.ok(await p.get(JUMP + " !== null"));
+  });
+
+  page("nothing counts as read while they use another window", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.use(false)");
+    await p.get("app.add(40)");
+    await p.until(`${LINE} === 301`);
+    await sleep(SEEN);
+    assert.ok(await p.get(AT_END), "it still follows");
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.get("app.use(true)");
+    await p.until(on(301));
+    assert.equal(await p.get(LINE), 301);
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
+  page("a smaller window does not mark anything as read", { height: 900 }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(8)");
+    await p.until(on(308));
+    await p.size(420);
+    await p.until(`${LINE} === 301`);
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 300);
+    await p.size(900);
+    await p.until("app.read === 308");
+  });
+
+  page("the jump button goes to the end", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    await p.click(JUMP);
+    await p.until(`${on(900)} && ${AT_END}`);
+    await p.until("app.read === 900");
+    assert.equal(await p.get(JUMP), null);
+    await p.wheel(-600);
+    await p.until(JUMP);
+    assert.equal(await p.get(`${JUMP}.innerText.trim()`), "", "nothing is new");
+  });
+
+  page("a jump that fails marks nothing as read, and is finished later", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    await p.get(`app.fail.add("messages")`);
+    await p.click(JUMP);
+    await p.until(notice("It keeps trying"));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.get("app.fail.clear()");
+    await p.until(`${on(900)} && app.read === 900`);
+  });
+
+  page("a jump that is answered too late marks nothing as read", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    await p.get(`app.hold.add("messages")`);
+    await p.click(JUMP);
+    await p.until(notice("not answering"));
+    // They give up and read on from where they are.
+    await p.wheel(100);
+    await p.get("app.answer()");
+    await p.until(`!${notice("not answering")}`);
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    assert.ok(await p.get(JUMP + " !== null"));
+    // Later they come near the end, but not to it.
+    const loaded = `document.querySelector('li[data-number="900"]')`;
+    await p.until(`${loaded} || (() => {
+      const list = ${LIST};
+      list.scrollTop = list.scrollHeight - list.clientHeight - 200;
+    })()`);
+    assert.ok(!(await p.get(AT_END)));
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
+  page("the first missed message is still found if the answer comes too late", { count: 900 }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.use(false)");
+    await p.get("app.add(400)");
+    await p.until(on(1300));
+    await p.get(`app.hold.add("messages")`);
+    await p.get("app.use(true)");
+    await p.until(notice("not answering"));
+    await p.get("app.answer()");
+    await p.until(`${LINE} === 901 && ${on(901)}`);
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 900);
+  });
+
+  page("the last thing they pressed counts", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    const late = await p.get("app.add(1, { at: 700, late: true })");
+    await p.until(SHOW);
+    await p.get(`${JUMP}.click(), ${SHOW}.click()`);
+    await p.until(on(late));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), [], "the jump was replaced");
+    assert.ok(await p.get(on(late)));
+
+    const second = await p.get("app.add(1, { at: 700, late: true })");
+    await p.until(SHOW);
+    await p.get(`${SHOW}.click(), ${JUMP}.click()`);
+    await p.until(`${on(900)} && ${AT_END}`);
+    await sleep(500);
+    assert.ok(await p.get(AT_END), "Show was replaced");
+    assert.ok(!(await p.get(on(second))));
+  });
+
+  page("a late message near the end does not make the others count as read", { read: 280 }, async (p) => {
+    await p.until(`${LINE} === 281`);
+    const late = await p.get("app.add(1, { at: 2, late: true })");
+    await p.until(SHOW);
+    await p.click(SHOW);
+    await p.until(on(late));
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 280);
+  });
+
+  page("sending goes to the end, and the line goes away", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    await p.write("hello");
+    await p.until(`${on(901)} && ${LINE} === 0`);
+    await p.until("app.read === 900");
+  });
+
+  page("what comes while a message is being sent does not count as read", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get(`app.hold.add("send")`);
+    await p.write("slow");
+    await p.until("app.held.length === 1");
+    await p.get("app.use(false)");
+    await p.get("app.add(40)");
+    await p.until(`${LINE} === 301`);
+    await p.get("app.answer()");
+    await p.until(`${LIST}.innerText.includes("slow")`);
+    await sleep(300);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.get("app.use(true)");
+    await p.until(`${LINE} === 301 && ${on(301)}`);
+    assert.ok(await p.get(`${JUMP} !== null`));
+  });
+
+  page("scrolling cancels a jump, even just as the list changes size", { count: 900, read: 400 }, async (p) => {
+    await p.until(`${LINE} === 401`);
+    await p.get(`app.hold.add("messages")`);
+    await p.click(JUMP);
+    await p.until("app.held.length > 0");
+    // In one step, so that the page hears of both at once.
+    await p.get(`${LIST}.style.marginBottom = "60px", ${LIST}.scrollTop += 200`);
+    await sleep(200);
+    await p.get("app.answer()");
+    await sleep(500);
+    assert.deepEqual(await p.get("app.saved"), []);
+    assert.ok(await p.get(`${JUMP} !== null`));
+  });
+
+  page("scrolling cancels going to the line", { count: 900 }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.use(false)");
+    await p.get("app.add(400)");
+    await p.until(on(1300));
+    await p.get(`app.hold.add("messages")`);
+    await p.get("app.use(true)");
+    await p.until("app.held.length > 0");
+    // The first answer says where the line is. The one with that part has to wait.
+    await p.get(`app.answer(), app.hold.add("messages")`);
+    await p.until("app.held.length > 0");
+    await p.wheel(-300);
+    await p.get("app.answer()");
+    await sleep(500);
+    assert.ok(await p.get(`Boolean(document.querySelector('li[data-number="1290"]'))`));
+    assert.ok(!(await p.get(on(901))));
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
+  page("they are told if a late message could not be marked as seen", { fail: ["saw_late"] }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1, { at: 200, late: true })");
+    await p.until(SHOW);
+    await p.click(SHOW);
+    await p.until(notice("the notice may come back later"));
+  });
+
+  page("sending also removes a line that is still loaded", { read: 285 }, async (p) => {
+    await p.until(`${LINE} === 286`);
+    await p.write("hello");
+    await p.until(`${on(301)} && app.read === 300`);
+    await p.until(`${LINE} === 0`);
+    assert.ok(await p.get(`Boolean(document.querySelector('li[data-number="286"]'))`));
+  });
+
+  page("a jump replaced by a late message near the end marks nothing as read", { read: 220 }, async (p) => {
+    await p.until(`${LINE} === 221`);
+    const late = await p.get("app.add(1, { at: 30, late: true })");
+    await p.until(SHOW);
+    await p.get(`${JUMP}.click(), ${SHOW}.click()`);
+    await p.until(on(late));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
+  page("what they read is saved as soon as that works", { fail: ["read_up_to"] }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1)");
+    await p.until(notice("messages you have read may say"));
+    // This works, but it says nothing about the other.
+    await p.get("app.add(1, { at: 200, late: true })");
+    await p.until(SHOW);
+    await p.click(SHOW);
+    await p.until("app.unseenLate.length === 0");
+    await sleep(200);
+    assert.ok(await p.get(notice("messages you have read may say")));
+    const tries = await p.get("app.tries");
+    await p.until(`app.tries > ${tries}`);
+    await p.get("app.fail.clear()");
+    await p.until("app.read === 301");
+    await p.until(`!${notice("messages you have read may say")}`);
+  });
+
+  page("new messages still come if the window cannot listen", { fail: ["plugin:event|listen"] }, async (p) => {
+    await p.until(notice("a few seconds"));
+    await p.get("app.add(1)");
+    await p.until(on(301));
+    await p.get("app.fail.clear()");
+    await p.until(`!${notice("a few seconds")}`);
+  });
+
+  page("closing asks first if a message is unsent", {}, async (p) => {
+    await p.get(`app.hold.add("send")`);
+    await p.write("one");
+    await p.write("two");
+    await p.until(`app.unsent && ${notice("Sending 2 messages")}`);
+    await p.get(`app.fire("closing")`);
+    await p.until(notice("If you close now"));
+    await p.click(`document.querySelector(".closing button")`);
+    await p.until(`!${notice("If you close now")}`);
+    assert.equal(await p.get("app.closed"), false);
+    assert.equal(await p.get("document.activeElement.tagName"), "TEXTAREA", "they can write on");
+    await p.get(`app.fire("closing")`);
+    await p.until(notice("If you close now"));
+    await p.click(`document.querySelector(".closing button:last-child")`);
+    await p.until("app.closed");
+    await p.get("app.answer()");
+    await p.until(`!app.unsent && !${notice("If you close now")}`);
+  });
+});
