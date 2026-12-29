@@ -348,7 +348,11 @@ export function App() {
 
   async function invite() {
     const made = await makeInvite();
-    if (asking.current) return void forgetInvite(made.id).catch(() => {});
+    if (asking.current) {
+      const what = made.copied ? "An invite was copied." : "An invite was made, but it could not be copied.";
+      setNotes((notes) => [...notes, `${what} It is in the list of unused invites.`]);
+      return void forgetInvite(made.id).catch(() => {});
+    }
     listed.current = false;
     setMade(made);
     void load(false);
@@ -532,7 +536,7 @@ export function App() {
           )}
           {!!home?.cancelled && (
             <p className="notice cancelled">
-              {cancelledNotice(home.cancelled)}{" "}
+              {cancelledNotice(home.cancelled, home.can_invite)}{" "}
               <button onClick={() => void sawCancelled().then(() => load(false), setFailed)}>OK</button>
             </p>
           )}

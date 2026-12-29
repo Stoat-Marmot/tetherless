@@ -24,9 +24,9 @@ export function until(seconds: number) {
   return date.toDateString() === day.toDateString() ? `${time} tomorrow` : when(seconds);
 }
 
-export const cancelledNotice = (count: number) =>
+export const cancelledNotice = (count: number, canInvite: boolean) =>
   `The group changed, so ${count === 1 ? "your unused invite was" : `your ${count} unused invites were`} cancelled. ` +
-  "Make a new one if you still need it.";
+  (canInvite ? "Make a new one if you still need it." : "Only the owner and admins can make a new one.");
 
 /** When a message was written, and when it came if that explains where it is. */
 export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_differ">) {

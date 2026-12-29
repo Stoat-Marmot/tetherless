@@ -287,7 +287,7 @@ async fn joining_can_be_finished_after_the_connection_ended() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invite_that_finished_a_join_is_used_up() {
     let (relays, _url, _server) = run_relay_server().await.unwrap();
-    let (_a_dir, alice) = start(&relays).await;
+    let (a_dir, alice) = start(&relays).await;
     let (_b_dir, bob) = start(&relays).await;
     let (_e_dir, eve) = start(&relays).await;
     alice.with(|e| e.create_community()).unwrap();
@@ -298,6 +298,15 @@ async fn an_invite_that_finished_a_join_is_used_up() {
     alice.with(|e| e.admit(vec![asked.unwrap()])).unwrap();
 
     let second = alice.with(|e| e.create_invite()).unwrap();
+    // While that cannot be saved, he has to wait.
+    let db = tetherless_store::open(a_dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let answer = bob.join(&second).await;
+    assert!(matches!(answer, Err(Error::NotAdmitted)), "{answer:?}");
+    db.execute_batch("DROP TRIGGER full;").unwrap();
     bob.join(&second).await.unwrap();
     assert!(alice.with(|e| e.unused_invites()).unwrap().is_empty());
     let answer = eve.join(&second).await;
@@ -319,11 +328,17 @@ async fn someone_who_stopped_joining_is_not_let_in() {
     let marks = Marks::Folder(dir.path().join("marks"));
     let engine = Engine::open_with(dir.path(), None, marks).unwrap();
     let alice = Node::start(engine, Relays::Test(relays)).await.unwrap();
-    let stopped = timeout(Duration::from_secs(3), eve.join(&invite)).await;
-    assert!(stopped.is_err(), "{stopped:?}");
+    let id = eve.with(|e| e.me());
+    let asked = async {
+        until("Eve asks", || alice.connected().contains(&id)).await;
+        sleep(Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        done = eve.join(&invite) => panic!("she did not stop: {done:?}"),
+        () = asked => {}
+    }
     // Once Frank is in, the wait is over.
     frank.join(&other).await.unwrap();
-    let id = eve.with(|e| e.me());
     assert!(!alice.with(|e| e.is_member(id)));
     assert_eq!(alice.with(|e| e.unused_invites()).unwrap().len(), 1);
 }

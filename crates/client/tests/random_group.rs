@@ -1038,6 +1038,8 @@ fn the_rules_hold_whatever_happens() {
     }
     world.act(Action::Read(0, 2));
     assert_eq!(READ_OLDER.load(Relaxed), 1);
+    // Nor to have more messages at the end of the chat than one can name.
+    world.act(Action::Strange(0, 0, 10));
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));
@@ -1066,10 +1068,7 @@ fn the_rules_hold_whatever_happens() {
         checked + excused < 400 || checked > excused * 2,
         "too many were excused"
     );
-    assert!(
-        checked + excused < 400 || loose > 8,
-        "never more than one message can name"
-    );
+    assert!(loose > 8, "never more than one message can name");
     assert!(
         checked + excused < 400 || older > 1,
         "the random ones never read an older message"

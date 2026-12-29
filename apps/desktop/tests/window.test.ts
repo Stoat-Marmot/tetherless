@@ -474,7 +474,9 @@ describe("the window", { concurrency: 4 }, () => {
 
   page("cancelled invites are told about once", {}, async (p) => {
     await p.get(`(app.cancelled = 2, app.fire("changed"))`);
-    await p.until(notice("your 2 unused invites were cancelled"));
+    await p.until(notice("your 2 unused invites were cancelled. Only the owner"));
+    await p.get(`(app.can_invite = true, app.fire("changed"))`);
+    await p.until(notice("Make a new one if you still need it."));
     await p.press("OK");
     await p.until(`!${notice("unused invites were cancelled")}`);
     assert.equal(await p.get("app.cancelled"), 0);
@@ -507,6 +509,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.hold.delete("invite"), app.held.splice(1)[0]())`);
     await p.until(`app.asked.includes("forget_invite")`);
     assert.equal(await p.get(`document.querySelector("dialog")`), null);
+    await p.until(notice("An invite was copied. It is in the list of unused invites."));
     await p.get("app.answer()");
   });
 

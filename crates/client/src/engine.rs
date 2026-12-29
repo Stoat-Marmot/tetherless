@@ -1236,6 +1236,11 @@ impl Engine {
             && self.is_member(self.me())
     }
 
+    /// Whether we were ever let in. While joining, we have some of the log before that.
+    pub fn was_let_in(&self) -> bool {
+        self.position.is_some()
+    }
+
     /// Our rank in the current member list.
     pub fn my_rank(&self) -> Rank {
         self.roster().map_or(Rank::NONE, |r| r.rank(self.me()))
@@ -2493,7 +2498,9 @@ impl Engine {
             let added = header.changes.iter().any(|c| matches!(c, Change::Add(_)));
             // Being added back skips steps, which may have removed someone. It may also follow putting
             // back an old profile, which has invites that were used since.
+            // Someone who is no longer an admin has invites that cannot work.
             let cancels = joins
+                || roster.rank(me) == Rank::NONE
                 || header
                     .changes
                     .iter()

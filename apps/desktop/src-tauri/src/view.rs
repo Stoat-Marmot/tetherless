@@ -170,7 +170,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     node.with(|e| {
         let me = e.me();
         let mut group = Group::In;
-        let problem = if e.roster().is_none() {
+        let problem = if e.roster().is_none() || !e.was_let_in() {
             group = Group::None;
             Some("You are not in a group yet.")
         } else if e.will_be_added_back() {

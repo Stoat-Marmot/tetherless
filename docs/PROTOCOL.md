@@ -157,7 +157,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 ## Invites and contacts
 - An invite is single-use, expires after 24 hours, and names the inviter's identity, relay-only endpoint and relay. The inviter's app must be open when it is used.
 - The inviter's profile keeps only a fingerprint of the invite and when it expires. They can see which of theirs are unused, and cancel them.
-- When someone is removed, each owner's and admin's app cancels all its unused invites as soon as it learns of it, since that person may still have one. Invites made after that still work. An app that is added back also cancels its own.
+- When someone is removed, each owner's and admin's app cancels all its unused invites as soon as it learns of it, since that person may still have one. Invites made after that still work. An app that is added back, or whose owner is no longer an admin, also cancels its own.
 - An app that was closed or asleep may not know of a removal yet. So before it lets anyone in, it hears from every other member what happened, or waits until it has been on a relay for 10 seconds. One member is not enough, since that could be the person who was removed.
 - The inviter's app says so if it refuses an invite, and that looks different from an app that is not open. Its profile no longer knows whether the invite was used or cancelled, so there is one message for both. If the invite still works, but the app cannot let anyone in right now, it says that instead.
 - If the connection ends after someone was let in but before they knew, they can finish with the same invite until it expires, or with a new one.

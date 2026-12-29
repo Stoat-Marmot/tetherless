@@ -4401,6 +4401,20 @@ fn being_added_back_cancels_invites() {
     assert_eq!(b.engine.cancelled_invites().unwrap(), 1);
 }
 
+/// They could not work, and must not start to again if that person is made an admin once more.
+#[test]
+fn someone_who_is_no_longer_an_admin_has_no_invites() {
+    let [mut a, mut b, ..] = four();
+    let kept = b.engine.create_invite().unwrap();
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(works(&b, &kept), "still an admin");
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(!works(&b, &kept));
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 1);
+}
+
 #[test]
 fn everyone_can_see_who_invited_someone() {
     let [mut a, mut b, mut c, mut d] = four();

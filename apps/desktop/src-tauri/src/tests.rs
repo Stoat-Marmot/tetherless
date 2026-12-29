@@ -331,6 +331,39 @@ async fn inviting_and_joining() {
     b.stop().await;
 }
 
+/// Steps come one at a time. The first ones are from before they were let in, and "removed" would
+/// close the page for joining, which stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_is_joining_does_not_look_removed() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 2].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.set_address([1; 32], "https://relay.example/".into())
+            .unwrap();
+        e
+    });
+    a.create_community().unwrap();
+    let invite = a.create_invite().unwrap();
+    let package = b.start_join(&invite).unwrap();
+    let asked = a.check_join(b.me(), &invite.secret, &package).unwrap();
+    a.admit(vec![asked]).unwrap();
+    let steps = a.steps_missing_from(&b.step_ids().unwrap()).unwrap();
+    assert_eq!(steps.len(), 2);
+    let mut seen = Vec::new();
+    for step in steps {
+        b.receive(step).unwrap();
+        let node = Node::start(b, Relays::Test(relays.clone())).await.unwrap();
+        let now = home(&node).unwrap();
+        seen.push((now.group, now.can_write));
+        node.stop().await;
+        let marks = Marks::Folder(dirs[1].path().join("marks"));
+        b = Engine::open_with(dirs[1].path(), None, marks).unwrap();
+    }
+    assert_eq!(seen, [(Group::None, false), (Group::In, true)]);
+}
+
 /// Each of these needs something else from them, so no two may read the same.
 #[test]
 fn every_reason_for_not_joining_says_what_to_do() {

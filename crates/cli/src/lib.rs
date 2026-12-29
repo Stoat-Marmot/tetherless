@@ -123,7 +123,7 @@ fn cancelled(engine: &mut Engine) -> Option<String> {
     let count = engine.cancelled_invites().ok().filter(|n| *n > 0)?;
     engine.saw_cancelled().ok()?;
     Some(format!(
-        "The group changed, so your unused invites were cancelled ({count}). Make new ones with /invite."
+        "The group changed, so your unused invites were cancelled ({count})."
     ))
 }
 

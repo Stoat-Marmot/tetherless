@@ -219,6 +219,9 @@ Fix it, add a test, and add a line here.
 | When a popup closed by itself, what someone typed went nowhere | Two things at once |
 | The terminal did not say that invites were cancelled when another admin removed someone | Fails quietly |
 | Someone who was left out by a split for a moment was announced as if they had joined again | Runs twice |
+| Someone who was joining could look removed for a moment, and that stopped the joining | Arrives late |
+| An invite worked again if its maker lost their role and got it back | Is old |
+| A check that a long random run reached enough messages at the end could fail by bad luck | Run it many times |
 | If the test browser did not start, the tests never ended and did not say why | Stops halfway |
 | Cleaning up after a test browser that crashed could fail at random on Linux | Run it many times |
 | A random test failed by bad luck, because a short run never happened to do one of the things it counts | Run it many times |

@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tetherless_core::{HeaderId, MemberId, Rank};
+use tetherless_core::{HeaderId, MemberId};
 use tetherless_crypto::{ConnectionProof, Invite, InviteSecret, Newcomer, Side};
 use tetherless_net::{Link, Monitor, Net, Reader, Refusal, Relays, Writer};
 use tokio::{
@@ -180,7 +180,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Only their last request counts, or one person could fill our memory with them.
+    /// Only their last request counts, or one connection could fill our memory with them.
     fn queue(self, joins: &mut Vec<Self>) {
         joins.retain(|w| w.newcomer.id != self.newcomer.id);
         joins.push(self);
@@ -442,8 +442,10 @@ async fn accept_loop(inner: Arc<Inner>) {
                 let mut link = incoming.finish().await?;
                 let hello = decode(&link.reader.read(MAX_HELLO).await?)?;
                 let known = inner.check_hello(&link, hello);
-                if matches!(known, Err(Error::NotMember)) {
-                    link.monitor.refuse(Refusal::BadInvite);
+                match &known {
+                    Err(Error::NotMember) => link.monitor.refuse(Refusal::BadInvite),
+                    Err(e) if e.is_storage() => link.monitor.refuse(Refusal::NotNow),
+                    _ => {}
                 }
                 let (member, ready, invited) = known?;
                 link.writer.write(&encode(&ready)).await?;
@@ -649,7 +651,11 @@ async fn read_all(
             // what lets them in.
             Frame::Join { secret, .. } if lock_engine(&inner.engine).is_member(peer.member) => {
                 // It may be a new one, and nobody else may use it after them.
-                lock_engine(&inner.engine).cancel_invite(&secret.fingerprint())?;
+                let used = lock_engine(&inner.engine).cancel_invite(&secret.fingerprint());
+                if used.is_err() {
+                    peer.refuse(Refusal::NotNow);
+                }
+                used?;
                 peer.ask(|a| a.steps = Some(BTreeSet::new()));
             }
             Frame::Join { secret, package } => {
@@ -658,8 +664,10 @@ async fn read_all(
                     // It was used or cancelled, and we answered because they were a member once.
                     false => Err(Error::BadInvite),
                 };
-                if matches!(checked, Err(Error::BadInvite)) {
-                    peer.refuse(Refusal::BadInvite);
+                match &checked {
+                    Ok(_) => {}
+                    Err(Error::BadInvite) => peer.refuse(Refusal::BadInvite),
+                    Err(_) => peer.refuse(Refusal::NotNow),
                 }
                 let (fingerprint, newcomer) = checked?;
                 let waiting = Waiting {
@@ -845,12 +853,9 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                         continue;
                     };
                     if !engine.is_member(peer.member) {
-                        // Once we are no longer an admin, none of our invites work.
-                        let demoted = engine.is_current() && engine.my_rank() == Rank::NONE;
-                        let works = !matches!(engine.invite_is_valid(&invite), Ok(false));
-                        peer.refuse(match works && !demoted {
-                            true => Refusal::NotNow,
-                            false => Refusal::BadInvite,
+                        peer.refuse(match engine.invite_is_valid(&invite) {
+                            Ok(false) => Refusal::BadInvite,
+                            _ => Refusal::NotNow,
                         });
                         peers.remove(&link);
                         continue;
