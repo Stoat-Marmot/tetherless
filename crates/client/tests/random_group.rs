@@ -957,6 +957,15 @@ proptest! {
 
 #[test]
 fn the_rules_hold_whatever_happens() {
+    // A short run may never happen to read an older message, so always do that once.
+    let mut world = World::new();
+    for _ in 0..3 {
+        world.act(Action::Say(0));
+    }
+    world.act(Action::Read(0, 2));
+    assert_eq!(READ_OLDER.load(Relaxed), 1);
+    world.settle();
+    world.check();
     the_rules_hold();
     let [keys, checked, excused] =
         [&KEYS_COMPARED, &DELIVERIES_CHECKED, &DELIVERIES_EXCUSED].map(|n| n.load(Relaxed));
@@ -980,6 +989,10 @@ fn the_rules_hold_whatever_happens() {
     assert!(
         checked + excused < 400 || loose > 8,
         "never more than one message can name"
+    );
+    assert!(
+        checked + excused < 400 || older > 1,
+        "the random ones never read an older message"
     );
 }
 

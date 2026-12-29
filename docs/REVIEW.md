@@ -205,3 +205,4 @@ Fix it, add a test, and add a line here.
 | After "Keep open", what someone typed went nowhere until they clicked in the box | Try changes in the real app |
 | If the test browser crashed, the tests waited for it until their time limit | Stops halfway |
 | No test noticed if messages that moved up were checked in the wrong order, so some would not be marked as late | Break the code and see if a test fails |
+| A random test failed by bad luck, because a short run never happened to do one of the things it counts | Run it many times |
