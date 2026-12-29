@@ -7,16 +7,36 @@ export type Person = {
   name: string;
   role: "owner" | "admin" | null;
   you: boolean;
+  /** They compared codes. */
+  checked: boolean;
+  /** Who let them in, if the app knows for certain. */
+  invited_by: string | null;
   link: "off" | "relay" | "direct";
   ping: number | null;
 };
 
+/** One of our own invites that nobody has used. What is in it stays in the app. */
+export type Invite = {
+  id: string;
+  number: number;
+  /** Seconds since 1970. */
+  expires: number;
+};
+
+export type Made = Invite & { copied: boolean };
+
 export type Home = {
+  /** "removed" means that they can come back with a new invite. */
+  group: "unknown" | "none" | "in" | "removed";
   problem: string | null;
   notices: string[];
   can_write: boolean;
   on_relay: boolean;
   people: Person[];
+  can_invite: boolean;
+  invites: Invite[];
+  /** How many of our invites were cancelled because the group changed, until `sawCancelled`. */
+  cancelled: number;
 };
 
 export type Line = {
@@ -74,6 +94,17 @@ export const sawLate = (last: number) => invoke<void>("saw_late", { last });
 /** The person has read every message up to `last`. Nobody else is told. */
 export const readUpTo = (last: number) => invoke<void>("read_up_to", { last });
 export const send = (text: string) => invoke<void>("send", { text });
+export const makeGroup = () => invoke<void>("make_group");
+/** Makes an invite and copies it. */
+export const makeInvite = () => invoke<Made>("invite");
+/** Only until `forgetInvite`. Says whether it was copied. */
+export const copyInvite = (id: string) => invoke<boolean>("copy_invite", { id });
+export const forgetInvite = (id: string) => invoke<void>("forget_invite", { id });
+export const cancelInvite = (id: string) => invoke<void>("cancel_invite", { id });
+export const sawCancelled = () => invoke<void>("saw_cancelled");
+/** Can take a minute. Says whether they are in, which is no after `stopJoining`. */
+export const join = (text: string) => invoke<boolean>("join", { text });
+export const stopJoining = () => invoke<void>("stop_joining");
 /** Whether this window still has a message that they sent. Then the app asks before closing. */
 export const setUnsent = (any: boolean) => invoke<void>("unsent", { any });
 export const close = () => invoke<void>("close");

@@ -68,6 +68,9 @@ pub async fn run(
         say(&mut output, ONLINE).await?;
     }
     loop {
+        if let Some(text) = node.with(cancelled) {
+            say(&mut output, &text).await?;
+        }
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
@@ -113,6 +116,15 @@ fn label(engine: &Engine, id: MemberId) -> String {
         Some(name) => format!("{name} [{}]{mark}", short(id)),
         None => format!("{}{mark}", short(id)),
     }
+}
+
+/// Says once that our unused invites are gone.
+fn cancelled(engine: &mut Engine) -> Option<String> {
+    let count = engine.cancelled_invites().ok().filter(|n| *n > 0)?;
+    engine.saw_cancelled().ok()?;
+    Some(format!(
+        "The group changed, so your unused invites were cancelled ({count})."
+    ))
 }
 
 fn describe(engine: &Engine, event: &Event) -> Option<String> {

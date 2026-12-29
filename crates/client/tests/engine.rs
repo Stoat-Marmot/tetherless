@@ -18,7 +18,7 @@ use tetherless_client::{
     Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
 };
 use tetherless_core::{Change, Header, MemberId, SignedHeader};
-use tetherless_crypto::{Group, Mls, Newcomer, Payload, key_package};
+use tetherless_crypto::{Group, Invite, Mls, Newcomer, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
@@ -1470,6 +1470,10 @@ fn a_removed_person_can_be_invited_back() {
     let elsewhere = other.engine.create_invite().unwrap();
     assert!(d.engine.start_join(&elsewhere).is_err(), "one community");
 
+    let package = d.engine.start_join(&invite).unwrap();
+    let old = a.engine.check_join(d.id(), &invite.secret, &package);
+    assert!(matches!(old, Err(Error::BadInvite)), "from before that");
+    let invite = a.engine.create_invite().unwrap();
     let package = d.engine.start_join(&invite).unwrap();
     let mut d = d.restart();
     let asked = a.engine.check_join(d.id(), &invite.secret, &package);
@@ -4269,4 +4273,185 @@ fn only_so_much_from_a_newer_version_is_kept() {
     let mut a = a.restart();
     a.engine.catch_up().unwrap();
     assert!(matches!(state(last), (2 | 3, true)), "{:?}", state(last));
+}
+
+/// Whether an invite still lets someone in.
+fn works(inviter: &Peer, invite: &Invite) -> bool {
+    let mark = invite.secret.fingerprint();
+    inviter.engine.invite_is_valid(&mark).unwrap()
+}
+
+#[test]
+fn unused_invites_are_listed_and_can_be_cancelled() {
+    let [mut a, ..] = four();
+    assert_eq!(a.engine.unused_invites().unwrap(), []);
+    let [one, two, three] = [(); 3].map(|()| a.engine.create_invite().unwrap());
+    let listed = |a: &Peer| -> Vec<_> {
+        let unused = a.engine.unused_invites().unwrap();
+        unused.iter().map(|i| (i.fingerprint, i.expires)).collect()
+    };
+    let as_listed = |i: &Invite| (i.secret.fingerprint(), i.expires);
+    assert_eq!(listed(&a), [&one, &two, &three].map(as_listed));
+    let numbers: Vec<_> = a.engine.unused_invites().unwrap();
+    let numbers: Vec<_> = numbers.iter().map(|i| i.number).collect();
+    assert_eq!(numbers, [1, 2, 3]);
+
+    // Someone asks to join, and it is cancelled before they are let in.
+    let mut e = Peer::new(5);
+    let package = e.engine.start_join(&two).unwrap();
+    let asked = a.engine.check_join(e.id(), &two.secret, &package).unwrap();
+    a.engine.cancel_invite(&two.secret.fingerprint()).unwrap();
+    a.engine.admit(vec![asked]).unwrap();
+    assert!(!a.engine.is_member(e.id()));
+    let again = a.engine.check_join(e.id(), &two.secret, &package);
+    assert!(matches!(again, Err(Error::BadInvite)));
+    assert_eq!(listed(&a), [&one, &three].map(as_listed), "only that one");
+    assert_eq!(a.engine.cancelled_invites().unwrap(), 0, "they know");
+
+    // Used ones go too, and so do expired ones, even before they are deleted.
+    let package = e.engine.start_join(&one).unwrap();
+    let asked = a.engine.check_join(e.id(), &one.secret, &package).unwrap();
+    a.engine.admit(vec![asked]).unwrap();
+    assert_eq!(listed(&a), [as_listed(&three)]);
+    a.engine.clock_offset = DAY;
+    assert_eq!(listed(&a), []);
+}
+
+/// Someone who is removed may still have an invite, and could come back with a new identity.
+#[test]
+fn removing_someone_cancels_every_invite_from_before_it() {
+    let [mut a, mut b, c, mut d] = four();
+    let (by_a, by_b) = (
+        a.engine.create_invite().unwrap(),
+        b.engine.create_invite().unwrap(),
+    );
+    let second = b.engine.create_invite().unwrap();
+    a.engine.remove(d.id()).unwrap();
+    assert!(!works(&a, &by_a));
+    assert_eq!(a.engine.cancelled_invites().unwrap(), 1);
+    assert!(works(&b, &by_b), "Bob has not heard");
+    let mut stranger = Peer::new(5);
+    let package = stranger.engine.start_join(&by_b).unwrap();
+    let asked = b
+        .engine
+        .check_join(stranger.id(), &by_b.secret, &package)
+        .unwrap();
+
+    give(&a, &mut b);
+    assert!(!works(&b, &by_b) && !works(&b, &second));
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 2);
+    b.engine.admit(vec![asked]).unwrap();
+    assert!(!b.engine.is_member(stranger.id()), "asked just before");
+    let mut b = b.restart();
+    b.engine.set_address([2; 32], RELAY.into()).unwrap();
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 2, "until they know");
+    b.engine.saw_cancelled().unwrap();
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 0);
+
+    // One made since then works, also for the person who was removed.
+    let after = b.engine.create_invite().unwrap();
+    give(&c, &mut b);
+    give(&a, &mut b);
+    assert!(works(&b, &after));
+    give(&a, &mut d);
+    admit(&mut b, &mut [&mut d]);
+    assert!(works(&b, &after), "letting someone in cancels no other");
+    b.engine.set_admins(vec![]).unwrap_err();
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 0);
+}
+
+/// The change and what it cancels must be saved together.
+#[test]
+fn invites_stay_if_a_removal_cannot_be_saved() {
+    let [mut a, _b, _c, d] = four();
+    let invite = a.engine.create_invite().unwrap();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    assert!(a.engine.remove(d.id()).unwrap_err().is_storage());
+    assert!(a.engine.is_member(d.id()) && works(&a, &invite));
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    a.engine.remove(d.id()).unwrap();
+    assert!(!works(&a, &invite));
+    assert_eq!(a.engine.cancelled_invites().unwrap(), 1);
+}
+
+/// An old copy of a profile has invites that were used since, and may not see who was removed.
+#[test]
+fn being_added_back_cancels_invites() {
+    let [mut a, mut b, _c, _d] = four();
+    // They change the group at the same moment, and Alice outranks Bob. Nobody is removed, which
+    // would cancel it too.
+    admit(&mut b, &mut [&mut Peer::new(5)]);
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    let invite = b.engine.create_invite().unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(b.engine.is_member(b.id()) && !b.engine.is_current());
+    let refused = b.engine.create_invite();
+    assert!(
+        matches!(refused, Err(Error::Behind)),
+        "he is still an admin"
+    );
+    a.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_together(&[&a, &b]);
+    assert!(!works(&b, &invite));
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 1);
+}
+
+/// They could not work, and must not start to again if that person is made an admin once more.
+#[test]
+fn someone_who_is_no_longer_an_admin_has_no_invites() {
+    let [mut a, mut b, ..] = four();
+    let kept = b.engine.create_invite().unwrap();
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(works(&b, &kept), "still an admin");
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(!works(&b, &kept));
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 1);
+}
+
+#[test]
+fn everyone_can_see_who_invited_someone() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    for p in [&a, &d, &e] {
+        let who = p.engine.inviters();
+        assert_eq!(who.get(&e.id()), Some(&b.id()));
+        assert_eq!(who.get(&d.id()), Some(&a.id()));
+        assert_eq!(who.get(&a.id()), None, "she made the group");
+    }
+    // Removed, then invited back by someone else.
+    a.engine.remove(e.id()).unwrap();
+    assert_eq!(a.engine.inviters().get(&e.id()), None);
+    sync(&mut [&mut a, &mut e]);
+    admit(&mut a, &mut [&mut e]);
+    assert_eq!(a.engine.inviters().get(&e.id()), Some(&a.id()));
+
+    // Bob lets Frank in on a version that loses. Alice's app adds him back, but did not invite him.
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    let mut f = Peer::new(6);
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    admit(&mut b, &mut [&mut f]);
+    sync(&mut [&mut a, &mut b, &mut f]);
+    a.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut b, &mut f]);
+    assert!(a.engine.is_member(f.id()));
+    assert_eq!(a.engine.inviters().get(&f.id()), None);
+}
+
+#[test]
+fn an_expired_invite_is_called_that() {
+    let [a, ..] = &mut four();
+    let mut e = Peer::new(5);
+    let invite = a.engine.create_invite().unwrap();
+    e.engine.clock_offset = DAY;
+    let refused = e.engine.start_join(&invite);
+    assert!(matches!(refused, Err(Error::Expired)));
 }

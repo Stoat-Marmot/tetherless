@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Contact, Engine, Event, Marks, Node};
-use tetherless_core::HeaderId;
+use tetherless_client::{Contact, Engine, Error, Event, Marks, Node};
+use tetherless_core::{HeaderId, Rank};
 use tetherless_crypto::{Identity, Side};
 use tetherless_net::{Net, Relays};
 use tokio::time::{sleep, timeout};
@@ -233,4 +233,209 @@ async fn it_says_at_every_start_that_an_update_is_needed() {
         assert_eq!(said.matches("sent something").count(), 1, "{said}");
     }
     node.stop().await;
+}
+
+/// The two need different advice: get another invite, or ask them to open the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_cannot_join_is_told_why() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_bob_dir, bob) = all.pop().unwrap();
+    let (_dir, alice) = all.pop().unwrap();
+    let (_eve_dir, eve) = start(&relays).await;
+
+    let cancelled = alice.with(|e| e.create_invite()).unwrap();
+    let mark = cancelled.secret.fingerprint();
+    alice.with(|e| e.cancel_invite(&mark)).unwrap();
+    let answer = eve.join(&cancelled).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+
+    // Someone she knows gets further before the invite is looked at.
+    let id = bob.with(|e| e.me());
+    alice.with(|e| e.remove(id)).unwrap();
+    until("Bob knows", || bob.with(|e| !e.is_member(id))).await;
+    let answer = bob.join(&cancelled).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+
+    let good = alice.with(|e| e.create_invite()).unwrap();
+    alice.stop().await;
+    let answer = eve.join(&good).await;
+    assert!(matches!(answer, Err(Error::NoAnswer)), "{answer:?}");
+}
+
+/// Alice's app let Bob in, but the connection ended before his app knew. His invite is used up, and
+/// she would refuse him another one, since he is already a member.
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_can_be_finished_after_the_connection_ended() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let (_a_dir, alice) = start(&relays).await;
+    let (_b_dir, bob) = start(&relays).await;
+    alice.with(|e| e.create_community()).unwrap();
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    let package = bob.with(|e| e.start_join(&invite)).unwrap();
+    let id = bob.with(|e| e.me());
+    let asked = alice.with(|e| e.check_join(id, &invite.secret, &package));
+    alice.with(|e| e.admit(vec![asked.unwrap()])).unwrap();
+    assert!(alice.with(|e| e.is_member(id)) && !bob.with(|e| e.is_current()));
+
+    bob.join(&invite).await.unwrap();
+    alice.send("hello").unwrap();
+    until("it arrives", || texts(&bob) == ["hello"]).await;
+}
+
+/// The same, but he finishes with a new invite. Then nobody else may use that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_that_finished_a_join_is_used_up() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let (a_dir, alice) = start(&relays).await;
+    let (_b_dir, bob) = start(&relays).await;
+    let (_e_dir, eve) = start(&relays).await;
+    alice.with(|e| e.create_community()).unwrap();
+    let first = alice.with(|e| e.create_invite()).unwrap();
+    let package = bob.with(|e| e.start_join(&first)).unwrap();
+    let id = bob.with(|e| e.me());
+    let asked = alice.with(|e| e.check_join(id, &first.secret, &package));
+    alice.with(|e| e.admit(vec![asked.unwrap()])).unwrap();
+
+    let second = alice.with(|e| e.create_invite()).unwrap();
+    // While that cannot be saved, he has to wait.
+    let db = tetherless_store::open(a_dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE DELETE ON invites BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let answer = bob.join(&second).await;
+    assert!(matches!(answer, Err(Error::NotAdmitted)), "{answer:?}");
+    db.execute_batch("DROP TRIGGER full;").unwrap();
+    bob.join(&second).await.unwrap();
+    assert!(alice.with(|e| e.unused_invites()).unwrap().is_empty());
+    let answer = eve.join(&second).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+}
+
+/// Alice's app has just started and Bob's is closed, so it waits before letting Eve in. She does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_stopped_joining_is_not_let_in() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    all.pop().unwrap().1.stop().await;
+    let (dir, alice) = all.pop().unwrap();
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    let other = alice.with(|e| e.create_invite()).unwrap();
+    alice.stop().await;
+    let (_e_dir, eve) = start(&relays).await;
+    let (_f_dir, frank) = start(&relays).await;
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+    let alice = Node::start(engine, Relays::Test(relays)).await.unwrap();
+    let id = eve.with(|e| e.me());
+    let asked = async {
+        until("Eve asks", || alice.connected().contains(&id)).await;
+        sleep(Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        done = eve.join(&invite) => panic!("she did not stop: {done:?}"),
+        () = asked => {}
+    }
+    // Once Frank is in, the wait is over.
+    frank.join(&other).await.unwrap();
+    assert!(!alice.with(|e| e.is_member(id)));
+    assert_eq!(alice.with(|e| e.unused_invites()).unwrap().len(), 1);
+}
+
+/// Alice's app answers, so nobody should be told that it is not open.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_cannot_let_anyone_in_says_so() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_b_dir, bob) = all.pop().unwrap();
+    let (a_dir, alice) = all.pop().unwrap();
+    let (_e_dir, eve) = start(&relays).await;
+
+    let id = bob.with(|e| e.me());
+    alice.with(|e| e.set_admins(vec![id])).unwrap();
+    let mut invite = None;
+    until("Bob is an admin", || {
+        invite = bob.with(|e| e.create_invite()).ok();
+        invite.is_some()
+    })
+    .await;
+    alice.with(|e| e.set_admins(vec![])).unwrap();
+    until("Bob is not", || {
+        bob.with(|e| e.is_current() && e.my_rank() == Rank::NONE)
+    })
+    .await;
+    let answer = eve.join(&invite.unwrap()).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+
+    // As if the disk were full.
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    let db = tetherless_store::open(a_dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON steps BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    let answer = eve.join(&invite).await;
+    assert!(matches!(answer, Err(Error::NotAdmitted)), "{answer:?}");
+    db.execute_batch("DROP TRIGGER full;").unwrap();
+    eve.join(&invite).await.unwrap();
+}
+
+/// They may need to make new ones, whoever removed someone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_terminal_says_once_that_invites_were_cancelled() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let (_dir, alice) = start(&relays).await;
+    let (_b_dir, bob) = start(&relays).await;
+    alice.with(|e| e.create_community()).unwrap();
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    bob.join(&invite).await.unwrap();
+    alice.with(|e| e.create_invite()).unwrap();
+    let id = bob.with(|e| e.me());
+    alice.with(|e| e.remove(id)).unwrap();
+    for times in [1, 0] {
+        let mut output = std::io::Cursor::new(Vec::new());
+        tetherless_cli::run(&alice, &b"/quit\n"[..], &mut output)
+            .await
+            .unwrap();
+        let said = String::from_utf8(output.into_inner()).unwrap();
+        assert_eq!(said.matches("invites were cancelled (1)").count(), times);
+    }
+}
+
+/// Alice removes Dave while Carol's app is closed. He gave Carol's invite to someone, who uses it as
+/// soon as she is back, and before Alice's app can tell her.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_was_closed_hears_of_a_removal_before_letting_anyone_in() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 3).await;
+    let (_d_dir, dave) = all.pop().unwrap();
+    let (c_dir, carol) = all.pop().unwrap();
+    let (a_dir, alice) = all.pop().unwrap();
+    let ids = [&carol, &dave].map(|n| n.with(|e| e.me()));
+    alice.with(|e| e.set_admins(vec![ids[0]])).unwrap();
+    until("Carol is an admin", || {
+        carol.with(|e| e.create_invite()).is_ok()
+    })
+    .await;
+    let invite = carol.with(|e| e.create_invite()).unwrap();
+    carol.stop().await;
+    alice.with(|e| e.remove(ids[1])).unwrap();
+    alice.stop().await;
+
+    let (_e_dir, eve) = start(&relays).await;
+    let open = async |dir: &TempDir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        Node::start(engine, Relays::Test(relays.clone()))
+            .await
+            .unwrap()
+    };
+    let carol = open(&c_dir).await;
+    let (answer, _alice) = tokio::join!(eve.join(&invite), async {
+        sleep(Duration::from_secs(2)).await;
+        open(&a_dir).await
+    });
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+    assert_eq!(carol.with(|e| e.roster().unwrap().members().len()), 2);
 }

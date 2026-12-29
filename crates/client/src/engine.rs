@@ -197,6 +197,16 @@ pub fn reencode_content(bytes: &[u8]) -> Option<Vec<u8>> {
     unpack(bytes).ok().map(|c| pack(&c))
 }
 
+/// An invite of ours that nobody has used yet. What it says is not kept, so it cannot be shown again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unused {
+    pub fingerprint: [u8; 32],
+    /// Tells the ones in the list apart. Used again once they are gone.
+    pub number: i64,
+    /// Seconds since 1970.
+    pub expires: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A relay accepted us for the first time since starting.
@@ -396,6 +406,9 @@ const UNDERSTOOD: &str = "understood";
 /// The person has read every message up to this number. It never leaves this device.
 const READ_TO: &str = "read";
 
+/// How many unused invites were cancelled because the group changed, until the person knows.
+const CANCELLED: &str = "cancelled";
+
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
     let count = meta_number(db, ENCRYPTED)?.ok_or(Error::Damaged)?;
@@ -591,6 +604,19 @@ fn forget_old_keys(db: &Connection, group: &mut Group, now: u64) -> Result<(), E
     db.execute("DELETE FROM epochs WHERE ended < ?1", [limit])?;
     let keep: u32 = db.query_row("SELECT count(*) FROM epochs", [], |r| r.get(0))?;
     Ok(group.keep_past_epochs(&mls(db)?, keep.min(MAX_PAST_EPOCHS) as usize)?)
+}
+
+/// Someone who was removed may still have an invite, and could use it as a new person. Must be in the
+/// same transaction as the step that removes them, so that only invites from before it are cancelled.
+fn cancel_invites(db: &Connection, now: u64) -> Result<(), Error> {
+    let count = "SELECT count(*) FROM invites WHERE expires > ?1";
+    let unused: i64 = db.query_row(count, [now as i64], |r| r.get(0))?;
+    db.execute("DELETE FROM invites", [])?;
+    if unused > 0 {
+        let before = meta_number(db, CANCELLED)?.unwrap_or(0);
+        set_meta(db, CANCELLED, &(before + unused as u64).to_le_bytes())?;
+    }
+    Ok(())
 }
 
 fn save_position(db: &Connection, step: HeaderId, group: &Group) -> Result<(), Error> {
@@ -1210,6 +1236,11 @@ impl Engine {
             && self.is_member(self.me())
     }
 
+    /// Whether we were ever let in. While joining, we have some of the log before that.
+    pub fn was_let_in(&self) -> bool {
+        self.position.is_some()
+    }
+
     /// Our rank in the current member list.
     pub fn my_rank(&self) -> Rank {
         self.roster().map_or(Rank::NONE, |r| r.rank(self.me()))
@@ -1263,7 +1294,10 @@ impl Engine {
     pub fn create_invite(&mut self) -> Result<Invite, Error> {
         let community = self.community().ok_or(Error::NotMember)?;
         self.check_may_encrypt()?;
-        if !self.is_current() || self.my_rank() == Rank::NONE {
+        if !self.is_current() {
+            return Err(self.why_not_current());
+        }
+        if self.my_rank() == Rank::NONE {
             return Err(Error::NotAdmin);
         }
         let (endpoint, relay) = self.address.clone().ok_or(Error::Offline)?;
@@ -1295,6 +1329,66 @@ impl Engine {
         Ok(expires.is_some_and(|e| self.now() < e as u64))
     }
 
+    /// Our invites that still work, oldest first.
+    pub fn unused_invites(&self) -> Result<Vec<Unused>, Error> {
+        let find =
+            "SELECT fingerprint, rowid, expires FROM invites WHERE expires > ?1 ORDER BY rowid";
+        let mut find = self.db.prepare_cached(find)?;
+        let found = find.query_map([self.now() as i64], |r| {
+            Ok(Unused {
+                fingerprint: r.get(0)?,
+                number: r.get(1)?,
+                expires: r.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
+    /// The invite no longer works, even if someone is using it at this moment and is not in yet.
+    pub fn cancel_invite(&mut self, fingerprint: &[u8; 32]) -> Result<(), Error> {
+        self.get_in_step()?;
+        self.db
+            .execute("DELETE FROM invites WHERE fingerprint = ?1", [fingerprint])?;
+        Ok(())
+    }
+
+    /// How many unused invites were cancelled because the group changed, since `saw_cancelled`.
+    pub fn cancelled_invites(&self) -> Result<u64, Error> {
+        Ok(meta_number(&self.db, CANCELLED)?.unwrap_or(0))
+    }
+
+    /// The person knows about these.
+    pub fn saw_cancelled(&mut self) -> Result<(), Error> {
+        self.get_in_step()?;
+        self.db
+            .execute("DELETE FROM meta WHERE name = ?1", [CANCELLED])?;
+        Ok(())
+    }
+
+    /// Who added each member. Leaves out anyone added on two versions of the group, since whoever
+    /// repaired that did not invite them.
+    pub fn inviters(&self) -> BTreeMap<MemberId, MemberId> {
+        let Some(log) = &self.log else {
+            return BTreeMap::new();
+        };
+        let path: BTreeSet<_> = log.winning_path().iter().copied().collect();
+        let added = |header: &Header| -> Vec<MemberId> {
+            let added = header.changes.iter().filter_map(|c| match c {
+                Change::Add(id) => Some(*id),
+                _ => None,
+            });
+            added.collect()
+        };
+        let lost = log.iter().filter(|(id, ..)| !path.contains(id));
+        let lost: BTreeSet<_> = lost.flat_map(|(_, s, _)| added(&s.header)).collect();
+        // The latest counts, since they may have been removed and invited back.
+        let steps = log.winning_path().iter().filter_map(|id| log.get(*id));
+        let who = steps.flat_map(|s| added(&s.header).into_iter().map(|id| (id, s.header.author)));
+        let mut who: BTreeMap<_, _> = who.collect();
+        who.retain(|id, _| self.is_member(*id) && !lost.contains(id));
+        who
+    }
+
     /// Prepares to join. Returns the key package to give the inviter.
     ///
     /// Someone who was removed keeps their profile, and can be invited back to the same community.
@@ -1308,7 +1402,7 @@ impl Engine {
             return Err(Error::AlreadyInCommunity);
         }
         if invite.is_expired(self.now()) {
-            return Err(Error::BadInvite);
+            return Err(Error::Expired);
         }
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, "joining", &invite.community.0)?;
@@ -1449,6 +1543,9 @@ impl Engine {
         }
         forget_old_keys(&tx, group, now)?;
         save_position(&tx, id, group)?;
+        if changes.iter().any(|c| matches!(c, Change::Remove(_))) {
+            cancel_invites(&tx, now)?;
+        }
         for fingerprint in used_invites {
             tx.execute("DELETE FROM invites WHERE fingerprint = ?1", [fingerprint])?;
         }
@@ -2399,6 +2496,15 @@ impl Engine {
             let payload = self.payload(next)?.ok_or(Error::Damaged)?;
             let joins = adds(&header, me);
             let added = header.changes.iter().any(|c| matches!(c, Change::Add(_)));
+            // Being added back skips steps, which may have removed someone. It may also follow putting
+            // back an old profile, which has invites that were used since.
+            // Someone who is no longer an admin has invites that cannot work.
+            let cancels = joins
+                || roster.rank(me) == Rank::NONE
+                || header
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, Change::Remove(_)));
             let back = brings_back(log, &header);
             let was_member = self.is_in_group();
             let (now, date) = (self.now(), self.date()?);
@@ -2430,6 +2536,9 @@ impl Engine {
                     if back {
                         ask_whoever_is_back(&tx, date)?;
                     }
+                }
+                if cancels {
+                    cancel_invites(&tx, now)?;
                 }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
                 forget_old_keys(&tx, group, now)?;

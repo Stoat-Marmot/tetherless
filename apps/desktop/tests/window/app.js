@@ -32,6 +32,20 @@
     unsent: false,
     closed: false,
     handlers: [],
+    /** Everything the window asked for, by name. */
+    asked: [],
+    group: setup.group ?? "in",
+    can_write: setup.group === undefined,
+    can_invite: false,
+    people: [],
+    invites: [],
+    cancelled: 0,
+    /** What joining says: true, false, or why not. */
+    joins: true,
+    copies: true,
+    /** What was copied last. */
+    copied: null,
+    stop: null,
 
     /** Someone's messages come. `at` is where the first goes, counted from the end. */
     add(count, { at = 0, late = false, ...more } = {}) {
@@ -43,6 +57,17 @@
       app.fire("changed");
       return next;
     },
+    person: (id, more) => ({
+      id,
+      name: more?.you ? "You" : id,
+      role: null,
+      you: false,
+      checked: false,
+      invited_by: null,
+      link: "off",
+      ping: null,
+      ...more,
+    }),
     fire(event) {
       for (const [name, handler] of app.handlers) if (name === event) window[`_${handler}`]({ event, payload: null });
     },
@@ -92,7 +117,46 @@
       app.handlers.push([event, handler]);
       return handler;
     },
-    home: () => ({ problem: null, notices: [], can_write: true, on_relay: true, people: [] }),
+    home: () => ({
+      problem: app.group === "removed" ? "You are no longer in this group." : null,
+      notices: [],
+      on_relay: true,
+      group: app.group,
+      can_write: app.can_write,
+      can_invite: app.can_invite,
+      people: app.people,
+      invites: app.invites,
+      cancelled: app.cancelled,
+    }),
+    make_group: () => {
+      Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true })] });
+    },
+    invite: () => {
+      const number = app.invites.length + 1;
+      const made = { id: `i${number}`, number, expires: Math.floor(Date.now() / 1000) + 86400 };
+      app.invites.push(made);
+      if (app.copies) app.copied = made.id;
+      return { ...made, copied: app.copies };
+    },
+    copy_invite: ({ id }) => {
+      if (app.copies) app.copied = id;
+      return app.copies;
+    },
+    forget_invite: () => {},
+    cancel_invite: ({ id }) => {
+      app.invites = app.invites.filter((invite) => invite.id !== id);
+    },
+    saw_cancelled: () => {
+      app.cancelled = 0;
+    },
+    join: async () => {
+      if (app.joins === "wait") return new Promise((done) => (app.stop = () => done(false)));
+      if (app.joins !== true) throw app.joins;
+      const people = [app.person("me", { you: true }), app.person("sam", { role: "owner" })];
+      Object.assign(app, { group: "in", can_write: true, people });
+      return true;
+    },
+    stop_joining: () => app.stop?.(),
     messages,
     saw_late: ({ last }) => {
       app.unseenLate = app.unseenLate.filter((number) => number > last);
@@ -121,10 +185,11 @@
     },
     async invoke(command, args) {
       if (command === "read_up_to") app.tries += 1;
+      app.asked.push(command);
       await new Promise((done) => wait(done, 10));
       if (app.hold.has(command)) await new Promise((done) => app.held.push(done));
       if (app.fail.has(command)) throw "the disk is full";
-      return structuredClone(commands[command](args)) ?? null;
+      return structuredClone(await commands[command](args)) ?? null;
     },
   };
 })();

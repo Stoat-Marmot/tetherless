@@ -30,6 +30,8 @@ static KEYS_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static DELIVERIES_EXCUSED: AtomicUsize = AtomicUsize::new(0);
 static INVITED_BACK: AtomicUsize = AtomicUsize::new(0);
+static KEPT_CANCELLED: AtomicUsize = AtomicUsize::new(0);
+static KEPT_WORKING: AtomicUsize = AtomicUsize::new(0);
 static NEW_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static SOME_BELOW: AtomicUsize = AtomicUsize::new(0);
 static READ_OLDER: AtomicUsize = AtomicUsize::new(0);
@@ -51,6 +53,8 @@ enum Action {
     Invite(u8),
     /// Someone who was removed joins again with the same profile.
     InviteBack(u8, u8),
+    /// Someone makes an invite that is not used yet.
+    KeepInvite(u8),
     Remove(u8, u8),
     SetAdmins(Vec<u8>),
     Repair(u8),
@@ -108,6 +112,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => who().prop_map(Action::Invite),
         2 => (who(), who()).prop_map(|(a, b)| Action::InviteBack(a, b)),
         2 => (who(), who()).prop_map(|(a, b)| Action::Remove(a, b)),
+        2 => who().prop_map(Action::KeepInvite),
         2 => prop::collection::vec(who(), 0..3).prop_map(Action::SetAdmins),
         3 => who().prop_map(Action::Repair),
         2 => who().prop_map(Action::Restart),
@@ -160,6 +165,7 @@ fn restless() -> impl Strategy<Value = Vec<Action>> {
     let one = prop_oneof![
         3 => (0u8..2, 1u8..4).prop_map(|(by, who)| Action::Remove(by, who)),
         4 => (0u8..2, any::<u8>()).prop_map(|(by, who)| Action::InviteBack(by, who)),
+        2 => (0u8..2).prop_map(Action::KeepInvite),
         3 => (0u8..4).prop_map(Action::Say),
         2 => Just(Action::SetAdmins(vec![1])),
         1 => Just(Action::Settle),
@@ -205,9 +211,19 @@ struct Said {
     step: HeaderId,
 }
 
+/// An invite that nobody has used.
+struct Kept {
+    by: usize,
+    fingerprint: [u8; 32],
+    /// Which removals its maker's app had applied by then.
+    removals: BTreeSet<HeaderId>,
+    counted: bool,
+}
+
 struct World {
     people: Vec<Person>,
     said: Vec<Said>,
+    kept: Vec<Kept>,
     clock: u64,
     /// Counts actions.
     when: usize,
@@ -249,6 +265,7 @@ impl World {
         let mut world = Self {
             people: Vec::new(),
             said: Vec::new(),
+            kept: Vec::new(),
             clock: 0,
             when: 0,
             counted: BTreeMap::new(),
@@ -488,6 +505,21 @@ impl World {
             Action::Settle => self.settle(),
             Action::Invite(p) => self.invite(self.person(p)),
             Action::InviteBack(p, q) => self.invite_back(self.person(p), q),
+            Action::KeepInvite(p) => {
+                let by = self.person(p);
+                match self.at(by).create_invite() {
+                    Ok(invite) => {
+                        let removals = self.removals(by);
+                        self.kept.push(Kept {
+                            by,
+                            fingerprint: invite.secret.fingerprint(),
+                            removals,
+                            counted: false,
+                        });
+                    }
+                    Err(e) => assert!(is_refusal(&e), "{e}"),
+                }
+            }
             Action::Remove(p, q) => {
                 let (p, q) = (self.person(p), self.person(q));
                 let id = self.see(q).me();
@@ -718,8 +750,50 @@ impl World {
         }
     }
 
+    /// The removals in the version of the group that someone's app is on.
+    fn removals(&self, who: usize) -> BTreeSet<HeaderId> {
+        let engine = self.see(who);
+        let steps = engine.steps_missing_from(&BTreeSet::new()).unwrap();
+        let headers = steps.iter().filter_map(|item| match item {
+            Item::Step { signed, .. } => Some(SignedHeader::decode(signed).unwrap().header),
+            _ => None,
+        });
+        let headers: BTreeMap<_, _> = headers.map(|h| (h.id(), h)).collect();
+        let mut removals = BTreeSet::new();
+        let mut at = engine.log_tip();
+        while let Some(header) = at.and_then(|id| headers.get(&id)) {
+            let removes = |c: &Change| matches!(c, Change::Remove(_));
+            if header.changes.iter().any(removes) {
+                removals.insert(header.id());
+            }
+            at = header.parent;
+        }
+        removals
+    }
+
+    /// Whoever was removed may have an invite from before it. Only an app that is in step with the
+    /// group can let anyone in, so only there it matters.
+    fn check_kept(&mut self) {
+        for n in 0..self.kept.len() {
+            let kept = &self.kept[n];
+            let engine = self.see(kept.by);
+            if !engine.is_current() {
+                continue;
+            }
+            let works = engine.invite_is_valid(&kept.fingerprint).unwrap();
+            let since = !self.removals(kept.by).is_subset(&kept.removals);
+            assert!(!(works && since), "an invite outlived a removal");
+            KEPT_WORKING.fetch_add(works.into(), Relaxed);
+            if since && !kept.counted {
+                KEPT_CANCELLED.fetch_add(1, Relaxed);
+                self.kept[n].counted = true;
+            }
+        }
+    }
+
     /// Checked after every action.
     fn look(&mut self) {
+        self.check_kept();
         // What each set of messages looked like to the first person who had exactly those.
         let mut orders = BTreeMap::new();
         for who in 0..self.people.len() {
@@ -964,6 +1038,11 @@ fn the_rules_hold_whatever_happens() {
     }
     world.act(Action::Read(0, 2));
     assert_eq!(READ_OLDER.load(Relaxed), 1);
+    // Nor to have more messages at the end of the chat than one can name.
+    world.act(Action::Strange(0, 0, 10));
+    // Nor to remove someone while there is an invite.
+    world.act(Action::KeepInvite(1));
+    world.act(Action::Remove(0, 2));
     world.settle();
     world.check();
     the_rules_hold();
@@ -979,6 +1058,9 @@ fn the_rules_hold_whatever_happens() {
     let [below, older] = [&SOME_BELOW, &READ_OLDER].map(|n| n.load(Relaxed));
     println!("{new} times something was new, {below} partly below, {older} older ones read");
     assert!(new > 0 && below > 0 && older > 0, "too little was new");
+    let [cancelled, working] = [&KEPT_CANCELLED, &KEPT_WORKING].map(|n| n.load(Relaxed));
+    println!("{cancelled} unused invites cancelled, {working} checks that found one working");
+    assert!(cancelled > 0 && working > 0, "too few invites were kept");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.
@@ -986,10 +1068,7 @@ fn the_rules_hold_whatever_happens() {
         checked + excused < 400 || checked > excused * 2,
         "too many were excused"
     );
-    assert!(
-        checked + excused < 400 || loose > 8,
-        "never more than one message can name"
-    );
+    assert!(loose > 8, "never more than one message can name");
     assert!(
         checked + excused < 400 || older > 1,
         "the random ones never read an older message"

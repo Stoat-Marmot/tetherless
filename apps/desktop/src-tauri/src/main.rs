@@ -8,7 +8,10 @@ mod view;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,8 +23,9 @@ use tauri::{
     webview::NewWindowResponse,
 };
 use tetherless_client::{Engine, Node};
+use tetherless_crypto::Invite;
 use tetherless_net::Relays;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Notify, broadcast::error::RecvError};
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
 
@@ -55,6 +59,38 @@ enum Stage {
 struct App {
     stage: RwLock<Stage>,
     closing: Closing,
+    shown: Mutex<Option<Shown>>,
+    joining: Joining,
+}
+
+/// The invite that was just made, until they click Done. Its text never goes to the page or the disk.
+struct Shown {
+    id: String,
+    text: String,
+}
+
+/// Only one attempt to join at a time.
+#[derive(Default)]
+struct Joining {
+    one: tokio::sync::Mutex<()>,
+    stop: Notify,
+}
+
+impl Joining {
+    /// `None` if they stopped it, or are closing the window.
+    async fn run<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut stopped = std::pin::pin!(self.stop.notified());
+        // From now on, or it would miss a click that comes before the work begins.
+        stopped.as_mut().enable();
+        tokio::select! {
+            biased;
+            () = stopped => None,
+            done = async {
+                let _one = self.one.lock().await;
+                work.await
+            } => Some(done),
+        }
+    }
 }
 
 /// Asks before closing if a message they sent has not been taken over from the window yet.
@@ -139,6 +175,123 @@ async fn send(app: State<'_, App>, text: String) -> Result<(), String> {
         Stage::Open(node) => node.send(&text).map_err(|e| e.to_string()),
         _ => Err("the profile is not open".into()),
     }
+}
+
+impl App {
+    /// Does something with the open profile, and says in plain words if that did not work.
+    async fn with<T>(
+        &self,
+        work: impl FnOnce(&Node) -> Result<T, tetherless_client::Error>,
+    ) -> Result<T, String> {
+        match &*self.stage.read().await {
+            Stage::Open(node) => work(node).map_err(|e| view::why_not(&e)),
+            _ => Err("Your profile is not open.".into()),
+        }
+    }
+
+    fn shown(&self) -> MutexGuard<'_, Option<Shown>> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The text of the invite they are looking at, if it is this one.
+    fn text_of(&self, id: &str) -> Option<String> {
+        let shown = self.shown();
+        let shown = shown.as_ref().filter(|shown| shown.id == id);
+        shown.map(|shown| shown.text.clone())
+    }
+
+    fn forget(&self, id: &str) {
+        self.shown().take_if(|shown| shown.id == id);
+    }
+}
+
+/// Copies an invite. Windows keeps it out of its clipboard history, and does not send it to Microsoft
+/// to share with their other devices.
+fn copy_privately(text: String) -> Result<(), arboard::Error> {
+    let mut clipboard = arboard::Clipboard::new()?;
+    let set = clipboard.set();
+    #[cfg(windows)]
+    let set = arboard::SetExtWindows::exclude_from_monitoring(set);
+    set.text(text)
+}
+
+/// Another program may be using the clipboard, so this can fail and work a moment later.
+async fn copy(text: String) -> bool {
+    let copied = async_runtime::spawn_blocking(|| copy_privately(text)).await;
+    matches!(copied, Ok(Ok(())))
+}
+
+#[tauri::command]
+async fn make_group(app: State<'_, App>) -> Result<(), String> {
+    app.with(|node| node.with(|e| e.create_community())).await?;
+    Ok(())
+}
+
+/// Makes an invite and copies it.
+#[tauri::command]
+async fn invite(app: State<'_, App>) -> Result<view::Made, String> {
+    let (invite, text) = app.with(view::invite).await?;
+    *app.shown() = Some(Shown {
+        id: invite.id.clone(),
+        text: text.clone(),
+    });
+    Ok(view::Made {
+        copied: copy(text).await,
+        invite,
+    })
+}
+
+/// Whether it could be copied.
+#[tauri::command]
+async fn copy_invite(app: State<'_, App>, id: String) -> Result<bool, String> {
+    let text = app.text_of(&id).ok_or("This invite is gone.")?;
+    Ok(copy(text).await)
+}
+
+/// They clicked Done.
+#[tauri::command]
+fn forget_invite(app: State<'_, App>, id: String) {
+    app.forget(&id);
+}
+
+#[tauri::command]
+async fn cancel_invite(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.with(|node| view::cancel_invite(node, &id)).await?;
+    app.forget(&id);
+    Ok(())
+}
+
+/// They know that their unused invites were cancelled.
+#[tauri::command]
+async fn saw_cancelled(app: State<'_, App>) -> Result<(), String> {
+    app.with(|node| node.with(|e| e.saw_cancelled())).await
+}
+
+/// Says whether they are in, which they are not if they stopped it.
+#[tauri::command]
+async fn join(app: State<'_, App>, text: String) -> Result<bool, String> {
+    let work = async {
+        match &*app.stage.read().await {
+            Stage::Open(node) => {
+                let joined = match Invite::from_text(&text) {
+                    Ok(invite) => node.join(&invite).await,
+                    Err(e) => Err(e.into()),
+                };
+                joined.map_err(|e| view::why_not_joined(&e, node.on_relay()))
+            }
+            _ => Err("Your profile is not open.".into()),
+        }
+    };
+    app.joining
+        .run(work)
+        .await
+        .transpose()
+        .map(|in_| in_.is_some())
+}
+
+#[tauri::command]
+fn stop_joining(app: State<'_, App>) {
+    app.joining.stop.notify_waiters();
 }
 
 /// The usual profile is left alone until this app is ready for real use, so there is no default.
@@ -268,6 +421,8 @@ fn clear(profile: &Path, ours: &Path) {
 /// Closes the profile properly, then removes the browser part's files.
 fn stop(app: &AppHandle, files: &Path) {
     let state = app.state::<App>();
+    // Or it would wait for up to a minute.
+    state.joining.stop.notify_waiters();
     async_runtime::block_on(async {
         let last = std::mem::replace(&mut *state.stage.write().await, Stage::Closed);
         if let Stage::Open(node) = last {
@@ -290,6 +445,8 @@ fn main() {
         .manage(App {
             stage: RwLock::new(Stage::Starting),
             closing: Closing::default(),
+            shown: Mutex::default(),
+            joining: Joining::default(),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
@@ -300,7 +457,21 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            home, messages, saw_late, read_up_to, send, unsent, close
+            home,
+            messages,
+            saw_late,
+            read_up_to,
+            send,
+            unsent,
+            close,
+            make_group,
+            invite,
+            copy_invite,
+            forget_invite,
+            cancel_invite,
+            saw_cancelled,
+            join,
+            stop_joining
         ])
         .setup(move |app| {
             window(app, window_files.clone())?;

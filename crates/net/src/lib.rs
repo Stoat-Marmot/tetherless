@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
 use rustls::{
     NamedGroup,
@@ -218,7 +218,32 @@ pub struct Quality {
     pub lost: u64,
 }
 
+/// Why someone who wants to join was turned away. Older apps see that the connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Refusal {
+    /// The invite does not work, so trying again is no use.
+    BadInvite = 1,
+    /// It still works, but something went wrong on our side.
+    NotNow = 2,
+}
+
 impl Monitor {
+    /// Ends the connection, and tells the other side why, so they can stop waiting.
+    pub fn refuse(&self, why: Refusal) {
+        self.0.close((why as u32).into(), b"");
+    }
+
+    /// Why the other side ended it with `refuse`. `None` if it just went away.
+    pub fn refusal(&self) -> Option<Refusal> {
+        let Some(ConnectionError::ApplicationClosed(why)) = self.0.close_reason() else {
+            return None;
+        };
+        let all = [Refusal::BadInvite, Refusal::NotNow];
+        all.into_iter()
+            .find(|r| why.error_code == (*r as u32).into())
+    }
+
     /// `None` if no route is in use right now.
     pub fn quality(&self) -> Option<Quality> {
         let paths = self.0.paths();
@@ -279,6 +304,9 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"");
+        // Closing again would replace why it ended, which `refusal` needs.
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), b"");
+        }
     }
 }

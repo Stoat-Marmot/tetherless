@@ -3,24 +3,31 @@ import { flushSync } from "react-dom";
 import {
   type Chat,
   close,
+  forgetInvite,
   getHome,
   getMessages,
   type Home,
   type Late,
   type Line,
+  type Made,
+  makeInvite,
   onChange,
   onClosing,
   type Person,
   readUpTo,
+  sawCancelled,
   sawLate,
   send,
   setUnsent,
 } from "./api";
+import { arrivals } from "./arrivals";
 import { Dunes } from "./Dunes";
+import { InvitePopup, Invites } from "./Invites";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
 import { refresher, watcher } from "./refresh";
-import { lateNotice, newBelow, sending, STATES, times } from "./words";
+import { Start } from "./Start";
+import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
 import { type Draft, isUnsent, writer } from "./write";
 
 const LINKS = {
@@ -58,12 +65,15 @@ const NewLine = () => (
 );
 
 function Member({ person }: { person: Person }) {
+  const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
+  const by = person.invited_by;
   return (
     <li>
       <Picture name={person.name} small />
       <span className="who">
         <span className="name">{person.name}</span>
-        {person.role && <span className="role">{person.role}</span>}
+        {about && <span className="role about">{about}</span>}
+        {by && <span className="role">Invited by {by === "You" ? "you" : by}</span>}
       </span>
       {!person.you && (
         <span className={`link ${person.link}`} role="img" title={LINKS[person.link]} aria-label={LINKS[person.link]}>
@@ -144,6 +154,15 @@ export function App() {
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
+  /** They were removed, and want to use a new invite. */
+  const [again, setAgain] = useState(false);
+  /** The chat is behind the page for making or joining a group. */
+  const away = home?.group === "none" || (home?.group === "removed" && again);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [news] = useState(() => arrivals());
+  /** The invite they just made, and whether the list had it yet. */
+  const [made, setMade] = useState<Made>();
+  const listed = useRef(false);
   const list = useRef<HTMLOListElement>(null);
   /** Whether the chat follows new messages. */
   const atBottom = useRef(true);
@@ -198,7 +217,13 @@ export function App() {
     refresher({
       getHome,
       getMessages: pages.get,
-      showHome: setHome,
+      showHome: (home) => {
+        const more = news(home);
+        // The member list says it too, so the oldest ones can go.
+        if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
+        if (home.group !== "removed") setAgain(false);
+        setHome(home);
+      },
       showChat: (chat) => {
         const first = reading.look(chat, isFollowing());
         if (first !== null && !chat.lines.some((l) => l.number === first) && asked.current !== first) {
@@ -301,6 +326,7 @@ export function App() {
   // the keyboard.
   useEffect(() => {
     const look = () => {
+      if (away) return reading.here(false);
       reading.here(document.hasFocus());
       if (document.hasFocus()) void load(true);
     };
@@ -311,17 +337,58 @@ export function App() {
       removeEventListener("focus", look);
       removeEventListener("blur", look);
     };
-  }, [load, reading]);
+  }, [away, load, reading]);
+
+  // Someone used it, or it was cancelled or ran out.
+  const gone = made && home && !home.invites.some((invite) => invite.id === made.id);
+  useEffect(() => {
+    if (made && !gone) listed.current = true;
+    if (gone && listed.current) forget();
+  }, [made, gone]);
+
+  async function invite() {
+    const made = await makeInvite();
+    if (asking.current) {
+      const what = made.copied ? "An invite was copied." : "An invite was made, but it could not be copied.";
+      setNotes((notes) => [...notes, `${what} It is in the list of unused invites.`]);
+      return void forgetInvite(made.id).catch(() => {});
+    }
+    listed.current = false;
+    setMade(made);
+    void load(false);
+  }
+
+  function forget() {
+    setMade(undefined);
+    void load(false);
+  }
 
   const unsent = isUnsent(draft);
+  /** The question about closing is on the screen, and a popup would cover it. */
+  const asking = useRef(false);
+  useLayoutEffect(() => {
+    asking.current = closing && unsent;
+  });
   useEffect(() => {
     void setUnsent(unsent).catch(() => {});
     if (!unsent) setClosing(false);
   }, [unsent]);
   useEffect(() => {
-    const stop = onClosing(() => setClosing(true)).catch(() => undefined);
+    const stop = onClosing(() => {
+      setClosing(true);
+      // Nothing may be in front of the question.
+      setAgain(false);
+      setMade(undefined);
+    }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
+
+  // Whatever had the keyboard in front of the chat is gone, and it would be left nowhere.
+  useEffect(() => {
+    if (away || document.activeElement !== document.body) return;
+    const next = document.querySelector<HTMLElement>(".notice.problem button") ?? list.current;
+    next?.focus({ preventScroll: true });
+  }, [away]);
 
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {
@@ -421,7 +488,17 @@ export function App() {
   return (
     <>
       <Dunes />
-      <main className={members ? "" : "no-members"}>
+      {away && home && (
+        <Start
+          key={home.group}
+          home={home}
+          failed={failed}
+          done={() => void load(true)}
+          back={home.group === "removed" ? () => setAgain(false) : undefined}
+        />
+      )}
+      {made && <InvitePopup key={made.id} made={made} done={forget} />}
+      <main className={`${members ? "" : "no-members"} ${away ? "away" : ""}`}>
         <nav className="panel side">
           <h1>Your group</h1>
           <h2>Text</h2>
@@ -449,6 +526,20 @@ export function App() {
               {notice}
             </p>
           ))}
+          {notes.length > 0 && (
+            <div className="notice" role="status">
+              {notes.map((note, i) => (
+                <p key={i}>{note}</p>
+              ))}
+              <button onClick={() => setNotes([])}>OK</button>
+            </div>
+          )}
+          {!!home?.cancelled && (
+            <p className="notice cancelled">
+              {cancelledNotice(home.cancelled, home.can_invite)}{" "}
+              <button onClick={() => void sawCancelled().then(() => load(false), setFailed)}>OK</button>
+            </p>
+          )}
           <div className="messages">
             <ol
               ref={list}
@@ -513,7 +604,14 @@ export function App() {
               {lateNotice(chat.late.count)} <button onClick={showLate}>Show</button>
             </p>
           )}
-          {problem && <p className="notice">{problem}</p>}
+          {problem && (
+            <p className="notice problem">
+              {problem}{" "}
+              {!failed && home?.group === "removed" && (
+                <button onClick={() => setAgain(true)}>Use a new invite</button>
+              )}
+            </p>
+          )}
           {closing && unsent && (
             <p className="notice closing" role="alert">
               A message you wrote has not been sent. If you close now, it may be lost.{" "}
@@ -543,6 +641,9 @@ export function App() {
                 <Member key={person.id} person={person} />
               ))}
             </ul>
+            {home?.can_invite && (
+              <Invites invites={home.invites} make={invite} changed={() => void load(false)} />
+            )}
           </aside>
         )}
       </main>

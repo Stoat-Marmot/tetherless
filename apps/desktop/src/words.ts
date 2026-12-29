@@ -14,6 +14,20 @@ function when(seconds: number) {
   return today ? time : `${date.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}, ${time}`;
 }
 
+/** When an invite stops working, which is never more than a day away. */
+export function until(seconds: number) {
+  const date = new Date(seconds * 1000);
+  const day = new Date();
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (date.toDateString() === day.toDateString()) return `${time} today`;
+  day.setDate(day.getDate() + 1);
+  return date.toDateString() === day.toDateString() ? `${time} tomorrow` : when(seconds);
+}
+
+export const cancelledNotice = (count: number, canInvite: boolean) =>
+  `The group changed, so ${count === 1 ? "your unused invite was" : `your ${count} unused invites were`} cancelled. ` +
+  (canInvite ? "Make a new one if you still need it." : "Only the owner and admins can make a new one.");
+
 /** When a message was written, and when it came if that explains where it is. */
 export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_differ">) {
   // A time that has not come yet cannot be true, so it is not shown.

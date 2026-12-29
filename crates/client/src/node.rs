@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tetherless_core::{HeaderId, MemberId};
 use tetherless_crypto::{ConnectionProof, Invite, InviteSecret, Newcomer, Side};
-use tetherless_net::{Link, Monitor, Net, Reader, Relays, Writer};
+use tetherless_net::{Link, Monitor, Net, Reader, Refusal, Relays, Writer};
 use tokio::{
     sync::{Notify, Semaphore, broadcast, mpsc},
     task::JoinSet,
@@ -45,6 +45,11 @@ const CLEAN_EVERY: u64 = 60 * 60;
 const CLEAN_AGAIN: u64 = 60;
 /// How often to ask one peer for what we lack, in seconds.
 const ASKING_AGAIN: Backoff = Backoff::new(1, 60);
+/// How long to give the other members to connect before letting someone in. Well under `JOIN_WAIT`, or
+/// they would have given up by then.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
+/// `chores` looks four times a second, so after a gap this long the PC was asleep.
+const SLEPT: Duration = Duration::from_secs(5);
 /// How long each admin leaves the ones ranked above to make a repair first.
 const REPAIR_TURN: Duration = Duration::from_secs(3);
 
@@ -107,6 +112,8 @@ struct Peer {
     waiting: Arc<AtomicUsize>,
     /// Something arrived out of order, so ask again for what we lack.
     behind: Arc<AtomicBool>,
+    /// They have sent every step that we lacked when they connected.
+    told_steps: Arc<AtomicBool>,
     asking: Arc<Mutex<Backoff>>,
     asked: Arc<Mutex<Asked>>,
     wake: Arc<Notify>,
@@ -122,6 +129,7 @@ impl Peer {
             queue,
             waiting: Arc::default(),
             behind: Arc::default(),
+            told_steps: Arc::default(),
             asking: Arc::new(Mutex::new(ASKING_AGAIN)),
             asked: Arc::default(),
             wake: Arc::default(),
@@ -146,6 +154,12 @@ impl Peer {
         }
     }
 
+    fn refuse(&self, why: Refusal) {
+        if let Some(monitor) = &self.monitor {
+            monitor.refuse(why);
+        }
+    }
+
     async fn room(&self) {
         while self.waiting.load(Ordering::Relaxed) > ROOM {
             sleep(Duration::from_millis(10)).await;
@@ -165,10 +179,20 @@ struct Waiting {
     newcomer: Newcomer,
 }
 
+impl Waiting {
+    /// Only their last request counts, or one connection could fill our memory with them.
+    fn queue(self, joins: &mut Vec<Self>) {
+        joins.retain(|w| w.newcomer.id != self.newcomer.id);
+        joins.push(self);
+    }
+}
+
+type Links = HashMap<u64, Peer>;
+
 struct Inner {
     engine: Mutex<Engine>,
     net: Net,
-    links: Mutex<HashMap<u64, Peer>>,
+    links: Mutex<Links>,
     joins: Mutex<Vec<Waiting>>,
     events: broadcast::Sender<Event>,
     next: AtomicUsize,
@@ -244,15 +268,30 @@ impl Node {
             .inner
             .net
             .connect(&contact.endpoint, &contact.relay)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                tetherless_net::Error::Closed => Error::NoAnswer,
+                other => other.into(),
+            })?;
         self.with(|e| e.save_contact(&contact))?;
+        let monitor = link.monitor.clone();
         let join = Some((invite.secret.clone(), package));
         let run = dialled(self.inner.clone(), link, contact.member, join);
         tokio::pin!(run);
         let started = Instant::now();
         loop {
             tokio::select! {
-                _ = &mut run => return Err(Error::NotAdmitted),
+                _ = &mut run => {
+                    // The last thing it did may have been to let us in.
+                    if self.with(|e| e.is_current()) {
+                        return Ok(());
+                    }
+                    return Err(match monitor.refusal() {
+                        Some(Refusal::BadInvite) => Error::Refused,
+                        Some(Refusal::NotNow) => Error::NotAdmitted,
+                        None => Error::NoAnswer,
+                    });
+                }
                 () = sleep(Duration::from_millis(50)) => {}
             }
             if self.with(|e| e.is_current()) {
@@ -402,7 +441,13 @@ async fn accept_loop(inner: Arc<Inner>) {
             let greeting = async {
                 let mut link = incoming.finish().await?;
                 let hello = decode(&link.reader.read(MAX_HELLO).await?)?;
-                let (member, ready, invited) = inner.check_hello(&link, hello)?;
+                let known = inner.check_hello(&link, hello);
+                match &known {
+                    Err(Error::NotMember) => link.monitor.refuse(Refusal::BadInvite),
+                    Err(e) if e.is_storage() => link.monitor.refuse(Refusal::NotNow),
+                    _ => {}
+                }
+                let (member, ready, invited) = known?;
                 link.writer.write(&encode(&ready)).await?;
                 Ok::<_, Error>((link, member, invited))
             };
@@ -602,17 +647,41 @@ async fn read_all(
 ) -> Result<(), Error> {
     loop {
         match decode(&reader.read(MAX_FRAME).await?)? {
-            Frame::Join { secret, package } if invited => {
-                let (fingerprint, newcomer) =
-                    lock_engine(&inner.engine).check_join(peer.member, &secret, &package)?;
-                lock(&inner.joins).push(Waiting {
+            // We let them in, but the connection ended before they knew. Everything we have includes
+            // what lets them in.
+            Frame::Join { secret, .. } if lock_engine(&inner.engine).is_member(peer.member) => {
+                // It may be a new one, and nobody else may use it after them.
+                let used = lock_engine(&inner.engine).cancel_invite(&secret.fingerprint());
+                if used.is_err() {
+                    peer.refuse(Refusal::NotNow);
+                }
+                used?;
+                peer.ask(|a| a.steps = Some(BTreeSet::new()));
+            }
+            Frame::Join { secret, package } => {
+                let checked = match invited {
+                    true => lock_engine(&inner.engine).check_join(peer.member, &secret, &package),
+                    // It was used or cancelled, and we answered because they were a member once.
+                    false => Err(Error::BadInvite),
+                };
+                match &checked {
+                    Ok(_) => {}
+                    Err(Error::BadInvite) => peer.refuse(Refusal::BadInvite),
+                    Err(_) => peer.refuse(Refusal::NotNow),
+                }
+                let (fingerprint, newcomer) = checked?;
+                let waiting = Waiting {
                     link,
                     fingerprint,
                     newcomer,
-                });
+                };
+                waiting.queue(&mut lock(&inner.joins));
             }
             Frame::HaveSteps(have) => peer.ask(|a| a.steps = Some(have)),
-            Frame::StepsDone => peer.ask(|a| a.list = true),
+            Frame::StepsDone => {
+                peer.told_steps.store(true, Ordering::Relaxed);
+                peer.ask(|a| a.list = true);
+            }
             Frame::HavePosts(have) => peer.ask(|a| a.posts = Some(have)),
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
@@ -630,9 +699,7 @@ async fn read_all(
             Frame::Stored(id) => {
                 stored(&inner.engine, peer, id, || inner.pump(None))?;
             }
-            Frame::Hello { .. } | Frame::Ready { .. } | Frame::Join { .. } => {
-                return Err(Error::BadItem);
-            }
+            Frame::Hello { .. } | Frame::Ready { .. } => return Err(Error::BadItem),
         }
     }
 }
@@ -705,9 +772,48 @@ async fn dial_loop(inner: Arc<Inner>) {
     }
 }
 
+/// Whoever was removed while this app was closed may still have an invite from it. So before letting
+/// anyone in, it hears from every member what happened, or gives them time to connect. One of them is
+/// not enough, since that could be the person who was removed.
+#[derive(Default)]
+struct CatchUp {
+    /// Since when we have been on a relay without a break.
+    online_since: Option<Instant>,
+    looked: Option<Instant>,
+}
+
+impl CatchUp {
+    fn is_done(&mut self, now: Instant, on_relay: bool, engine: &Engine, links: &Links) -> bool {
+        let slept = self.looked.replace(now);
+        let slept = slept.is_some_and(|before| now.duration_since(before) > SLEPT);
+        if slept || !on_relay {
+            // What we heard is old, and connections from before may still be listed.
+            self.online_since = None;
+            for peer in links.values() {
+                peer.told_steps.store(false, Ordering::Relaxed);
+            }
+        }
+        let told: BTreeSet<_> = links
+            .values()
+            .filter(|p| p.told_steps.load(Ordering::Relaxed))
+            .map(|p| p.member)
+            .collect();
+        let me = engine.me();
+        let all = engine.roster().is_some_and(|r| {
+            let mut others = r.members().iter().filter(|m| **m != me);
+            others.all(|m| told.contains(m))
+        });
+        on_relay && {
+            let since = *self.online_since.get_or_insert(now);
+            all || now.duration_since(since) >= CATCH_UP_WAIT
+        }
+    }
+}
+
 /// Admits people, repairs splits, and deletes old data.
 async fn chores(inner: Arc<Inner>, clean: bool) {
     let mut cleaning = Cleaning::new(clean);
+    let mut catch_up = CatchUp::default();
     let mut tick = interval(Duration::from_millis(250));
     let mut count = 0u64;
     let mut broken_since: Option<Instant> = None;
@@ -716,9 +822,23 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
         count += 1;
 
         // Everyone who asked in the last quarter second joins in one step.
-        let waiting = std::mem::take(&mut *lock(&inner.joins));
+        let ready = {
+            let on_relay = inner.net.on_relay();
+            let engine = lock_engine(&inner.engine);
+            catch_up.is_done(Instant::now(), on_relay, &engine, &lock(&inner.links))
+        };
+        let waiting = match ready {
+            true => std::mem::take(&mut *lock(&inner.joins)),
+            false => Vec::new(),
+        };
+        // Whoever stopped waiting does not want to join any more.
+        let waiting: Vec<_> = {
+            let links = lock(&inner.links);
+            let still = waiting.into_iter();
+            still.filter(|w| links.contains_key(&w.link)).collect()
+        };
         if !waiting.is_empty() {
-            let links: Vec<u64> = waiting.iter().map(|w| w.link).collect();
+            let links: Vec<_> = waiting.iter().map(|w| (w.link, w.fingerprint)).collect();
             let people = waiting
                 .into_iter()
                 .map(|w| (w.fingerprint, w.newcomer))
@@ -728,11 +848,15 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
             {
                 let engine = lock_engine(&inner.engine);
                 let mut peers = lock(&inner.links);
-                for link in links {
+                for (link, invite) in links {
                     let Some(peer) = peers.get(&link).cloned() else {
                         continue;
                     };
                     if !engine.is_member(peer.member) {
+                        peer.refuse(match engine.invite_is_valid(&invite) {
+                            Ok(false) => Refusal::BadInvite,
+                            _ => Refusal::NotNow,
+                        });
                         peers.remove(&link);
                         continue;
                     }
@@ -829,6 +953,86 @@ mod tests {
 
     fn peer(n: u8) -> Peer {
         Peer::new(MemberId([n; 32]), mpsc::unbounded_channel().0)
+    }
+
+    #[test]
+    fn nobody_is_let_in_before_we_know_what_happened() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+            let relay = "https://relay.example/".into();
+            engine.set_address([1; 32], relay).unwrap();
+            engine
+        });
+        a.create_community().unwrap();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut links = Links::new();
+        let new = CatchUp::default;
+        assert!(new().is_done(start, true, &a, &links), "nobody to ask");
+        let invite = a.create_invite().unwrap();
+        let package = b.start_join(&invite).unwrap();
+        let mut joins = Vec::new();
+        for link in 0..3 {
+            let (fingerprint, newcomer) = a.check_join(b.me(), &invite.secret, &package).unwrap();
+            let waiting = Waiting {
+                link,
+                fingerprint,
+                newcomer,
+            };
+            waiting.queue(&mut joins);
+        }
+        assert_eq!(joins.len(), 1, "they ask again and again");
+        let asked = joins.pop().unwrap();
+        assert_eq!(asked.link, 2);
+        a.admit(vec![(asked.fingerprint, asked.newcomer)]).unwrap();
+
+        // Nobody answers for ten seconds. Time without a relay does not count.
+        let mut catch_up = new();
+        for (second, on_relay, done) in [
+            (0, true, false),
+            (4, true, false),
+            (8, false, false),
+            (9, true, false),
+            (13, true, false),
+            (17, true, false),
+            (19, true, true),
+            // Asleep, and then everything starts again.
+            (30, true, false),
+            (34, true, false),
+            (38, true, false),
+            (40, true, true),
+        ] {
+            let is = catch_up.is_done(at(second), on_relay, &a, &links);
+            assert_eq!(is, done, "after {second} seconds");
+        }
+
+        // Someone who wants to join says that they sent everything, which proves nothing.
+        let told = |member| {
+            let peer = Peer::new(member, mpsc::unbounded_channel().0);
+            peer.told_steps.store(true, Ordering::Relaxed);
+            peer
+        };
+        links.insert(1, told(MemberId([9; 32])));
+        let mut catch_up = new();
+        assert!(!catch_up.is_done(at(41), true, &a, &links));
+        links.insert(2, told(b.me()));
+        assert!(catch_up.is_done(at(41), true, &a, &links));
+        assert!(!catch_up.is_done(at(60), true, &a, &links), "asleep");
+        links.insert(2, told(b.me()));
+        assert!(!catch_up.is_done(at(61), false, &a, &links));
+        assert!(!catch_up.is_done(at(62), true, &a, &links), "that was old");
+
+        // One of two, who may be the one who was removed.
+        let invite = a.create_invite().unwrap();
+        let package = c.start_join(&invite).unwrap();
+        let asked = a.check_join(c.me(), &invite.secret, &package).unwrap();
+        a.admit(vec![asked]).unwrap();
+        links.insert(2, told(b.me()));
+        assert!(!new().is_done(at(63), true, &a, &links));
+        links.insert(3, told(c.me()));
+        assert!(new().is_done(at(63), true, &a, &links));
     }
 
     /// Each connection uses memory, so one person must not open any number of them.
