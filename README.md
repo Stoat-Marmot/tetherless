@@ -16,7 +16,7 @@ What works today is a **command-line text client for Windows**. A first **deskto
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). A first window can make or join a group, invite people and chat |
+| Desktop app | Being built (M2a). A first window can make or join a group, invite people, chat and show notifications |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |

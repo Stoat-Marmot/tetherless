@@ -6588,6 +6588,8 @@ dependencies = [
  "tetherless-net",
  "tetherless-store",
  "tokio",
+ "windows",
+ "windows-registry",
 ]
 
 [[package]]

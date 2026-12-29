@@ -1,0 +1,135 @@
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { changeSettings, getSettings, keepRunning, onChange, quit, type Settings } from "./api";
+
+/** In the place of the chat. */
+export function SettingsPage({ done }: { done: () => void }) {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [error, setError] = useState("");
+  /** Only the answer to the last question counts, or an older one could undo a click. */
+  const turn = useRef(0);
+
+  async function read() {
+    const mine = ++turn.current;
+    try {
+      const now = await getSettings();
+      if (mine === turn.current) setSettings(now);
+    } catch (why) {
+      if (mine === turn.current) setError(`${why}`);
+    }
+  }
+
+  useEffect(() => {
+    void read();
+    // They can also be changed by the clock.
+    const stop = onChange(() => void read()).catch(() => undefined);
+    return () => void stop.then((end) => end?.());
+  }, []);
+
+  async function change(part: Partial<Settings>) {
+    if (!settings) return;
+    turn.current++;
+    const to = { ...settings, ...part };
+    setSettings(to);
+    setError("");
+    try {
+      await changeSettings(to);
+    } catch (why) {
+      setError(`This could not be saved: ${why}`);
+      void read();
+    }
+  }
+
+  const tick = (name: "on" | "sound", words: string) => (
+    <label>
+      <input type="checkbox" checked={settings![name]} onChange={(e) => void change({ [name]: e.target.checked })} />
+      <span>{words}</span>
+    </label>
+  );
+  function pick<K extends "shows" | "on_x">(name: K, value: Settings[K], words: string, more?: ReactNode) {
+    return (
+      <label>
+        <input
+          type="radio"
+          name={name}
+          checked={settings![name] === value}
+          onChange={() => void change({ [name]: value })}
+        />
+        <span>
+          {words}
+          {more && <span className="role">{more}</span>}
+        </span>
+      </label>
+    );
+  }
+
+  return (
+    <section className="panel settings" aria-labelledby="settings">
+      <header>
+        <h2 id="settings">Settings</h2>
+        <button className="plain" autoFocus onClick={done}>
+          Back to chat
+        </button>
+      </header>
+      <p className="error" role="alert">
+        {error}
+      </p>
+      {settings && (
+        <>
+          <fieldset>
+            <legend>Notifications</legend>
+            {tick("on", "Tell me about new messages")}
+            {tick("sound", "Play a sound")}
+          </fieldset>
+          <fieldset>
+            <legend>What a pop-up shows</legend>
+            {pick("shows", "nothing", "Only that there is a new message")}
+            {pick("shows", "who", "Who sent it and where", "Windows may keep a copy of the name outside the app.")}
+            {pick(
+              "shows",
+              "message",
+              "The message too",
+              "Anyone near your screen can read it, and Windows may keep a copy outside the app.",
+            )}
+          </fieldset>
+          <fieldset>
+            <legend>When I click the X</legend>
+            {pick("on_x", "keep", "Keep running by the clock")}
+            {pick("on_x", "quit", "Quit Tetherless", "You get no messages or notifications until you open it again.")}
+          </fieldset>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** The first time they click the X. */
+export function KeepRunning({ done }: { done: () => void }) {
+  const box = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState("");
+  useLayoutEffect(() => {
+    const dialog = box.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  // It goes away first, or it would still be there when they open the window again.
+  const then = (work: () => Promise<void>) => void work().then(done, (why) => setError(`${why}`));
+
+  return (
+    <dialog ref={box} className="card" aria-labelledby="keeping" onClose={done}>
+      <h1 id="keeping">Tetherless will keep running</h1>
+      <p>The window closes, but you still get messages. Find Tetherless by the clock, or behind the small arrow there.</p>
+      <p className="soft">You see this once. You can change it in Settings.</p>
+      <p className="error" role="alert">
+        {error}
+      </p>
+      <div className="row">
+        <button className="main" autoFocus onClick={() => then(keepRunning)}>
+          OK
+        </button>
+        <button className="plain" onClick={() => then(quit)}>
+          Quit instead
+        </button>
+      </div>
+    </dialog>
+  );
+}

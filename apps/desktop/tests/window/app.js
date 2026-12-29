@@ -40,6 +40,12 @@
     people: [],
     invites: [],
     cancelled: 0,
+    unread: 0,
+    /** Whether the window says that they are looking at the chat. */
+    using: null,
+    settings: { on: true, sound: true, shows: "who", on_x: "keep", knows_x: false },
+    /** "hidden" or "quit", once the window asked for that. */
+    ended: null,
     /** What joining says: true, false, or why not. */
     joins: true,
     copies: true,
@@ -117,6 +123,9 @@
       app.handlers.push([event, handler]);
       return handler;
     },
+    "plugin:event|unlisten": ({ eventId }) => {
+      app.handlers = app.handlers.filter(([, handler]) => handler !== eventId);
+    },
     home: () => ({
       problem: app.group === "removed" ? "You are no longer in this group." : null,
       notices: [],
@@ -127,6 +136,7 @@
       people: app.people,
       invites: app.invites,
       cancelled: app.cancelled,
+      unread: app.unread,
     }),
     make_group: () => {
       Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true })] });
@@ -171,6 +181,20 @@
     },
     unsent: ({ any }) => {
       app.unsent = any;
+    },
+    using: ({ is }) => {
+      app.using = is;
+    },
+    saved_settings: () => app.settings,
+    change_settings: ({ to }) => {
+      app.settings = to;
+    },
+    keep_running: () => {
+      app.ended = "hidden";
+      app.fire("hidden");
+    },
+    quit: () => {
+      app.ended = "quit";
     },
     close: () => {
       app.closed = true;

@@ -36,6 +36,8 @@ pub struct Home {
     pub invites: Vec<Invited>,
     /// How many of those were cancelled because the group changed, until they say they know.
     pub cancelled: u64,
+    /// Other people's messages that they have not read. Not counted while they look at the chat.
+    pub unread: u64,
 }
 
 /// Whether this person is in a group.
@@ -152,7 +154,7 @@ pub enum State {
     Stopped,
 }
 
-fn name(engine: &tetherless_client::Engine, id: MemberId) -> Result<String, Error> {
+pub fn name(engine: &tetherless_client::Engine, id: MemberId) -> Result<String, Error> {
     let name = engine
         .name(id)?
         .map(|n| printable(&n).replace(['\n', '\t'], " "));
@@ -260,6 +262,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             notices,
             on_relay,
             people,
+            unread: 0,
         })
     })
 }

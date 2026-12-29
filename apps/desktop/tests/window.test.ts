@@ -526,4 +526,67 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!document.querySelector("dialog")`);
     assert.equal(await p.get(has), "Invite someone");
   });
+
+  page("the channel says how many are unread, and the app knows if they are looking", {}, async (p) => {
+    const COUNT = `document.querySelector(".channel .count")?.innerText`;
+    await p.until("app.using === true");
+    assert.equal(await p.get(COUNT), undefined);
+    await p.get("app.use(false)");
+    await p.until("app.using === false");
+    await p.get("(app.unread = 3, app.fire('changed'))");
+    await p.until(`${COUNT} === "3"`);
+  });
+
+  page("nothing counts as read behind the settings, and the draft stays", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get(`document.querySelector("main textarea").focus()`);
+    await p.type("half");
+    await p.press("Settings");
+    await p.until("app.using === false");
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.press("Back to chat");
+    await p.until("app.using === true && app.read === 301");
+    assert.equal(await p.get(LINE), 301);
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "half");
+    // A click on a notification also leaves the settings.
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings")`);
+    await p.get("app.fire('shown')");
+    await p.until(`!document.querySelector(".settings") && app.using`);
+  });
+
+  page("settings are saved, and a failure is not hidden", {}, async (p) => {
+    const box = (n: number) => `document.querySelectorAll(".settings input")[${n}]`;
+    await p.press("Settings");
+    await p.until(box(0));
+    await p.click(box(1));
+    await p.until("app.settings.sound === false");
+    await p.click(box(2));
+    await p.until('app.settings.shows === "nothing" && !app.settings.sound');
+    // By the clock.
+    await p.get("(app.settings = { ...app.settings, on: false }, app.fire('changed'))");
+    await p.until(`!${box(0)}.checked`);
+    await p.get('app.fail.add("change_settings")');
+    await p.click(box(6));
+    await p.until(`document.querySelector(".settings .error").innerText.includes("disk is full")`);
+    await p.until(`${box(5)}.checked && !${box(6)}.checked`);
+  });
+
+  page("the first X says that the app keeps running", {}, async (p) => {
+    await p.until("app.using === true");
+    await p.get("app.fire('keeping')");
+    await p.press("OK");
+    await p.until('app.ended === "hidden" && !document.querySelector("dialog")');
+    // The page may still think that it is in use.
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.get("app.fire('shown')");
+    await p.until("app.read === 301");
+    await p.get("app.fire('keeping')");
+    await p.press("Quit instead");
+    await p.until('app.ended === "quit"');
+  });
 });

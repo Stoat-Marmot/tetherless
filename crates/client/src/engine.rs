@@ -279,6 +279,7 @@ pub struct News {
     pub last: i64,
     /// How many are further down than the message that was asked about.
     pub below: u64,
+    pub count: u64,
 }
 
 /// Late messages that the person has not been shown yet.
@@ -405,6 +406,8 @@ const INVITED: &str = "invited";
 const UNDERSTOOD: &str = "understood";
 /// The person has read every message up to this number. It never leaves this device.
 const READ_TO: &str = "read";
+/// What the person chose in the app's settings, as the app wrote it. Never sent.
+const SETTINGS: &str = "settings";
 
 /// How many unused invites were cancelled because the group changed, until the person knows.
 const CANCELLED: &str = "cancelled";
@@ -1808,21 +1811,22 @@ impl Engine {
         let Some(first) = first else {
             return Ok(None);
         };
-        let (last, below) = self
+        let (last, below, count) = self
             .db
             .prepare_cached(
-                "SELECT max(m.seq), count(p.seq)
+                "SELECT max(m.seq), count(p.seq), count(*)
                  FROM messages m NOT INDEXED LEFT JOIN messages p
                  ON p.seq = ?3 AND (m.at, m.turn, m.sent, m.tag) > (p.at, p.turn, p.sent, p.tag)
                  WHERE m.seq > ?1 AND m.author != ?2 AND m.late = 0",
             )?
             .query_row(params![read, me, than], |r| {
-                Ok((r.get(0)?, r.get::<_, i64>(1)?))
+                Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
             })?;
         Ok(Some(News {
             first,
             last,
             below: below as u64,
+            count: count as u64,
         }))
     }
 
@@ -1834,6 +1838,16 @@ impl Engine {
             set_meta(&self.db, READ_TO, &last.to_le_bytes())?;
         }
         Ok(())
+    }
+
+    /// What the app saved with `save_settings`.
+    pub fn settings(&self) -> Result<Option<Vec<u8>>, Error> {
+        meta(&self.db, SETTINGS)
+    }
+
+    pub fn save_settings(&mut self, settings: &[u8]) -> Result<(), Error> {
+        self.get_in_step()?;
+        set_meta(&self.db, SETTINGS, settings)
     }
 
     /// Members who sent something that only a newer version of the app understands.

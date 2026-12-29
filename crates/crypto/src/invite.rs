@@ -59,6 +59,11 @@ impl Invite {
         format!("{PREFIX}{}", BASE64URL_NOPAD.encode(&bytes))
     }
 
+    /// Whether this text could hold an invite, which must not go where others can read it.
+    pub fn may_be_in(text: &str) -> bool {
+        text.contains(PREFIX)
+    }
+
     /// Parses untrusted text. The caller still checks `is_expired`.
     pub fn from_text(text: &str) -> Result<Self, Error> {
         let text = text.trim();

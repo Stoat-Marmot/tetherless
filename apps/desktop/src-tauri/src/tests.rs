@@ -14,6 +14,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use crate::notify::{self, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes};
 use crate::view::{self, Chat, Group, Link, PAGE, State, home};
 
 const SHORT: Duration = Duration::from_millis(500);
@@ -471,6 +472,11 @@ fn the_window_may_do_very_little() {
             "allow-saw-cancelled",
             "allow-join",
             "allow-stop-joining",
+            "allow-saved-settings",
+            "allow-change-settings",
+            "allow-using",
+            "allow-keep-running",
+            "allow-quit",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
         ])
@@ -569,10 +575,19 @@ fn closing_asks_once_if_something_is_unsent() {
     // is told.
     let code: String = include_str!("main.rs").split_whitespace().collect();
     let used = ".on_window_event(|window,event|{\
-                ifletWindowEvent::CloseRequested{api,..}=event\
-                &&!window.state::<App>().closing.now()\
-                {api.prevent_close();let_=window.emit(\"closing\",());}})";
+                letWindowEvent::CloseRequested{api,..}=eventelse{return;};\
+                letapp=window.state::<App>();\
+                matchapp.closes(){\
+                Closes::Quitifapp.closing.now()=>return,\
+                Closes::Quit=>{let_=window.emit(\"closing\",());}\
+                Closes::Tell=>{app.notices.told_x.store(true,Relaxed);\
+                let_=window.emit(\"keeping\",());}\
+                Closes::Hide=>hide(window.app_handle()),}\
+                api.prevent_close();})";
     assert!(code.contains(used));
+    let quit = "ifapp.state::<App>().closing.now(){let_=window.destroy();}\
+                else{show(app);let_=app.emit(\"closing\",());}";
+    assert!(code.contains(quit), "the menu by the clock asks too");
     assert!(include_str!("../../src/api.ts").contains("listen(\"closing\", work)"));
 }
 
@@ -772,4 +787,193 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
         assert!(problem.contains("by itself") && !problem.contains("invite"));
         node.stop().await;
     }
+}
+
+fn came(count: u64, last: i64) -> Unread {
+    Unread {
+        count,
+        last,
+        who: "Mia".into(),
+        text: "Anyone on?".into(),
+    }
+}
+
+#[test]
+fn they_are_told_only_while_they_are_not_looking() {
+    let (usual, start) = (Settings::default(), Instant::now());
+    let mut watch = Watch::default();
+    let first = watch.step(&came(3, 3), false, usual, start);
+    assert_eq!((first.count, first.popup), (3, None), "from before");
+
+    let popup = watch.step(&came(4, 4), false, usual, start).popup.unwrap();
+    assert!(popup.sound);
+    assert_eq!(popup.title, "4 new messages");
+    let same = watch.step(&came(4, 4), false, usual, start);
+    assert_eq!((same.popup, same.clear), (None, false), "once each");
+    let next = watch.step(&came(5, 5), false, usual, start + SHORT);
+    assert!(!next.popup.unwrap().sound, "one sound for a burst");
+    let later = watch.step(&came(6, 6), false, usual, start + 2 * QUIET);
+    assert!(later.popup.unwrap().sound);
+
+    // They come back. The pop-up goes, and what comes now only counts once they have left again.
+    let back = watch.step(&came(6, 6), true, usual, start);
+    assert_eq!((back.count, back.clear), (6, true));
+    assert_eq!(watch.step(&came(0, 0), true, usual, start).count, 0);
+    let looking = watch.step(&came(1, 7), true, usual, start);
+    assert_eq!(looking, Step::default());
+    let gone = watch.step(&came(1, 7), false, usual, start);
+    assert_eq!((gone.count, gone.popup), (1, None), "they saw it come");
+
+    // Reading it elsewhere, or turning them off, also takes the pop-up away.
+    assert!(watch.step(&came(2, 8), false, usual, start).popup.is_some());
+    let off = Settings { on: false, ..usual };
+    let step = watch.step(&came(3, 9), false, off, start);
+    assert_eq!((step.count, step.popup, step.clear), (3, None, true));
+    let on = watch.step(&came(3, 9), false, usual, start);
+    assert_eq!(on.popup, None, "nothing old comes back");
+    let silent = Settings {
+        sound: false,
+        ..usual
+    };
+    let step = watch.step(&came(4, 10), false, silent, start + 2 * QUIET);
+    assert!(!step.popup.unwrap().sound);
+}
+
+/// Windows keeps what a pop-up says, so it must be exactly what they chose.
+#[test]
+fn a_popup_says_no_more_than_they_chose() {
+    let says = |shows, unread: &Unread| {
+        let mut watch = Watch::default();
+        let settings = Settings {
+            shows,
+            ..Default::default()
+        };
+        watch.step(&came(0, 0), false, settings, Instant::now());
+        let step = watch.step(unread, false, settings, Instant::now());
+        let popup = step.popup.unwrap();
+        (popup.title, popup.body)
+    };
+    let two = |title: &str, body: &str| (title.to_string(), body.to_string());
+    let (one, more) = (came(1, 1), came(3, 3));
+    assert_eq!(Settings::default().shows, Shows::Who);
+    assert_eq!(says(Shows::Nothing, &one), two("New message", ""));
+    assert_eq!(says(Shows::Nothing, &more), two("3 new messages", ""));
+    assert_eq!(
+        says(Shows::Who, &one),
+        two("Mia sent a message", "# general")
+    );
+    assert_eq!(says(Shows::Who, &more), two("3 new messages", "# general"));
+    assert_eq!(
+        says(Shows::Message, &one),
+        two("Mia in # general", "Anyone on?")
+    );
+    assert_eq!(
+        says(Shows::Message, &more),
+        two("Mia in # general", "Anyone on? (3 new)")
+    );
+    let long = Unread {
+        text: "é".repeat(5000),
+        ..one.clone()
+    };
+    assert_eq!(says(Shows::Message, &long).1.chars().count(), 201);
+    let invite = Unread {
+        text: "here: tetherless0:abc".into(),
+        ..one
+    };
+    assert_eq!(
+        says(Shows::Message, &invite),
+        two("Mia sent a message", "# general"),
+        "an invite never goes there"
+    );
+    assert_eq!(crate::escaped("<a b=\"&\">"), "&lt;a b=\"&amp;\"&gt;");
+}
+
+#[test]
+fn closing_never_leaves_a_window_nobody_can_reach() {
+    use Closes::{Hide, Quit, Tell};
+    let new = Settings::default();
+    let knows = Settings {
+        knows_x: true,
+        ..new
+    };
+    let quits = Settings {
+        on_x: OnX::Quit,
+        ..knows
+    };
+    assert_eq!(closes(new, true, true, false), Tell);
+    assert_eq!(closes(new, true, true, true), Hide, "the page is stuck");
+    assert_eq!(closes(knows, true, true, false), Hide);
+    assert_eq!(closes(quits, true, true, false), Quit);
+    assert_eq!(closes(knows, true, false, false), Quit, "no icon");
+    assert_eq!(closes(knows, false, true, false), Quit, "no profile");
+}
+
+#[test]
+fn counts_can_be_drawn() {
+    let white = |count| {
+        let picture = notify::badge(count);
+        assert_eq!(picture.len(), notify::BADGE * notify::BADGE * 4);
+        assert_eq!(picture[..4], [0; 4], "a circle, so the corner is empty");
+        picture.chunks(4).filter(|dot| *dot == [255; 4]).count()
+    };
+    assert_eq!(white(1), 8 * 16);
+    assert_eq!(white(8), 13 * 16);
+    assert_eq!(white(10), (12 + 5) * 9);
+    assert_eq!(white(10), white(u64::MAX));
+    let plain = vec![9; 64 * 64 * 4];
+    let dotted = notify::with_dot(&plain, 64);
+    assert_eq!(dotted.len(), plain.len());
+    assert!(dotted != plain);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_messages_and_settings_are_kept() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = open(&dir, &relays).await;
+    a.with(|e| e.create_community()).unwrap();
+    for text in ["one", "two", "three"] {
+        a.send(text).unwrap();
+    }
+    assert_eq!(notify::unread(&a).unwrap(), Unread::default(), "our own");
+    assert_eq!(Settings::load(&a), Settings::default());
+    let chosen = Settings {
+        sound: false,
+        shows: Shows::Nothing,
+        on_x: OnX::Quit,
+        ..Default::default()
+    };
+    chosen.save(&a).unwrap();
+    a.stop().await;
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute("UPDATE messages SET author = zeroblob(32)", [])
+        .unwrap();
+    db.execute("UPDATE messages SET late = 1 WHERE text = 'three'", [])
+        .unwrap();
+    drop(db);
+
+    let a = open(&dir, &relays).await;
+    assert_eq!(Settings::load(&a), chosen);
+    let found = notify::unread(&a).unwrap();
+    assert_eq!((found.count, found.text.as_str()), (3, "three"));
+    a.with(|e| e.read_up_to(found.last)).unwrap();
+    assert_eq!(
+        notify::unread(&a).unwrap().count,
+        1,
+        "it has its own notice"
+    );
+    a.with(|e| e.saw_late(found.last)).unwrap();
+    assert_eq!(notify::unread(&a).unwrap(), Unread::default());
+
+    // From a newer version, or damaged.
+    a.with(|e| e.save_settings(br#"{"on":false,"more":1}"#))
+        .unwrap();
+    let off = Settings {
+        on: false,
+        ..Default::default()
+    };
+    assert_eq!(Settings::load(&a), off);
+    a.with(|e| e.save_settings(b"?")).unwrap();
+    assert_eq!(Settings::load(&a), Settings::default());
+    a.stop().await;
 }

@@ -37,6 +37,8 @@ export type Home = {
   invites: Invite[];
   /** How many of our invites were cancelled because the group changed, until `sawCancelled`. */
   cancelled: number;
+  /** Other people's messages that they have not read. Not counted while they look at the chat. */
+  unread: number;
 };
 
 export type Line = {
@@ -83,6 +85,16 @@ export type Chat = {
   news: News | null;
 };
 
+export type Settings = {
+  /** Notifications as a whole. */
+  on: boolean;
+  sound: boolean;
+  shows: "nothing" | "who" | "message";
+  on_x: "keep" | "quit";
+  /** They were told that closing the window keeps the app running. Only the app changes this. */
+  knows_x: boolean;
+};
+
 export const getHome = () => invoke<Home>("home");
 /**
  * Reads the messages around one of them. Without `around`, reads the last ones. They have read
@@ -110,4 +122,16 @@ export const setUnsent = (any: boolean) => invoke<void>("unsent", { any });
 export const close = () => invoke<void>("close");
 /** They want to close the window, but a message is still unsent. */
 export const onClosing = (work: () => void) => listen("closing", work);
+/** The window was taken away, but the app keeps running. */
+export const onHidden = (work: () => void) => listen("hidden", work);
+/** The window is back, or they clicked a notification. */
+export const onShown = (work: () => void) => listen("shown", work);
+/** They clicked the X for the first time, and the app will keep running. */
+export const onKeeping = (work: () => void) => listen("keeping", work);
+export const keepRunning = () => invoke<void>("keep_running");
+export const quit = () => invoke<void>("quit");
+/** Whether they are looking at the chat, so there is no need to tell them about messages. */
+export const setUsing = (is: boolean) => invoke<void>("using", { is });
+export const getSettings = () => invoke<Settings | null>("saved_settings");
+export const changeSettings = (to: Settings) => invoke<void>("change_settings", { to });
 export const onChange = (work: () => void) => listen("changed", work);

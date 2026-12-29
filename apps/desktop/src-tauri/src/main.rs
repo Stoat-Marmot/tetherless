@@ -1,6 +1,9 @@
 //! The desktop app. The window asks for a few things by name, and this side does the work.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod notify;
+#[cfg(windows)]
+mod popup;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -9,16 +12,19 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
+    image::Image,
+    menu::{Menu, MenuItem},
+    tray::{TrayIcon, TrayIconBuilder},
     utils::config::WindowConfig,
     webview::NewWindowResponse,
 };
@@ -26,6 +32,8 @@ use tetherless_client::{Engine, Node};
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
 use tokio::sync::{Notify, broadcast::error::RecvError};
+
+use crate::notify::{Closes, Settings, Watch};
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
 
@@ -61,6 +69,64 @@ struct App {
     closing: Closing,
     shown: Mutex<Option<Shown>>,
     joining: Joining,
+    notices: Notices,
+}
+
+/// What it takes to tell them about messages while the chat is out of sight.
+#[derive(Default)]
+struct Notices {
+    /// Something changed, so look again.
+    look: Notify,
+    /// Whether they are looking at the chat. The page says so.
+    using: AtomicBool,
+    settings: Mutex<Settings>,
+    unread: AtomicU64,
+    /// The page was asked to say that closing keeps the app running.
+    told_x: AtomicBool,
+    clock: OnceLock<Clock>,
+    /// Why the last pop-up could not be shown.
+    broken: Mutex<Option<String>>,
+    #[cfg(windows)]
+    popups: OnceLock<popup::Popups>,
+}
+
+/// Our icon by the clock.
+struct Clock {
+    icon: TrayIcon,
+    /// Turns notifications on or off.
+    switch: MenuItem<tauri::Wry>,
+}
+
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Notices {
+    fn settings(&self) -> Settings {
+        *lock(&self.settings)
+    }
+
+    fn using(&self, is: bool) {
+        self.using.store(is, Relaxed);
+        self.look.notify_one();
+    }
+
+    fn show(&self, popup: &notify::Popup) {
+        #[cfg(windows)]
+        if let Some(popups) = self.popups.get() {
+            let shown = popups.show(popup);
+            *lock(&self.broken) = shown.err().map(|e| e.message());
+        }
+        #[cfg(not(windows))]
+        let _ = popup;
+    }
+
+    fn clear(&self) {
+        #[cfg(windows)]
+        if let Some(popups) = self.popups.get() {
+            popups.clear();
+        }
+    }
 }
 
 /// The invite that was just made, until they click Done. Its text never goes to the page or the disk.
@@ -135,7 +201,15 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
         Stage::Starting => problem("Opening your profile…"),
         Stage::Closed => problem("Closing…"),
         Stage::Failed(why) => problem(&format!("Tetherless could not start: {why}")),
-        Stage::Open(node) => view::home(node).map_err(|e| e.to_string())?,
+        Stage::Open(node) => {
+            let mut home = view::home(node).map_err(|e| e.to_string())?;
+            home.unread = app.notices.unread.load(Relaxed);
+            if let Some(why) = &*lock(&app.notices.broken) {
+                let text = format!("Windows could not show a notification. It says: {why}");
+                home.notices.push(text);
+            }
+            home
+        }
     })
 }
 
@@ -155,18 +229,24 @@ async fn messages(
 #[tauri::command]
 async fn saw_late(app: State<'_, App>, last: i64) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => node.with(|e| e.saw_late(last)).map_err(|e| e.to_string()),
-        _ => Ok(()),
+        Stage::Open(node) => node.with(|e| e.saw_late(last)).map_err(|e| e.to_string())?,
+        _ => return Ok(()),
     }
+    app.notices.look.notify_one();
+    Ok(())
 }
 
 /// The person has read every message up to number `last`. Nobody else is told.
 #[tauri::command]
 async fn read_up_to(app: State<'_, App>, last: i64) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => node.with(|e| e.read_up_to(last)).map_err(|e| e.to_string()),
-        _ => Ok(()),
+        Stage::Open(node) => node
+            .with(|e| e.read_up_to(last))
+            .map_err(|e| e.to_string())?,
+        _ => return Ok(()),
     }
+    app.notices.look.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -190,7 +270,7 @@ impl App {
     }
 
     fn shown(&self) -> MutexGuard<'_, Option<Shown>> {
-        self.shown.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.shown)
     }
 
     /// The text of the invite they are looking at, if it is this one.
@@ -203,6 +283,222 @@ impl App {
     fn forget(&self, id: &str) {
         self.shown().take_if(|shown| shown.id == id);
     }
+
+    /// Saves the settings with this change. If that fails, nothing changes.
+    async fn change(&self, work: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let changed = self.with(|node| {
+            let mut settings = self.notices.settings();
+            work(&mut settings);
+            settings.save(node)?;
+            Ok(settings)
+        });
+        *lock(&self.notices.settings) = changed.await?;
+        self.notices.look.notify_one();
+        Ok(())
+    }
+
+    fn closes(&self) -> Closes {
+        // If it is busy, it is open.
+        let open = self.stage.try_read();
+        let open = open.map_or(true, |stage| matches!(*stage, Stage::Open(_)));
+        let icon = self.notices.clock.get().is_some();
+        let told = self.notices.told_x.load(Relaxed);
+        notify::closes(self.notices.settings(), open, icon, told)
+    }
+}
+
+/// `None` until the profile is open.
+#[tauri::command]
+async fn saved_settings(app: State<'_, App>) -> Result<Option<Settings>, String> {
+    let open = matches!(*app.stage.read().await, Stage::Open(_));
+    Ok(open.then(|| app.notices.settings()))
+}
+
+#[tauri::command]
+async fn change_settings(app: State<'_, App>, to: Settings) -> Result<(), String> {
+    app.change(|settings| {
+        *settings = Settings {
+            // The page may have read this before they were told.
+            knows_x: settings.knows_x,
+            ..to
+        }
+    })
+    .await
+}
+
+/// Whether they are looking at the chat, in a window that they are using.
+#[tauri::command]
+fn using(app: State<'_, App>, is: bool) {
+    app.notices.using(is);
+}
+
+/// They know now that the app keeps running, so the window can go.
+#[tauri::command]
+async fn keep_running(app: State<'_, App>, window: WebviewWindow) -> Result<(), String> {
+    // If it cannot be saved, they are only told again next time.
+    let _ = app.change(|settings| settings.knows_x = true).await;
+    hide(window.app_handle());
+    Ok(())
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    leave(&app);
+}
+
+/// Takes the window away. The app keeps running.
+fn hide(app: &AppHandle) {
+    let state = app.state::<App>();
+    // Or what comes now would count as read, if the page did not notice.
+    let _ = app.emit("hidden", ());
+    state.notices.using(false);
+    state.notices.told_x.store(false, Relaxed);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+/// Brings the window back, at the chat.
+fn show(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("shown", ());
+    // The taskbar forgot the count.
+    app.state::<App>().notices.look.notify_one();
+}
+
+/// Ends the app, unless a message is unsent. Then it asks first.
+fn leave(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return app.exit(0);
+    };
+    if app.state::<App>().closing.now() {
+        let _ = window.destroy();
+    } else {
+        show(app);
+        let _ = app.emit("closing", ());
+    }
+}
+
+const TURN_OFF: &str = "Turn notifications off";
+const TURN_ON: &str = "Turn notifications on";
+
+/// Puts our icon by the clock.
+fn clock(app: &tauri::App) -> tauri::Result<Clock> {
+    let item = |id, text| MenuItem::with_id(app, id, text, true, None::<&str>);
+    let switch = item("switch", TURN_OFF)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &item("open", "Open Tetherless")?,
+            &switch,
+            &item("quit", "Quit")?,
+        ],
+    )?;
+    let mut icon = TrayIconBuilder::with_id("clock")
+        .tooltip("Tetherless")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show(app),
+            "quit" => leave(app),
+            _ => {
+                let app = app.clone();
+                async_runtime::spawn(async move {
+                    let turn = |settings: &mut Settings| settings.on = !settings.on;
+                    let _ = app.state::<App>().change(turn).await;
+                    // The page may be showing them.
+                    let _ = app.emit("changed", ());
+                });
+            }
+        });
+    if let Some(picture) = app.default_window_icon() {
+        icon = icon.icon(picture.clone());
+    }
+    Ok(Clock {
+        icon: icon.build(app)?,
+        switch,
+    })
+}
+
+/// Shows how many messages are unread, on the taskbar and by the clock.
+fn draw_count(app: &AppHandle, count: u64) {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("main") {
+        let size = notify::BADGE as u32;
+        let picture = (count > 0).then(|| Image::new_owned(notify::badge(count), size, size));
+        let _ = window.set_overlay_icon(picture);
+    }
+    let state = app.state::<App>();
+    let Some(clock) = state.notices.clock.get() else {
+        return;
+    };
+    let on = state.notices.settings().on;
+    let _ = clock.switch.set_text(if on { TURN_OFF } else { TURN_ON });
+    let Some(plain) = app.default_window_icon() else {
+        return;
+    };
+    let picture = match count {
+        0 => plain.clone(),
+        _ => Image::new_owned(
+            notify::with_dot(plain.rgba(), plain.width() as usize),
+            plain.width(),
+            plain.height(),
+        ),
+    };
+    let _ = clock.icon.set_icon(Some(picture));
+}
+
+/// Tells them about messages for as long as the profile is open.
+async fn tell(app: AppHandle) {
+    let state = app.state::<App>();
+    let notices = &state.notices;
+    let mut watch = Watch::default();
+    loop {
+        let unread = match &*state.stage.read().await {
+            Stage::Open(node) => notify::unread(node),
+            _ => return,
+        };
+        // If it cannot be read now, the window says what is wrong.
+        if let Ok(unread) = unread {
+            let using = notices.using.load(Relaxed);
+            let step = watch.step(&unread, using, notices.settings(), Instant::now());
+            if step.clear {
+                notices.clear();
+            }
+            let was_broken = lock(&notices.broken).is_some();
+            if let Some(popup) = &step.popup {
+                notices.show(popup);
+            }
+            let broken = lock(&notices.broken).is_some();
+            draw_count(&app, step.count);
+            if notices.unread.swap(step.count, Relaxed) != step.count || broken != was_broken {
+                let _ = app.emit("changed", ());
+            }
+            if step.popup.is_some() {
+                // Many can come at once, after being offline. One pop-up for all is enough.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        notices.look.notified().await;
+    }
+}
+
+/// So that what someone wrote cannot change what the pop-up is made of.
+#[cfg(any(windows, test))]
+fn escaped(text: &str) -> String {
+    let mut safe = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => safe.push_str("&amp;"),
+            '<' => safe.push_str("&lt;"),
+            '>' => safe.push_str("&gt;"),
+            _ => safe.push(c),
+        }
+    }
+    safe
 }
 
 /// Copies an invite. Windows keeps it out of its clipboard history, and does not send it to Microsoft
@@ -320,6 +616,7 @@ async fn start(app: AppHandle, engine: Result<Engine, String>) {
         *stage = match opened {
             Ok(node) => {
                 events = Some(node.events());
+                *lock(&state.notices.settings) = Settings::load(&node);
                 Stage::Open(node)
             }
             Err(why) => Stage::Failed(why),
@@ -328,12 +625,14 @@ async fn start(app: AppHandle, engine: Result<Engine, String>) {
     drop(stage);
     let _ = app.emit("changed", ());
     let Some(mut events) = events else { return };
+    async_runtime::spawn(tell(app.clone()));
     loop {
         match events.recv().await {
             Err(RecvError::Closed) => return,
             // After missing some, the window reads everything again anyway.
             Ok(_) | Err(RecvError::Lagged(_)) => {}
         }
+        state.notices.look.notify_one();
         let _ = app.emit("changed", ());
     }
 }
@@ -423,6 +722,7 @@ fn stop(app: &AppHandle, files: &Path) {
     let state = app.state::<App>();
     // Or it would wait for up to a minute.
     state.joining.stop.notify_waiters();
+    state.notices.clear();
     async_runtime::block_on(async {
         let last = std::mem::replace(&mut *state.stage.write().await, Stage::Closed);
         if let Stage::Open(node) = last {
@@ -447,14 +747,25 @@ fn main() {
             closing: Closing::default(),
             shown: Mutex::default(),
             joining: Joining::default(),
+            notices: Notices::default(),
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && !window.state::<App>().closing.now()
-            {
-                api.prevent_close();
-                let _ = window.emit("closing", ());
+            let WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            let app = window.state::<App>();
+            match app.closes() {
+                Closes::Quit if app.closing.now() => return,
+                Closes::Quit => {
+                    let _ = window.emit("closing", ());
+                }
+                Closes::Tell => {
+                    app.notices.told_x.store(true, Relaxed);
+                    let _ = window.emit("keeping", ());
+                }
+                Closes::Hide => hide(window.app_handle()),
             }
+            api.prevent_close();
         })
         .invoke_handler(tauri::generate_handler![
             home,
@@ -471,10 +782,26 @@ fn main() {
             cancel_invite,
             saw_cancelled,
             join,
-            stop_joining
+            stop_joining,
+            saved_settings,
+            change_settings,
+            using,
+            keep_running,
+            quit
         ])
         .setup(move |app| {
             window(app, window_files.clone())?;
+            let notices = &app.state::<App>().notices;
+            // Without the icon, closing the window ends the app.
+            if let Ok(icon) = clock(app) {
+                let _ = notices.clock.set(icon);
+            }
+            #[cfg(windows)]
+            if let Some(profile) = &ours {
+                let handle = app.handle().clone();
+                let popups = popup::Popups::new(profile, move || show(&handle));
+                let _ = notices.popups.set(popups);
+            }
             if let Some(profile) = ours {
                 std::thread::spawn(move || clear(&profile, &window_files));
             }

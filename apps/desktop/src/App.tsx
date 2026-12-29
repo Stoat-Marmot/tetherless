@@ -13,12 +13,16 @@ import {
   makeInvite,
   onChange,
   onClosing,
+  onHidden,
+  onKeeping,
+  onShown,
   type Person,
   readUpTo,
   sawCancelled,
   sawLate,
   send,
   setUnsent,
+  setUsing,
 } from "./api";
 import { arrivals } from "./arrivals";
 import { Dunes } from "./Dunes";
@@ -26,6 +30,7 @@ import { InvitePopup, Invites } from "./Invites";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
 import { refresher, watcher } from "./refresh";
+import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
 import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
 import { type Draft, isUnsent, writer } from "./write";
@@ -158,6 +163,11 @@ export function App() {
   const [again, setAgain] = useState(false);
   /** The chat is behind the page for making or joining a group. */
   const away = home?.group === "none" || (home?.group === "removed" && again);
+  const [settings, setSettings] = useState(false);
+  /** The chat is out of sight, so nothing in it can be read. */
+  const elsewhere = away || settings;
+  /** They clicked the X, and are told that the app keeps running. */
+  const [keeping, setKeeping] = useState(false);
   const [notes, setNotes] = useState<string[]>([]);
   const [news] = useState(() => arrivals());
   /** The invite they just made, and whether the list had it yet. */
@@ -326,18 +336,38 @@ export function App() {
   // the keyboard.
   useEffect(() => {
     const look = () => {
-      if (away) return reading.here(false);
+      const using = !elsewhere && document.hasFocus();
+      // If this fails, they are told about messages that they can already see.
+      void setUsing(using).catch(() => {});
+      if (elsewhere) return reading.here(false);
       reading.here(document.hasFocus());
       if (document.hasFocus()) void load(true);
     };
     look();
     addEventListener("focus", look);
     addEventListener("blur", look);
+    // The page may not notice that its window is gone, and then messages would count as read.
+    const hidden = onHidden(() => reading.here(false)).catch(() => undefined);
+    const shown = onShown(() => {
+      setSettings(false);
+      look();
+    }).catch(() => undefined);
     return () => {
       removeEventListener("focus", look);
       removeEventListener("blur", look);
+      void hidden.then((end) => end?.());
+      void shown.then((end) => end?.());
     };
-  }, [away, load, reading]);
+  }, [elsewhere, load, reading]);
+
+  useEffect(() => {
+    const stop = onKeeping(() => {
+      // Only one thing at a time in front of the chat.
+      setMade(undefined);
+      setKeeping(true);
+    }).catch(() => undefined);
+    return () => void stop.then((end) => end?.());
+  }, []);
 
   // Someone used it, or it was cancelled or ran out.
   const gone = made && home && !home.invites.some((invite) => invite.id === made.id);
@@ -378,6 +408,8 @@ export function App() {
       setClosing(true);
       // Nothing may be in front of the question.
       setAgain(false);
+      setSettings(false);
+      setKeeping(false);
       setMade(undefined);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
@@ -385,10 +417,10 @@ export function App() {
 
   // Whatever had the keyboard in front of the chat is gone, and it would be left nowhere.
   useEffect(() => {
-    if (away || document.activeElement !== document.body) return;
+    if (elsewhere || document.activeElement !== document.body) return;
     const next = document.querySelector<HTMLElement>(".notice.problem button") ?? list.current;
     next?.focus({ preventScroll: true });
-  }, [away]);
+  }, [elsewhere]);
 
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {
@@ -497,13 +529,19 @@ export function App() {
           back={home.group === "removed" ? () => setAgain(false) : undefined}
         />
       )}
+      {keeping && <KeepRunning done={() => setKeeping(false)} />}
       {made && <InvitePopup key={made.id} made={made} done={forget} />}
       <main className={`${members ? "" : "no-members"} ${away ? "away" : ""}`}>
         <nav className="panel side">
           <h1>Your group</h1>
           <h2>Text</h2>
-          <button className="channel" aria-current="page">
+          <button className="channel" aria-current={settings ? undefined : "page"} onClick={() => setSettings(false)}>
             <span aria-hidden="true">#</span> general
+            {!!home?.unread && (
+              <span className="count" aria-label={newBelow(home.unread)}>
+                {home.unread}
+              </span>
+            )}
           </button>
           <div className="me">
             <Picture name="You" />
@@ -512,9 +550,13 @@ export function App() {
               <span className="role">{home?.on_relay ? "Connected to a relay" : "Not connected to a relay"}</span>
             </span>
           </div>
+          <button className="plain open-settings" aria-pressed={settings} onClick={() => setSettings(!settings)}>
+            Settings
+          </button>
         </nav>
 
-        <section className="panel chat">
+        {settings && <SettingsPage done={() => setSettings(false)} />}
+        <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
             <h2># general</h2>
             <button className="toggle" aria-pressed={members} onClick={() => setMembers(!members)}>
