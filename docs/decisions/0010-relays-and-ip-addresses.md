@@ -20,7 +20,7 @@ One optional setting, off by default.
 | **On** | Only the relay |
 
 - With it on, the direct endpoint is not started and its ID is given to nobody.
-- It adds delay and lowers the limits for voice and screen sharing.
+- It adds delay and lowers the limit for screen sharing. Voice keeps the channel's bitrate.
 - It cannot make friends forget an address they have already seen.
 - People who want to hide their address from the relay too can use a VPN for the whole PC.
 

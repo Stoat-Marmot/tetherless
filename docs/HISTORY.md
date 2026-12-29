@@ -13,7 +13,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2026-12-26 | Tests that try random groups ([6](https://github.com/Stoat-Marmot/tetherless/pull/6)), large histories and damaged data ([7](https://github.com/Stoat-Marmot/tetherless/pull/7)) |
 | 2026-12-26 | Limits on stored messages ([8](https://github.com/Stoat-Marmot/tetherless/pull/8)), safer requests for missed messages ([9](https://github.com/Stoat-Marmot/tetherless/pull/9)), and a check before sending a message again when someone new could read it ([10](https://github.com/Stoat-Marmot/tetherless/pull/10)) |
 | 2026-12-26 | Documents say plainly what is built and what is planned ([11](https://github.com/Stoat-Marmot/tetherless/pull/11)). `/stats` shows connection quality and how fast messages are confirmed ([12](https://github.com/Stoat-Marmot/tetherless/pull/12)) |
-| 2026-12-27 | Fixes for what two audits of the whole app found ([13](https://github.com/Stoat-Marmot/tetherless/pull/13)) |
+| 2026-12-26 | Fixes for what two audits of the whole app found ([13](https://github.com/Stoat-Marmot/tetherless/pull/13)) |
 | 2026-12-27 | Tests for gaps found by breaking the code on purpose ([14](https://github.com/Stoat-Marmot/tetherless/pull/14)) |
 | 2026-12-28 | A first desktop window that can chat, without buttons for making or joining a group yet, and fixes for what a review of it found ([15](https://github.com/Stoat-Marmot/tetherless/pull/15)) |
 | 2026-12-28 | Messages are in the same order for everyone, late ones are marked, and older ones load as you scroll up. Profiles have a new format, so old test groups do not open ([17](https://github.com/Stoat-Marmot/tetherless/pull/17)) |
@@ -34,4 +34,6 @@ The bugs found along the way are listed in the [review checklist](REVIEW.md#when
 | Ordering messages by when they arrive | It is different on every PC ([0012](decisions/0012-message-order.md)) |
 | Internet time services | They see IP addresses, and ordinary internet time can be faked ([0008](decisions/0008-named-successor.md)) |
 | A VPN built into the app | It adds little over an ordinary VPN, and a gap would leak an address the user thinks is hidden ([0010](decisions/0010-relays-and-ip-addresses.md)) |
+| Blocking someone | This is for one group of friends. Removing someone is enough |
+| An overlay on top of games | Not wanted |
 | A second voice codec, or codec plugins | More code that reads untrusted data, for little gain ([0011](decisions/0011-replaceable-voice-codec.md)) |
