@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
 use rustls::{
     NamedGroup,
@@ -17,6 +17,8 @@ use tokio::time::timeout;
 
 const ALPN: &[u8] = b"tetherless/1";
 const CHANNEL_LABEL: &[u8] = b"tetherless/identity/0";
+/// Tells whoever connected that we will not have them, so they can stop waiting.
+const REFUSED: u32 = 1;
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
@@ -219,6 +221,19 @@ pub struct Quality {
 }
 
 impl Monitor {
+    /// Ends the connection, and tells the other side that it was on purpose.
+    pub fn refuse(&self) {
+        self.0.close(REFUSED.into(), b"");
+    }
+
+    /// Whether the other side ended it with `refuse`, and did not just go away.
+    pub fn was_refused(&self) -> bool {
+        matches!(
+            self.0.close_reason(),
+            Some(ConnectionError::ApplicationClosed(why)) if why.error_code == REFUSED.into()
+        )
+    }
+
     /// `None` if no route is in use right now.
     pub fn quality(&self) -> Option<Quality> {
         let paths = self.0.paths();
@@ -279,6 +294,9 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"");
+        // Closing again would replace why it ended, which `was_refused` needs.
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), b"");
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Contact, Engine, Event, Marks, Node};
+use tetherless_client::{Contact, Engine, Error, Event, Marks, Node};
 use tetherless_core::HeaderId;
 use tetherless_crypto::{Identity, Side};
 use tetherless_net::{Net, Relays};
@@ -233,4 +233,89 @@ async fn it_says_at_every_start_that_an_update_is_needed() {
         assert_eq!(said.matches("sent something").count(), 1, "{said}");
     }
     node.stop().await;
+}
+
+/// The two need different advice: get another invite, or ask them to open the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_cannot_join_is_told_why() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_bob_dir, bob) = all.pop().unwrap();
+    let (_dir, alice) = all.pop().unwrap();
+    let (_eve_dir, eve) = start(&relays).await;
+
+    let cancelled = alice.with(|e| e.create_invite()).unwrap();
+    let mark = cancelled.secret.fingerprint();
+    alice.with(|e| e.cancel_invite(&mark)).unwrap();
+    let answer = eve.join(&cancelled).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+
+    // Someone she knows gets further before the invite is looked at.
+    let id = bob.with(|e| e.me());
+    alice.with(|e| e.remove(id)).unwrap();
+    until("Bob knows", || bob.with(|e| !e.is_member(id))).await;
+    let answer = bob.join(&cancelled).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+
+    let good = alice.with(|e| e.create_invite()).unwrap();
+    alice.stop().await;
+    let answer = eve.join(&good).await;
+    assert!(matches!(answer, Err(Error::NoAnswer)), "{answer:?}");
+}
+
+/// Alice's app let Bob in, but the connection ended before his app knew. His invite is used up, and
+/// she would refuse him another one, since he is already a member.
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_can_be_finished_after_the_connection_ended() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let (_a_dir, alice) = start(&relays).await;
+    let (_b_dir, bob) = start(&relays).await;
+    alice.with(|e| e.create_community()).unwrap();
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    let package = bob.with(|e| e.start_join(&invite)).unwrap();
+    let id = bob.with(|e| e.me());
+    let asked = alice.with(|e| e.check_join(id, &invite.secret, &package));
+    alice.with(|e| e.admit(vec![asked.unwrap()])).unwrap();
+    assert!(alice.with(|e| e.is_member(id)) && !bob.with(|e| e.is_current()));
+
+    bob.join(&invite).await.unwrap();
+    alice.send("hello").unwrap();
+    until("it arrives", || texts(&bob) == ["hello"]).await;
+}
+
+/// Alice removes Dave while Carol's app is closed. He gave Carol's invite to someone, who uses it as
+/// soon as she is back, and before Alice's app can tell her.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_was_closed_hears_of_a_removal_before_letting_anyone_in() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 3).await;
+    let (_d_dir, dave) = all.pop().unwrap();
+    let (c_dir, carol) = all.pop().unwrap();
+    let (a_dir, alice) = all.pop().unwrap();
+    let ids = [&carol, &dave].map(|n| n.with(|e| e.me()));
+    alice.with(|e| e.set_admins(vec![ids[0]])).unwrap();
+    until("Carol is an admin", || {
+        carol.with(|e| e.create_invite()).is_ok()
+    })
+    .await;
+    let invite = carol.with(|e| e.create_invite()).unwrap();
+    carol.stop().await;
+    alice.with(|e| e.remove(ids[1])).unwrap();
+    alice.stop().await;
+
+    let (_e_dir, eve) = start(&relays).await;
+    let open = async |dir: &TempDir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        Node::start(engine, Relays::Test(relays.clone()))
+            .await
+            .unwrap()
+    };
+    let carol = open(&c_dir).await;
+    let (answer, _alice) = tokio::join!(eve.join(&invite), async {
+        sleep(Duration::from_secs(3)).await;
+        open(&a_dir).await
+    });
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+    assert_eq!(carol.with(|e| e.roster().unwrap().members().len()), 2);
 }

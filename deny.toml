@@ -37,6 +37,9 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "dtoa-short" },
     { allow = ["MPL-2.0"], crate = "option-ext" },
     { allow = ["MPL-2.0"], crate = "selectors" },
+    # The clipboard on Windows. This licence asks for nothing in a program that is already built.
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
     # Both place no conditions on use.
     { allow = ["blessing", "WTFPL"], crate = "sqlcipher-src" },
 ]

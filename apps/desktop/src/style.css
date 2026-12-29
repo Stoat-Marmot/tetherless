@@ -4,6 +4,7 @@
   --text: #1b1433;
   --soft: #544b70;
   --panel: rgb(255 255 255 / 0.95);
+  --solid: #fff;
   --border: rgb(40 20 80 / 0.16);
   --hover: rgb(40 20 80 / 0.07);
   --field: #f1edf9;
@@ -36,6 +37,7 @@
     --text: #fff;
     --soft: #c3bcdc;
     --panel: rgb(17 11 38 / 0.95);
+    --solid: #110b26;
     --border: rgb(255 255 255 / 0.12);
     --hover: rgb(255 255 255 / 0.08);
     --field: #241a47;
@@ -132,6 +134,123 @@ main {
 
 main.no-members {
   grid-template-columns: 200px minmax(0, 1fr);
+}
+
+/* It keeps its size, so the chat stays where it was. */
+main.away {
+  visibility: hidden;
+}
+
+.start {
+  position: fixed;
+  z-index: 1;
+  inset: 12px;
+  display: grid;
+  place-items: center;
+}
+
+.card,
+.card form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.card {
+  width: min(440px, 100%);
+  max-height: 100%;
+  padding: 24px;
+  overflow-y: auto;
+}
+
+.card h1 {
+  font-size: 20px;
+  padding: 0;
+  border: 0;
+}
+
+.card .error {
+  flex: none;
+  padding: 0;
+}
+
+.card .error:empty,
+.card .ok:empty {
+  display: none;
+}
+
+.card textarea {
+  flex: none;
+  height: 88px;
+  field-sizing: fixed;
+  border-color: var(--soft);
+  font: 13px/1.4 Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.soft {
+  color: var(--soft);
+  font-size: 13px;
+}
+
+.ok {
+  color: var(--direct);
+  font-weight: 600;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+button.main,
+button.plain,
+.pick {
+  padding: 10px 16px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+}
+
+button.main {
+  font-weight: 600;
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+button.plain {
+  border-color: var(--soft);
+}
+
+.pick {
+  padding: 14px 16px;
+  text-align: left;
+  border-color: var(--border);
+  background: var(--field);
+}
+
+.pick b {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+dialog {
+  margin: auto;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  /* Not see-through, or the chat behind it makes it hard to read. */
+  background: var(--solid);
+}
+
+/* Otherwise it would show while closed. */
+dialog:not([open]) {
+  display: none;
+}
+
+dialog::backdrop {
+  background: rgb(8 4 22 / 0.6);
 }
 
 @media (max-width: 800px) {
@@ -306,10 +425,14 @@ main.no-members {
   background: var(--field);
 }
 
-.notice.late button,
-.notice.closing button {
+.notice button {
   margin-left: 8px;
   text-decoration: underline;
+}
+
+.notice p + button {
+  margin-left: 0;
+  padding: 4px 0 0;
 }
 
 /* Keeps a short chat at the bottom, beside the box you write in. */
@@ -431,6 +554,43 @@ textarea::placeholder {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.about::first-letter {
+  text-transform: uppercase;
+}
+
+.invites {
+  padding: 10px 6px;
+}
+
+.invites > button {
+  width: 100%;
+}
+
+.invites .error {
+  padding: 8px 0 0;
+}
+
+.invites .error:empty {
+  display: none;
+}
+
+.invites h2 {
+  padding-left: 0;
+}
+
+.members .invites li {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--field);
+}
+
+.invites li button {
+  padding: 2px 0;
+  text-decoration: underline;
 }
 
 .link {

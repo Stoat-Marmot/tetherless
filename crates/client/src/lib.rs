@@ -10,7 +10,7 @@ pub mod stats;
 use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
-pub use engine::{Contact, Engine, Event, Item, Late, Message, News, Page, PostId};
+pub use engine::{Contact, Engine, Event, Item, Late, Message, News, Page, PostId, Unused};
 pub use node::Node;
 pub use stats::Stats;
 pub use tetherless_store::Marks;
@@ -29,8 +29,14 @@ pub enum Error {
     Denied(#[from] Denied),
     #[error(transparent)]
     Net(#[from] tetherless_net::Error),
-    #[error("the inviter did not let us in, or went offline")]
+    #[error("the inviter's app answered, but did not let you in")]
     NotAdmitted,
+    #[error("the inviter's app says that this invite was used or cancelled")]
+    Refused,
+    #[error("the inviter's app did not answer")]
+    NoAnswer,
+    #[error("the invite has expired")]
+    Expired,
     #[error("no single member matches that")]
     UnknownPerson,
     #[error("the profile is damaged")]

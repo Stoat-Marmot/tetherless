@@ -1,6 +1,7 @@
 // Opens the built page in the Edge or Chrome that is already on this PC, and tells it what to do.
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -21,11 +22,11 @@ const PLACES = [
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const root = join(import.meta.dirname, "../..");
 
-export type Setup = { count?: number; read?: number; front?: boolean; fail?: string[]; height?: number };
+export type Setup = { count?: number; read?: number; front?: boolean; fail?: string[]; height?: number; group?: "none" | "removed" };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
 
-export async function start() {
-  const path = PLACES.find((place) => place && existsSync(place));
+export async function start(place?: string) {
+  const path = place ?? PLACES.find((place) => place && existsSync(place));
   // Not skipped, or these tests could stop running without anyone noticing.
   if (!path) throw new Error("These tests need Edge or Chrome. BROWSER_PATH can say where it is.");
   const folder = mkdtempSync(join(tmpdir(), "tetherless-page-test-"));
@@ -64,9 +65,10 @@ export async function start() {
   let next = 1;
   let stopped: Error | undefined;
   const waiting = new Map<number, { done: (value: any) => void; fail: (why: Error) => void }>();
-  const socket = await new Promise<WebSocket>((done, fail) => {
+  let timer: NodeJS.Timeout | undefined;
+  const opened = new Promise<WebSocket>((done, fail) => {
     let said = "";
-    const timer = setTimeout(() => fail(new Error(`The browser did not start: ${said}`)), 30_000);
+    timer = setTimeout(() => fail(new Error(`The browser did not start: ${said}`)), 30_000);
     browser.on("error", fail);
     browser.on("exit", () => {
       const why = new Error(`The browser stopped: ${said}`);
@@ -85,6 +87,14 @@ export async function start() {
       socket.onopen = () => done(socket);
       socket.onerror = () => fail(new Error("The browser does not answer"));
     });
+  });
+  const socket = await opened.catch(async (why) => {
+    // Or the tests would wait for these for ever, instead of saying what is wrong.
+    clearTimeout(timer);
+    browser.kill();
+    server.close();
+    await rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+    throw why;
   });
 
   const problems: { session: string; text: string }[] = [];
@@ -145,7 +155,7 @@ export async function start() {
           await sleep(25);
         }
       }
-      await until(`document.querySelector("li[data-number]")`);
+      await until(`document.querySelector("li[data-number]") && (${setup.group !== "none"} || document.querySelector(".start"))`);
       return {
         get,
         until,
@@ -163,8 +173,22 @@ export async function start() {
             await ask("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
           }
         },
+        /** What a person can see and click, by the words on it. */
+        async press(words: string) {
+          const button = `[...document.querySelectorAll("dialog button, .start button, main:not(.away) button")]
+            .find((b) => b.innerText.trim().startsWith(${JSON.stringify(words)}))`;
+          await until(button);
+          await this.click(button);
+        },
+        async key(key: string, code: number) {
+          for (const type of ["keyDown", "keyUp"]) {
+            await ask("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code });
+          }
+        },
+        /** Types where the keyboard is. */
+        type: (text: string) => ask("Input.insertText", { text }),
         async write(text: string) {
-          await get(`document.querySelector("textarea").focus()`);
+          await get(`document.querySelector("main textarea").focus()`);
           await ask("Input.insertText", { text });
           for (const type of ["keyDown", "keyUp"]) {
             await ask("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
@@ -186,7 +210,7 @@ export async function start() {
       }
       socket.close();
       server.close();
-      rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+      await rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
     },
   };
 }

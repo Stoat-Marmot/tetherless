@@ -10,6 +10,14 @@ fn main() {
         "send",
         "unsent",
         "close",
+        "make_group",
+        "invite",
+        "copy_invite",
+        "forget_invite",
+        "cancel_invite",
+        "saw_cancelled",
+        "join",
+        "stop_joining",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(ours))
         .expect("the window's settings are valid");

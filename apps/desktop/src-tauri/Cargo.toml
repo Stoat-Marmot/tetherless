@@ -20,10 +20,12 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 serde.workspace = true
 tauri = { version = "2", features = [] }
 tetherless-client = { path = "../../../crates/client" }
 tetherless-core = { path = "../../../crates/core" }
+tetherless-crypto = { path = "../../../crates/crypto" }
 tetherless-net = { path = "../../../crates/net" }
 tokio = { version = "1", features = ["sync"] }
 

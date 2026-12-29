@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "All the window may do: read the chat, send a message, note which ones were seen, say if a message is still unsent, close, and hear that something changed.",
+  "description": "All the window may do: read the chat, send a message, note which ones were seen, say if a message is still unsent, close, make a group, invite people and cancel that, join with an invite, and hear that something changed.",
   "windows": ["main"],
-  "permissions": ["allow-home", "allow-messages", "allow-saw-late", "allow-read-up-to", "allow-send", "allow-unsent", "allow-close", "core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": ["allow-home", "allow-messages", "allow-saw-late", "allow-read-up-to", "allow-send", "allow-unsent", "allow-close", "allow-make-group", "allow-invite", "allow-copy-invite", "allow-forget-invite", "allow-cancel-invite", "allow-saw-cancelled", "allow-join", "allow-stop-joining", "core:event:allow-listen", "core:event:allow-unlisten"]
 }

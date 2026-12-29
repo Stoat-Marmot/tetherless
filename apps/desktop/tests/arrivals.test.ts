@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Home, Person } from "../src/api.ts";
+import { arrivals } from "../src/arrivals.ts";
+import { until } from "../src/words.ts";
+
+const person = (id: string, invited_by: string | null = null) => ({ id, name: id, you: id === "me", invited_by }) as Person;
+const home = (group: Home["group"], ...people: Person[]) => ({ group, people }) as Home;
+const [me, sam, ann] = [person("me"), person("sam", "You"), person("ann", "sam")];
+
+test("what was so when the window opened is not news", () => {
+  const news = arrivals();
+  assert.deepEqual(news(home("unknown")), []);
+  assert.deepEqual(news(home("in", me, sam)), []);
+  assert.deepEqual(news(home("in", me, sam)), []);
+});
+
+test("it says who joined and who invited them", () => {
+  const news = arrivals();
+  news(home("in", me));
+  const told = news(home("in", me, sam, ann, person("bo")));
+  assert.deepEqual(told, ["sam joined. You invited them.", "ann joined. sam invited them.", "bo joined."]);
+  assert.deepEqual(news(home("in", me, sam)), [], "nobody joined");
+  assert.deepEqual(news(home("unknown")), []);
+  assert.deepEqual(news(home("in", me, sam)), []);
+});
+
+test("it says what happened to us, and not that everyone else joined", () => {
+  const news = arrivals();
+  news(home("none"));
+  assert.match(news(home("in", me))[0]!, /group is ready/);
+  const joined = arrivals();
+  joined(home("none"));
+  const told = joined(home("in", me, sam, ann));
+  assert.equal(told.length, 1);
+  assert.match(told[0]!, /from now on/);
+  assert.deepEqual(joined(home("removed", sam, ann)), []);
+  assert.match(joined(home("in", me, sam, ann))[0]!, /back in the group/);
+});
+
+test("an invite says on which day it ends", () => {
+  const at = (days: number) => {
+    const date = new Date();
+    date.setHours(12, 0, 0, 0);
+    date.setDate(date.getDate() + days);
+    return until(date.getTime() / 1000);
+  };
+  assert.match(at(0), /today$/);
+  assert.match(at(1), /tomorrow$/);
+  assert.doesNotMatch(at(3), /today|tomorrow/);
+});

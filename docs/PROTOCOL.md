@@ -156,6 +156,11 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 
 ## Invites and contacts
 - An invite is single-use, expires after 24 hours, and names the inviter's identity, relay-only endpoint and relay. The inviter's app must be open when it is used.
+- The inviter's profile keeps only a fingerprint of the invite and when it expires. They can see which of theirs are unused, and cancel them.
+- When someone is removed, each owner's and admin's app cancels all its unused invites as soon as it learns of it, since that person may still have one. Invites made after that still work. An app that is added back also cancels its own.
+- An app that was closed or asleep may not know of a removal yet. So before it lets anyone in, it hears from every other member what happened, or waits until it has been on a relay for 10 seconds. One member is not enough, since that could be the person who was removed.
+- The inviter's app says so if it refuses an invite, and that looks different from an app that is not open. Its profile no longer knows whether the invite was used or cancelled, so there is one message for both.
+- If the connection ends after someone was let in but before they knew, they can finish with the same invite.
 - A new person sends the invite secret only after the inviter has proved who they are.
 - Each side of a connection signs a secret exported from that connection's TLS session, which ties the person to the connection.
 - Contacts are verified by comparing a 60-digit safety number.
@@ -181,7 +186,17 @@ Message keys must never be used twice, which an old copy of a profile could do.
 
 ## Desktop app (M2a)
 
-A first window exists. It can chat in a group that the command-line client made or joined. The rest of this section is still planned.
+A first window exists. It can make or join a group, invite people and chat. The rest of this section is still planned.
+
+### Making and joining a group
+This is built.
+
+- Making a group asks once more first, in case someone meant to join one.
+- An invite is copied for you. Windows is told to keep it out of its clipboard history and not to send it to your other devices. Its text never goes to the page inside the window, and is forgotten once you click Done.
+- Unused invites are listed with when they end and a button to cancel each. If they were cancelled because someone was removed, the window says so.
+- Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
+- Someone who was removed keeps their history, and gets a button to use a new invite.
+- Comparing safety numbers, removing people and choosing admins still need the command-line client.
 
 ### Message order and late messages
 The order, marking late messages, loading older ones and [showing what is new](#what-is-new) are built. Still to come:

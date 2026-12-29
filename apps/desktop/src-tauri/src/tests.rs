@@ -7,10 +7,16 @@ use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
 use tetherless_client::{Engine, Marks, Node};
+use tetherless_crypto::Invite;
 use tetherless_net::Relays;
-use tokio::time::sleep;
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
-use crate::view::{Chat, Link, PAGE, State, home};
+use crate::view::{self, Chat, Group, Link, PAGE, State, home};
+
+const SHORT: Duration = Duration::from_millis(500);
 
 fn chat(node: &Node, around: Option<i64>) -> Result<Chat, tetherless_client::Error> {
     crate::view::chat(node, around, 0)
@@ -266,6 +272,146 @@ async fn a_failing_clean_up_is_shown() {
     a.stop().await;
 }
 
+/// The buttons, from making a group to coming back after being removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn inviting_and_joining() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let a = open(&at_a, &relays).await;
+    let b = open(&at_b, &relays).await;
+    assert_eq!(home(&a).unwrap().group, Group::None);
+    assert!(!home(&a).unwrap().can_invite);
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    let alone = home(&a).unwrap();
+    assert_eq!((alone.group, alone.can_invite), (Group::In, true));
+    assert!(alone.invites.is_empty());
+
+    let (first, _) = view::invite(&a).unwrap();
+    let (second, text) = view::invite(&a).unwrap();
+    assert_ne!(first.id, second.id);
+    let listed = home(&a).unwrap().invites;
+    assert_eq!(listed, [first.clone(), second.clone()]);
+    let all = serde_json::to_string(&home(&a).unwrap()).unwrap();
+    assert!(!all.contains(&text), "the page never gets it");
+    view::cancel_invite(&a, &first.id).unwrap();
+    view::cancel_invite(&a, &first.id).unwrap();
+    assert_eq!(home(&a).unwrap().invites, [second]);
+
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("a sees them", || home(&a).unwrap().people.len() == 2).await;
+    let seen = home(&a).unwrap();
+    assert!(seen.invites.is_empty(), "it was used");
+    assert_eq!(seen.people[1].invited_by.as_deref(), Some("You"));
+    assert!(!seen.people[1].checked);
+    let joined = home(&b).unwrap();
+    assert_eq!((joined.group, joined.can_invite), (Group::In, false));
+    assert_eq!(
+        joined.people[0].invited_by,
+        Some(joined.people[1].id.clone())
+    );
+    let refused = view::why_not(&view::invite(&b).unwrap_err());
+    assert!(refused.contains("Only the owner and admins"));
+
+    // A removal cancels what is left, and says so until they have seen it.
+    view::invite(&a).unwrap();
+    let bob = b.with(|e| e.me());
+    a.with(|e| e.set_verified(bob, true)).unwrap();
+    assert!(home(&a).unwrap().people[1].checked);
+    a.with(|e| e.remove(bob)).unwrap();
+    let after = home(&a).unwrap();
+    assert_eq!((after.invites.len(), after.cancelled), (0, 1));
+    a.with(|e| e.saw_cancelled()).unwrap();
+    assert_eq!(home(&a).unwrap().cancelled, 0);
+    until("b is told", || home(&b).unwrap().group == Group::Removed).await;
+    let (_, text) = view::invite(&a).unwrap();
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    assert_eq!(home(&b).unwrap().group, Group::In);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Each of these needs something else from them, so no two may read the same.
+#[test]
+fn every_reason_for_not_joining_says_what_to_do() {
+    use tetherless_client::Error;
+    let bad = Invite::from_text("tetherless0:half").unwrap_err();
+    let why = |e: Error, on_relay| view::why_not_joined(&e, on_relay);
+    let expected = [
+        (why(bad.into(), true), "Copy the whole invite"),
+        (why(Error::Expired, true), "has expired"),
+        (why(Error::Refused, true), "already used or cancelled"),
+        (
+            why(Error::NoAnswer, true),
+            "open Tetherless, then click Join again",
+        ),
+        (
+            why(Error::NoAnswer, false),
+            "Check your internet connection",
+        ),
+        (why(Error::NotAdmitted, true), "could not let you in yet"),
+        (
+            why(tetherless_net::Error::UntrustedRelay.into(), true),
+            "does not trust",
+        ),
+        (why(Error::AlreadyInCommunity, true), "a different group"),
+    ];
+    for (i, (text, words)) in expected.iter().enumerate() {
+        assert!(text.contains(words), "{text}");
+        assert!(!text.contains("  "), "{text}");
+        assert!(expected[..i].iter().all(|(other, _)| other != text));
+    }
+}
+
+/// Joining can take a minute, and neither Stop nor closing the window may wait for that.
+#[tokio::test]
+async fn joining_can_be_stopped() {
+    let joining = crate::Joining::default();
+    let begun = Notify::new();
+    let forever = async {
+        begun.notify_one();
+        std::future::pending::<()>().await;
+    };
+    let stop = async {
+        begun.notified().await;
+        joining.stop.notify_waiters();
+    };
+    let (stopped, ()) = timeout(SHORT, async { tokio::join!(joining.run(forever), stop) })
+        .await
+        .expect("it waits");
+    assert_eq!(stopped, None);
+    // It does not remember that, and only one runs at a time.
+    assert_eq!(joining.run(async { 1 }).await, Some(1));
+    let _one = joining.one.lock().await;
+    assert!(timeout(SHORT, joining.run(async {})).await.is_err());
+
+    // Closing needs a real window, so this checks that it stops joining before it waits.
+    let code = include_str!("main.rs");
+    let (_, close) = code.split_once("\nfn stop(").unwrap();
+    let at = |words| close.find(words).unwrap();
+    assert!(at("joining.stop.notify_waiters()") < at("state.stage.write()"));
+}
+
+/// Windows must not keep it, and the page and the disk never get it.
+#[test]
+fn an_invite_stays_private() {
+    let main: String = include_str!("main.rs").split_whitespace().collect();
+    assert!(main.contains("SetExtWindows::exclude_from_monitoring(set)"));
+    assert_eq!(main.matches("clipboard.set()").count(), 1);
+    let made = view::Made {
+        invite: view::Invited {
+            id: "ab".into(),
+            number: 1,
+            expires: 2,
+        },
+        copied: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&made).unwrap(),
+        serde_json::json!({ "id": "ab", "number": 1, "expires": 2, "copied": true })
+    );
+}
+
 /// Anything more needs thought, so adding it must fail here first.
 #[test]
 fn the_window_may_do_very_little() {
@@ -280,6 +426,14 @@ fn the_window_may_do_very_little() {
             "allow-send",
             "allow-unsent",
             "allow-close",
+            "allow-make-group",
+            "allow-invite",
+            "allow-copy-invite",
+            "allow-forget-invite",
+            "allow-cancel-invite",
+            "allow-saw-cancelled",
+            "allow-join",
+            "allow-stop-joining",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
         ])
@@ -556,6 +710,7 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
     let seen = home(&c).unwrap();
     let problem = seen.problem.unwrap();
     assert!(!seen.can_write);
+    assert_eq!(seen.group, Group::In, "no button for a new invite");
     assert!(problem.contains("by itself") && !problem.contains("invite"));
     c.stop().await;
 }

@@ -248,7 +248,12 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
         "/remove" => node.with(|e| {
             let who = find(e, rest)?;
             e.remove(who)?;
-            Ok::<_, Error>(format!("Removed {}.", short(who)))
+            let cancelled = match e.cancelled_invites()? {
+                0 => "",
+                _ => " Your unused invites were cancelled, in case they have one.",
+            };
+            e.saw_cancelled()?;
+            Ok::<_, Error>(format!("Removed {}.{cancelled}", short(who)))
         })?,
         _ if word.starts_with('/') => "Unknown command. Type /help.".into(),
         _ => {

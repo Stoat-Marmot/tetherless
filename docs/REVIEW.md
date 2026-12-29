@@ -205,4 +205,11 @@ Fix it, add a test, and add a line here.
 | After "Keep open", what someone typed went nowhere until they clicked in the box | Try changes in the real app |
 | If the test browser crashed, the tests waited for it until their time limit | Stops halfway |
 | No test noticed if messages that moved up were checked in the wrong order, so some would not be marked as late | Break the code and see if a test fails |
+| Someone who was removed could still get in as a new person with an invite they had been given before | Is hostile |
+| An app that had been closed could let someone in with an invite from before a removal it had not heard of | Is old |
+| The first fix for that took the word of any member, and that could be the person who was removed. The test passed because everyone else was there too | Is hostile |
+| If the connection ended just after someone was let in, they could never finish joining | Stops halfway |
+| Joining gave the same error for a used invite and for a friend's app that was not open | Fails quietly |
+| If the test browser did not start, the tests never ended and did not say why | Stops halfway |
+| Cleaning up after a test browser that crashed could fail at random on Linux | Run it many times |
 | A random test failed by bad luck, because a short run never happened to do one of the things it counts | Run it many times |

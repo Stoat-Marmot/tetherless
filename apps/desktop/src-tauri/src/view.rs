@@ -2,10 +2,11 @@
 
 use serde::Serialize;
 use tetherless_client::{
-    Error, Node,
+    Error, Node, Unused,
     show::{printable, short},
 };
 use tetherless_core::{MemberId, Rank};
+use tetherless_net::Error as NetError;
 
 const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the disk full? It \
                               keeps trying.";
@@ -24,10 +25,46 @@ pub struct Home {
     pub problem: Option<String>,
     /// What is wrong at the moment. Each goes away once it works again.
     pub notices: Vec<String>,
+    pub group: Group,
     pub can_write: bool,
     pub on_relay: bool,
     /// Us first, then by rank.
     pub people: Vec<Person>,
+    /// For the owner and admins.
+    pub can_invite: bool,
+    /// Our own invites that nobody has used.
+    pub invites: Vec<Invited>,
+    /// How many of those were cancelled because the group changed, until they say they know.
+    pub cancelled: u64,
+}
+
+/// Whether this person is in a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    /// The profile is not open.
+    #[default]
+    Unknown,
+    None,
+    In,
+    /// They were removed, and can come back with a new invite.
+    Removed,
+}
+
+/// An unused invite. What is in it never goes to the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Invited {
+    pub id: String,
+    pub number: i64,
+    /// Seconds since 1970.
+    pub expires: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Made {
+    #[serde(flatten)]
+    pub invite: Invited,
+    pub copied: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +73,10 @@ pub struct Person {
     pub name: String,
     pub role: Option<&'static str>,
     pub you: bool,
+    /// They compared codes.
+    pub checked: bool,
+    /// Who let them in, if we know for certain.
+    pub invited_by: Option<String>,
     pub link: Link,
     /// Milliseconds there and back.
     pub ping: Option<u64>,
@@ -128,8 +169,10 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     let cannot_clean = node.cannot_clean();
     node.with(|e| {
         let me = e.me();
+        let mut group = Group::In;
         let problem = if e.roster().is_none() {
-            Some("You are not in a group yet. Buttons for making and joining one come next.")
+            group = Group::None;
+            Some("You are not in a group yet.")
         } else if e.will_be_added_back() {
             Some(
                 "The group was changed in two places at once, which left you out for now. You can \
@@ -137,6 +180,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                  happens by itself.",
             )
         } else if !e.is_member(me) {
+            group = Group::Removed;
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if e.is_old_copy() {
             Some(
@@ -161,6 +205,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             ));
         }
         let mut people = Vec::new();
+        let inviters = e.inviters();
         if let Some(roster) = e.roster() {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
@@ -176,6 +221,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                         _ => Some("admin"),
                     },
                     you: id == me,
+                    checked: e.is_verified(id)?,
+                    invited_by: match inviters.get(&id) {
+                        Some(by) => Some(name(e, *by)?),
+                        None => None,
+                    },
                     link: match (link, quality) {
                         (None, _) => Link::Off,
                         (Some(_), Some(q)) if !q.relay => Link::Direct,
@@ -186,7 +236,16 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 });
             }
         }
+        let can_invite = problem.is_none() && e.my_rank() != Rank::NONE;
+        let invites = match can_invite {
+            true => e.unused_invites()?.iter().map(listed).collect(),
+            false => Vec::new(),
+        };
         Ok(Home {
+            group,
+            can_invite,
+            invites,
+            cancelled: e.cancelled_invites()?,
             can_write: problem.is_none(),
             problem: problem.map(Into::into),
             notices,
@@ -194,6 +253,88 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             people,
         })
     })
+}
+
+/// The start of its fingerprint is enough to tell our own apart, and nobody can join with it.
+fn listed(unused: &Unused) -> Invited {
+    let id = unused.fingerprint[..8].iter();
+    Invited {
+        id: id.map(|b| format!("{b:02x}")).collect(),
+        number: unused.number,
+        expires: unused.expires,
+    }
+}
+
+/// Makes an invite. Also returns its text, which is never kept or shown to the page.
+pub fn invite(node: &Node) -> Result<(Invited, String), Error> {
+    node.with(|e| {
+        let invite = e.create_invite()?;
+        let mark = invite.secret.fingerprint();
+        let unused = e.unused_invites()?;
+        let made = unused.iter().find(|i| i.fingerprint == mark);
+        Ok((listed(made.ok_or(Error::Damaged)?), invite.to_text()))
+    })
+}
+
+/// Does nothing if it was used or has expired in the meantime.
+pub fn cancel_invite(node: &Node, id: &str) -> Result<(), Error> {
+    node.with(|e| {
+        let unused = e.unused_invites()?;
+        match unused.iter().find(|i| listed(i).id == id) {
+            Some(found) => e.cancel_invite(&found.fingerprint),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Why something other than joining did not work.
+pub fn why_not(error: &Error) -> String {
+    match error {
+        Error::Offline => {
+            "You are not connected to a relay yet, and an invite needs one. Try again \
+                           in a moment."
+                .into()
+        }
+        Error::NotAdmin => "Only the owner and admins can invite people.".into(),
+        Error::AlreadyInCommunity => "You are already in a group.".into(),
+        e if e.is_storage() => {
+            format!("This could not be saved. Is the disk full? The app says: {e}")
+        }
+        e => format!("This did not work: {e}"),
+    }
+}
+
+/// What to do about it is different for each, so they must not be mixed up.
+pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
+    let why = match error {
+        Error::Crypto(tetherless_crypto::Error::BadInvite) | Error::Net(NetError::BadAddress) => {
+            "This invite is not complete. Copy the whole invite and paste it again."
+        }
+        Error::Expired => "This invite has expired. Ask your friend for a new one.",
+        Error::Refused => {
+            "This invite was already used or cancelled. Ask your friend for a new one."
+        }
+        Error::NoAnswer if !on_relay => {
+            "You are not connected to a relay, so your friend's app cannot be reached. Check your \
+             internet connection, then click Join again. The invite still works."
+        }
+        Error::NoAnswer => {
+            "Your friend's app did not answer. Ask them to open Tetherless, then click Join again. \
+             The invite still works."
+        }
+        Error::NotAdmitted => {
+            "Your friend's app answered, but could not let you in yet. Wait a moment, then click \
+             Join again."
+        }
+        Error::Net(NetError::UntrustedRelay) => {
+            "This invite uses a relay that this app does not trust, so it cannot be used."
+        }
+        Error::AlreadyInCommunity => {
+            "This invite is for a different group. For now, the app can only be in one."
+        }
+        other => return why_not(other),
+    };
+    why.into()
 }
 
 /// Reads the last page. With `around`, reads that message with a page before it and a page after it,

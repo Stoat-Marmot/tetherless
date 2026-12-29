@@ -32,6 +32,15 @@ function page(name: string, setup: Setup, work: (page: Page) => Promise<void>) {
   });
 }
 
+test("a browser that does not start leaves nothing running", { timeout: 60_000 }, async () => {
+  const servers = () => process.getActiveResourcesInfo().filter((name) => name === "TCPServerWrap").length;
+  const before = servers();
+  // Node is a program too, but not a browser.
+  await assert.rejects(start(process.execPath), /The browser stopped/);
+  await sleep(100);
+  assert.equal(servers(), before);
+});
+
 // Otherwise the run would say nothing until its time limit.
 test("a browser that crashes ends the tests at once", { timeout: 60_000 }, async () => {
   const other = await start();
@@ -354,5 +363,134 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until("app.closed");
     await p.get("app.answer()");
     await p.until(`!app.unsent && !${notice("If you close now")}`);
+  });
+
+  const shows = (text: string) => `document.querySelector(".start, dialog")?.innerText.includes(${JSON.stringify(text)})`;
+
+  page("someone in no group can make one, after saying so twice", { group: "none" }, async (p) => {
+    await p.until(shows("Welcome to Tetherless"));
+    await p.press("Make a group");
+    await p.until(shows("Make a new group?"));
+    assert.ok(!(await p.get("app.asked")).includes("make_group"), "not yet");
+    await p.press("Back");
+    await p.press("Make a group");
+    await p.press("Make the group");
+    await p.until(notice("Your group is ready. Nobody else is in it yet."));
+    assert.equal(await p.get(`document.querySelector(".start")`), null);
+    assert.equal(await p.get(`document.activeElement.ariaLabel`), "Message");
+    await p.press("OK");
+    await p.until(`!${notice("Your group is ready")}`);
+  });
+
+  page("joining says what is wrong and keeps the invite", { group: "none" }, async (p) => {
+    await p.press("Join a group");
+    await p.press("Join");
+    await p.until(shows("Paste an invite first."));
+    assert.ok(!(await p.get("app.asked")).includes("join"));
+    await p.get(`(app.joins = "This invite has expired.", document.querySelector(".start textarea").focus())`);
+    await p.type("tetherless0:x");
+    await p.until(`!${shows("Paste an invite first.")}`);
+    await p.press("Join");
+    await p.until(shows("This invite has expired."));
+    assert.equal(await p.get(`document.querySelector(".start textarea").value`), "tetherless0:x");
+    await p.get("app.joins = true");
+    await p.key("Enter", 13);
+    await p.until(notice("You are in the group. You can see messages from now on, not older ones."));
+    assert.ok(await p.get(`document.querySelector(".members").innerText.includes("Owner, code not checked")`));
+    assert.ok(!(await p.get(`document.querySelector(".members").innerText`)).includes("Invite someone"));
+  });
+
+  page("joining can be stopped and tried again", { group: "none" }, async (p) => {
+    await p.press("Join a group");
+    await p.get(`app.joins = "wait"`);
+    await p.type("tetherless0:x");
+    await p.key("Enter", 13);
+    await p.until(shows("Joining…"));
+    await p.press("Stop");
+    await p.until(shows("Paste the invite your friend sent you."));
+    assert.equal(await p.get(`document.querySelector(".start .error").innerText`), "");
+    await p.get("app.joins = true");
+    await p.press("Join");
+    await p.until(notice("You are in the group."));
+  });
+
+  page("nothing counts as read behind the page for joining", { group: "removed", read: 299 }, async (p) => {
+    await p.press("Use a new invite");
+    await p.until(shows("Join a group"));
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 299);
+    await p.press("Back");
+    await p.until("app.read === 300");
+    await p.press("Use a new invite");
+    await p.type("tetherless0:x");
+    await p.press("Join");
+    await p.until(notice("You are back in the group."));
+  });
+
+  page("an invite is copied by the app, and its text never comes here", {}, async (p) => {
+    await p.get(`(app.can_invite = true, app.fire("changed"))`);
+    await p.press("Invite someone");
+    await p.until(shows("Invite copied"));
+    assert.ok(await p.get(shows("tomorrow")));
+    assert.equal(await p.get("app.copied"), "i1");
+    await p.get("app.copied = null");
+    await p.press("Copy again");
+    await p.until(shows("Copied."));
+    assert.equal(await p.get("app.copied"), "i1");
+    await p.key("Escape", 27);
+    await p.until(`!document.querySelector("dialog")`);
+    await p.until(`app.asked.includes("forget_invite")`);
+    const listed = `document.querySelector(".invites").innerText.includes("Invite 1")`;
+    await p.until(listed);
+    await p.press("Cancel");
+    await p.until(`!${listed}`);
+    assert.deepEqual(await p.get("app.invites"), []);
+  });
+
+  page("an invite that could not be copied says so", {}, async (p) => {
+    await p.get(`(app.can_invite = true, app.copies = false, app.fire("changed"))`);
+    await p.press("Invite someone");
+    await p.until(shows("It could not be copied."));
+    assert.ok(!(await p.get(shows("Invite copied"))));
+    await p.get("app.copies = true");
+    await p.press("Copy");
+    await p.until(shows("Invite copied"));
+    assert.ok(!(await p.get(shows("It could not be copied."))));
+    await p.press("Cancel this invite");
+    await p.until(`!document.querySelector("dialog") && app.invites.length === 0`);
+  });
+
+  page("an invite that was used closes its popup, and everyone hears who joined", {}, async (p) => {
+    await p.get(`(Object.assign(app, { can_invite: true, people: [app.person("me", { you: true })] }), app.fire("changed"))`);
+    await p.press("Invite someone");
+    await p.until(shows("Invite copied"));
+    // The list has it.
+    await p.until(`document.querySelector(".invites li")`);
+    await p.get(`(app.invites = [], app.people.push(app.person("4c1e 9a07", { invited_by: "You" })), app.fire("changed"))`);
+    await p.until(`!document.querySelector("dialog")`);
+    await p.until(notice("4c1e 9a07 joined. You invited them."));
+    assert.ok(await p.get(`document.querySelector(".members").innerText.includes("Invited by you")`));
+  });
+
+  page("cancelled invites are told about once", {}, async (p) => {
+    await p.get(`(app.cancelled = 2, app.fire("changed"))`);
+    await p.until(notice("your 2 unused invites were cancelled"));
+    await p.press("OK");
+    await p.until(`!${notice("unused invites were cancelled")}`);
+    assert.equal(await p.get("app.cancelled"), 0);
+  });
+
+  page("a popup does not hide the question about an unsent message", {}, async (p) => {
+    await p.get(`(app.can_invite = true, app.hold.add("send"), app.fire("changed"))`);
+    await p.write("hello");
+    await p.until("app.unsent");
+    await p.press("Invite someone");
+    await p.until(shows("Invite copied"));
+    await p.get(`app.fire("closing")`);
+    await p.until(notice("If you close now, it may be lost."));
+    assert.equal(await p.get(`document.querySelector("dialog")`), null);
+    await p.press("Keep open");
+    await p.until(`!${notice("If you close now")}`);
+    await p.get("app.answer()");
   });
 });
