@@ -1,5 +1,10 @@
 use std::{
+    cell::Cell,
     path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,7 +19,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::notify::{self, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes};
+use crate::again;
+use crate::notify::{
+    self, Change, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes,
+};
 use crate::view::{self, Chat, Group, Link, PAGE, State, home};
 
 const SHORT: Duration = Duration::from_millis(500);
@@ -570,6 +578,9 @@ fn closing_asks_once_if_something_is_unsent() {
     assert!(closing.now(), "or a stuck window could not be closed");
     closing.set(true);
     assert!(!closing.now(), "they kept it open, so it asks again");
+    // The X hides the window instead of answering. Hours later, this is a new question.
+    closing.forget();
+    assert!(!closing.now());
     closing.set(false);
     assert!(closing.now());
 
@@ -590,6 +601,9 @@ fn closing_asks_once_if_something_is_unsent() {
     let quit = "ifapp.state::<App>().closing.now(){let_=window.destroy();}\
                 else{show(app);let_=app.emit(\"closing\",());}";
     assert!(code.contains(quit), "the menu by the clock asks too");
+    let hide = code.split("fnhide(").nth(1).unwrap();
+    let hide = hide.split("window.hide()").next().unwrap();
+    assert!(hide.contains("state.closing.forget();"));
     assert!(include_str!("../../src/api.ts").contains("listen(\"closing\", work)"));
 }
 
@@ -888,6 +902,11 @@ fn a_popup_says_no_more_than_they_chose() {
         "an invite never goes there"
     );
     assert_eq!(crate::escaped("<a b=\"&\">"), "&lt;a b=\"&amp;\"&gt;");
+    // XML does not allow these, and one of them would stop the whole pop-up.
+    assert_eq!(
+        crate::escaped("a\u{ffff}\u{fffe}\u{0}\u{1b}b\t🎉"),
+        "ab\t🎉"
+    );
 }
 
 #[test]
@@ -938,7 +957,7 @@ async fn unread_messages_and_settings_are_kept() {
         a.send(text).unwrap();
     }
     assert_eq!(notify::unread(&a).unwrap(), Unread::default(), "our own");
-    assert_eq!(Settings::load(&a), Settings::default());
+    assert_eq!(Settings::load(&a).unwrap(), Settings::default());
     let chosen = Settings {
         sound: false,
         shows: Shows::Nothing,
@@ -955,7 +974,7 @@ async fn unread_messages_and_settings_are_kept() {
     drop(db);
 
     let a = open(&dir, &relays).await;
-    assert_eq!(Settings::load(&a), chosen);
+    assert_eq!(Settings::load(&a).unwrap(), chosen);
     let found = notify::unread(&a).unwrap();
     assert_eq!((found.count, found.text.as_str()), (3, "three"));
     a.with(|e| e.read_up_to(found.last)).unwrap();
@@ -967,15 +986,228 @@ async fn unread_messages_and_settings_are_kept() {
     a.with(|e| e.saw_late(found.last)).unwrap();
     assert_eq!(notify::unread(&a).unwrap(), Unread::default());
 
-    // From a newer version, or damaged.
-    a.with(|e| e.save_settings(br#"{"on":false,"more":1}"#))
-        .unwrap();
-    let off = Settings {
-        on: false,
+    // From a newer version, or damaged. What they may have turned off must not come back.
+    let read = |saved: &[u8]| {
+        a.with(|e| e.save_settings(saved)).unwrap();
+        Settings::load(&a).unwrap()
+    };
+    let usual = Settings::default();
+    assert_eq!(
+        read(br#"{"on":false,"more":1}"#),
+        Settings { on: false, ..usual }
+    );
+    let saved = br#"{"on":true,"sound":false,"shows":"code","on_x":"ask","knows_x":true}"#;
+    let kept = Settings {
+        sound: false,
+        shows: Shows::Nothing,
+        knows_x: true,
+        ..usual
+    };
+    assert_eq!(read(saved), kept);
+    assert_eq!(
+        read(br#"{"on":"at night"}"#),
+        Settings { on: false, ..usual }
+    );
+    assert_eq!(read(b"?"), Settings::UNKNOWN);
+    assert_eq!(read(b"[]"), Settings::UNKNOWN);
+    a.stop().await;
+}
+
+fn app(node: Node) -> crate::App {
+    crate::App {
+        stage: crate::RwLock::new(crate::Stage::Open(node)),
+        closing: Default::default(),
+        shown: Default::default(),
+        joining: Default::default(),
+        notices: Default::default(),
+    }
+}
+
+/// Changes can come from the page and from the menu by the clock at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_change_to_the_settings_does_not_undo_another() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let app = app(open(&dir, &relays).await);
+    // Not read yet, so the usual ones must not take the place of what is saved.
+    let quiet = Settings {
+        on_x: OnX::Quit,
         ..Default::default()
     };
-    assert_eq!(Settings::load(&a), off);
-    a.with(|e| e.save_settings(b"?")).unwrap();
-    assert_eq!(Settings::load(&a), Settings::default());
+    app.with(|node| quiet.save(node)).await.unwrap();
+    let nothing: Change = serde_json::from_str(r#"{"shows":"nothing","knows_x":true}"#).unwrap();
+    let silent: Change = serde_json::from_str(r#"{"sound":false}"#).unwrap();
+    let (one, two) = tokio::join!(
+        app.change(|s| nothing.make(s)),
+        app.change(|s| silent.make(s))
+    );
+    one.unwrap();
+    two.unwrap();
+    let both = Settings {
+        shows: Shows::Nothing,
+        sound: false,
+        ..quiet
+    };
+    assert_eq!(
+        app.notices.settings(),
+        both,
+        "and the page cannot set `knows_x`"
+    );
+    let saved = app.with(Settings::load).await.unwrap();
+    assert_eq!(saved, both);
+}
+
+/// Stands in for Windows.
+#[derive(Clone, Default)]
+struct Screen(Arc<Mutex<Vec<String>>>);
+
+impl notify::Popups for Screen {
+    fn show(&self, popup: &notify::Popup) -> Result<(), String> {
+        self.0.lock().unwrap().push(popup.title.clone());
+        Ok(())
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap().push("cleared".into());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_pops_up_until_it_is_read() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (a, b) = (open(&at_a, &relays).await, open(&at_b, &relays).await);
+    a.with(|e| e.create_community()).unwrap();
+    until("on a relay", || a.on_relay() && b.on_relay()).await;
+    let invite = a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite).await.unwrap();
+
+    let app = Arc::new(app(a));
+    let screen = Screen::default();
+    let seen = |what: &[&str]| *screen.0.lock().unwrap() == *what;
+    assert!(app.notices.popups.set(Box::new(screen.clone())).is_ok());
+    // What the taskbar says, and how often the page was told to look.
+    let (count, told) = (Arc::new(AtomicU64::new(99)), Arc::new(AtomicU64::new(0)));
+    let telling = tokio::spawn({
+        let (app, count, told) = (app.clone(), count.clone(), told.clone());
+        async move {
+            let draw = |now| count.store(now, Relaxed);
+            let changed = || {
+                told.fetch_add(1, Relaxed);
+            };
+            crate::tell(&app, draw, changed).await;
+        }
+    });
+    until("the first look", || count.load(Relaxed) == 0).await;
+
+    b.send("hi").unwrap();
+    until("the message is there", || {
+        // As the app does for every event.
+        app.notices.look.notify_one();
+        count.load(Relaxed) == 1
+    })
+    .await;
+    assert!(screen.0.lock().unwrap()[0].ends_with(" sent a message"));
+    assert_eq!(screen.0.lock().unwrap().len(), 1);
+    assert_eq!(told.load(Relaxed), 1);
+
+    // One that Windows could not show does not matter once everything is read.
+    *crate::lock(&app.notices.broken) = Some("why".into());
+    screen.0.lock().unwrap().clear();
+    app.with(|node| node.with(|e| e.read_up_to(i64::MAX)))
+        .await
+        .unwrap();
+    app.notices.look.notify_one();
+    until("it is gone", || count.load(Relaxed) == 0).await;
+    until("the page knows", || told.load(Relaxed) == 2).await;
+    assert!(seen(&["cleared"]));
+    assert_eq!(*crate::lock(&app.notices.broken), None);
+
+    // Nobody would take away one that comes while the app closes.
+    app.notices.end();
+    let late = notify::Popup {
+        title: "late".into(),
+        body: String::new(),
+        sound: false,
+    };
+    app.notices.show(&late);
+    assert!(seen(&["cleared", "cleared"]));
+
+    let last = std::mem::replace(&mut *app.stage.write().await, crate::Stage::Closed);
+    app.notices.look.notify_one();
+    timeout(Duration::from_secs(10), telling)
+        .await
+        .expect("it ends with the profile")
+        .unwrap();
+    let crate::Stage::Open(a) = last else {
+        panic!("it was open")
+    };
     a.stop().await;
+    b.stop().await;
+    // Only a real app can start it.
+    assert!(include_str!("main.rs").contains("tell(&teller.state::<App>(), draw, changed).await"));
+}
+
+/// Nothing else may happen for a long time, so it has to try again by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_look_is_tried_again() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let node = open(&dir, &relays).await;
+    node.with(|e| e.create_community()).unwrap();
+    let app = Arc::new(app(node));
+    // Opening it again would make the missing table.
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute_batch("ALTER TABLE messages RENAME TO away")
+        .unwrap();
+    let count = Arc::new(AtomicU64::new(99));
+    let telling = tokio::spawn({
+        let (app, count) = (app.clone(), count.clone());
+        async move { crate::tell(&app, |now| count.store(now, Relaxed), || {}).await }
+    });
+    sleep(SHORT).await;
+    assert_eq!(count.load(Relaxed), 99, "it cannot be read");
+    db.execute_batch("ALTER TABLE away RENAME TO messages")
+        .unwrap();
+    until("it looked again", || count.load(Relaxed) == 0).await;
+    telling.abort();
+}
+
+/// Opening the app again must bring back a window that the X took away.
+#[test]
+fn opening_it_again_shows_the_one_that_runs() {
+    use tetherless_client::Error;
+    let dir = TempDir::new().unwrap();
+    let at = dir.path();
+    let busy = || Err::<(), _>(Error::from(tetherless_store::Error::InUse));
+    let runs = std::thread::scope(|s| {
+        let answers = s.spawn(|| {
+            let started = Instant::now();
+            while !again::asked(at) && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            started.elapsed() < Duration::from_secs(10)
+        });
+        assert!(again::open(at, Duration::from_secs(20), busy).is_none());
+        answers.join().unwrap()
+    });
+    assert!(runs, "it was asked");
+
+    // Nobody answers, because it closed just then, or because something else has the profile open.
+    let tries = Cell::new(0);
+    let closed = || {
+        tries.set(tries.get() + 1);
+        if tries.get() == 1 { busy() } else { Ok(()) }
+    };
+    assert!(matches!(again::open(at, SHORT, closed), Some(Ok(()))));
+    assert!(matches!(again::open(at, SHORT, busy), Some(Err(e)) if e.in_use()));
+    assert!(!again::asked(at), "it leaves nothing behind");
+
+    // Other problems are not the running copy's.
+    let damaged = || Err::<(), _>(Error::Damaged);
+    let began = Instant::now();
+    assert!(matches!(
+        again::open(at, Duration::from_secs(20), damaged),
+        Some(Err(Error::Damaged))
+    ));
+    assert!(began.elapsed() < Duration::from_secs(5));
 }

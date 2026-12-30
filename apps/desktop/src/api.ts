@@ -133,5 +133,5 @@ export const quit = () => invoke<void>("quit");
 /** Says whether the window shows the chat and has the keyboard. Returns whether they are using the window. */
 export const setUsing = (chat: boolean, focus: boolean) => invoke<boolean>("using", { chat, focus });
 export const getSettings = () => invoke<Settings | null>("saved_settings");
-export const changeSettings = (to: Settings) => invoke<void>("change_settings", { to });
+export const changeSettings = (change: Partial<Settings>) => invoke<void>("change_settings", { change });
 export const onChange = (work: () => void) => listen("changed", work);

@@ -14,14 +14,14 @@ use windows::{
     core::{HSTRING, Result},
 };
 
-use crate::notify::Popup;
+use crate::notify::{self, Popup};
 
 /// What Windows knows us by.
 const APP: &str = "io.github.stoat-marmot.tetherless";
 /// There is only one pop-up at a time, and a new one takes its place.
 const TAG: &str = "messages";
 
-pub struct Popups {
+pub struct Windows {
     app: HSTRING,
     /// Another window may have another profile open, and must keep its own.
     group: HSTRING,
@@ -30,7 +30,7 @@ pub struct Popups {
     shown: Mutex<Option<ToastNotification>>,
 }
 
-impl Popups {
+impl Windows {
     /// Tells Windows our name and picture, which an installer would do otherwise. Then removes what a
     /// crash left.
     pub fn new(profile: &Path, clicked: impl Fn() + Send + Sync + 'static) -> Self {
@@ -53,11 +53,11 @@ impl Popups {
                 let _ = key.set_string("IconUri", icon);
             }
         }
-        popups.clear();
+        notify::Popups::clear(&popups);
         popups
     }
 
-    pub fn show(&self, popup: &Popup) -> Result<()> {
+    fn try_show(&self, popup: &Popup) -> Result<()> {
         let page = XmlDocument::new()?;
         page.LoadXml(&HSTRING::from(xml(popup)))?;
         let toast = ToastNotification::CreateToastNotification(&page)?;
@@ -73,9 +73,15 @@ impl Popups {
         *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(toast);
         Ok(())
     }
+}
+
+impl notify::Popups for Windows {
+    fn show(&self, popup: &Popup) -> std::result::Result<(), String> {
+        self.try_show(popup).map_err(|e| e.message())
+    }
 
     /// Also takes it out of Windows' list of notifications.
-    pub fn clear(&self) {
+    fn clear(&self) {
         if let Ok(list) = ToastNotificationManager::History() {
             // It fails if there is none.
             let _ = list.RemoveGroupWithId(&self.group, &self.app);

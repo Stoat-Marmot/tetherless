@@ -1,7 +1,10 @@
 // Whether they are using this window.
+import { inTime } from "./refresh.ts";
 
 /** How often to ask, in milliseconds. It has to be well under the time that a message takes to be read. */
 const EVERY = 1000;
+/** How long an answer may take. */
+const LIMIT = 3000;
 
 /**
  * Asks the app whether they are using the window, and tells `tell` at first and each time that changes. The
@@ -19,8 +22,8 @@ export function front(ask: () => Promise<boolean>, tell: (is: boolean) => void) 
   async function look() {
     const mine = ++asked;
     waiting = true;
-    // If this fails, they are told about messages that they can already see.
-    const now = await ask().catch(() => false);
+    // If this fails or takes too long, they are told about messages that they can already see.
+    const now = await inTime(ask(), LIMIT).catch(() => false);
     // Something happened since, so the answer may be old.
     if (mine !== asked) return;
     waiting = false;

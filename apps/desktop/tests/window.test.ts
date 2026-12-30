@@ -606,6 +606,37 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`${box(5)}.checked && !${box(6)}.checked`);
   });
 
+  page("a setting does not go back while it is being saved", {}, async (p) => {
+    const box = (n: number) => `document.querySelectorAll(".settings input")[${n}]`;
+    await p.press("Settings");
+    await p.until(box(0));
+    await p.get('app.hold.add("change_settings")');
+    await p.click(box(2));
+    await p.until("app.held.length === 1");
+    // A message comes. What the app would say now is from before the click.
+    await p.get("app.fire('changed')");
+    await sleep(300);
+    assert.ok(await p.get(`${box(2)}.checked`));
+    // By the clock, which the page has not heard of.
+    await p.get("(app.settings = { ...app.settings, on: false }, app.answer())");
+    await p.until('app.settings.shows === "nothing"');
+    await p.click(box(1));
+    await p.until("app.settings.sound === false");
+    assert.deepEqual(await p.get("[app.settings.on, app.settings.shows]"), [false, "nothing"]);
+    await p.until(`!${box(0)}.checked`);
+  });
+
+  page("an app that does not answer counts nothing as read", {}, async (p) => {
+    await p.until("app.using === true");
+    await p.get('app.hold.add("using")');
+    await p.until("app.held.length === 1");
+    await p.get("app.front = false");
+    await p.until(`document.body.classList.contains("behind")`);
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
   page("the first X says that the app keeps running", {}, async (p) => {
     await p.until("app.using === true");
     await p.get("app.fire('keeping')");

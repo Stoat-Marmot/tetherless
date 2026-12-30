@@ -7,8 +7,11 @@ export function SettingsPage({ done }: { done: () => void }) {
   const [error, setError] = useState("");
   /** Only the answer to the last question counts, or an older one could undo a click. */
   const turn = useRef(0);
+  /** How many changes are being saved. Until then, an answer could still be from before them. */
+  const saving = useRef(0);
 
   async function read() {
+    if (saving.current) return;
     const mine = ++turn.current;
     try {
       const now = await getSettings();
@@ -28,15 +31,16 @@ export function SettingsPage({ done }: { done: () => void }) {
   async function change(part: Partial<Settings>) {
     if (!settings) return;
     turn.current++;
-    const to = { ...settings, ...part };
-    setSettings(to);
+    saving.current++;
+    setSettings((now) => now && { ...now, ...part });
     setError("");
     try {
-      await changeSettings(to);
+      await changeSettings(part);
     } catch (why) {
       setError(`This could not be saved: ${why}`);
-      void read();
     }
+    saving.current--;
+    void read();
   }
 
   const tick = (name: "on" | "sound", words: string) => (

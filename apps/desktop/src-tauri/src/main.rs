@@ -1,6 +1,7 @@
 //! The desktop app. The window asks for a few things by name, and this side does the work.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod again;
 mod notify;
 #[cfg(windows)]
 mod popup;
@@ -33,7 +34,7 @@ use tetherless_crypto::Invite;
 use tetherless_net::Relays;
 use tokio::sync::{Notify, broadcast::error::RecvError};
 
-use crate::notify::{Closes, Settings, Watch};
+use crate::notify::{Change, Closes, Popups, Settings, Watch};
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
 
@@ -73,7 +74,6 @@ struct App {
 }
 
 /// What it takes to tell them about messages while the chat is out of sight.
-#[derive(Default)]
 struct Notices {
     /// Something changed, so look again.
     look: Notify,
@@ -88,14 +88,42 @@ struct Notices {
     #[cfg(not(windows))]
     focus: AtomicBool,
     settings: Mutex<Settings>,
+    /// Whether the settings are what was saved.
+    loaded: AtomicBool,
+    /// One change at a time, or two could undo each other.
+    changing: async_runtime::Mutex<()>,
     unread: AtomicU64,
     /// The page was asked to say that closing keeps the app running.
     told_x: AtomicBool,
     clock: OnceLock<Clock>,
     /// Why the last pop-up could not be shown.
     broken: Mutex<Option<String>>,
-    #[cfg(windows)]
-    popups: OnceLock<popup::Popups>,
+    popups: OnceLock<Box<dyn Popups>>,
+    /// The app is closing, so nobody would take away another pop-up.
+    ended: Mutex<bool>,
+}
+
+impl Default for Notices {
+    fn default() -> Self {
+        Self {
+            look: Notify::new(),
+            chat: AtomicBool::default(),
+            using: AtomicBool::default(),
+            #[cfg(windows)]
+            window: OnceLock::new(),
+            #[cfg(not(windows))]
+            focus: AtomicBool::default(),
+            settings: Mutex::new(Settings::UNKNOWN),
+            loaded: AtomicBool::default(),
+            changing: async_runtime::Mutex::new(()),
+            unread: AtomicU64::default(),
+            told_x: AtomicBool::default(),
+            clock: OnceLock::new(),
+            broken: Mutex::default(),
+            popups: OnceLock::new(),
+            ended: Mutex::default(),
+        }
+    }
 }
 
 /// Our icon by the clock.
@@ -139,21 +167,32 @@ impl Notices {
         }
     }
 
-    fn show(&self, popup: &notify::Popup) {
-        #[cfg(windows)]
-        if let Some(popups) = self.popups.get() {
-            let shown = popups.show(popup);
-            *lock(&self.broken) = shown.err().map(|e| e.message());
+    /// Reads the settings if that has not worked yet.
+    fn load(&self, node: &Node) -> Result<(), tetherless_client::Error> {
+        if !self.loaded.load(Relaxed) {
+            *lock(&self.settings) = Settings::load(node)?;
+            self.loaded.store(true, Relaxed);
         }
-        #[cfg(not(windows))]
-        let _ = popup;
+        Ok(())
+    }
+
+    fn show(&self, popup: &notify::Popup) {
+        let ended = lock(&self.ended);
+        if let Some(popups) = self.popups.get().filter(|_| !*ended) {
+            *lock(&self.broken) = popups.show(popup).err();
+        }
     }
 
     fn clear(&self) {
-        #[cfg(windows)]
         if let Some(popups) = self.popups.get() {
             popups.clear();
         }
+    }
+
+    /// Takes away the last pop-up. No more come after this.
+    fn end(&self) {
+        *lock(&self.ended) = true;
+        self.clear();
     }
 }
 
@@ -197,6 +236,11 @@ struct Closing {
 impl Closing {
     fn set(&self, unsent: bool) {
         self.unsent.store(unsent, Relaxed);
+        self.asked.store(false, Relaxed);
+    }
+
+    /// The window is out of sight, so they are not answering. The next time, it asks again.
+    fn forget(&self) {
         self.asked.store(false, Relaxed);
     }
 
@@ -314,7 +358,10 @@ impl App {
 
     /// Saves the settings with this change. If that fails, nothing changes.
     async fn change(&self, work: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let _one = self.notices.changing.lock().await;
         let changed = self.with(|node| {
+            // Or this would replace settings that nobody has seen.
+            self.notices.load(node)?;
             let mut settings = self.notices.settings();
             work(&mut settings);
             settings.save(node)?;
@@ -335,23 +382,17 @@ impl App {
     }
 }
 
-/// `None` until the profile is open.
+/// `None` until the profile is open and they could be read.
 #[tauri::command]
 async fn saved_settings(app: State<'_, App>) -> Result<Option<Settings>, String> {
     let open = matches!(*app.stage.read().await, Stage::Open(_));
-    Ok(open.then(|| app.notices.settings()))
+    let known = open && app.notices.loaded.load(Relaxed);
+    Ok(known.then(|| app.notices.settings()))
 }
 
 #[tauri::command]
-async fn change_settings(app: State<'_, App>, to: Settings) -> Result<(), String> {
-    app.change(|settings| {
-        *settings = Settings {
-            // The page may have read this before they were told.
-            knows_x: settings.knows_x,
-            ..to
-        }
-    })
-    .await
+async fn change_settings(app: State<'_, App>, change: Change) -> Result<(), String> {
+    app.change(|settings| change.make(settings)).await
 }
 
 /// Whether they are using our window. `chat` is whether it shows the chat, and `focus` whether the page
@@ -388,6 +429,7 @@ fn hide(app: &AppHandle) {
     let _ = app.emit("hidden", ());
     state.notices.chat.store(false, Relaxed);
     state.notices.check_using();
+    state.closing.forget();
     state.notices.told_x.store(false, Relaxed);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
@@ -404,6 +446,18 @@ fn show(app: &AppHandle) {
     let _ = app.emit("shown", ());
     // The taskbar forgot the count.
     app.state::<App>().notices.look.notify_one();
+}
+
+/// They opened the app again, and expect to see it.
+fn show_when_asked(app: &AppHandle, profile: &Path) {
+    // One that a crash left behind.
+    again::asked(profile);
+    while !*lock(&app.state::<App>().notices.ended) {
+        if again::asked(profile) {
+            show(app);
+        }
+        std::thread::sleep(again::EVERY);
+    }
 }
 
 /// Ends the app, unless a message is unsent. Then it asks first.
@@ -487,41 +541,53 @@ fn draw_count(app: &AppHandle, count: u64) {
     let _ = clock.icon.set_icon(Some(picture));
 }
 
+/// How long to wait when the messages could not be read.
+const AGAIN: Duration = Duration::from_secs(1);
+
 /// Tells them about messages for as long as the profile is open.
-async fn tell(app: AppHandle) {
-    let state = app.state::<App>();
-    let notices = &state.notices;
+///
+/// `draw` shows how many are unread, and `changed` has the page look again.
+async fn tell(app: &App, draw: impl Fn(u64), changed: impl Fn()) {
+    let notices = &app.notices;
     let mut watch = Watch::default();
     loop {
-        let unread = match &*state.stage.read().await {
-            Stage::Open(node) => notify::unread(node),
+        let unread = match &*app.stage.read().await {
+            Stage::Open(node) => notices.load(node).and_then(|()| notify::unread(node)),
             _ => return,
         };
-        // If it cannot be read now, the window says what is wrong.
-        if let Ok(unread) = unread {
-            let step = watch.step(&unread, notices.using(), notices.settings(), Instant::now());
-            if step.clear {
-                notices.clear();
-            }
-            let was_broken = lock(&notices.broken).is_some();
-            if let Some(popup) = &step.popup {
-                notices.show(popup);
-            }
-            let broken = lock(&notices.broken).is_some();
-            draw_count(&app, step.count);
-            if notices.unread.swap(step.count, Relaxed) != step.count || broken != was_broken {
-                let _ = app.emit("changed", ());
-            }
-            if step.popup.is_some() {
-                // Many can come at once, after being offline. One pop-up for all is enough.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+        // If it cannot be read now, the window says what is wrong. Nothing else may happen for a long
+        // time, so this tries again by itself.
+        let Ok(unread) = unread else {
+            tokio::time::sleep(AGAIN).await;
+            continue;
+        };
+        let step = watch.step(&unread, notices.using(), notices.settings(), Instant::now());
+        if step.clear {
+            notices.clear();
+        }
+        let was_broken = lock(&notices.broken).is_some();
+        if let Some(popup) = &step.popup {
+            notices.show(popup);
+        }
+        if step.count == 0 {
+            // There is nothing left that they were not told about.
+            *lock(&notices.broken) = None;
+        }
+        let broken = lock(&notices.broken).is_some();
+        draw(step.count);
+        if notices.unread.swap(step.count, Relaxed) != step.count || broken != was_broken {
+            changed();
+        }
+        if step.popup.is_some() {
+            // Many can come at once, after being offline. One pop-up for all is enough.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         notices.look.notified().await;
     }
 }
 
-/// So that what someone wrote cannot change what the pop-up is made of.
+/// So that what someone wrote cannot change what the pop-up is made of, or stop it. XML has no place
+/// for some characters, not even when they are escaped.
 #[cfg(any(windows, test))]
 fn escaped(text: &str) -> String {
     let mut safe = String::new();
@@ -530,6 +596,8 @@ fn escaped(text: &str) -> String {
             '&' => safe.push_str("&amp;"),
             '<' => safe.push_str("&lt;"),
             '>' => safe.push_str("&gt;"),
+            '\u{fffe}' | '\u{ffff}' => {}
+            c if c < ' ' && !matches!(c, '\t' | '\n' | '\r') => {}
             _ => safe.push(c),
         }
     }
@@ -651,7 +719,8 @@ async fn start(app: AppHandle, engine: Result<Engine, String>) {
         *stage = match opened {
             Ok(node) => {
                 events = Some(node.events());
-                *lock(&state.notices.settings) = Settings::load(&node);
+                // `tell` tries again if this fails.
+                let _ = state.notices.load(&node);
                 Stage::Open(node)
             }
             Err(why) => Stage::Failed(why),
@@ -660,7 +729,14 @@ async fn start(app: AppHandle, engine: Result<Engine, String>) {
     drop(stage);
     let _ = app.emit("changed", ());
     let Some(mut events) = events else { return };
-    async_runtime::spawn(tell(app.clone()));
+    let teller = app.clone();
+    async_runtime::spawn(async move {
+        let draw = |count| draw_count(&teller, count);
+        let changed = || {
+            let _ = teller.emit("changed", ());
+        };
+        tell(&teller.state::<App>(), draw, changed).await;
+    });
     loop {
         match events.recv().await {
             Err(RecvError::Closed) => return,
@@ -757,7 +833,7 @@ fn stop(app: &AppHandle, files: &Path) {
     let state = app.state::<App>();
     // Or it would wait for up to a minute.
     state.joining.stop.notify_waiters();
-    state.notices.clear();
+    state.notices.end();
     async_runtime::block_on(async {
         let last = std::mem::replace(&mut *state.stage.write().await, Stage::Closed);
         if let Stage::Open(node) = last {
@@ -770,7 +846,10 @@ fn stop(app: &AppHandle, files: &Path) {
 fn main() {
     let folder = profile(std::env::args_os().skip(1));
     let engine = match &folder {
-        Some(folder) => Engine::open(folder, None).map_err(|e| e.to_string()),
+        Some(folder) => match again::open(folder, again::PATIENCE, || Engine::open(folder, None)) {
+            Some(engine) => engine.map_err(|e| e.to_string()),
+            None => return,
+        },
         None => Err(NO_PROFILE.into()),
     };
     let ours = folder.filter(|_| engine.is_ok());
@@ -838,10 +917,13 @@ fn main() {
             #[cfg(windows)]
             if let Some(profile) = &ours {
                 let handle = app.handle().clone();
-                let popups = popup::Popups::new(profile, move || show(&handle));
-                let _ = notices.popups.set(popups);
+                let popups = popup::Windows::new(profile, move || show(&handle));
+                let _ = notices.popups.set(Box::new(popups));
             }
             if let Some(profile) = ours {
+                let handle = app.handle().clone();
+                let folder = profile.clone();
+                std::thread::spawn(move || show_when_asked(&handle, &folder));
                 std::thread::spawn(move || clear(&profile, &window_files));
             }
             async_runtime::spawn(start(app.handle().clone(), engine));

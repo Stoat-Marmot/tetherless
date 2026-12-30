@@ -3,7 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tetherless_client::{Error, Node, show::printable};
 use tetherless_crypto::Invite;
 
@@ -35,9 +36,8 @@ pub enum OnX {
     Quit,
 }
 
-/// Saved in the encrypted profile. What is missing there gets its usual value, so more can be added.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// Saved in the encrypted profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Settings {
     pub on: bool,
     pub sound: bool,
@@ -60,18 +60,73 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// If they cannot be read, the usual ones are better than an app that does not start.
-    pub fn load(node: &Node) -> Self {
-        let saved = node.with(|e| e.settings()).ok().flatten();
-        saved
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// Until they have been read, and for each one that makes no sense. They may have turned
+    /// notifications off, or left out names, and must not get them back without choosing that.
+    pub const UNKNOWN: Self = Self {
+        on: false,
+        sound: false,
+        shows: Shows::Nothing,
+        on_x: OnX::Keep,
+        knows_x: false,
+    };
+
+    pub fn load(node: &Node) -> Result<Self, Error> {
+        let saved = node.with(|e| e.settings())?;
+        Ok(saved.map_or_else(Self::default, |bytes| Self::read(&bytes)))
+    }
+
+    /// What is missing gets its usual value, so more can be added.
+    fn read(bytes: &[u8]) -> Self {
+        fn one<T: DeserializeOwned>(saved: &Value, name: &str, usual: T, unknown: T) -> T {
+            match saved.get(name) {
+                Some(value) => serde_json::from_value(value.clone()).unwrap_or(unknown),
+                None => usual,
+            }
+        }
+        let saved = match serde_json::from_slice(bytes) {
+            Ok(saved @ Value::Object(_)) => saved,
+            _ => return Self::UNKNOWN,
+        };
+        let (usual, unknown) = (Self::default(), Self::UNKNOWN);
+        Self {
+            on: one(&saved, "on", usual.on, unknown.on),
+            sound: one(&saved, "sound", usual.sound, unknown.sound),
+            shows: one(&saved, "shows", usual.shows, unknown.shows),
+            on_x: one(&saved, "on_x", usual.on_x, unknown.on_x),
+            knows_x: one(&saved, "knows_x", usual.knows_x, unknown.knows_x),
+        }
     }
 
     pub fn save(&self, node: &Node) -> Result<(), Error> {
         let bytes = serde_json::to_vec(self).expect("settings always encode");
         node.with(|e| e.save_settings(&bytes))
     }
+}
+
+/// What they changed on the settings page. The rest stays as it is, since the page may not have heard
+/// of another change yet.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct Change {
+    pub on: Option<bool>,
+    pub sound: Option<bool>,
+    pub shows: Option<Shows>,
+    pub on_x: Option<OnX>,
+}
+
+impl Change {
+    pub fn make(self, settings: &mut Settings) {
+        settings.on = self.on.unwrap_or(settings.on);
+        settings.sound = self.sound.unwrap_or(settings.sound);
+        settings.shows = self.shows.unwrap_or(settings.shows);
+        settings.on_x = self.on_x.unwrap_or(settings.on_x);
+    }
+}
+
+/// Where pop-ups go. Only Windows has a place for them, and tests have their own.
+pub trait Popups: Send + Sync {
+    /// If it fails, this says why.
+    fn show(&self, popup: &Popup) -> Result<(), String>;
+    fn clear(&self);
 }
 
 /// Other people's messages that this person has not read, with the late ones.

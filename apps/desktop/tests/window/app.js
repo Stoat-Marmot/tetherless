@@ -190,8 +190,8 @@
       return app.front;
     },
     saved_settings: () => app.settings,
-    change_settings: ({ to }) => {
-      app.settings = to;
+    change_settings: ({ change }) => {
+      app.settings = { ...app.settings, ...change };
     },
     keep_running: () => {
       app.ended = "hidden";

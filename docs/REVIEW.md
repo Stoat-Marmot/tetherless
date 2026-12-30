@@ -228,3 +228,10 @@ Fix it, add a test, and add a line here.
 | A random test failed by bad luck, because a short run never happened to do one of the things it counts | Run it many times |
 | A window that opened behind another thought that someone was looking at it, so it showed no notifications until they had used it and left | Try changes in the real app |
 | The box for messages blinked in a window behind another, as if it had the keyboard | Try changes in the real app |
+| Opening the app again after the X hid it showed an error, and the window stayed hidden | Runs twice |
+| A setting went back to the old choice if a message came while it was being saved | Two things at once |
+| Settings that could not be read became the usual ones, which show more than some people chose | Fails quietly |
+| Quit lost an unsent message without asking, if they had once hidden the window instead of answering | Runs twice |
+| A notification that was shown while the app closed stayed behind | Two things at once |
+| One failed read lost a notification, if nothing else happened after it | Fails quietly |
+| An odd character in a message stopped its notification | Is hostile |
