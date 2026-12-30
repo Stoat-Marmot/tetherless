@@ -235,3 +235,4 @@ Fix it, add a test, and add a line here.
 | A notification that was shown while the app closed stayed behind | Two things at once |
 | One failed read lost a notification, if nothing else happened after it | Fails quietly |
 | An odd character in a message stopped its notification | Is hostile |
+| No test failed when a passphrase change saved the new key before the copy it opens | Break the code and see if a test fails |

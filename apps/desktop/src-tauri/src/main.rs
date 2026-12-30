@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod again;
+mod locked;
 mod notify;
 #[cfg(windows)]
 mod popup;
@@ -29,11 +30,16 @@ use tauri::{
     utils::config::WindowConfig,
     webview::NewWindowResponse,
 };
-use tetherless_client::{Engine, Node};
+use tetherless_client::{Event, Marks, Needs, Node, Profile};
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
-use tokio::sync::{Notify, broadcast::error::RecvError};
+use tokio::sync::{
+    Notify,
+    broadcast::{Receiver, error::RecvError},
+};
+use zeroize::Zeroizing;
 
+use crate::locked::{Asks, Place};
 use crate::notify::{Change, Closes, Popups, Settings, Watch};
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
@@ -60,12 +66,16 @@ const BROWSER_OPTIONS: &str = "--edge-webview-disable-crash-reporting=1 --metric
 
 enum Stage {
     Starting,
+    /// It waits for them to say how to open the profile. Nothing arrives until then.
+    Asks(Asks),
     Failed(String),
     Open(Node),
     Closed,
 }
 
 struct App {
+    /// `None` if there is no profile that this app can use.
+    place: Option<Place>,
     stage: RwLock<Stage>,
     closing: Closing,
     shown: Mutex<Option<Shown>>,
@@ -271,11 +281,23 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
     };
     Ok(match &*app.stage.read().await {
         Stage::Starting => problem("Opening your profile…"),
+        Stage::Asks(asks) => view::Home {
+            asks: Some(*asks),
+            passphrase: view::Passphrase {
+                always: locked::ALWAYS,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         Stage::Closed => problem("Closing…"),
         Stage::Failed(why) => problem(&format!("Tetherless could not start: {why}")),
         Stage::Open(node) => {
             let mut home = view::home(node).map_err(|e| e.to_string())?;
             home.unread = app.notices.unread.load(Relaxed);
+            home.passphrase = view::Passphrase {
+                on: app.place.as_ref().is_some_and(Place::has_passphrase),
+                always: locked::ALWAYS,
+            };
             if let Some(why) = &*lock(&app.notices.broken) {
                 let text = format!("Windows could not show a notification. It says: {why}");
                 home.notices.push(text);
@@ -703,32 +725,55 @@ fn profile(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
     }
 }
 
-async fn start(app: AppHandle, engine: Result<Engine, String>) {
-    let opened = match engine {
-        Ok(engine) => {
-            let node = Node::start(engine, Relays::Public).await;
-            node.map_err(|e| e.to_string())
-        }
-        Err(why) => Err(why),
-    };
+/// They chose whether a new profile gets a passphrase.
+#[tauri::command]
+async fn make_profile(app: AppHandle, passphrase: Option<Zeroizing<String>>) -> Result<(), String> {
+    let passphrase = passphrase.as_ref().map(|p| p.as_str());
+    locked::long_enough(passphrase)?;
+    enter(&app, Asks::Choice, passphrase).await
+}
+
+/// They typed the passphrase.
+#[tauri::command]
+async fn unlock(app: AppHandle, passphrase: Zeroizing<String>) -> Result<(), String> {
+    enter(&app, Asks::Passphrase, Some(&passphrase)).await
+}
+
+/// They forgot the passphrase. Deletes the profile, if they typed what it takes.
+#[tauri::command]
+async fn start_again(app: State<'_, App>, typed: String) -> Result<(), String> {
+    app.start_again(&typed).await
+}
+
+/// Turns the passphrase on or off, or changes it.
+#[tauri::command]
+async fn change_passphrase(
+    app: AppHandle,
+    current: Option<Zeroizing<String>>,
+    new: Option<Zeroizing<String>>,
+) -> Result<(), String> {
+    let [current, new] = [&current, &new].map(|p| p.as_ref().map(|p| p.as_str()));
     let state = app.state::<App>();
-    let mut events = None;
-    let mut stage = state.stage.write().await;
-    // The window may have been closed in the meantime.
-    if let Stage::Starting = *stage {
-        *stage = match opened {
-            Ok(node) => {
-                events = Some(node.events());
-                // `tell` tries again if this fails.
-                let _ = state.notices.load(&node);
-                Stage::Open(node)
-            }
-            Err(why) => Stage::Failed(why),
-        };
+    let (events, changed) = state.change_passphrase(current, new).await;
+    if let Some(events) = events {
+        async_runtime::spawn(listen(app.clone(), events));
     }
-    drop(stage);
+    state.notices.look.notify_one();
     let _ = app.emit("changed", ());
-    let Some(mut events) = events else { return };
+    changed
+}
+
+/// Opens the profile, now that they said how.
+async fn enter(app: &AppHandle, asks: Asks, passphrase: Option<&str>) -> Result<(), String> {
+    let events = app.state::<App>().enter(asks, passphrase).await?;
+    opened(app, events);
+    Ok(())
+}
+
+/// The profile is open now, so the window can show it.
+fn opened(app: &AppHandle, events: Receiver<Event>) {
+    let _ = app.emit("changed", ());
+    async_runtime::spawn(listen(app.clone(), events));
     let teller = app.clone();
     async_runtime::spawn(async move {
         let draw = |count| draw_count(&teller, count);
@@ -737,14 +782,28 @@ async fn start(app: AppHandle, engine: Result<Engine, String>) {
         };
         tell(&teller.state::<App>(), draw, changed).await;
     });
+}
+
+/// Has everything look again when something happens, until this node ends.
+async fn listen(app: AppHandle, mut events: Receiver<Event>) {
     loop {
         match events.recv().await {
             Err(RecvError::Closed) => return,
             // After missing some, the window reads everything again anyway.
             Ok(_) | Err(RecvError::Lagged(_)) => {}
         }
-        state.notices.look.notify_one();
+        app.state::<App>().notices.look.notify_one();
         let _ = app.emit("changed", ());
+    }
+}
+
+/// Opens a profile that needs nothing from them.
+async fn start(app: AppHandle) {
+    match app.state::<App>().start().await {
+        Some(events) => opened(&app, events),
+        None => {
+            let _ = app.emit("changed", ());
+        }
     }
 }
 
@@ -845,19 +904,34 @@ fn stop(app: &AppHandle, files: &Path) {
 
 fn main() {
     let folder = profile(std::env::args_os().skip(1));
-    let engine = match &folder {
-        Some(folder) => match again::open(folder, again::PATIENCE, || Engine::open(folder, None)) {
-            Some(engine) => engine.map_err(|e| e.to_string()),
-            None => return,
-        },
-        None => Err(NO_PROFILE.into()),
+    let claim = |folder: &PathBuf| {
+        again::open(folder, again::PATIENCE, || {
+            let profile = Profile::claim(folder)?;
+            let needs = profile.needs()?;
+            let place = Place::new(profile, Marks::system()?, Relays::Public);
+            Ok((place, needs))
+        })
     };
-    let ours = folder.filter(|_| engine.is_ok());
+    let (place, stage) = match folder.as_ref().map(claim) {
+        Some(None) => return,
+        Some(Some(Ok((place, needs)))) => {
+            let stage = match needs {
+                Needs::Nothing => Stage::Starting,
+                Needs::Choice => Stage::Asks(Asks::Choice),
+                Needs::Passphrase => Stage::Asks(Asks::Passphrase),
+            };
+            (Some(place), stage)
+        }
+        Some(Some(Err(why))) => (None, Stage::Failed(why.to_string())),
+        None => (None, Stage::Failed(NO_PROFILE.into())),
+    };
+    let ours = folder.filter(|_| place.is_some());
     let files = browser_files(ours.as_deref());
     let window_files = files.clone();
     tauri::Builder::default()
         .manage(App {
-            stage: RwLock::new(Stage::Starting),
+            place,
+            stage: RwLock::new(stage),
             closing: Closing::default(),
             shown: Mutex::default(),
             joining: Joining::default(),
@@ -883,6 +957,10 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             home,
+            make_profile,
+            unlock,
+            start_again,
+            change_passphrase,
             messages,
             saw_late,
             read_up_to,
@@ -926,7 +1004,7 @@ fn main() {
                 std::thread::spawn(move || show_when_asked(&handle, &folder));
                 std::thread::spawn(move || clear(&profile, &window_files));
             }
-            async_runtime::spawn(start(app.handle().clone(), engine));
+            async_runtime::spawn(start(app.handle().clone()));
             Ok(())
         })
         .build(tauri::generate_context!())

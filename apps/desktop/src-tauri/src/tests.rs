@@ -11,7 +11,7 @@ use std::{
 use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
-use tetherless_client::{Engine, Marks, Node};
+use tetherless_client::{Engine, Marks, Needs, Node, Profile};
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
 use tokio::{
@@ -20,6 +20,7 @@ use tokio::{
 };
 
 use crate::again;
+use crate::locked::{ALWAYS, Asks, Place};
 use crate::notify::{
     self, Change, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes,
 };
@@ -466,6 +467,10 @@ fn the_window_may_do_very_little() {
         allowed["permissions"],
         serde_json::json!([
             "allow-home",
+            "allow-make-profile",
+            "allow-unlock",
+            "allow-start-again",
+            "allow-change-passphrase",
             "allow-messages",
             "allow-saw-late",
             "allow-read-up-to",
@@ -1014,8 +1019,13 @@ async fn unread_messages_and_settings_are_kept() {
 }
 
 fn app(node: Node) -> crate::App {
+    stands_for(None, crate::Stage::Open(node))
+}
+
+fn stands_for(place: Option<Place>, stage: crate::Stage) -> crate::App {
     crate::App {
-        stage: crate::RwLock::new(crate::Stage::Open(node)),
+        place,
+        stage: crate::RwLock::new(stage),
         closing: Default::default(),
         shown: Default::default(),
         joining: Default::default(),
@@ -1210,4 +1220,201 @@ fn opening_it_again_shows_the_one_that_runs() {
         Some(Err(Error::Damaged))
     ));
     assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+/// The app as it is when it starts with this profile.
+fn started(dir: &TempDir, relays: &RelayMap) -> crate::App {
+    let profile = Profile::claim(dir.path()).unwrap();
+    let stage = match profile.needs().unwrap() {
+        Needs::Nothing => crate::Stage::Starting,
+        Needs::Choice => crate::Stage::Asks(Asks::Choice),
+        Needs::Passphrase => crate::Stage::Asks(Asks::Passphrase),
+    };
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let place = Place::new(profile, marks, Relays::Test(relays.clone()));
+    stands_for(Some(place), stage)
+}
+
+async fn quit(app: crate::App) {
+    if let crate::Stage::Open(node) = app.stage.into_inner() {
+        node.stop().await;
+    }
+}
+
+async fn asks(app: &crate::App) -> Option<Asks> {
+    match &*app.stage.read().await {
+        crate::Stage::Asks(asks) => Some(*asks),
+        _ => None,
+    }
+}
+
+async fn all_texts(app: &crate::App) -> Vec<String> {
+    app.with(|node| Ok(texts(node))).await.unwrap()
+}
+
+async fn on_relay(app: &crate::App) {
+    let started = Instant::now();
+    while !app.with(|node| Ok(node.on_relay())).await.unwrap() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const ONE: Option<&str> = Some("correct horse");
+const TWO: Option<&str> = Some("battery staple");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passphrase_can_be_chosen_typed_and_changed() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (dir, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let a = started(&dir, &relays);
+    assert_eq!(asks(&a).await, Some(Asks::Choice));
+    assert!(a.start().await.is_none(), "not without asking");
+    assert!(a.enter(Asks::Passphrase, ONE).await.is_err(), "not asked");
+    assert!(crate::locked::long_enough(Some("sevench")).is_err());
+    assert!(crate::locked::long_enough(Some("ééééßßßß")).is_ok());
+    // Two clicks. The second one must not count as a try.
+    let (first, second) = tokio::join!(a.enter(Asks::Choice, ONE), a.enter(Asks::Choice, ONE));
+    assert!(first.is_ok());
+    assert_eq!(second.err().unwrap(), "This was already done.");
+    assert!(a.place.as_ref().unwrap().has_passphrase());
+
+    a.with(|n| n.with(|e| e.create_community())).await.unwrap();
+    on_relay(&a).await;
+    let invite = a.with(|n| n.with(|e| e.create_invite())).await.unwrap();
+    let b = started(&at_b, &relays);
+    b.enter(Asks::Choice, TWO).await.unwrap();
+    on_relay(&b).await;
+    let join = b.stage.read().await;
+    let crate::Stage::Open(node) = &*join else {
+        panic!("it is open")
+    };
+    node.join(&invite).await.unwrap();
+    drop(join);
+    a.with(|n| n.send("before")).await.unwrap();
+    let me = a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap();
+
+    // The current one is wrong or missing, or the new one is too short.
+    for (current, new) in [(TWO, TWO), (None, TWO), (ONE, Some("short"))] {
+        let (events, changed) = a.change_passphrase(current, new).await;
+        assert!(events.is_none() && changed.is_err());
+        assert_eq!(a.with(|_| Ok(())).await, Ok(()), "still open");
+    }
+    let (events, changed) = a.change_passphrase(ONE, TWO).await;
+    changed.unwrap();
+    let mut events = events.expect("the app hears what happens from now on");
+    assert_eq!(all_texts(&a).await, ["before"]);
+    assert_eq!(a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap(), me);
+
+    // They find each other again without doing anything.
+    b.with(|n| n.send("after")).await.unwrap();
+    timeout(Duration::from_secs(60), async {
+        while all_texts(&a).await.len() < 2 {
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    a.with(|n| n.send("still works")).await.unwrap();
+    timeout(Duration::from_secs(60), async {
+        while all_texts(&b).await.len() < 3 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    quit(a).await;
+
+    let a = started(&dir, &relays);
+    assert_eq!(asks(&a).await, Some(Asks::Passphrase));
+    assert!(a.with(|_| Ok(())).await.is_err(), "nothing can be read yet");
+    for _ in 0..5 {
+        let why = a.enter(Asks::Passphrase, ONE).await.err().unwrap();
+        assert!(why.contains("isn't right"), "{why}");
+    }
+    assert_eq!(asks(&a).await, Some(Asks::Passphrase));
+    a.enter(Asks::Passphrase, TWO).await.unwrap();
+    assert_eq!(all_texts(&a).await, ["before", "after", "still works"]);
+    assert!(
+        a.start_again("DELETE").await.is_err(),
+        "not once it is open"
+    );
+
+    let (_, off) = a.change_passphrase(TWO, None).await;
+    assert_eq!(off.is_err(), ALWAYS);
+    if !ALWAYS {
+        assert!(!a.place.as_ref().unwrap().has_passphrase());
+        quit(a).await;
+        let a = started(&dir, &relays);
+        assert!(a.start().await.is_some(), "it opens by itself");
+        assert_eq!(all_texts(&a).await.len(), 3);
+        let (_, on) = a.change_passphrase(None, ONE).await;
+        on.unwrap();
+        quit(a).await;
+        assert_eq!(asks(&started(&dir, &relays)).await, Some(Asks::Passphrase));
+    } else {
+        quit(a).await;
+    }
+    quit(b).await;
+}
+
+/// All the way from forgetting it to being back in the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_forgot_it_can_start_again() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (a, b) = (started(&at_a, &relays), started(&at_b, &relays));
+    a.enter(Asks::Choice, ONE).await.unwrap();
+    b.enter(Asks::Choice, ONE).await.unwrap();
+    a.with(|n| n.with(|e| e.create_community())).await.unwrap();
+    on_relay(&a).await;
+    let join = async |b: &crate::App| {
+        on_relay(b).await;
+        let invite = a.with(|n| n.with(|e| e.create_invite())).await.unwrap();
+        let crate::Stage::Open(node) = &*b.stage.read().await else {
+            panic!("it is open")
+        };
+        node.join(&invite).await.unwrap();
+        node.with(|e| e.me())
+    };
+    let old = join(&b).await;
+    b.with(|n| n.send("a secret")).await.unwrap();
+    // Copied by hand, before anything was forgotten.
+    let copy = TempDir::new().unwrap();
+    quit(b).await;
+    for name in ["profile.key", "profile.db"] {
+        std::fs::copy(at_b.path().join(name), copy.path().join(name)).unwrap();
+    }
+    let b = started(&at_b, &relays);
+    b.enter(Asks::Passphrase, ONE).await.unwrap();
+    b.with(|n| n.send("later")).await.unwrap();
+    quit(b).await;
+
+    let b = started(&at_b, &relays);
+    for typed in ["", "delete", "DELETE "] {
+        assert!(b.start_again(typed).await.is_err());
+        assert_eq!(asks(&b).await, Some(Asks::Passphrase));
+    }
+    assert!(at_b.path().join("profile.db").exists());
+    b.start_again("DELETE").await.unwrap();
+    assert_eq!(asks(&b).await, Some(Asks::Choice));
+    assert!(!at_b.path().join("profile.db").exists() && !at_b.path().join("profile.key").exists());
+
+    b.enter(Asks::Choice, TWO).await.unwrap();
+    assert!(all_texts(&b).await.is_empty());
+    let new = join(&b).await;
+    assert_ne!(new, old, "nothing ties them together");
+    let people = a.with(|n| Ok(home(n)?.people.len())).await.unwrap();
+    assert_eq!(people, 3, "the old one stays until someone removes it");
+    quit(b).await;
+    quit(a).await;
+
+    // Someone puts the old copy back. It must not use its message keys twice, so it has to be noticed.
+    for name in ["profile.key", "profile.db"] {
+        std::fs::copy(copy.path().join(name), at_b.path().join(name)).unwrap();
+    }
+    let b = started(&at_b, &relays);
+    b.enter(Asks::Passphrase, ONE).await.unwrap();
+    assert!(b.with(|n| Ok(n.with(|e| e.is_old_copy()))).await.unwrap());
+    quit(b).await;
 }

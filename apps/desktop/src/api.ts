@@ -26,6 +26,10 @@ export type Invite = {
 export type Made = Invite & { copied: boolean };
 
 export type Home = {
+  /** The profile is not open yet, and nothing else here is known. "choice" is for a new profile. */
+  asks: "choice" | "passphrase" | null;
+  /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
+  passphrase: { on: boolean; always: boolean };
   /** "removed" means that they can come back with a new invite. */
   group: "unknown" | "none" | "in" | "removed";
   problem: string | null;
@@ -96,6 +100,14 @@ export type Settings = {
 };
 
 export const getHome = () => invoke<Home>("home");
+/** Makes the profile, with or without a passphrase. */
+export const makeProfile = (passphrase: string | null) => invoke<void>("make_profile", { passphrase });
+export const unlock = (passphrase: string) => invoke<void>("unlock", { passphrase });
+/** Deletes the profile, if they typed what it takes. */
+export const startAgain = (typed: string) => invoke<void>("start_again", { typed });
+/** Null means none. Takes longer the more messages there are. */
+export const changePassphrase = (current: string | null, now: string | null) =>
+  invoke<void>("change_passphrase", { current, new: now });
 /**
  * Reads the messages around one of them. Without `around`, reads the last ones. They have read
  * everything up to `read`, even if that is not saved yet.

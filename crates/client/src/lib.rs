@@ -13,7 +13,7 @@ use tetherless_store::rusqlite;
 pub use engine::{Contact, Engine, Event, Item, Late, Message, News, Page, PostId, Unused};
 pub use node::Node;
 pub use stats::Stats;
-pub use tetherless_store::Marks;
+pub use tetherless_store::{Marks, Needs, Profile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -77,6 +77,11 @@ impl Error {
     /// True if another copy of the app has this profile open.
     pub fn in_use(&self) -> bool {
         matches!(self, Self::Store(tetherless_store::Error::InUse))
+    }
+
+    /// True if the passphrase is wrong, or the profile belongs to another Windows account.
+    pub fn is_locked(&self) -> bool {
+        matches!(self, Self::Store(tetherless_store::Error::Locked))
     }
 
     /// True if this device could not read or save, for example because the disk is full. Whatever

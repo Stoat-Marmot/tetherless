@@ -2,6 +2,7 @@
 
 mod key;
 mod mark;
+mod profile;
 
 use std::{
     fs::{self, File},
@@ -10,9 +11,11 @@ use std::{
 };
 
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
+use key::DatabaseKey;
 pub use mark::{Mark, Marks, lock};
+pub use profile::{Held, Needs, Profile};
 pub use rusqlite;
 
 /// Goes up when saved data changes in a way that other versions of the app cannot use.
@@ -20,8 +23,8 @@ const FORMAT: i64 = 2;
 const DATABASE: &str = "profile.db";
 const KEY: &str = "profile.key";
 const NEW_KEY: &str = "profile.key.new";
-/// We never use write-ahead logging, so this file should not exist.
-const WAL: &str = "profile.db-wal";
+/// The database again, locked with the next key.
+const NEW_DATABASE: &str = "profile.db.new";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,7 +42,9 @@ pub enum Error {
     NoPassphrase,
     #[error("the database key is missing or damaged")]
     BadKey,
-    #[error("an unexpected {WAL} file is next to the profile, so it may have been tampered with")]
+    #[error("the newly locked copy could not be read back, so nothing was changed")]
+    BadCopy,
+    #[error("an unexpected -wal file is next to the profile, so it may have been tampered with")]
     UnexpectedWal,
     #[error(
         "this profile was made by an older test version, which can still open it. This version needs a new profile"
@@ -87,6 +92,7 @@ pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
 /// Opens a profile, creating it if the folder has none.
 pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error> {
     fs::create_dir_all(folder)?;
+    profile::finish_wipe(folder)?;
     let (database, key_file) = (folder.join(DATABASE), folder.join(KEY));
     let key = if key_file.exists() {
         key::unlock(&fs::read(&key_file)?, passphrase)?
@@ -95,31 +101,57 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
         return Err(Error::BadKey);
     } else {
         let (key, sealed) = key::create(passphrase)?;
-        // The database is saved safely from the start, and is useless without this. So the key must
-        // not be lost, or only half saved, if the power goes.
-        let new = folder.join(NEW_KEY);
-        let mut file = File::create(&new)?;
-        file.write_all(&sealed)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(new, &key_file)?;
-        #[cfg(not(windows))]
-        File::open(folder)?.sync_all()?;
+        save_key(folder, &sealed)?;
+        sync_folder(folder)?;
         key
     };
+    open_with(folder, &key)
+}
 
+/// The database is saved safely from the start, and is useless without this. So the key must not be
+/// lost, or only half saved, if the power goes.
+fn save_key(folder: &Path, sealed: &[u8]) -> Result<(), Error> {
+    let new = folder.join(NEW_KEY);
+    let mut file = File::create(&new)?;
+    file.write_all(sealed)?;
+    file.sync_all()?;
+    drop(file);
+    Ok(fs::rename(new, folder.join(KEY))?)
+}
+
+/// Makes sure that files which were renamed or deleted stay so if the power goes. Windows has no way
+/// to ask for this, but keeps such changes in order.
+fn sync_folder(folder: &Path) -> Result<(), Error> {
+    #[cfg(not(windows))]
+    File::open(folder)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = folder;
+    Ok(())
+}
+
+/// Opens one database file, but reads nothing from it yet.
+fn connect(folder: &Path, name: &str, key: &DatabaseKey, make: bool) -> Result<Connection, Error> {
     // SQLite before 3.54 can expose leftover memory through a crafted WAL file (CVE-2026-119375).
-    // No released openmls_sqlite_storage works with the fixed version yet.
-    if folder.join(WAL).try_exists()? {
+    // No released openmls_sqlite_storage works with the fixed version yet. We never use write-ahead
+    // logging, so this file should not exist.
+    if folder.join(format!("{name}-wal")).try_exists()? {
         return Err(Error::UnexpectedWal);
     }
-    let mut db = Connection::open(database)?;
+    let mut flags = OpenFlags::default();
+    flags.set(OpenFlags::SQLITE_OPEN_CREATE, make);
+    let db = Connection::open_with_flags(folder.join(name), flags)?;
     db.pragma_update(None, "key", key.as_pragma().as_str())?;
     // Plain SQLite ignores the key without complaint, so make sure this is SQLCipher.
     let version: Option<String> = db.query_row("PRAGMA cipher_version", [], |r| r.get(0)).ok();
     if version.is_none_or(|v| v.is_empty()) {
         return Err(Error::NotEncrypted);
     }
+    Ok(db)
+}
+
+fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
+    profile::finish_change(folder, key)?;
+    let mut db = connect(folder, DATABASE, key, true)?;
     let tables: i64 = db
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
         .map_err(|_| Error::Locked)?;
@@ -141,5 +173,6 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
         .run_migrations()
         .map_err(|_| Error::Migration)?;
     db.execute_batch(include_str!("schema.sql"))?;
+    profile::forget_unfinished(folder);
     Ok(db)
 }

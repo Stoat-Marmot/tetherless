@@ -31,6 +31,7 @@ import { InvitePopup, Invites } from "./Invites";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
 import { refresher, watcher } from "./refresh";
+import { Lock } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
 import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
@@ -162,8 +163,8 @@ export function App() {
   const [members, setMembers] = useState(true);
   /** They were removed, and want to use a new invite. */
   const [again, setAgain] = useState(false);
-  /** The chat is behind the page for making or joining a group. */
-  const away = home?.group === "none" || (home?.group === "removed" && again);
+  /** The chat is behind the page for opening the profile, or for making or joining a group. */
+  const away = !!home?.asks || home?.group === "none" || (home?.group === "removed" && again);
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -428,7 +429,8 @@ export function App() {
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {
     const menu = (event: MouseEvent) => {
-      const writing = event.target instanceof HTMLTextAreaElement;
+      const at = event.target;
+      const writing = at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && !!at.closest(".field"));
       if (!writing && !getSelection()?.toString()) event.preventDefault();
     };
     document.addEventListener("contextmenu", menu);
@@ -523,7 +525,8 @@ export function App() {
   return (
     <>
       <Dunes />
-      {away && home && (
+      {home?.asks && <Lock key={home.asks} home={home} done={() => void load(true)} />}
+      {away && home && !home.asks && (
         <Start
           key={home.group}
           home={home}
@@ -558,7 +561,7 @@ export function App() {
           </button>
         </nav>
 
-        {settings && <SettingsPage done={() => setSettings(false)} />}
+        {settings && <SettingsPage home={home} done={() => setSettings(false)} />}
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
             <h2># general</h2>

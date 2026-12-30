@@ -1,8 +1,9 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { changeSettings, getSettings, keepRunning, onChange, quit, type Settings } from "./api";
+import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, type Settings } from "./api";
+import { PassphraseSetting } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ done }: { done: () => void }) {
+export function SettingsPage({ home, done }: { home?: Home; done: () => void }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState("");
   /** Only the answer to the last question counts, or an older one could undo a click. */
@@ -102,6 +103,7 @@ export function SettingsPage({ done }: { done: () => void }) {
           </fieldset>
         </>
       )}
+      {home?.group === "unknown" ? <p>{home.problem}</p> : home && <PassphraseSetting home={home} />}
     </section>
   );
 }

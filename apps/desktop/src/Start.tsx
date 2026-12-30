@@ -1,5 +1,6 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { type Home, join, makeGroup, stopJoining } from "./api";
+import { OwnerWarning } from "./Lock";
 
 type Step = "start" | "sure" | "join" | "joining";
 
@@ -83,6 +84,7 @@ export function Start({ home, failed, done, back }: {
     sure: () => (
       <>
         <h1>Make a new group?</h1>
+        {home.passphrase.on && <OwnerWarning who="becomes" />}
         <p>You will be its owner, and the only person in it until you invite someone.</p>
         <p className="soft">If a friend already has a group, go back and choose Join a group instead.</p>
         {problem}

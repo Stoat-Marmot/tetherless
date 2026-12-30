@@ -22,7 +22,7 @@ const PLACES = [
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const root = join(import.meta.dirname, "../..");
 
-export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; group?: "none" | "removed" };
+export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; group?: "none" | "removed"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
 
 export async function start(place?: string) {
@@ -155,7 +155,7 @@ export async function start(place?: string) {
           await sleep(25);
         }
       }
-      await until(`document.querySelector("li[data-number]") && (${setup.group !== "none"} || document.querySelector(".start"))`);
+      await until(`document.querySelector("li[data-number]") && (${setup.group !== "none" && !setup.asks} || document.querySelector(".start"))`);
       return {
         get,
         until,

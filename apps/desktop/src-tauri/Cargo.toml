@@ -28,7 +28,8 @@ tetherless-client = { path = "../../../crates/client" }
 tetherless-core = { path = "../../../crates/core" }
 tetherless-crypto = { path = "../../../crates/crypto" }
 tetherless-net = { path = "../../../crates/net" }
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
 tetherless-front = { path = "../../../crates/front" }

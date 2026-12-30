@@ -44,6 +44,8 @@ One group of friends, not a public service. No independent audit has been arrang
 - From M3, verified contacts learning your IP address. That is the trade for lower delay. A setting to always use a relay will avoid it.
 
 ## Known weaknesses
+- A passphrase protects a profile only from when it was set. Older copies of the profile, such as a backup, still open the way they did when they were made. The app deletes the old key file and database, but an SSD can keep traces of them for a while. An old key does not open the new database.
+- If the owner forgets their passphrase, the group has no owner for good. The app warns about that before setting one.
 - An old copy of a profile is not noticed if the registry was restored along with it, as when a whole PC is rolled back to an earlier image, or if its registry entry was deleted. It could then use message keys twice.
 - Windows saves the registry a few seconds late, so a power cut can lose the newest marks. If nothing is restored, that is harmless: the profile is ahead of its mark, and the mark is corrected. An old copy made in those seconds would not be noticed if it were restored.
 - If someone copies a whole profile and can unlock it, nobody is warned that it is in use in two places. Warnings and a way to replace a stolen profile are planned ([decision](decisions/0009-stolen-profiles-and-moving.md)).

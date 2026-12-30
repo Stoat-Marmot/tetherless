@@ -102,7 +102,7 @@ npm ci
 npm test
 ```
 
-`npm run app`, in the same folder, builds the window as `tetherless-desktop.exe`. Start it with `--profile some-folder`. It cannot open a profile that has a passphrase, or one that the command-line client has open.
+`npm run app`, in the same folder, builds the window as `tetherless-desktop.exe`. Start it with `--profile some-folder`. The first time, it asks whether you want a passphrase. You can turn that on or off, or change it, in Settings. It cannot open a profile that the command-line client has open.
 
 Install [gitleaks](https://github.com/gitleaks/gitleaks), then turn on the commit checks once per clone:
 
