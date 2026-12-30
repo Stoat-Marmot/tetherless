@@ -173,6 +173,8 @@ export function App() {
   /** What they are doing to the passphrase, and what came of it. */
   const [changing, setChanging] = useState<Way>();
   const working = useRef(false);
+  /** The profile is being opened, and the window has not grown yet. */
+  const opening = useRef(false);
   const [changed, setChanged] = useState("");
   const [notes, setNotes] = useState<string[]>([]);
   const [news] = useState(() => arrivals());
@@ -234,6 +236,8 @@ export function App() {
       getHome,
       getMessages: pages.get,
       showHome: (home) => {
+        // The chat does not fit in the small window. `done` reads this again.
+        if (opening.current && !home.asks) return;
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
         if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
@@ -533,7 +537,7 @@ export function App() {
   return (
     <>
       <Dunes />
-      {home?.asks && <Lock key={home.asks} home={home} failed={failed} done={() => void load(true)} />}
+      {home?.asks && <Lock key={home.asks} home={home} failed={failed} opening={opening} done={() => void load(true)} />}
       {away && home && !home.asks && (
         <Start
           key={home.group}

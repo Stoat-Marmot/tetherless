@@ -251,3 +251,5 @@ Fix it, add a test, and add a line here.
 | The window opened in white, and was black for a moment as it grew | Try changes in the real app |
 | The small window jumped to its full size. In small steps it trembled, since moving it and changing its size were two calls | Measure where it is each time the screen refreshes |
 | Minimised while it grew, the window came back at the size it had reached | Minimise, close and click away while something moves |
+| If the chat could not be read right after the right passphrase, the window was empty and did not say why | Make each request fail once |
+| The chat could show in the small window for a moment, before it grew | Two things at once |

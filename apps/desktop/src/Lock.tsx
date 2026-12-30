@@ -104,7 +104,12 @@ type Step = "ask" | "make" | "open" | "forgot" | "wipe";
 const WIDTH = 480;
 
 /** Before the profile is open: a new user may choose a passphrase, and later has to type it. */
-export function Lock({ home, failed, done }: { home: Home; failed: string; done: () => void }) {
+export function Lock({ home, failed, opening, done }: {
+  home: Home;
+  failed: string;
+  opening: RefObject<boolean>;
+  done: () => void;
+}) {
   const first: Step = home.asks === "passphrase" ? "open" : home.passphrase.always ? "make" : "ask";
   const [step, setStep] = useState<Step>(first);
   const [wants, setWants] = useState(false);
@@ -152,13 +157,15 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
 
   /** What was typed stays only as long as it is needed. */
   async function finish(work: Promise<void>) {
+    opening.current = true;
     try {
       await work;
-      done();
     } catch (why) {
       setGrown(false);
       throw why;
     } finally {
+      opening.current = false;
+      done();
       setText("");
       setAgain("");
     }
@@ -263,7 +270,7 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
   };
   return (
     <div className="start small">
-      <section className={grown ? "card grown" : "card"} key={step} ref={card}>
+      <section className={grown && !error ? "card grown" : "card"} key={step} ref={card}>
         <form onSubmit={submit}>{steps[step]()}</form>
       </section>
     </div>

@@ -813,6 +813,35 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "1" && ${WHY}`);
   });
 
+  page("the grown window is not empty if the chat cannot be read", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.get(`app.fire("growing")`);
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "0"`);
+    await p.get(`(app.fail.add("home"), app.answer())`);
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "1" && ${WHY}?.includes("It keeps trying")`);
+    await p.get(`(app.fail.delete("home"), 0)`);
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+  });
+
+  page("the chat waits until the window has grown", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    // The profile is open already, and the page happens to look just now.
+    await p.get(`(app.asks = null, app.asked.length = 0, app.fire("changed"))`);
+    await p.until(`app.asked.includes("messages")`);
+    await sleep(200);
+    assert.ok(await p.get(shows("Opening…")), "not in the small window");
+    await p.get(`app.fire("growing")`);
+    await p.until(`app.asked.includes("blank")`);
+    await p.get("app.answer()");
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+  });
+
   page("forgetting it takes DELETE to start again", { asks: "passphrase", secret: "correct horse" }, async (p) => {
     await p.press("I forgot it");
     await p.press("Try again");
