@@ -17,6 +17,8 @@ Tests written by the person who wrote the code share that person's blind spots. 
 
 Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, invite or IP address reaches a log.
 
+If the change affects what a person sees or does, check that the README and the friend test still match the app.
+
 ## Tests
 
 - Watch each new test fail without the change it is for.

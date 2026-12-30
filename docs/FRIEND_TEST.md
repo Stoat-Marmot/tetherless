@@ -1,54 +1,81 @@
 # Testing with a friend
 
-About 20 minutes, with both of you on different home connections and on a call in another app.
+About 20 minutes, with both of you on different home connections and on a call in another app. Part 2 takes about 15 more.
 
-This is an experimental text window, not the finished app. Send only throwaway messages. The relay company, n0, can see both your IP addresses and when you connect, but not your messages.
+This is an early test of the desktop app, not the finished app. Send only throwaway messages. The relay company, n0, can see both your IP addresses and when you connect, but not your messages.
 
-Both of you need the same version of the program. There is no download yet, so one of you builds it, as the [README](../README.md#try-it) explains, and sends the other `tetherless.exe` from the `target\release` folder. A program built this way can contain the Windows user name of whoever built it.
+You both need Windows 11, or Windows 10 with its updates installed.
+
+## Make the copy
+
+Both of you need the same version. There is no download yet, so one of you builds it, as the [README](../README.md#try-it) explains. A program built this way can contain the Windows user name of whoever built it.
+
+Put these in a new folder, zip it, and send it to your friend:
+
+- `tetherless-desktop.exe`, from the `target\release` folder
+- `Open Tetherless.cmd`, a text file with the two lines below
+- `tetherless.exe`, only if you want to do part 2. Build it with `cargo build --release --locked -p tetherless-cli`
+
+```
+@echo off
+start "" "%~dp0tetherless-desktop.exe" --profile "%~dp0Profile"
+```
+
+This keeps the test profile in a `Profile` folder beside the app, away from any other profile.
 
 ## Start
 
-1. Put `tetherless.exe` in a new folder and double-click it.
+1. Extract the zip into a new folder first. Then double-click `Open Tetherless`.
 2. If Windows says the publisher is unknown, check with each other that the file came from the right person before choosing to run it.
 3. If **Smart App Control** blocks it, stop there. Do not turn it off for this test.
-4. Wait for `Connected to a relay.` It can take up to 30 seconds.
 
-`WHO` below means the start of the other person's ID, which `/members` shows.
-
-## Steps
+## Part 1: the window
 
 | | Who | Do this | What should happen |
 |---|---|---|---|
-| 1 | Host | `/create`, then `/invite` | A long code starting with `tetherless0:` |
-| 2 | Host | Send the code privately | It works once and lasts 24 hours |
-| 3 | Friend | `/join` and the code | `You are in the group.` |
-| 4 | Both | Type a few messages | They arrive within a second or two |
-| 5 | Both | `/verify WHO` | You both see the same 60 digits. Read them out on the call. If they match, both type `/verified WHO` |
-| 6 | Friend | `/quit` | The window closes |
-| 7 | Host | Send a message, then `/history` | It says `waiting` |
-| 8 | Friend | Open the program again | The message arrives, and `waiting` goes away for the host. `/members` still shows the host as `(verified)` |
-| 9 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive. `/history` shows them in the same order for both of you, and may say `(arrived late)`. Note how long it takes |
-| 10 | Host | `/remove WHO`, then send a message | The friend is told, and does not see the message |
+| 1 | Both | Open the app. When it asks about a passphrase, keep **No, Windows is enough** | After up to 30 seconds, it is connected to a relay |
+| 2 | Host | Make a group, click **Invite someone**, and send the invite privately. Keep the app open | The invite works once and lasts 24 hours |
+| 3 | Friend | Choose **Join a group** and paste the invite | You are in within about a minute. The host sees who joined |
+| 4 | Both | Send a few messages | They arrive within a second or two |
+| 5 | Friend | Click the X and keep Tetherless running. The host sends a message | A notification says who wrote, but not what |
+| 6 | Friend | Right-click the icon by the clock and choose **Quit**. The host sends a message | The host sees `Waiting for a friend's app` |
+| 7 | Friend | Open the app again | The message arrives |
+| 8 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive, in the same order for both of you. Note how long it takes |
+| 9 | Either | Optional: turn on a passphrase in Settings, quit, and open the app again | It asks for the passphrase, and your messages are still there |
 
-## Measure the speed
+## Part 2: what still needs the command line
 
-About 10 minutes, with new throwaway profiles. Do it before step 6, or start again with `/create` and `/invite`.
+Quit the app first, from the icon by the clock, because only one program can use a profile at a time. Open PowerShell in the same folder and type:
 
-1. Both type `/stats`. It should list the other person as `relay`.
-2. Take turns sending short messages, one at a time, until each of you has sent about 100.
-3. Both type `/stats` again before closing the program, because it forgets everything when it closes.
+```
+.\tetherless.exe --profile Profile
+```
+
+If you turned on a passphrase, add `--passphrase`. Wait for `Connected to a relay.`
+
+`WHO` below means the start of the other person's ID, which `/members` shows.
+
+1. **Speed.** Both type `/stats`. It should list the other person as `relay`. Take turns sending short messages, one at a time, until each of you has sent about 100. Both type `/stats` again before closing the program, because it forgets everything when it closes.
+2. **Safety number.** Both type `/verify WHO`. You both see the same 60 digits. Read them out on the call. If they match, both type `/verified WHO`.
+3. **Removing someone.** The host types `/remove WHO`, then sends a message. The friend is told, and does not see the message.
 
 Times count from pressing Enter until the other person's app confirms the message. The relay's delay is included. `/stats` shows no messages, invites or IP addresses, but it does show the names and IDs you see in `/members`.
 
+Type `/quit` when you are done.
+
 ## Write down
 
-- Any step that did something else, and exactly what the window said
-- How long steps 3, 4 and 9 took
-- What `/stats` said for each of you
+- Any step that did something else, and exactly what the app said
+- How long steps 3, 4 and 8 took
+- What `/stats` said for each of you, if you did part 2
 - Any Windows warning
 
 Never post an invite code or a screenshot of one.
 
 ## Afterwards
 
-Type `/quit`. To remove everything, delete the program and the `Tetherless` folder in `%LOCALAPPDATA%`. That also deletes the test identity and messages for good. One number stays in the Windows registry, under `HKEY_CURRENT_USER\Software\Tetherless\Profiles`. It does not show whose profile it was.
+Quit Tetherless from the icon by the clock. The X is not enough. Then delete the folder you made for this test. That deletes the test identity and its messages for good.
+
+**Do not delete a `Tetherless` folder in `%LOCALAPPDATA%`.** It is not part of this test, and may hold a real profile.
+
+One number stays in the Windows registry, under `HKEY_CURRENT_USER\Software\Tetherless\Profiles`. It does not show whose profile it was. Leave it there.

@@ -23,7 +23,7 @@ From M3, verified contacts you connect to directly will see your IP address too.
 
 | Adversary | Can do | Defence | Remaining risk |
 |---|---|---|---|
-| Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume |
+| Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume. Peer IDs still use Ed25519, so a future quantum computer could pretend to be a peer, but is not expected to be able to forge group messages |
 | Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end | Learns who talks to whom through it |
 | Member carrying a message | Delay or drop it | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata. Carried direct messages (**planned**) would also show who they are for |
 | **Planned:** viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
@@ -33,7 +33,7 @@ From M3, verified contacts you connect to directly will see your IP address too.
 | **Planned:** bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
-| Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |
+| Stolen device | Read local storage | Encrypted database, optional passphrase | On an unlocked PC, only the passphrase helps, and only while Tetherless is not running. By the clock counts as running. Older copies of a profile still open the way they did when they were made |
 
 ## Intended use
 One group of friends, not a public service. No independent audit has been arranged, so the app stays labelled experimental.

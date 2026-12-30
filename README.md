@@ -1,22 +1,23 @@
 # Tetherless
 
-Text chat for a small group of friends, with post-quantum end-to-end encryption and no central server. Voice, files and screen sharing are planned.
+Text chat for a small group of friends, with post-quantum end-to-end encryption and no central message store. Voice, files and screen sharing are planned.
 
 > **Experimental and unaudited.** Do not rely on it for sensitive conversations.
 
-What works today is a **command-line text client for Windows**. A first **desktop window** can also make or join a group, invite people and chat, but it is not ready for real use.
+What works today is a **desktop app for Windows**, still being built, and an older **command-line version** that can do a few things the window cannot yet. There is no download, so you build it yourself.
 
 ## What works, and what is planned
 
 | Feature | Status |
 |---|---|
 | Encrypted group text chat | Works |
-| Single-use invites, safety numbers, adding and removing people | Works |
-| Friends carrying messages for people who are offline | Works |
+| Making and joining a group, single-use invites | Works |
+| Safety numbers, removing people, choosing admins | Works in the command line only. Planned for the window |
+| Friends carrying messages for people who are offline | Works, for up to 7 days |
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). A first window can make or join a group, invite people, chat, show notifications, ask for an optional passphrase, and open where you left it |
+| Desktop app | Being built (M2a). It can make or join a group, invite people, chat, show notifications, ask for an optional passphrase, and open where you left it |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
@@ -44,22 +45,51 @@ flowchart LR
 
 From M3, friends who have verified each other will connect directly where their networks allow it. We also want verified friends to be able to reconnect when no relay works. Neither is built yet.
 
+### When someone is offline
+
+Members keep each other's encrypted messages for up to 7 days and pass them on. If nobody has confirmed your message by then, the app stops sending it. You still see it in your own history. History stays on your PC for now, and nothing deletes it by itself.
+
 ## Try it
 
 You need Windows and:
 
 - [Rust](https://rustup.rs). The right version installs itself from `rust-toolchain.toml`.
+- [Node.js](https://nodejs.org) 26
 - Visual Studio 2022 C++ build tools
 - CMake
 - [Strawberry Perl](https://strawberryperl.com), which OpenSSL needs to build. If the build picks up another Perl, such as Git's, set `OPENSSL_SRC_PERL` to `C:/Strawberry/perl/bin/perl.exe`.
 
 If the code is in a synced folder such as OneDrive, set `CARGO_TARGET_DIR` to a folder outside it.
 
+In PowerShell, from the folder with the code:
+
+```
+cd apps/desktop
+npm ci
+npm run app
+cd ../..
+.\target\release\tetherless-desktop.exe --profile "$env:LOCALAPPDATA\Tetherless-test"
+```
+
+If you set `CARGO_TARGET_DIR`, the program is in the `release` folder there instead. Use the same profile folder each time. A different folder is a different person.
+
+[Testing with a friend](docs/FRIEND_TEST.md) walks through it all.
+
+### Closing, locking and notifications
+
+- **The X does not quit.** Once a chat is open, Tetherless keeps running by the clock and still gets messages. Anyone using your PC can open it from there without a passphrase.
+- **To quit,** right-click the icon by the clock and choose Quit. In Settings, you can make the X quit instead.
+- **A passphrase is optional.** It is asked for when Tetherless starts, not each time you open the window. Until you type it, no messages or notifications arrive.
+- **A forgotten passphrase cannot be reset.** You can only delete the profile and join again as someone new, with a new invite. If you own the group, it then has no owner for good.
+- **Notifications** say who wrote and where, but not what. You can change that in Settings. Windows may keep a copy of what they show.
+
+### The command-line version
+
 ```
 cargo run --release --locked -p tetherless-cli -- --profile some-folder
 ```
 
-Without `--profile`, it uses the `Tetherless` folder in `%LOCALAPPDATA%`. To lock a new profile with a passphrase as well, add `--passphrase` the first time you open it, and every time after that. A forgotten passphrase cannot be reset.
+Without `--profile`, it uses the `Tetherless` folder in `%LOCALAPPDATA%`. To lock a new profile with a passphrase as well, add `--passphrase` the first time you open it, and every time after that. It can open a profile made in the window, but only one of them can have it open at a time.
 
 | Type | To |
 |---|---|
@@ -70,7 +100,9 @@ Without `--profile`, it uses the `Tetherless` folder in `%LOCALAPPDATA%`. To loc
 | `/stats` | See the delay to each friend, and how fast your messages are confirmed |
 | `/help` | See every command |
 
-Anything else you type is sent as a message. [Testing with a friend](docs/FRIEND_TEST.md) walks through it all.
+Anything else you type is sent as a message.
+
+### Before you rely on it
 
 **Saved formats can still change.** A newer version may not open an older profile. It leaves it unchanged, and you start a new group.
 
@@ -94,15 +126,13 @@ AI assistants, mainly Claude, write most of the code and documents, directed by 
 cargo test --workspace --locked
 ```
 
-The page inside the desktop window has its own tests. They need [Node.js](https://nodejs.org) 26, and Edge or Chrome, which they open without a window:
+The page inside the desktop window has its own tests. They need Edge or Chrome, which they open without a window:
 
 ```
 cd apps/desktop
 npm ci
 npm test
 ```
-
-`npm run app`, in the same folder, builds the window as `tetherless-desktop.exe`. Start it with `--profile some-folder`. The first time, it asks whether you want a passphrase. You can turn that on or off, or change it, in Settings. It cannot open a profile that the command-line client has open.
 
 Install [gitleaks](https://github.com/gitleaks/gitleaks), then turn on the commit checks once per clone:
 
