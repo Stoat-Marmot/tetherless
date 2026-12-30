@@ -3910,6 +3910,7 @@ fn what_is_new_goes_by_when_it_arrived() {
     };
     let one = number(&a, "one");
     assert_eq!(news(&a, Some(one)).unwrap().2, 1, "mine does not count");
+    assert_eq!(a.engine.news(None).unwrap().unwrap().count, 2);
 
     // It goes above the rest, has a notice of its own, and must not hide the others.
     a.engine.clock_offset += 60 * 60;

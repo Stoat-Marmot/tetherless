@@ -21,7 +21,9 @@
     lines: Array.from({ length: setup.count ?? 300 }, (_, i) => line(i + 1)),
     read: setup.read ?? setup.count ?? 300,
     unseenLate: [],
+    /** Whether our window is really in front. The page can think that it has the keyboard anyway. */
     front: setup.front ?? true,
+    focus: setup.focus ?? setup.front ?? true,
     /** Commands that fail, and those that do not answer until `answer` is called. */
     fail: new Set(setup.fail),
     hold: new Set(),
@@ -40,6 +42,12 @@
     people: [],
     invites: [],
     cancelled: 0,
+    unread: 0,
+    /** Whether the window says that they are looking at the chat. */
+    using: null,
+    settings: { on: true, sound: true, shows: "who", on_x: "keep", knows_x: false },
+    /** "hidden" or "quit", once the window asked for that. */
+    ended: null,
     /** What joining says: true, false, or why not. */
     joins: true,
     copies: true,
@@ -69,10 +77,11 @@
       ...more,
     }),
     fire(event) {
+      if (event === "shown") app.front = true;
       for (const [name, handler] of app.handlers) if (name === event) window[`_${handler}`]({ event, payload: null });
     },
     use(is) {
-      app.front = is;
+      app.front = app.focus = is;
       dispatchEvent(new Event(is ? "focus" : "blur"));
     },
     answer() {
@@ -81,7 +90,7 @@
     },
   };
   window.app = app;
-  document.hasFocus = () => app.front;
+  document.hasFocus = () => app.focus;
   // It gives up after 20 seconds, which is long for a test.
   const wait = window.setTimeout;
   window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 2000 : time, ...rest);
@@ -117,6 +126,9 @@
       app.handlers.push([event, handler]);
       return handler;
     },
+    "plugin:event|unlisten": ({ eventId }) => {
+      app.handlers = app.handlers.filter(([, handler]) => handler !== eventId);
+    },
     home: () => ({
       problem: app.group === "removed" ? "You are no longer in this group." : null,
       notices: [],
@@ -127,6 +139,7 @@
       people: app.people,
       invites: app.invites,
       cancelled: app.cancelled,
+      unread: app.unread,
     }),
     make_group: () => {
       Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true })] });
@@ -171,6 +184,21 @@
     },
     unsent: ({ any }) => {
       app.unsent = any;
+    },
+    using: ({ chat }) => {
+      app.using = chat && app.front;
+      return app.front;
+    },
+    saved_settings: () => app.settings,
+    change_settings: ({ change }) => {
+      app.settings = { ...app.settings, ...change };
+    },
+    keep_running: () => {
+      app.ended = "hidden";
+      app.fire("hidden");
+    },
+    quit: () => {
+      app.ended = "quit";
     },
     close: () => {
       app.closed = true;

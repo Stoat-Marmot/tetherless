@@ -94,6 +94,12 @@ button {
   outline-offset: 2px;
 }
 
+/* The page can think that it has the keyboard while they type in another window. */
+.behind :focus {
+  outline-color: transparent;
+  caret-color: transparent;
+}
+
 ol,
 ul {
   list-style: none;
@@ -290,6 +296,104 @@ dialog::backdrop {
   text-align: left;
   color: var(--on-accent);
   background: var(--accent);
+}
+
+.channel:not([aria-current]) {
+  color: inherit;
+  background: none;
+}
+
+.channel:not([aria-current]):hover {
+  background: var(--hover);
+}
+
+.channel {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.count {
+  margin-left: auto;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+  color: var(--accent);
+  background: var(--on-accent);
+}
+
+.channel:not([aria-current]) .count {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+button.open-settings {
+  margin-top: 10px;
+  padding: 6px 10px;
+}
+
+/* The chat keeps its size behind it, so it stays where it was. */
+.settings,
+.chat {
+  grid-area: 1 / 2;
+}
+
+.chat.behind {
+  visibility: hidden;
+}
+
+.settings {
+  z-index: 1;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  overflow-y: auto;
+}
+
+.settings header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings .error {
+  padding: 0;
+}
+
+.settings .error:empty {
+  display: none;
+}
+
+fieldset {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  padding: 0 0 4px;
+  font-weight: 600;
+}
+
+fieldset label {
+  display: flex;
+  gap: 10px;
+  align-items: start;
+  padding: 5px 0;
+  cursor: pointer;
+}
+
+fieldset input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
 }
 
 .me {

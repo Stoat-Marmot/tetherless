@@ -138,6 +138,37 @@ describe("the window", { concurrency: 4 }, () => {
     assert.deepEqual(await p.get("app.saved"), []);
   });
 
+  // Windows can say that the page has the keyboard there, and nothing when that ends.
+  page("a window behind another is not in use, whatever the page thinks", { front: false, focus: true }, async (p) => {
+    await p.until(AT_END);
+    await p.until("app.using === false");
+    await p.get("app.add(1)");
+    await p.until(on(301));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("[app.using, app.saved]"), [false, []]);
+    // Nor does it look as if they could type there.
+    const BOX = `document.querySelector("main textarea")`;
+    const LOOKS = `[getComputedStyle(${BOX}).caretColor, getComputedStyle(${BOX}).outlineColor]`;
+    const NONE = "rgba(0, 0, 0, 0)";
+    await p.get(`${BOX}.focus()`);
+    assert.deepEqual(await p.get(LOOKS), [NONE, NONE]);
+    await p.get("app.front = true");
+    await p.until("app.using === true && app.read === 301");
+    assert.equal(await p.get(`${LOOKS}.includes("${NONE}")`), false);
+    assert.ok(await p.get(`document.activeElement === ${BOX}`), "they can type at once");
+    await p.get("app.front = false");
+    await p.until("app.using === false");
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 301);
+  });
+
+  page("a window that just opened in front is in use without a click", { focus: false }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1)");
+    await p.until("app.using === true && app.read === 301");
+  });
+
   page("a smaller window does not mark anything as read", { height: 900 }, async (p) => {
     await p.until(AT_END);
     await p.get("app.add(8)");
@@ -525,5 +556,100 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.invites = [], app.fire("changed"))`);
     await p.until(`!document.querySelector("dialog")`);
     assert.equal(await p.get(has), "Invite someone");
+  });
+
+  page("the channel says how many are unread, and the app knows if they are looking", {}, async (p) => {
+    const COUNT = `document.querySelector(".channel .count")?.innerText`;
+    await p.until("app.using === true");
+    assert.equal(await p.get(COUNT), undefined);
+    await p.get("app.use(false)");
+    await p.until("app.using === false");
+    await p.get("(app.unread = 3, app.fire('changed'))");
+    await p.until(`${COUNT} === "3"`);
+  });
+
+  page("nothing counts as read behind the settings, and the draft stays", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get(`document.querySelector("main textarea").focus()`);
+    await p.type("half");
+    await p.press("Settings");
+    await p.until("app.using === false");
+    assert.equal(await p.get(`document.body.classList.contains("behind")`), false);
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.press("Back to chat");
+    await p.until("app.using === true && app.read === 301");
+    assert.equal(await p.get(LINE), 301);
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "half");
+    // A click on a notification also leaves the settings.
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings")`);
+    await p.get("app.fire('shown')");
+    await p.until(`!document.querySelector(".settings") && app.using`);
+  });
+
+  page("settings are saved, and a failure is not hidden", {}, async (p) => {
+    const box = (n: number) => `document.querySelectorAll(".settings input")[${n}]`;
+    await p.press("Settings");
+    await p.until(box(0));
+    await p.click(box(1));
+    await p.until("app.settings.sound === false");
+    await p.click(box(2));
+    await p.until('app.settings.shows === "nothing" && !app.settings.sound');
+    // By the clock.
+    await p.get("(app.settings = { ...app.settings, on: false }, app.fire('changed'))");
+    await p.until(`!${box(0)}.checked`);
+    await p.get('app.fail.add("change_settings")');
+    await p.click(box(6));
+    await p.until(`document.querySelector(".settings .error").innerText.includes("disk is full")`);
+    await p.until(`${box(5)}.checked && !${box(6)}.checked`);
+  });
+
+  page("a setting does not go back while it is being saved", {}, async (p) => {
+    const box = (n: number) => `document.querySelectorAll(".settings input")[${n}]`;
+    await p.press("Settings");
+    await p.until(box(0));
+    await p.get('app.hold.add("change_settings")');
+    await p.click(box(2));
+    await p.until("app.held.length === 1");
+    // A message comes. What the app would say now is from before the click.
+    await p.get("app.fire('changed')");
+    await sleep(300);
+    assert.ok(await p.get(`${box(2)}.checked`));
+    // By the clock, which the page has not heard of.
+    await p.get("(app.settings = { ...app.settings, on: false }, app.answer())");
+    await p.until('app.settings.shows === "nothing"');
+    await p.click(box(1));
+    await p.until("app.settings.sound === false");
+    assert.deepEqual(await p.get("[app.settings.on, app.settings.shows]"), [false, "nothing"]);
+    await p.until(`!${box(0)}.checked`);
+  });
+
+  page("an app that does not answer counts nothing as read", {}, async (p) => {
+    await p.until("app.using === true");
+    await p.get('app.hold.add("using")');
+    await p.until("app.held.length === 1");
+    await p.get("app.front = false");
+    await p.until(`document.body.classList.contains("behind")`);
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+  });
+
+  page("the first X says that the app keeps running", {}, async (p) => {
+    await p.until("app.using === true");
+    await p.get("app.fire('keeping')");
+    await p.press("OK");
+    await p.until('app.ended === "hidden" && !document.querySelector("dialog")');
+    // `app.front` stays true, as when nothing says that the window is gone.
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("app.saved"), []);
+    await p.get("app.fire('shown')");
+    await p.until("app.read === 301");
+    await p.get("app.fire('keeping')");
+    await p.press("Quit instead");
+    await p.until('app.ended === "quit"');
   });
 });

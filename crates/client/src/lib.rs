@@ -74,6 +74,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// True if another copy of the app has this profile open.
+    pub fn in_use(&self) -> bool {
+        matches!(self, Self::Store(tetherless_store::Error::InUse))
+    }
+
     /// True if this device could not read or save, for example because the disk is full. Whatever
     /// was being handled may be fine.
     pub fn is_storage(&self) -> bool {

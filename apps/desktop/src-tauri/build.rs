@@ -18,6 +18,11 @@ fn main() {
         "saw_cancelled",
         "join",
         "stop_joining",
+        "saved_settings",
+        "change_settings",
+        "using",
+        "keep_running",
+        "quit",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(ours))
         .expect("the window's settings are valid");
