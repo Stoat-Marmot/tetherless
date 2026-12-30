@@ -33,12 +33,12 @@ This keeps the test profile in a `Profile` folder beside the app, away from any 
 
 | | Who | Do this | What should happen |
 |---|---|---|---|
-| 1 | Both | Open the app. When it asks about a passphrase, keep **No, Windows is enough** | After up to 30 seconds, it is connected to a relay |
-| 2 | Host | Make a group, click **Invite someone**, and send the invite privately. Keep the app open | The invite works once and lasts 24 hours |
+| 1 | Both | Open the app. When it asks about a passphrase, keep **No, Windows is enough** | You can choose to make or join a group |
+| 2 | Host | Make a group, click **Invite someone**, and send the invite privately. Keep the app open | After up to 30 seconds, the window says `Connected to a relay`. The invite works once and lasts 24 hours |
 | 3 | Friend | Choose **Join a group** and paste the invite | You are in within about a minute. The host sees who joined |
 | 4 | Both | Send a few messages | They arrive within a second or two |
-| 5 | Friend | Click the X and keep Tetherless running. The host sends a message | A notification says who wrote, but not what |
-| 6 | Friend | Right-click the icon by the clock and choose **Quit**. The host sends a message | The host sees `Waiting for a friend's app` |
+| 5 | Friend | Click the X and keep Tetherless running. The host sends a message | A notification says who wrote, but not what. People have no names yet, so it shows an ID |
+| 6 | Friend | Click the icon by the clock and choose **Quit**. The host sends a message | The host sees `Waiting for a friend's app` |
 | 7 | Friend | Open the app again | The message arrives |
 | 8 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive, in the same order for both of you. Note how long it takes |
 | 9 | Either | Optional: turn on a passphrase in Settings, quit, and open the app again | It asks for the passphrase, and your messages are still there |
@@ -78,4 +78,7 @@ Quit Tetherless from the icon by the clock. The X is not enough. Then delete the
 
 **Do not delete a `Tetherless` folder in `%LOCALAPPDATA%`.** It is not part of this test, and may hold a real profile.
 
-One number stays in the Windows registry, under `HKEY_CURRENT_USER\Software\Tetherless\Profiles`. It does not show whose profile it was. Leave it there.
+Two things stay in the Windows registry, under `HKEY_CURRENT_USER\Software`. Leave them there:
+
+- A number in `Tetherless\Profiles`. It does not show whose profile it was.
+- An entry for notifications in `Classes\AppUserModelId\io.github.stoat-marmot.tetherless`. It holds the app's name and where its icon was, so it shows which folder the profile was in. That can include your Windows user name.

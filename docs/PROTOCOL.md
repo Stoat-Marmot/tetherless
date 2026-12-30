@@ -200,10 +200,11 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
 
 ### Closing and notifications
-- Once a chat is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
+- Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
 - A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off.
-- At first they show who wrote and where. A person can choose to show less, or the message too. An invite is never shown.
+- At first they show who wrote and where, or how many messages there are if several are unread. A person can choose to show less, or the message too. An invite is never shown.
 - The notification is taken away once the chat is read. These settings are saved in the encrypted profile.
+- Windows needs the app's name and icon for them. So the registry holds the path to an icon in the folder of the profile that was opened last, and keeps it after the app quits.
 
 # Part 2: planned
 

@@ -77,11 +77,11 @@ If you set `CARGO_TARGET_DIR`, the program is in the `release` folder there inst
 
 ### Closing, locking and notifications
 
-- **The X does not quit.** Once a chat is open, Tetherless keeps running by the clock and still gets messages. Anyone using your PC can open it from there without a passphrase.
-- **To quit,** right-click the icon by the clock and choose Quit. In Settings, you can make the X quit instead.
+- **The X does not quit.** Once your profile is open, Tetherless keeps running by the clock and still gets messages. Anyone using your PC can open it from there without a passphrase.
+- **To quit,** click the icon by the clock and choose Quit. In Settings, you can make the X quit instead.
 - **A passphrase is optional.** It is asked for when Tetherless starts, not each time you open the window. Until you type it, no messages or notifications arrive.
 - **A forgotten passphrase cannot be reset.** You can only delete the profile and join again as someone new, with a new invite. If you own the group, it then has no owner for good.
-- **Notifications** say who wrote and where, but not what. You can change that in Settings. Windows may keep a copy of what they show.
+- **Notifications** say who wrote and where, but not what. If several messages are unread, they say how many instead of who. You can change what they show in Settings. Windows may keep a copy of what they show.
 
 ### The command-line version
 
