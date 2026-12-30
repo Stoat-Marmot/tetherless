@@ -491,6 +491,7 @@ fn the_window_may_do_very_little() {
             "allow-using",
             "allow-keep-running",
             "allow-fit",
+            "allow-blank",
             "allow-quit",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
@@ -1786,7 +1787,6 @@ fn the_window_uses_the_saved_place() {
     let settings = crate::settings(Some(left), false);
     assert_eq!((settings.width, settings.height), (1100.0, 720.0));
     assert_eq!(settings.y, Some(200.0));
-    assert!(settings.visible);
     let left = Place {
         maximised: true,
         ..left
@@ -1810,10 +1810,10 @@ fn the_window_uses_the_saved_place() {
         "None=>saved.and_then(|place|place.fit(&monitors)),};\
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
          window(app,files,&settings(to,asks.is_some()))?;",
-        "letSome(asks)=askselse{returnplaced(&window,to,saved);};",
+        "(None,_,_)=>placed(&window,to,saved),}window.show()}",
         ".opened(at.or(saved),saved.is_some(),exact);\
-         ifmaximised{let_=window.maximize();window.show()?;}\
-         async_runtime::spawn(follow(app.clone()));Ok(())}",
+         ifmaximised{let_=window.maximize();}\
+         async_runtime::spawn(follow(app.clone()));}",
         "settle_place(&app);match&*state.stage.read().await{\
          Stage::Starting=>continue,Stage::Open(node)=>save_place(places,node),",
         "Some(on.with_taskbar(Area{",
@@ -1864,7 +1864,7 @@ fn the_small_window_is_in_the_middle_and_stays_in_sight() {
 #[test]
 fn the_small_window_is_never_the_place_to_go_back_to() {
     let settings = crate::settings(None, true);
-    assert!(!settings.resizable && !settings.maximizable && settings.visible);
+    assert!(!settings.resizable && !settings.maximizable && !settings.visible);
     assert_eq!((settings.min_width, settings.min_height), (None, None));
 
     let code = include_str!("main.rs").lines();
@@ -1874,6 +1874,7 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
         "fnnote_place(app:&AppHandle){if!app.state::<App>().places.whole(){return;}",
         "Some(asks)=>monitors.first().map(|m|m.middle(small(asks),None)),",
         "leave_small(app).await;matchentered{",
+        "make_room(app,saved).await;",
         // Or the X could leave it running where nobody sees that it waits for the passphrase.
         "letopen=open&&self.places.whole();",
         "Stage::Open(node)=>node.with(|e|Place::load(e)),",

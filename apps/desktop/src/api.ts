@@ -143,6 +143,9 @@ export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
 /** Says how much room the page needs while the window is small, in real pixels. */
 export const fit = (width: number, height: number) => invoke<void>("fit", { width, height });
+/** The window is about to grow. Until `blank`, it waits a moment. */
+export const onGrowing = (work: () => void) => listen("growing", work);
+export const blank = () => invoke<void>("blank");
 export const quit = () => invoke<void>("quit");
 /** Says whether the window shows the chat and has the keyboard. Returns whether they are using the window. */
 export const setUsing = (chat: boolean, focus: boolean) => invoke<boolean>("using", { chat, focus });

@@ -1,5 +1,6 @@
 import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { changePassphrase, fit, type Home, makeProfile, startAgain, unlock } from "./api";
+import { flushSync } from "react-dom";
+import { blank, changePassphrase, fit, type Home, makeProfile, onGrowing, startAgain, unlock } from "./api";
 
 export const SHORTEST = 8;
 
@@ -112,9 +113,16 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
   const work = useWork();
   const { setError, busy, run } = work;
   const error = work.error || failed;
-  /** The profile opened and the window has grown, so this page is only waiting for the chat. */
+  /** The profile is open and the window grows, so this page is only waiting for the chat. */
   const [grown, setGrown] = useState(false);
-  const opening = useRef(false);
+  useEffect(() => {
+    const stop = onGrowing(() => {
+      flushSync(() => setGrown(true));
+      // By the second one, it was drawn without the question.
+      requestAnimationFrame(() => requestAnimationFrame(() => void blank()));
+    }).catch(() => undefined);
+    return () => void stop.then((end) => end?.());
+  }, []);
   const card = useRef<HTMLElement>(null);
 
   // The window is only as large as this page.
@@ -127,15 +135,11 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
     };
     const watch = new ResizeObserver(ask);
     watch.observe(form);
-    const resized = () => {
-      if (opening.current && innerWidth > 1.2 * WIDTH) setGrown(true);
-      // It could not change while it was minimised.
-      ask();
-    };
-    window.addEventListener("resize", resized);
+    // It cannot change while it is minimised.
+    window.addEventListener("resize", ask);
     return () => {
       watch.disconnect();
-      window.removeEventListener("resize", resized);
+      window.removeEventListener("resize", ask);
     };
   }, [step]);
 
@@ -148,7 +152,6 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
 
   /** What was typed stays only as long as it is needed. */
   async function finish(work: Promise<void>) {
-    opening.current = true;
     try {
       await work;
       done();
@@ -156,7 +159,6 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
       setGrown(false);
       throw why;
     } finally {
-      opening.current = false;
       setText("");
       setAgain("");
     }

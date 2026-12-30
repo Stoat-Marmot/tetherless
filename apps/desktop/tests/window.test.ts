@@ -779,17 +779,18 @@ describe("the window", { concurrency: 4 }, () => {
     await fits();
   });
 
-  page("the question goes away once the window has grown", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+  page("the question goes away before the window grows", { asks: "passphrase", secret: "correct horse" }, async (p) => {
     const seen = `getComputedStyle(document.querySelector(".card")).opacity === "1"`;
-    await p.size(250, 480);
+    const blanks = `app.asked.filter((what) => what === "blank").length`;
     await fill(p, "correct horse");
     await p.get(`(app.hold.add("unlock"), 0)`);
     await p.press("Open");
     await p.until("app.held.length === 1");
     await p.until(shows("Opening…"));
-    assert.ok(await p.get(seen), "not before");
-    await p.size(720, 1100);
-    await p.until(`!(${seen})`);
+    assert.ok(await p.get(`${seen} && ${blanks} === 0`), "not before");
+    await p.get(`app.fire("growing")`);
+    await p.until(`${blanks} === 1`);
+    assert.equal(await p.get(seen), false);
     await p.get(`(app.answer(), app.hold.add("home"), 0)`);
     await p.until("app.held.length > 0");
     await sleep(200);
@@ -798,13 +799,12 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
   });
 
-  page("a failure is shown, however large the window is", { asks: "passphrase", secret: "correct horse" }, async (p) => {
-    await p.size(250, 480);
+  page("a failure is shown, even if the window was about to grow", { asks: "passphrase", secret: "correct horse" }, async (p) => {
     await fill(p, "wrong");
     await p.get(`(app.hold.add("unlock"), 0)`);
     await p.press("Open");
     await p.until("app.held.length === 1");
-    await p.size(720, 1100);
+    await p.get(`app.fire("growing")`);
     await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "0"`);
     await p.get("app.answer()");
     await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "1" && ${WHY}`);

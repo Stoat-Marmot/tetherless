@@ -23,7 +23,7 @@ use std::{
 
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State,
-    Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    Theme, Url, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
     image::Image,
     menu::{Menu, MenuItem},
@@ -105,6 +105,8 @@ struct Places {
     size: Mutex<Size>,
     /// It moved, or changed its size.
     moved: Notify,
+    /// The page shows nothing now, so the window can grow.
+    blank: Notify,
     track: Mutex<Track>,
 }
 
@@ -868,8 +870,8 @@ fn settings(to: Option<Place>, small: bool) -> WindowConfig {
         y: part(|a| a.y.into()),
         width: part(|a| a.width.into()).unwrap_or(USUAL.0),
         height: part(|a| a.height.into()).unwrap_or(USUAL.1),
-        // Or an empty window shows before it is maximised.
-        visible: !to.is_some_and(|to| to.maximised),
+        // Or it shows in the wrong colour, and before it is in its place.
+        visible: false,
         min_width: (!small).then_some(SMALLEST.0),
         min_height: (!small).then_some(SMALLEST.1),
         resizable: !small,
@@ -893,8 +895,8 @@ const SMALLEST: (f64, f64) = (640.0, 420.0);
 /// About the size for each question. The page says how much it really needs.
 fn small(asks: Asks) -> (f64, f64) {
     match asks {
-        Asks::Choice => (480.0, 330.0),
-        Asks::Passphrase => (480.0, 245.0),
+        Asks::Choice => (480.0, 311.0),
+        Asks::Passphrase => (480.0, 243.0),
     }
 }
 
@@ -1057,13 +1059,15 @@ fn open_window(
     if let Some(to) = to {
         put(&window, to);
     }
-    let Some(asks) = asks else {
-        return placed(&window, to, saved);
-    };
-    if let (Some(main), Some(now)) = (monitors.first(), place_of(&window)) {
-        put(&window, main.middle(small(asks), Some(now.frame)));
+    match (asks, monitors.first(), place_of(&window)) {
+        (Some(asks), Some(main), Some(now)) => {
+            put(&window, main.middle(small(asks), Some(now.frame)));
+        }
+        (Some(_), _, _) => {}
+        (None, _, _) => placed(&window, to, saved),
     }
-    Ok(())
+    // Never `set_focus`: they may be using another window by now.
+    window.show()
 }
 
 /// What the window shows until the page is there. The page starts with the same colour, see `style.css`.
@@ -1093,7 +1097,7 @@ fn put(window: &WebviewWindow, to: Place) {
 }
 
 /// The window was put here, and is followed from now on.
-fn placed(window: &WebviewWindow, to: Option<Place>, saved: Option<Place>) -> tauri::Result<()> {
+fn placed(window: &WebviewWindow, to: Option<Place>, saved: Option<Place>) {
     let app = window.app_handle();
     let maximised = to.is_some_and(|to| to.maximised);
     // Before it is maximised, so it knows what to go back to. Only Windows says at once where the
@@ -1104,11 +1108,45 @@ fn placed(window: &WebviewWindow, to: Option<Place>, saved: Option<Place>) -> ta
     lock(&app.state::<App>().places.track).opened(at.or(saved), saved.is_some(), exact);
     if maximised {
         let _ = window.maximize();
-        // Never `set_focus`: they may be using another window by now.
-        window.show()?;
     }
     async_runtime::spawn(follow(app.clone()));
-    Ok(())
+}
+
+/// Where the small window grows to.
+fn grows_to(window: &WebviewWindow, saved: Option<Place>) -> Option<Place> {
+    if let Some(place) = saved {
+        return place.fit(&monitors(window.app_handle()));
+    }
+    let on = window.current_monitor().ok().flatten()?;
+    let frame = place_of(window).map(|now| now.frame);
+    Some(monitor(&on).middle(USUAL, frame))
+}
+
+/// Has the page fill the whole window with its plain colour before that grows. The browser part takes a
+/// moment to draw what is new, and that is black until then.
+async fn make_room(app: &AppHandle, saved: Option<Place>) {
+    let places = &app.state::<App>().places;
+    let _ = app.emit("growing", ());
+    // It does not answer while it is minimised.
+    let _ = tokio::time::timeout(Duration::from_millis(250), places.blank.notified()).await;
+    if let Some(window) = app.get_webview_window("main").filter(|_| cfg!(windows))
+        && let Some(to) = grows_to(&window, saved)
+    {
+        let room = if to.maximised {
+            to.screen.area
+        } else {
+            to.window
+        };
+        let page: &Webview = window.as_ref();
+        let _ = page.set_size(PhysicalSize::new(room.width, room.height));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The page shows nothing now.
+#[tauri::command]
+fn blank(app: State<'_, App>) {
+    app.places.blank.notify_one();
 }
 
 /// Once nothing is asked any more, the small window becomes the whole one.
@@ -1119,6 +1157,7 @@ async fn leave_small(app: &AppHandle) {
         Stage::Open(node) => node.with(|e| Place::load(e)),
         _ => None,
     };
+    make_room(app, saved).await;
     {
         // Not twice, if they clicked twice.
         let mut size = lock(&state.places.size);
@@ -1156,14 +1195,7 @@ fn grow(app: &AppHandle) {
     };
     // Or each step would start this again.
     *lock(size) = Size::Small;
-    let to = match saved {
-        Some(place) => place.fit(&monitors(app)),
-        None => {
-            let on = window.current_monitor().ok().flatten();
-            let frame = place_of(&window).map(|now| now.frame);
-            on.map(|on| monitor(&on).middle(USUAL, frame))
-        }
-    };
+    let to = grows_to(&window, saved);
     let _ = window.set_resizable(true);
     let _ = window.set_maximizable(true);
     if let Some(to) = to {
@@ -1171,7 +1203,7 @@ fn grow(app: &AppHandle) {
     }
     let _ = window.set_min_size(Some(LogicalSize::new(SMALLEST.0, SMALLEST.1)));
     *lock(size) = Size::Whole;
-    let _ = placed(&window, to, saved);
+    placed(&window, to, saved);
 }
 
 /// How much room the page needs for what it asks, in real pixels. Its middle stays where it is.
@@ -1346,6 +1378,7 @@ fn main() {
             using,
             keep_running,
             fit,
+            blank,
             quit
         ])
         .setup(move |app| {
