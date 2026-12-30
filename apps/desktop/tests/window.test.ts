@@ -642,7 +642,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get("app.fire('keeping')");
     await p.press("OK");
     await p.until('app.ended === "hidden" && !document.querySelector("dialog")');
-    // `app.front` stays true, as when nothing says that the window is gone.
+    // `app.front` stays true, as when nothing says that the window is gone. The page asks again later.
+    await sleep(1500);
     await p.get("app.add(1)");
     await sleep(SEEN);
     assert.deepEqual(await p.get("app.saved"), []);

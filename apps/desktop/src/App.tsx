@@ -341,7 +341,8 @@ export function App() {
   useEffect(() => {
     let away = false;
     const using = front(
-      () => setUsing(!elsewhere && !away, document.hasFocus()),
+      // Once the window is hidden, only `shown` brings them back, whatever the app says.
+      async () => (await setUsing(!elsewhere && !away, document.hasFocus())) && !away,
       (is) => {
         // It would look as if they could type here.
         document.body.classList.toggle("behind", !is);

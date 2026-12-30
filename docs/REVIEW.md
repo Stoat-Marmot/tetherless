@@ -245,3 +245,4 @@ Fix it, add a test, and add a line here.
 | A window that filled half a screen went back to an older place, if the app was closed while it was minimised | Arrives late |
 | The tests of where the window opens passed with most of the code that uses it taken out | Break the code and see if a test fails |
 | A test asked for an invite a moment before the app knew its own address, and failed at random | Run it many times |
+| With the window hidden, a system that still said it was in front made new messages count as read. The test for that passed only while it ran fast enough | Run it many times |

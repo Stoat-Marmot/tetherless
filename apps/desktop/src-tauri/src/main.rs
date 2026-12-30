@@ -1104,10 +1104,14 @@ async fn leave_small(app: &AppHandle) {
         Stage::Open(node) => node.with(|e| Place::load(e)),
         _ => None,
     };
-    if state.places.whole() {
-        return;
+    {
+        // Not twice, if they clicked twice.
+        let mut size = lock(&state.places.size);
+        if !matches!(*size, Size::Small) {
+            return;
+        }
+        *size = Size::Grows(saved);
     }
-    *lock(&state.places.size) = Size::Grows(saved);
     let (done, grown) = tokio::sync::oneshot::channel();
     let handle = app.clone();
     // All in one go there, so nobody sees it halfway.
