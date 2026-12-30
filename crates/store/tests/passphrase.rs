@@ -57,15 +57,22 @@ fn change(folder: &Path, from: Option<&str>, to: Option<&str>) -> Result<(), Err
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+fn names(folder: &Path) -> Vec<String> {
+    let all = fs::read_dir(folder)
+        .unwrap()
+        .map(|f| f.unwrap().file_name());
+    let mut all: Vec<_> = all.map(|name| name.into_string().unwrap()).collect();
+    all.sort();
+    all
+}
+
+/// Without the lock file, which Windows lets nobody read while a profile is claimed.
 fn files(folder: &Path) -> Files {
-    let all = fs::read_dir(folder).unwrap().map(|f| f.unwrap());
-    all.map(|f| {
-        (
-            f.file_name().into_string().unwrap(),
-            fs::read(f.path()).unwrap(),
-        )
-    })
-    .collect()
+    let all = names(folder)
+        .into_iter()
+        .filter(|name| name != "profile.lock");
+    all.map(|name| (name.clone(), fs::read(folder.join(name)).unwrap()))
+        .collect()
 }
 
 fn put(files: &Files) -> TempDir {
@@ -74,10 +81,6 @@ fn put(files: &Files) -> TempDir {
         fs::write(dir.path().join(name), bytes).unwrap();
     }
     dir
-}
-
-fn names(folder: &Path) -> Vec<String> {
-    files(folder).into_keys().collect()
 }
 
 #[test]
@@ -117,8 +120,7 @@ fn a_wrong_passphrase_changes_nothing() {
         let missing = change(dir.path(), None, NEW);
         assert!(matches!(missing, Err(Error::PassphraseNeeded)));
     }
-    let mut after = files(dir.path());
-    after.remove("profile.lock");
+    let after = files(dir.path());
     assert!(before == after);
     assert_eq!(read(dir.path(), OLD).unwrap(), saved);
 }
@@ -283,7 +285,7 @@ fn deleting_it_leaves_nothing_that_can_be_read() {
     assert_eq!(profile.needs().unwrap(), Needs::Passphrase);
     profile.wipe().unwrap();
     assert_eq!(names(at), ["profile.lock", "theirs.txt"]);
-    assert_eq!(fs::read(at.join("profile.lock")).unwrap(), b"");
+    assert_eq!(fs::metadata(at.join("profile.lock")).unwrap().len(), 0);
     assert_eq!(profile.needs().unwrap(), Needs::Choice);
 
     // A new one has nothing to do with it, and cannot read what is left of the old one.
