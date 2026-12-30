@@ -26,6 +26,10 @@ export type Invite = {
 export type Made = Invite & { copied: boolean };
 
 export type Home = {
+  /** The profile is not open yet, and nothing else here is known. "choice" is for a new profile. */
+  asks: "choice" | "passphrase" | null;
+  /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
+  passphrase: { on: boolean; always: boolean };
   /** "removed" means that they can come back with a new invite. */
   group: "unknown" | "none" | "in" | "removed";
   problem: string | null;
@@ -96,6 +100,14 @@ export type Settings = {
 };
 
 export const getHome = () => invoke<Home>("home");
+/** Makes the profile, with or without a passphrase. */
+export const makeProfile = (passphrase: string | null) => invoke<void>("make_profile", { passphrase });
+export const unlock = (passphrase: string) => invoke<void>("unlock", { passphrase });
+/** Deletes the profile, if they typed what it takes. */
+export const startAgain = (typed: string) => invoke<void>("start_again", { typed });
+/** Null means none. Takes longer the more messages there are. */
+export const changePassphrase = (current: string | null, now: string | null) =>
+  invoke<void>("change_passphrase", { current, new: now });
 /**
  * Reads the messages around one of them. Without `around`, reads the last ones. They have read
  * everything up to `read`, even if that is not saved yet.
@@ -129,6 +141,11 @@ export const onShown = (work: () => void) => listen("shown", work);
 /** They clicked the X for the first time, and the app will keep running. */
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
+/** Says how much room the page needs while the window is small, in real pixels. */
+export const fit = (width: number, height: number) => invoke<void>("fit", { width, height });
+/** The window is about to grow. Until `blank`, it waits a moment. */
+export const onGrowing = (work: () => void) => listen("growing", work);
+export const blank = (still: boolean) => invoke<void>("blank", { still });
 export const quit = () => invoke<void>("quit");
 /** Says whether the window shows the chat and has the keyboard. Returns whether they are using the window. */
 export const setUsing = (chat: boolean, focus: boolean) => invoke<boolean>("using", { chat, focus });

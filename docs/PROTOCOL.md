@@ -169,6 +169,8 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 
 ## Storage
 - One SQLCipher database per profile, with a random key. It says which version of the format it uses, and an app leaves a profile from another version unchanged. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- Turning the passphrase on or off, or changing it, also changes the database key. The app closes the profile, copies the database page by page under the new key, reads the copy back to check it, and saves the new key file. From then on only the new passphrase works. The next time the profile opens, which is at once, the copy takes the place of the old database. If the app is stopped before the key file is saved, nothing has changed. If it is stopped after, the next start finishes the job.
+- A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
@@ -178,7 +180,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 
 - The profile counts everything it encrypts. The same count is kept outside its folder, in the Windows registry, and is saved before anything is sent.
 - A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split.
-- The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Someone who reads it repeatedly could see how often the profile sends.
+- The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Deleting a profile keeps its count, or an older copy could be put back without anyone noticing. Someone who reads it repeatedly could see how often the profile sends.
 
 # Part 2: planned
 
@@ -198,6 +200,16 @@ This is built.
 - Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
 - Someone who was removed keeps their history, and gets a button to use a new invite.
 - Comparing safety numbers, removing people and choosing admins still need the command-line client.
+
+### Where the window opens
+This is built.
+
+- The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
+- This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
+- If that monitor is gone, the window opens fully in sight on another one, at the size it seemed to have. What was saved stays until the person moves the window, so it goes back once the monitor does. A move that Windows makes because a monitor was turned off is not saved.
+- A minimised window counts as being where it was last seen.
+- Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
+- For the Linux version, desktops that use Wayland still need work. They do not let an app choose its place, and our window would grow a little each time it opens.
 
 ### Message order and late messages
 The order, marking late messages, loading older ones and [showing what is new](#what-is-new) are built. Still to come:

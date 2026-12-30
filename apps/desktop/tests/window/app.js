@@ -43,6 +43,12 @@
     invites: [],
     cancelled: 0,
     unread: 0,
+    asks: setup.asks ?? null,
+    /** How much room it asked for. */
+    fits: [],
+    /** The passphrase, if there is one. */
+    secret: setup.secret ?? null,
+    always: setup.always ?? false,
     /** Whether the window says that they are looking at the chat. */
     using: null,
     settings: { on: true, sound: true, shows: "who", on_x: "keep", knows_x: false },
@@ -130,10 +136,12 @@
       app.handlers = app.handlers.filter(([, handler]) => handler !== eventId);
     },
     home: () => ({
+      asks: app.asks,
+      passphrase: { on: !app.asks && app.secret !== null, always: app.always },
       problem: app.group === "removed" ? "You are no longer in this group." : null,
       notices: [],
       on_relay: true,
-      group: app.group,
+      group: app.asks ? "unknown" : app.group,
       can_write: app.can_write,
       can_invite: app.can_invite,
       people: app.people,
@@ -141,6 +149,24 @@
       cancelled: app.cancelled,
       unread: app.unread,
     }),
+    make_profile: ({ passphrase }) => {
+      Object.assign(app, { asks: null, secret: passphrase });
+      app.fire("changed");
+    },
+    unlock: ({ passphrase }) => {
+      if (passphrase !== app.secret) throw "That passphrase isn't right.";
+      app.asks = null;
+      app.fire("changed");
+    },
+    start_again: ({ typed }) => {
+      if (typed !== "DELETE") throw "Type DELETE in capitals to confirm. Nothing was deleted.";
+      Object.assign(app, { asks: "choice", secret: null, group: "none", can_write: false, lines: [line(1)] });
+    },
+    change_passphrase: ({ current, new: now }) => {
+      if (current !== app.secret) throw "That passphrase isn't right. Nothing was changed.";
+      app.secret = now;
+      app.fire("changed");
+    },
     make_group: () => {
       Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true })] });
     },
@@ -196,6 +222,12 @@
     keep_running: () => {
       app.ended = "hidden";
       app.fire("hidden");
+    },
+    blank: ({ still }) => {
+      app.still = still;
+    },
+    fit: (size) => {
+      app.fits.push(size);
     },
     quit: () => {
       app.ended = "quit";

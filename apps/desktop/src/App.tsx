@@ -31,6 +31,7 @@ import { InvitePopup, Invites } from "./Invites";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
 import { refresher, watcher } from "./refresh";
+import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
 import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
@@ -162,13 +163,19 @@ export function App() {
   const [members, setMembers] = useState(true);
   /** They were removed, and want to use a new invite. */
   const [again, setAgain] = useState(false);
-  /** The chat is behind the page for making or joining a group. */
-  const away = home?.group === "none" || (home?.group === "removed" && again);
+  /** The chat is behind the page for opening the profile, or for making or joining a group. */
+  const away = !!home?.asks || home?.group === "none" || (home?.group === "removed" && again);
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
   /** They clicked the X, and are told that the app keeps running. */
   const [keeping, setKeeping] = useState(false);
+  /** What they are doing to the passphrase, and what came of it. */
+  const [changing, setChanging] = useState<Way>();
+  const working = useRef(false);
+  /** The profile is being opened, and the window has not grown yet. */
+  const opening = useRef(false);
+  const [changed, setChanged] = useState("");
   const [notes, setNotes] = useState<string[]>([]);
   const [news] = useState(() => arrivals());
   /** The invite they just made, and whether the list had it yet. */
@@ -229,6 +236,8 @@ export function App() {
       getHome,
       getMessages: pages.get,
       showHome: (home) => {
+        // The chat does not fit in the small window. `done` reads this again.
+        if (opening.current && !home.asks) return;
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
         if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
@@ -336,7 +345,8 @@ export function App() {
   useEffect(() => {
     let away = false;
     const using = front(
-      () => setUsing(!elsewhere && !away, document.hasFocus()),
+      // Once the window is hidden, only `shown` brings them back, whatever the app says.
+      async () => (await setUsing(!elsewhere && !away, document.hasFocus())) && !away,
       (is) => {
         // It would look as if they could type here.
         document.body.classList.toggle("behind", !is);
@@ -399,7 +409,9 @@ export function App() {
   const unsent = isUnsent(draft);
   /** The question about closing is on the screen, and a popup would cover it. */
   const asking = useRef(false);
+  const inSettings = useRef(false);
   useLayoutEffect(() => {
+    inSettings.current = settings;
     asking.current = closing && unsent;
   });
   useEffect(() => {
@@ -414,6 +426,7 @@ export function App() {
       setSettings(false);
       setKeeping(false);
       setMade(undefined);
+      if (!working.current) setChanging(undefined);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
@@ -428,7 +441,8 @@ export function App() {
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {
     const menu = (event: MouseEvent) => {
-      const writing = event.target instanceof HTMLTextAreaElement;
+      const at = event.target;
+      const writing = at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && !!at.closest(".field"));
       if (!writing && !getSelection()?.toString()) event.preventDefault();
     };
     document.addEventListener("contextmenu", menu);
@@ -523,13 +537,29 @@ export function App() {
   return (
     <>
       <Dunes />
-      {away && home && (
+      {home?.asks && <Lock key={home.asks} home={home} failed={failed} opening={opening} done={() => void load(true)} />}
+      {away && home && !home.asks && (
         <Start
           key={home.group}
           home={home}
           failed={failed}
           done={() => void load(true)}
           back={home.group === "removed" ? () => setAgain(false) : undefined}
+        />
+      )}
+      {changing && (
+        <ChangePassphrase
+          way={changing}
+          working={working}
+          home={home}
+          close={(note) => {
+            setChanging(undefined);
+            if (!note) return;
+            // They may have left the settings meanwhile.
+            if (inSettings.current) setChanged(note);
+            else setNotes((notes) => [...notes, note]);
+            void load(false);
+          }}
         />
       )}
       {keeping && <KeepRunning done={() => setKeeping(false)} />}
@@ -558,7 +588,15 @@ export function App() {
           </button>
         </nav>
 
-        {settings && <SettingsPage done={() => setSettings(false)} />}
+        {settings && <SettingsPage
+            home={home}
+            note={changed}
+            change={(way) => {
+              setChanged("");
+              setChanging(way);
+            }}
+            done={() => setSettings(false)}
+          />}
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
             <h2># general</h2>

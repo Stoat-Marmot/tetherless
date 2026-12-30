@@ -15,6 +15,9 @@
   --relay: #1d55b0;
   --warn: #8a3b00;
   --new: #b3261e;
+  --danger: #b3261e;
+  --danger-text: #8c1d18;
+  --danger-back: #fdeceb;
   --outline: #4a1f5c;
   --sun: #fff1a8;
   --sky-0: #2f9be8;
@@ -45,6 +48,9 @@
     --relay: #7cc4ff;
     --warn: #ffc23d;
     --new: #ff9a76;
+    --danger: #ff5a4f;
+    --danger-text: #ffb4ab;
+    --danger-back: #4a1014;
     --outline: #140a2e;
     --sun: #ffd97a;
     --sky-0: #1b0f4d;
@@ -78,6 +84,7 @@ body {
 }
 
 button,
+input,
 textarea {
   font: inherit;
   color: inherit;
@@ -155,6 +162,21 @@ main.away {
   place-items: center;
 }
 
+/* The window is small then, and shows nothing else. */
+.start.small {
+  inset: 0;
+  background: var(--solid);
+}
+
+/* As wide with a scrollbar as without, or the window would first become too large. */
+.start.small form {
+  width: min(392px, 100vw - 48px);
+}
+
+.card.grown {
+  opacity: 0;
+}
+
 .card,
 .card form {
   display: flex;
@@ -194,6 +216,63 @@ main.away {
   overflow-wrap: anywhere;
 }
 
+/* For what cannot be undone and harms the whole group. Nothing else may look like this. */
+.danger {
+  padding: 14px 16px;
+  border: 2px solid var(--danger);
+  border-left-width: 8px;
+  border-radius: 10px;
+  color: var(--danger-text);
+  background: var(--danger-back);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.danger b {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.facts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 18px;
+  list-style: disc;
+}
+
+label.field {
+  display: block;
+  padding: 0;
+  font-weight: 600;
+}
+
+.field input {
+  width: 100%;
+  height: 40px;
+  margin: 4px 0 0;
+  padding: 0 12px;
+  border: 1px solid var(--soft);
+  border-radius: 10px;
+  background: var(--field);
+}
+
+.link-button {
+  align-self: flex-start;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .soft {
   color: var(--soft);
   font-size: 13px;
@@ -222,6 +301,15 @@ button.main {
   font-weight: 600;
   color: var(--on-accent);
   background: var(--accent);
+}
+
+button.deletes {
+  background: #b3261e;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 button.plain {

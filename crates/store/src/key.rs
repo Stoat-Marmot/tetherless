@@ -115,6 +115,18 @@ pub fn unlock(file: &[u8], passphrase: Option<&str>) -> Result<DatabaseKey, Erro
     Ok(DatabaseKey(Zeroizing::new(key)))
 }
 
+/// Whether opening it takes a passphrase as well.
+pub fn has_passphrase(file: &[u8]) -> Result<bool, Error> {
+    let plain = Zeroizing::new(account_unlock(file)?);
+    match postcard::from_bytes(&plain).map_err(|_| Error::BadKey)? {
+        Stored::Account(key) => {
+            drop(Zeroizing::new(key));
+            Ok(false)
+        }
+        Stored::Passphrase { .. } => Ok(true),
+    }
+}
+
 #[cfg(windows)]
 fn account_lock(plain: &[u8], _has_passphrase: bool) -> Result<Vec<u8>, Error> {
     windows_dpapi::encrypt_data(plain, windows_dpapi::Scope::User, Some(DOMAIN))

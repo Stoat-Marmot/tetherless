@@ -6,7 +6,6 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +20,9 @@ use tetherless_crypto::{
     Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, Mls, Newcomer, Payload, Rejoin, Verifier,
     key_package,
 };
-use tetherless_store::{Mark, Marks, MlsStorage, forget_key_packages, mls_storage, rusqlite};
+use tetherless_store::{
+    Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
+};
 
 use crate::{
     Error,
@@ -354,7 +355,7 @@ pub struct Engine {
     /// Tests set this so that undoing a failed change fails too.
     #[doc(hidden)]
     pub undo_fails: bool,
-    _only_one: File,
+    _held: Held,
 }
 
 impl std::fmt::Debug for Engine {
@@ -408,6 +409,9 @@ const UNDERSTOOD: &str = "understood";
 const READ_TO: &str = "read";
 /// What the person chose in the app's settings, as the app wrote it. Never sent.
 const SETTINGS: &str = "settings";
+
+/// Where the app's window was left. Only the app knows what is in it.
+const PLACE: &str = "place";
 
 /// How many unused invites were cancelled because the group changed, until the person knows.
 const CANCELLED: &str = "cancelled";
@@ -856,8 +860,16 @@ impl Engine {
 
     /// Tests keep their marks in a folder, so they leave nothing behind in the registry.
     pub fn open_with(folder: &Path, passphrase: Option<&str>, marks: Marks) -> Result<Self, Error> {
-        let only_one = tetherless_store::lock(folder, "profile.lock")?;
-        let db = tetherless_store::open(folder, passphrase)?;
+        Self::open_profile(&Profile::claim(folder)?, passphrase, marks)
+    }
+
+    /// Opens a profile that is already ours, creating it if there is none.
+    pub fn open_profile(
+        profile: &Profile,
+        passphrase: Option<&str>,
+        marks: Marks,
+    ) -> Result<Self, Error> {
+        let (db, held) = profile.open(passphrase)?;
         let me = match meta(&db, "identity")? {
             Some(bytes) => Identity::from_secret_bytes(&bytes)?,
             None => {
@@ -903,7 +915,7 @@ impl Engine {
             had: 0,
             visible: RefCell::default(),
             undo_fails: false,
-            _only_one: only_one,
+            _held: held,
         };
         engine.reload()?;
         engine.had = engine.last_number()?;
@@ -1848,6 +1860,16 @@ impl Engine {
     pub fn save_settings(&mut self, settings: &[u8]) -> Result<(), Error> {
         self.get_in_step()?;
         set_meta(&self.db, SETTINGS, settings)
+    }
+
+    /// What the app saved with `save_place`.
+    pub fn place(&self) -> Result<Option<Vec<u8>>, Error> {
+        meta(&self.db, PLACE)
+    }
+
+    pub fn save_place(&mut self, place: &[u8]) -> Result<(), Error> {
+        self.get_in_step()?;
+        set_meta(&self.db, PLACE, place)
     }
 
     /// Members who sent something that only a newer version of the app understands.

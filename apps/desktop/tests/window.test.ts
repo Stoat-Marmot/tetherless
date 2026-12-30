@@ -642,7 +642,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get("app.fire('keeping')");
     await p.press("OK");
     await p.until('app.ended === "hidden" && !document.querySelector("dialog")');
-    // `app.front` stays true, as when nothing says that the window is gone.
+    // `app.front` stays true, as when nothing says that the window is gone. The page asks again later.
+    await sleep(1500);
     await p.get("app.add(1)");
     await sleep(SEEN);
     assert.deepEqual(await p.get("app.saved"), []);
@@ -651,5 +652,297 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get("app.fire('keeping')");
     await p.press("Quit instead");
     await p.until('app.ended === "quit"');
+  });
+
+  const WHY = `document.querySelector("#why")?.innerText`;
+  const TITLE = `document.querySelector("dialog h1, .start h1")?.innerText`;
+  const field = (n: number) => `document.querySelectorAll(".field input")[${n}]`;
+  async function fill(p: Page, ...texts: string[]) {
+    for (const [n, text] of texts.entries()) {
+      await p.until(field(n));
+      await p.get(`${field(n)}.select()`);
+      await p.type(text);
+    }
+  }
+  /** It comes before everything else, is red, and is bigger and bolder than the rest. */
+  const DANGER = `(() => {
+    const at = document.querySelector(".danger");
+    const card = at?.closest(".card");
+    const [title, rest] = [at?.querySelector("b"), card?.querySelector("li, p:not(.danger p)")];
+    if (!title || !rest || card.querySelector("h1").nextElementSibling !== at) return false;
+    const [mine, theirs, box] = [title, rest, at].map((one) => getComputedStyle(one));
+    const [red, green, blue] = box.borderTopColor.match(/\\d+/g).map(Number);
+    return parseFloat(mine.fontSize) >= 1.3 * parseFloat(theirs.fontSize) && Number(mine.fontWeight) >= 700
+      && parseFloat(box.fontSize) > parseFloat(theirs.fontSize) && red > 150 && red > 2 * green && red > 2 * blue;
+  })()`;
+
+  page("a new user is asked, and no passphrase is already picked", { asks: "choice", group: "none" }, async (p) => {
+    await p.until(`${TITLE} === "Do you want a passphrase?"`);
+    assert.equal(await p.get(`getComputedStyle(document.querySelector("main")).visibility`), "hidden");
+    await p.key("Enter", 13);
+    await p.press("Continue");
+    await p.until(`${TITLE} === "Welcome to Tetherless"`);
+    assert.equal(await p.get("app.secret"), null);
+    await p.press("Make a group");
+    await p.until(`${TITLE} === "Make a new group?"`);
+    assert.equal(await p.get(`document.querySelector(".danger")`), null);
+  });
+
+  page("a new user can choose one, and is warned before making a group", { asks: "choice", group: "none" }, async (p) => {
+    await p.until(`document.querySelectorAll("input[name=wants]").length === 2`);
+    await p.click(`document.querySelectorAll("input[name=wants]")[1]`);
+    await p.press("Continue");
+    await p.until(shows("nobody can reset it"));
+    assert.equal(await p.get(`document.querySelector(".danger")`), null, "they own nothing yet");
+    await fill(p, "seven77", "seven77");
+    await p.press("Set passphrase");
+    await p.until(`${WHY} === "Use at least 8 characters."`);
+    await fill(p, "correct horse", "correct house");
+    await p.press("Set passphrase");
+    await p.until(`${WHY}.startsWith("The two don't match")`);
+    assert.equal(await p.get("app.secret"), null);
+    await fill(p, "correct horse", "correct horse");
+    await p.press("Set passphrase");
+    await p.until(`app.secret === "correct horse"`);
+    await p.press("Make a group");
+    await p.until(DANGER);
+    assert.ok(await p.get(shows("You will own this group")));
+  });
+
+  page("a system without another lock always wants one", { asks: "choice", group: "none", always: true }, async (p) => {
+    await p.until(`${TITLE} === "Choose a passphrase"`);
+    assert.equal(await p.get(shows("Back")), false);
+  });
+
+  page("the passphrase opens it, and wrong ones do nothing", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await p.until(`document.activeElement === ${field(0)}`);
+    assert.equal(await p.get(`${field(0)}.type`), "password");
+    await p.press("Open");
+    await p.until(`${WHY} === "Type your passphrase first."`);
+    for (let i = 0; i < 6; i++) {
+      await fill(p, `wrong ${i}`);
+      await p.press("Open");
+      await p.until(`${WHY} === "That passphrase isn't right." && ${field(0)}.value === ""`);
+    }
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.key("Enter", 13);
+    await sleep(200);
+    assert.equal(await p.get(`app.asked.filter((what) => what === "unlock").length`), 7, "one at a time");
+    await p.get("app.answer()");
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+    assert.equal(await p.get(`document.querySelector("input[type=password]")`), null);
+  });
+
+  page("the small window is as large as each question needs", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    /** Everything is in sight, and it does not take more room than it needs. */
+    async function fits() {
+      await sleep(150);
+      const { width, height } = await p.get("app.fits.at(-1)");
+      await p.size(height, width);
+      await sleep(150);
+      const [inside, spare] = await p.get(`(() => {
+        const [card, form] = [".card", ".card form"].map((at) => document.querySelector(at));
+        const [all, box] = [card, form].map((at) => at.getBoundingClientRect());
+        return [card.scrollHeight <= card.clientHeight && all.top >= 0 && all.bottom <= innerHeight, innerHeight - box.height];
+      })()`);
+      assert.ok(inside && spare < 60, `${width} x ${height}, ${spare} spare`);
+      return height;
+    }
+    const open = await fits();
+    const asked = await p.get("app.fits.length");
+    await p.size(120, 480);
+    await sleep(150);
+    const after = await p.get(`app.fits.slice(${asked})`);
+    assert.ok(after.length > 0 && after.every((size: { height: number }) => size.height === open), "also with a scrollbar");
+    await p.size(open, 480);
+    assert.ok(open < 300, "it starts small");
+    await p.press("Open");
+    await p.until(WHY);
+    await fits();
+    await p.press("I forgot it");
+    await fits();
+    await p.press("Delete and start again");
+    assert.ok((await fits()) > open + 100, "it grows");
+    await p.press("Cancel");
+    assert.equal(await fits(), open, "and shrinks");
+    await p.press("I forgot it");
+    await p.press("Delete and start again");
+    await fill(p, "DELETE");
+    await p.press("Delete for good");
+    await p.until(`${TITLE} === "Do you want a passphrase?"`);
+    await fits();
+    await p.click(`document.querySelectorAll("input[name=wants]")[1]`);
+    await p.press("Continue");
+    await fits();
+  });
+
+  page("the question goes away before the window grows", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    const seen = `getComputedStyle(document.querySelector(".card")).opacity === "1"`;
+    const blanks = `app.asked.filter((what) => what === "blank").length`;
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.until(shows("Opening…"));
+    assert.ok(await p.get(`${seen} && ${blanks} === 0`), "not before");
+    // They may want nothing to move on its own.
+    await p.get("(window.matchMedia = () => ({ matches: true }), 0)");
+    await p.get(`app.fire("growing")`);
+    await p.until(`${blanks} === 1`);
+    await p.until("app.still === true");
+    assert.equal(await p.get(seen), false);
+    await p.get(`(app.answer(), app.hold.add("home"), 0)`);
+    await p.until("app.held.length > 0");
+    await sleep(200);
+    assert.equal(await p.get(seen), false, "it does not come back");
+    await p.get("app.answer()");
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+  });
+
+  page("a failure is shown, even if the window was about to grow", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await fill(p, "wrong");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.get(`app.fire("growing")`);
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "0"`);
+    await p.get("app.answer()");
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "1" && ${WHY}`);
+  });
+
+  page("the grown window is not empty if the chat cannot be read", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.get(`app.fire("growing")`);
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "0"`);
+    await p.get(`(app.fail.add("home"), app.answer())`);
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "1" && ${WHY}?.includes("It keeps trying")`);
+    await p.get(`(app.fail.delete("home"), 0)`);
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+  });
+
+  page("the chat waits until the window has grown", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    // The profile is open already, and the page happens to look just now.
+    await p.get(`(app.asks = null, app.asked.length = 0, app.fire("changed"))`);
+    await p.until(`app.asked.includes("messages")`);
+    await sleep(200);
+    assert.ok(await p.get(shows("Opening…")), "not in the small window");
+    await p.get(`app.fire("growing")`);
+    await p.until(`app.asked.includes("blank")`);
+    await p.get("app.answer()");
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+  });
+
+  page("forgetting it takes DELETE to start again", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await p.press("I forgot it");
+    await p.press("Try again");
+    await p.press("I forgot it");
+    await p.press("Delete and start again");
+    await p.until(DANGER);
+    assert.ok(await p.get(shows("Do you own your group?")));
+    await p.press("Delete for good");
+    await p.until(`${WHY}.startsWith("Type DELETE")`);
+    await fill(p, "delete");
+    await p.press("Delete for good");
+    await p.until(`app.asked.filter((what) => what === "start_again").length === 2 && ${WHY}`);
+    assert.equal(await p.get("app.asks"), "passphrase");
+    await p.press("Cancel");
+    await p.until(`${TITLE} === "Type your passphrase"`);
+    await p.press("I forgot it");
+    await p.press("Delete and start again");
+    await fill(p, "DELETE");
+    await p.press("Delete for good");
+    await p.until(`${TITLE} === "Do you want a passphrase?"`);
+  });
+
+  const set = (text: string) => `document.querySelector(".settings").innerText.includes(${JSON.stringify(text)})`;
+  const settle = `!document.querySelector("dialog")`;
+  page("the owner is warned first when turning it on or changing it", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true, role: "owner" }), app.person("Sam")], app.fire("changed"))`);
+    await p.press("Settings");
+    await p.press("Turn on");
+    await p.until(DANGER);
+    assert.ok(await p.get(shows("You own this group")));
+    await fill(p, "correct horse", "correct horse");
+    await p.get(`(app.hold.add("change_passphrase"), 0)`);
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until("app.held.length === 1");
+    // The browser closes a dialog on the second one, whatever the page says.
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
+    await p.until(shows("Keep Tetherless open"));
+    await p.get("app.answer()");
+    await p.until(`${settle} && app.secret === "correct horse"`);
+    await p.until(set("Passphrase turned on."));
+    await p.press("Change");
+    await p.until(DANGER);
+    await fill(p, "wrong one", "battery staple", "battery staple");
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until(`${WHY}.includes("Nothing was changed")`);
+    await fill(p, "correct horse");
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until(`${settle} && app.secret === "battery staple"`);
+    await p.press("Turn off");
+    await p.until(`document.querySelector("dialog")`);
+    assert.equal(await p.get(`document.querySelector(".danger")`), null);
+    await fill(p, "battery staple");
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until(`${settle} && app.secret === null`);
+    await p.until(set("Off. Windows locks your messages"));
+  });
+
+  page("a friend who owns nothing gets no owner warning, and can cancel", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true }), app.person("Sam", { role: "owner" })], app.fire("changed"))`);
+    await p.press("Settings");
+    await p.press("Turn on");
+    await p.until(shows("nobody can reset it"));
+    assert.equal(await p.get(`document.querySelector(".danger")`), null);
+    await p.key("Escape", 27);
+    await p.until(settle);
+    await p.press("Turn on");
+    await p.press("Cancel");
+    await p.until(settle);
+    assert.equal(await p.get("app.secret"), null);
+  });
+
+  page("a passphrase change that fails says so, wherever they went meanwhile", {}, async (p) => {
+    await p.press("Settings");
+    await p.press("Turn on");
+    await fill(p, "correct horse", "correct horse");
+    await p.get(`(app.hold.add("change_passphrase"), app.fail.add("change_passphrase"), 0)`);
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until("app.held.length === 1");
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
+    // They click a notification, which leaves the settings.
+    await p.get(`app.fire("shown")`);
+    await p.until(`!document.querySelector(".settings")`);
+    await p.get("app.answer()");
+    await p.until(`document.querySelector("dialog")?.open && ${WHY}?.includes("disk is full")`);
+    await p.get(`(app.fail.clear(), 0)`);
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until(`${settle} && ${notice("Passphrase turned on.")}`);
+  });
+
+  page("the passphrase button does not move away while the settings load", {}, async (p) => {
+    await p.get(`(app.hold.add("saved_settings"), 0)`);
+    await p.press("Settings");
+    await p.until("app.held.length === 1");
+    await sleep(100);
+    assert.equal(await p.get(set("Turn on")), false);
+    await p.get("app.answer()");
+    await p.until(set("Turn on"));
+  });
+
+  page("the page for the passphrase says what is wrong with the app", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await p.get(`(app.fail.add("home"), app.fire("changed"))`);
+    await p.until(`${WHY}?.includes("Something went wrong")`);
   });
 });

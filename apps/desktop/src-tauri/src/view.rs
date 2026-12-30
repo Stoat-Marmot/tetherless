@@ -8,6 +8,8 @@ use tetherless_client::{
 use tetherless_core::{MemberId, Rank};
 use tetherless_net::Error as NetError;
 
+use crate::locked::Asks;
+
 const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the disk full? It \
                               keeps trying.";
 const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save it first. Is the \
@@ -21,6 +23,9 @@ const CLOCKS_DIFFER: u64 = 5 * 60;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Home {
+    /// The profile is not open yet, and they have to say how. Nothing else is known then.
+    pub asks: Option<Asks>,
+    pub passphrase: Passphrase,
     /// Something that stops this person from chatting, in plain words.
     pub problem: Option<String>,
     /// What is wrong at the moment. Each goes away once it works again.
@@ -38,6 +43,14 @@ pub struct Home {
     pub cancelled: u64,
     /// Other people's messages that they have not read. Not counted while they look at the chat.
     pub unread: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Passphrase {
+    /// The open profile has one.
+    pub on: bool,
+    /// Nothing else locks a profile on this system, so it cannot go without.
+    pub always: bool,
 }
 
 /// Whether this person is in a group.
@@ -253,6 +266,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             false => Vec::new(),
         };
         Ok(Home {
+            asks: None,
+            passphrase: Passphrase::default(),
             group,
             can_invite,
             invites,

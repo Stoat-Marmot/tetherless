@@ -235,3 +235,21 @@ Fix it, add a test, and add a line here.
 | A notification that was shown while the app closed stayed behind | Two things at once |
 | One failed read lost a notification, if nothing else happened after it | Fails quietly |
 | An odd character in a message stopped its notification | Is hostile |
+| No test failed when a passphrase change saved the new key before the copy it opens | Break the code and see if a test fails |
+| Pressing Escape twice closed the box while a passphrase was being changed, so nobody heard if it failed | Fails quietly |
+| After a deletion that was held up, what someone typed became the passphrase of a new profile | Stops halfway |
+| The button for the passphrase moved while the settings loaded, so a click could miss it | Two things at once |
+| An empty window showed for a moment before it was maximised | Try changes in the real app |
+| A move was forgotten if the window was maximised or minimised within a second | Stops halfway |
+| Dragging the window to the top of the screen made the app remember where the drag ended | Try changes in the real app |
+| A window that filled half a screen went back to an older place, if the app was closed while it was minimised | Arrives late |
+| The tests of where the window opens passed with most of the code that uses it taken out | Break the code and see if a test fails |
+| A test asked for an invite a moment before the app knew its own address, and failed at random | Run it many times |
+| With the window hidden, a system that still said it was in front made new messages count as read. The test for that passed only while it ran fast enough | Run it many times |
+| A page that is as large as its window was measured with a scrollbar, so the window first became too large | Try changes in the real app |
+| The passphrase page was still there for a moment after the window had grown | Try changes in the real app |
+| The window opened in white, and was black for a moment as it grew | Try changes in the real app |
+| The small window jumped to its full size. In small steps it trembled, since moving it and changing its size were two calls | Measure where it is each time the screen refreshes |
+| Minimised while it grew, the window came back at the size it had reached | Minimise, close and click away while something moves |
+| If the chat could not be read right after the right passphrase, the window was empty and did not say why | Make each request fail once |
+| The chat could show in the small window for a moment, before it grew | Two things at once |

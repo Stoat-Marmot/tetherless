@@ -4,6 +4,10 @@ fn main() {
     // The window can ask for these and nothing else.
     let ours = tauri_build::AppManifest::new().commands(&[
         "home",
+        "make_profile",
+        "unlock",
+        "start_again",
+        "change_passphrase",
         "messages",
         "saw_late",
         "read_up_to",
@@ -22,6 +26,8 @@ fn main() {
         "change_settings",
         "using",
         "keep_running",
+        "fit",
+        "blank",
         "quit",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(ours))

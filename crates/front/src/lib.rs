@@ -1,5 +1,16 @@
-//! Asks Windows which window is in front. The page in our window cannot tell: Windows can say that it
-//! has the keyboard while it is behind another window or minimised.
+//! Asks Windows what nothing else can tell us about our window, and moves it in ways nothing else can.
+//!
+//! Which window is in front: the page in our window cannot tell. Windows can say that it has the
+//! keyboard while it is behind another window or minimised.
+//!
+//! Where a maximised window goes back to: only Windows knows what it was before someone
+//! dragged it to the top of the screen.
+//!
+//! As the small window grows to the whole one:
+//! - Its place and size change in one go. In two, the screen sometimes shows only the first, and it
+//!   trembles.
+//! - It becomes maximised, and learns what to go back to, in one go. Otherwise it has to stop there first.
+//! - Windows does not play its own animation for it meanwhile. That would start again from the small one.
 #![cfg(windows)]
 
 /// Whether this window is the one they are using.
@@ -13,11 +24,151 @@ pub fn in_front(window: isize) -> bool {
     !front.is_invalid() && front.0 as isize == window
 }
 
+/// What a window goes back to when it is no longer maximised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Back {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Not for a window that is minimised or fills half a screen. It gets an older place then.
+///
+/// `left` and `top` do not count a taskbar on that side of the monitor.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn goes_back_to(window: isize) -> Option<Back> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT},
+    };
+    let mut found = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Windows only writes to `found`, which has the size that it says and outlives the call.
+    // If the number names no window, it fails.
+    unsafe { GetWindowPlacement(HWND(window as *mut _), &mut found) }.ok()?;
+    let at = found.rcNormalPosition;
+    Some(Back {
+        left: at.left,
+        top: at.top,
+        right: at.right,
+        bottom: at.bottom,
+    })
+}
+
+/// Moves the window and changes its size, frame included. It stays in front or behind, as it was.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn put(window: isize, to: Back) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos},
+    };
+    let (width, height) = (to.right - to.left, to.bottom - to.top);
+    let how = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+    // SAFETY: it only takes numbers. If the first names no window, it fails.
+    unsafe {
+        SetWindowPos(
+            HWND(window as *mut _),
+            None,
+            to.left,
+            to.top,
+            width,
+            height,
+            how,
+        )
+    }
+    .is_ok()
+}
+
+/// Maximises the window. `back` is what it goes back to, counted as in `goes_back_to`.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn maximise(window: isize, back: Back) -> bool {
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::{SW_MAXIMIZE, SetWindowPlacement, WINDOWPLACEMENT},
+    };
+    let to = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: SW_MAXIMIZE.0 as u32,
+        rcNormalPosition: RECT {
+            left: back.left,
+            top: back.top,
+            right: back.right,
+            bottom: back.bottom,
+        },
+        ..Default::default()
+    };
+    // SAFETY: Windows only reads `to`, which has the size that it says and outlives the call. If the
+    // number names no window, it fails.
+    unsafe { SetWindowPlacement(HWND(window as *mut _), &to) }.is_ok()
+}
+
+/// Windows plays no animation of its own for this window until this is dropped.
+#[derive(Debug)]
+pub struct Still(isize);
+
+impl Still {
+    #[must_use]
+    pub fn new(window: isize) -> Self {
+        no_animation(window, true);
+        Self(window)
+    }
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        no_animation(self.0, false);
+    }
+}
+
+/// If it fails, the window only looks less smooth.
+#[allow(unsafe_code)]
+fn no_animation(window: isize, off: bool) {
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
+    };
+    let off = i32::from(off);
+    // SAFETY: Windows only reads `off`, which has the size that we say and outlives the call. If the
+    // number names no window, it fails.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            HWND(window as *mut _),
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const off).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     /// `0` stands for no window.
     #[test]
     fn no_window_is_never_in_front() {
         assert!(!super::in_front(0));
+    }
+
+    #[test]
+    fn no_window_goes_back_to_nothing() {
+        assert_eq!(super::goes_back_to(0), None);
+    }
+
+    #[test]
+    fn no_window_cannot_be_moved() {
+        let to = super::Back {
+            left: 10,
+            top: 10,
+            right: 500,
+            bottom: 400,
+        };
+        assert!(!super::put(0, to));
+        assert!(!super::maximise(0, to));
+        drop(super::Still::new(0));
     }
 }

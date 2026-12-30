@@ -22,7 +22,7 @@ const PLACES = [
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const root = join(import.meta.dirname, "../..");
 
-export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; group?: "none" | "removed" };
+export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; group?: "none" | "removed"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
 
 export async function start(place?: string) {
@@ -129,8 +129,8 @@ export async function start(place?: string) {
       const { targetId } = await tell("Target.createTarget", { url: "about:blank", newWindow: true });
       const { sessionId } = await tell("Target.attachToTarget", { targetId, flatten: true });
       const ask = (method: string, params: object = {}) => tell(method, params, sessionId);
-      const size = (height: number) =>
-        ask("Emulation.setDeviceMetricsOverride", { width: 1100, height, deviceScaleFactor: 1, mobile: false });
+      const size = (height: number, width = 1100) =>
+        ask("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await Promise.all([ask("Page.enable"), ask("Runtime.enable"), size(height)]);
       await ask("Page.addScriptToEvaluateOnNewDocument", { source: `window.setup = ${JSON.stringify(setup)};${app}` });
       await ask("Page.navigate", { url: address });
@@ -155,7 +155,7 @@ export async function start(place?: string) {
           await sleep(25);
         }
       }
-      await until(`document.querySelector("li[data-number]") && (${setup.group !== "none"} || document.querySelector(".start"))`);
+      await until(`document.querySelector("li[data-number]") && (${setup.group !== "none" && !setup.asks} || document.querySelector(".start"))`);
       return {
         get,
         until,
