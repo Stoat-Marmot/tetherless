@@ -31,6 +31,7 @@ tetherless-net = { path = "../../../crates/net" }
 tokio = { version = "1", features = ["sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+tetherless-front = { path = "../../../crates/front" }
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 windows-registry = "0.101"
 

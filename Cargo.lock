@@ -6585,11 +6585,19 @@ dependencies = [
  "tetherless-client",
  "tetherless-core",
  "tetherless-crypto",
+ "tetherless-front",
  "tetherless-net",
  "tetherless-store",
  "tokio",
  "windows",
  "windows-registry",
+]
+
+[[package]]
+name = "tetherless-front"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

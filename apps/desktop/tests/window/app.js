@@ -21,7 +21,9 @@
     lines: Array.from({ length: setup.count ?? 300 }, (_, i) => line(i + 1)),
     read: setup.read ?? setup.count ?? 300,
     unseenLate: [],
+    /** Whether our window is really in front. The page can think that it has the keyboard anyway. */
     front: setup.front ?? true,
+    focus: setup.focus ?? setup.front ?? true,
     /** Commands that fail, and those that do not answer until `answer` is called. */
     fail: new Set(setup.fail),
     hold: new Set(),
@@ -75,10 +77,11 @@
       ...more,
     }),
     fire(event) {
+      if (event === "shown") app.front = true;
       for (const [name, handler] of app.handlers) if (name === event) window[`_${handler}`]({ event, payload: null });
     },
     use(is) {
-      app.front = is;
+      app.front = app.focus = is;
       dispatchEvent(new Event(is ? "focus" : "blur"));
     },
     answer() {
@@ -87,7 +90,7 @@
     },
   };
   window.app = app;
-  document.hasFocus = () => app.front;
+  document.hasFocus = () => app.focus;
   // It gives up after 20 seconds, which is long for a test.
   const wait = window.setTimeout;
   window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 2000 : time, ...rest);
@@ -182,9 +185,7 @@
     unsent: ({ any }) => {
       app.unsent = any;
     },
-    using: ({ is }) => {
-      app.using = is;
-    },
+    using: ({ chat }) => (app.using = chat && app.front),
     saved_settings: () => app.settings,
     change_settings: ({ to }) => {
       app.settings = to;

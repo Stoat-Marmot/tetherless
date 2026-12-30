@@ -552,10 +552,12 @@ fn nothing_is_changed_after_the_settings() {
 /// Tauri's `is_focused` says no while the page has the keyboard, so nothing would count as read. Only
 /// a real window shows that, so this checks that nobody goes back to it.
 #[test]
-fn the_page_says_if_the_window_is_in_use() {
+fn windows_says_if_the_window_is_in_use() {
     assert!(!include_str!("main.rs").contains("is_focused"));
+    // What the page says about the keyboard is only a hint, and on Windows it is not used.
     let page = include_str!("../../src/App.tsx");
-    assert!(page.contains("reading.here(document.hasFocus())"));
+    assert_eq!(page.matches("hasFocus").count(), 1);
+    assert!(page.contains("setUsing(!elsewhere && !away, document.hasFocus())"));
 }
 
 /// A message that waits behind a slow one is only in the window.

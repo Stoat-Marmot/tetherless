@@ -77,8 +77,16 @@ struct App {
 struct Notices {
     /// Something changed, so look again.
     look: Notify,
-    /// Whether they are looking at the chat. The page says so.
+    /// Whether the window shows the chat, and not the settings. The page says so.
+    chat: AtomicBool,
+    /// What the page was told last.
     using: AtomicBool,
+    /// Our window's number in Windows.
+    #[cfg(windows)]
+    window: OnceLock<isize>,
+    /// Whether the page has the keyboard. On Windows it can be wrong about that.
+    #[cfg(not(windows))]
+    focus: AtomicBool,
     settings: Mutex<Settings>,
     unread: AtomicU64,
     /// The page was asked to say that closing keeps the app running.
@@ -106,9 +114,26 @@ impl Notices {
         *lock(&self.settings)
     }
 
-    fn using(&self, is: bool) {
-        self.using.store(is, Relaxed);
-        self.look.notify_one();
+    /// Whether they are looking at the chat, in a window that they are using. Always asked again,
+    /// since nothing says when that ends.
+    fn using(&self) -> bool {
+        #[cfg(windows)]
+        let front = self
+            .window
+            .get()
+            .is_some_and(|window| tetherless_front::in_front(*window));
+        #[cfg(not(windows))]
+        let front = self.focus.load(Relaxed);
+        front && self.chat.load(Relaxed)
+    }
+
+    /// The page asks this all the time, so only a change is worth looking again.
+    fn check_using(&self) -> bool {
+        let using = self.using();
+        if self.using.swap(using, Relaxed) != using {
+            self.look.notify_one();
+        }
+        using
     }
 
     fn show(&self, popup: &notify::Popup) {
@@ -326,10 +351,16 @@ async fn change_settings(app: State<'_, App>, to: Settings) -> Result<(), String
     .await
 }
 
-/// Whether they are looking at the chat, in a window that they are using.
+/// Whether they are looking at the chat, in a window that they are using. `chat` is whether the window
+/// shows it, and `focus` whether the page thinks that it has the keyboard.
 #[tauri::command]
-fn using(app: State<'_, App>, is: bool) {
-    app.notices.using(is);
+fn using(app: State<'_, App>, chat: bool, focus: bool) -> bool {
+    app.notices.chat.store(chat, Relaxed);
+    #[cfg(windows)]
+    let _ = focus;
+    #[cfg(not(windows))]
+    app.notices.focus.store(focus, Relaxed);
+    app.notices.check_using()
 }
 
 /// They know now that the app keeps running, so the window can go.
@@ -351,7 +382,8 @@ fn hide(app: &AppHandle) {
     let state = app.state::<App>();
     // Or what comes now would count as read, if the page did not notice.
     let _ = app.emit("hidden", ());
-    state.notices.using(false);
+    state.notices.chat.store(false, Relaxed);
+    state.notices.check_using();
     state.notices.told_x.store(false, Relaxed);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
@@ -463,8 +495,7 @@ async fn tell(app: AppHandle) {
         };
         // If it cannot be read now, the window says what is wrong.
         if let Ok(unread) = unread {
-            let using = notices.using.load(Relaxed);
-            let step = watch.step(&unread, using, notices.settings(), Instant::now());
+            let step = watch.step(&unread, notices.using(), notices.settings(), Instant::now());
             if step.clear {
                 notices.clear();
             }
@@ -792,6 +823,10 @@ fn main() {
         .setup(move |app| {
             window(app, window_files.clone())?;
             let notices = &app.state::<App>().notices;
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = notices.window.set(window.hwnd()?.0 as isize);
+            }
             // Without the icon, closing the window ends the app.
             if let Ok(icon) = clock(app) {
                 let _ = notices.clock.set(icon);

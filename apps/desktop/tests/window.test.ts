@@ -138,6 +138,29 @@ describe("the window", { concurrency: 4 }, () => {
     assert.deepEqual(await p.get("app.saved"), []);
   });
 
+  // Windows can say that the page has the keyboard there, and nothing when that ends.
+  page("a window behind another is not in use, whatever the page thinks", { front: false, focus: true }, async (p) => {
+    await p.until(AT_END);
+    await p.until("app.using === false");
+    await p.get("app.add(1)");
+    await p.until(on(301));
+    await sleep(SEEN);
+    assert.deepEqual(await p.get("[app.using, app.saved]"), [false, []]);
+    await p.get("app.front = true");
+    await p.until("app.using === true && app.read === 301");
+    await p.get("app.front = false");
+    await p.until("app.using === false");
+    await p.get("app.add(1)");
+    await sleep(SEEN);
+    assert.equal(await p.get("app.read"), 301);
+  });
+
+  page("a window that just opened in front is in use without a click", { focus: false }, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1)");
+    await p.until("app.using === true && app.read === 301");
+  });
+
   page("a smaller window does not mark anything as read", { height: 900 }, async (p) => {
     await p.until(AT_END);
     await p.get("app.add(8)");
@@ -579,7 +602,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get("app.fire('keeping')");
     await p.press("OK");
     await p.until('app.ended === "hidden" && !document.querySelector("dialog")');
-    // The page may still think that it is in use.
+    // `app.front` stays true, as when nothing says that the window is gone.
     await p.get("app.add(1)");
     await sleep(SEEN);
     assert.deepEqual(await p.get("app.saved"), []);

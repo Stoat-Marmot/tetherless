@@ -26,6 +26,7 @@ import {
 } from "./api";
 import { arrivals } from "./arrivals";
 import { Dunes } from "./Dunes";
+import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
@@ -332,29 +333,28 @@ export function App() {
     };
   }, [load, saving]);
 
-  // The page knows whether they are using the window. Tauri's `is_focused` says no while the page has
-  // the keyboard.
   useEffect(() => {
-    const look = () => {
-      const using = !elsewhere && document.hasFocus();
-      // If this fails, they are told about messages that they can already see.
-      void setUsing(using).catch(() => {});
-      if (elsewhere) return reading.here(false);
-      reading.here(document.hasFocus());
-      if (document.hasFocus()) void load(true);
-    };
-    look();
-    addEventListener("focus", look);
-    addEventListener("blur", look);
+    let away = false;
+    const using = front(
+      () => setUsing(!elsewhere && !away, document.hasFocus()),
+      (is) => {
+        reading.here(is);
+        if (is) void load(true);
+      },
+    );
     // The page may not notice that its window is gone, and then messages would count as read.
-    const hidden = onHidden(() => reading.here(false)).catch(() => undefined);
+    const hidden = onHidden(() => {
+      away = true;
+      using.gone();
+    }).catch(() => undefined);
     const shown = onShown(() => {
+      away = false;
       setSettings(false);
-      look();
+      using.look();
     }).catch(() => undefined);
     return () => {
-      removeEventListener("focus", look);
-      removeEventListener("blur", look);
+      using.stop();
+      reading.here(false);
       void hidden.then((end) => end?.());
       void shown.then((end) => end?.());
     };
