@@ -112,6 +112,9 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
   const work = useWork();
   const { setError, busy, run } = work;
   const error = work.error || failed;
+  /** The profile opened and the window has grown, so this page is only waiting for the chat. */
+  const [grown, setGrown] = useState(false);
+  const opening = useRef(false);
   const card = useRef<HTMLElement>(null);
 
   // The window is only as large as this page.
@@ -124,11 +127,15 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
     };
     const watch = new ResizeObserver(ask);
     watch.observe(form);
-    // It cannot change while it is minimised.
-    window.addEventListener("resize", ask);
+    const resized = () => {
+      if (opening.current && innerWidth > 1.2 * WIDTH) setGrown(true);
+      // It could not change while it was minimised.
+      ask();
+    };
+    window.addEventListener("resize", resized);
     return () => {
       watch.disconnect();
-      window.removeEventListener("resize", ask);
+      window.removeEventListener("resize", resized);
     };
   }, [step]);
 
@@ -141,10 +148,15 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
 
   /** What was typed stays only as long as it is needed. */
   async function finish(work: Promise<void>) {
+    opening.current = true;
     try {
       await work;
       done();
+    } catch (why) {
+      setGrown(false);
+      throw why;
     } finally {
+      opening.current = false;
       setText("");
       setAgain("");
     }
@@ -249,7 +261,7 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
   };
   return (
     <div className="start small">
-      <section className="card" key={step} ref={card}>
+      <section className={grown ? "card grown" : "card"} key={step} ref={card}>
         <form onSubmit={submit}>{steps[step]()}</form>
       </section>
     </div>

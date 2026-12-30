@@ -57,20 +57,23 @@ impl Monitor {
         }
     }
 
-    /// In the middle of this monitor. The size is at a scale of 1.
-    pub fn middle(&self, (width, height): (f64, f64)) -> Place {
+    /// In the middle of this monitor. The size is at a scale of 1. `frame` is how much wider and taller the
+    /// frame is, or a guess before there is a window.
+    pub fn middle(&self, (width, height): (f64, f64), frame: Option<(u32, u32)>) -> Place {
         let (free, scale) = (self.free, self.screen.scale);
-        let title = (TITLE * scale) as u32;
+        let frame = frame.unwrap_or((0, (TITLE * scale) as u32));
         let nowhere = Place {
             window: Area {
-                x: free.x.saturating_add((free.width / 2) as i32),
+                x: free
+                    .x
+                    .saturating_add((free.width.saturating_sub(frame.0) / 2) as i32),
                 y: free
                     .y
-                    .saturating_add((free.height.saturating_sub(title) / 2) as i32),
+                    .saturating_add((free.height.saturating_sub(frame.1) / 2) as i32),
                 width: 0,
                 height: 0,
             },
-            frame: (0, title),
+            frame,
             maximised: false,
             screen: self.screen,
         };

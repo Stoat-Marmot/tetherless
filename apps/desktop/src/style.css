@@ -168,6 +168,15 @@ main.away {
   background: var(--solid);
 }
 
+/* As wide with a scrollbar as without, or the window would first become too large. */
+.start.small form {
+  width: min(392px, 100vw - 48px);
+}
+
+.card.grown {
+  opacity: 0;
+}
+
 .card,
 .card form {
   display: flex;

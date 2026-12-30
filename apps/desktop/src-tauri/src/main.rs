@@ -22,13 +22,13 @@ use std::{
 };
 
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, Url,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State,
+    Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
     image::Image,
     menu::{Menu, MenuItem},
     tray::{TrayIcon, TrayIconBuilder},
-    utils::config::WindowConfig,
+    utils::config::{Color, WindowConfig},
     webview::NewWindowResponse,
 };
 use tetherless_client::{Engine, Event, Marks, Needs, Node, Profile};
@@ -1043,7 +1043,7 @@ fn open_window(
 ) -> tauri::Result<()> {
     let monitors = monitors(app.handle());
     let to = match asks {
-        Some(asks) => monitors.first().map(|m| m.middle(small(asks))),
+        Some(asks) => monitors.first().map(|m| m.middle(small(asks), None)),
         None => saved.and_then(|place| place.fit(&monitors)),
     };
     if asks.is_some() {
@@ -1053,13 +1053,28 @@ fn open_window(
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
+    let _ = window.set_background_color(background(&window, asks.is_some()));
     if let Some(to) = to {
         put(&window, to);
     }
-    if asks.is_none() {
-        placed(&window, to, saved)?;
+    let Some(asks) = asks else {
+        return placed(&window, to, saved);
+    };
+    if let (Some(main), Some(now)) = (monitors.first(), place_of(&window)) {
+        put(&window, main.middle(small(asks), Some(now.frame)));
     }
     Ok(())
+}
+
+/// What the window shows until the page is there. The page starts with the same colour, see `style.css`.
+fn background(window: &WebviewWindow, small: bool) -> Option<Color> {
+    let dark = matches!(window.theme(), Ok(Theme::Dark));
+    Some(match (small, dark) {
+        (true, false) => Color(0xff, 0xff, 0xff, 0xff),
+        (true, true) => Color(0x11, 0x0b, 0x26, 0xff),
+        (false, false) => Color(0x2f, 0x9b, 0xe8, 0xff),
+        (false, true) => Color(0x1b, 0x0f, 0x4d, 0xff),
+    })
 }
 
 /// Tauri takes the place of a new window without saying which monitor's scale it is for, so it can be a
@@ -1145,7 +1160,8 @@ fn grow(app: &AppHandle) {
         Some(place) => place.fit(&monitors(app)),
         None => {
             let on = window.current_monitor().ok().flatten();
-            on.map(|on| monitor(&on).middle(USUAL))
+            let frame = place_of(&window).map(|now| now.frame);
+            on.map(|on| monitor(&on).middle(USUAL, frame))
         }
     };
     let _ = window.set_resizable(true);

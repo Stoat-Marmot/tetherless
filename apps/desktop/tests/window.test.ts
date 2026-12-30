@@ -752,6 +752,12 @@ describe("the window", { concurrency: 4 }, () => {
       return height;
     }
     const open = await fits();
+    const asked = await p.get("app.fits.length");
+    await p.size(120, 480);
+    await sleep(150);
+    const after = await p.get(`app.fits.slice(${asked})`);
+    assert.ok(after.length > 0 && after.every((size: { height: number }) => size.height === open), "also with a scrollbar");
+    await p.size(open, 480);
     assert.ok(open < 300, "it starts small");
     await p.press("Open");
     await p.until(WHY);
@@ -771,6 +777,37 @@ describe("the window", { concurrency: 4 }, () => {
     await p.click(`document.querySelectorAll("input[name=wants]")[1]`);
     await p.press("Continue");
     await fits();
+  });
+
+  page("the question goes away once the window has grown", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    const seen = `getComputedStyle(document.querySelector(".card")).opacity === "1"`;
+    await p.size(250, 480);
+    await fill(p, "correct horse");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.until(shows("Opening…"));
+    assert.ok(await p.get(seen), "not before");
+    await p.size(720, 1100);
+    await p.until(`!(${seen})`);
+    await p.get(`(app.answer(), app.hold.add("home"), 0)`);
+    await p.until("app.held.length > 0");
+    await sleep(200);
+    assert.equal(await p.get(seen), false, "it does not come back");
+    await p.get("app.answer()");
+    await p.until(`!document.querySelector(".start") && document.querySelector("li[data-number]")`);
+  });
+
+  page("a failure is shown, however large the window is", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await p.size(250, 480);
+    await fill(p, "wrong");
+    await p.get(`(app.hold.add("unlock"), 0)`);
+    await p.press("Open");
+    await p.until("app.held.length === 1");
+    await p.size(720, 1100);
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "0"`);
+    await p.get("app.answer()");
+    await p.until(`getComputedStyle(document.querySelector(".card")).opacity === "1" && ${WHY}`);
   });
 
   page("forgetting it takes DELETE to start again", { asks: "passphrase", secret: "correct horse" }, async (p) => {

@@ -1810,7 +1810,7 @@ fn the_window_uses_the_saved_place() {
         "None=>saved.and_then(|place|place.fit(&monitors)),};\
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
          window(app,files,&settings(to,asks.is_some()))?;",
-        "ifasks.is_none(){placed(&window,to,saved)?;}Ok(())}",
+        "letSome(asks)=askselse{returnplaced(&window,to,saved);};",
         ".opened(at.or(saved),saved.is_some(),exact);\
          ifmaximised{let_=window.maximize();window.show()?;}\
          async_runtime::spawn(follow(app.clone()));Ok(())}",
@@ -1831,9 +1831,9 @@ fn the_window_uses_the_saved_place() {
 #[test]
 fn the_small_window_is_in_the_middle_and_stays_in_sight() {
     let [main, left, right] = monitors();
-    let to = main.middle((480.0, 250.0));
+    let to = main.middle((480.0, 250.0), None);
     assert_eq!(to.window, area(720, 375, 480, 250));
-    let big = right.middle((480.0, 250.0)).window;
+    let big = right.middle((480.0, 250.0), None).window;
     assert_eq!((big.width, big.height), (720, 375), "at its scale");
 
     // The real frame, once Windows has made it.
@@ -1841,8 +1841,10 @@ fn the_small_window_is_in_the_middle_and_stays_in_sight() {
         frame: (16, 39),
         ..to
     };
+    let to = main.middle((480.0, 250.0), Some(to.frame));
+    assert_eq!(to.window, area(712, 371, 480, 250), "with its frame");
     let grown = to.resized((480, 600), &main);
-    assert_eq!(grown.window, area(720, 200, 480, 600));
+    assert_eq!(grown.window, area(712, 196, 480, 600));
     assert_eq!(grown.resized((480, 250), &main).window, to.window);
 
     // They moved it to a corner of the one on the left.
@@ -1870,7 +1872,7 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     let code: String = code.flat_map(str::split_whitespace).collect();
     for used in [
         "fnnote_place(app:&AppHandle){if!app.state::<App>().places.whole(){return;}",
-        "Some(asks)=>monitors.first().map(|m|m.middle(small(asks))),",
+        "Some(asks)=>monitors.first().map(|m|m.middle(small(asks),None)),",
         "leave_small(app).await;matchentered{",
         // Or the X could leave it running where nobody sees that it waits for the passphrase.
         "letopen=open&&self.places.whole();",
@@ -1884,4 +1886,29 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     let (_, grow) = code.split_once("fngrow(").unwrap();
     let (grow, _) = grow.split_once("#[tauri::command]").unwrap();
     assert!(!grow.contains(".hide()") && !grow.contains(".show()") && !grow.contains("set_focus"));
+}
+
+/// Or it flashes in another colour when it opens.
+#[test]
+fn the_window_starts_in_the_colours_of_the_page() {
+    let code = include_str!("main.rs");
+    let (_, code) = code.split_once("fn background(").unwrap();
+    let (code, _) = code.split_once("\n}").unwrap();
+    let style = include_str!("../../src/style.css");
+    for (name, small) in [("solid", true), ("sky-0", false)] {
+        let start = format!("--{name}: #");
+        let mut found = style.split(&start).skip(1);
+        for dark in [false, true] {
+            let colour = found.next().unwrap().split_once(';').unwrap().0;
+            let colour = if colour.len() == 3 {
+                colour.chars().flat_map(|c| [c, c]).collect()
+            } else {
+                colour.to_string()
+            };
+            let parts =
+                [&colour[..2], &colour[2..4], &colour[4..]].map(|part| format!("0x{part}, "));
+            let line = format!("({small}, {dark}) => Color({}0xff)", parts.concat());
+            assert!(code.contains(&line), "{line}");
+        }
+    }
 }

@@ -246,3 +246,5 @@ Fix it, add a test, and add a line here.
 | The tests of where the window opens passed with most of the code that uses it taken out | Break the code and see if a test fails |
 | A test asked for an invite a moment before the app knew its own address, and failed at random | Run it many times |
 | With the window hidden, a system that still said it was in front made new messages count as read. The test for that passed only while it ran fast enough | Run it many times |
+| A page that is as large as its window was measured with a scrollbar, so the window first became too large | Try changes in the real app |
+| The passphrase page was still there for a moment after the window had grown | Try changes in the real app |
