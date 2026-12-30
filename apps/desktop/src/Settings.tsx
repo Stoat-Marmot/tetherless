@@ -1,9 +1,15 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, type Settings } from "./api";
-import { PassphraseSetting } from "./Lock";
+import { PassphraseSetting, type Way } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, done }: { home?: Home; done: () => void }) {
+export function SettingsPage({ home, note, change: open, done }: {
+  home?: Home;
+  /** What just happened to the passphrase. */
+  note: string;
+  change: (way: Way) => void;
+  done: () => void;
+}) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState("");
   /** Only the answer to the last question counts, or an older one could undo a click. */
@@ -103,7 +109,12 @@ export function SettingsPage({ home, done }: { home?: Home; done: () => void }) 
           </fieldset>
         </>
       )}
-      {home?.group === "unknown" ? <p>{home.problem}</p> : home && <PassphraseSetting home={home} />}
+      {home?.group === "unknown" ? (
+        <p>{home.problem}</p>
+      ) : (
+        // Not before the rest, which would push it away from under the mouse.
+        home && (settings || error) && <PassphraseSetting home={home} note={note} open={open} />
+      )}
     </section>
   );
 }

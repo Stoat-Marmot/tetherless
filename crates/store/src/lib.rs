@@ -116,7 +116,7 @@ fn save_key(folder: &Path, sealed: &[u8]) -> Result<(), Error> {
     file.write_all(sealed)?;
     file.sync_all()?;
     drop(file);
-    Ok(fs::rename(new, folder.join(KEY))?)
+    Ok(profile::patiently(|| fs::rename(&new, folder.join(KEY)))?)
 }
 
 /// Makes sure that files which were renamed or deleted stay so if the power goes. Windows has no way

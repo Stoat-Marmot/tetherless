@@ -31,7 +31,7 @@ import { InvitePopup, Invites } from "./Invites";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
 import { refresher, watcher } from "./refresh";
-import { Lock } from "./Lock";
+import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
 import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
@@ -170,6 +170,10 @@ export function App() {
   const elsewhere = away || settings;
   /** They clicked the X, and are told that the app keeps running. */
   const [keeping, setKeeping] = useState(false);
+  /** What they are doing to the passphrase, and what came of it. */
+  const [changing, setChanging] = useState<Way>();
+  const working = useRef(false);
+  const [changed, setChanged] = useState("");
   const [notes, setNotes] = useState<string[]>([]);
   const [news] = useState(() => arrivals());
   /** The invite they just made, and whether the list had it yet. */
@@ -400,7 +404,9 @@ export function App() {
   const unsent = isUnsent(draft);
   /** The question about closing is on the screen, and a popup would cover it. */
   const asking = useRef(false);
+  const inSettings = useRef(false);
   useLayoutEffect(() => {
+    inSettings.current = settings;
     asking.current = closing && unsent;
   });
   useEffect(() => {
@@ -415,6 +421,7 @@ export function App() {
       setSettings(false);
       setKeeping(false);
       setMade(undefined);
+      if (!working.current) setChanging(undefined);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
@@ -525,7 +532,7 @@ export function App() {
   return (
     <>
       <Dunes />
-      {home?.asks && <Lock key={home.asks} home={home} done={() => void load(true)} />}
+      {home?.asks && <Lock key={home.asks} home={home} failed={failed} done={() => void load(true)} />}
       {away && home && !home.asks && (
         <Start
           key={home.group}
@@ -533,6 +540,21 @@ export function App() {
           failed={failed}
           done={() => void load(true)}
           back={home.group === "removed" ? () => setAgain(false) : undefined}
+        />
+      )}
+      {changing && (
+        <ChangePassphrase
+          way={changing}
+          working={working}
+          home={home}
+          close={(note) => {
+            setChanging(undefined);
+            if (!note) return;
+            // They may have left the settings meanwhile.
+            if (inSettings.current) setChanged(note);
+            else setNotes((notes) => [...notes, note]);
+            void load(false);
+          }}
         />
       )}
       {keeping && <KeepRunning done={() => setKeeping(false)} />}
@@ -561,7 +583,15 @@ export function App() {
           </button>
         </nav>
 
-        {settings && <SettingsPage home={home} done={() => setSettings(false)} />}
+        {settings && <SettingsPage
+            home={home}
+            note={changed}
+            change={(way) => {
+              setChanged("");
+              setChanging(way);
+            }}
+            done={() => setSettings(false)}
+          />}
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
             <h2># general</h2>

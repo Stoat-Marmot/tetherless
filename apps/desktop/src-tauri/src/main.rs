@@ -30,7 +30,7 @@ use tauri::{
     utils::config::WindowConfig,
     webview::NewWindowResponse,
 };
-use tetherless_client::{Event, Marks, Needs, Node, Profile};
+use tetherless_client::{Engine, Event, Marks, Needs, Node, Profile};
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
 use tokio::sync::{
@@ -765,9 +765,17 @@ async fn change_passphrase(
 
 /// Opens the profile, now that they said how.
 async fn enter(app: &AppHandle, asks: Asks, passphrase: Option<&str>) -> Result<(), String> {
-    let events = app.state::<App>().enter(asks, passphrase).await?;
-    opened(app, events);
-    Ok(())
+    match app.state::<App>().enter(asks, passphrase).await {
+        Ok(events) => {
+            opened(app, events);
+            Ok(())
+        }
+        Err(why) => {
+            // It may ask something else now.
+            let _ = app.emit("changed", ());
+            Err(why)
+        }
+    }
 }
 
 /// The profile is open now, so the window can show it.
@@ -797,9 +805,9 @@ async fn listen(app: AppHandle, mut events: Receiver<Event>) {
     }
 }
 
-/// Opens a profile that needs nothing from them.
-async fn start(app: AppHandle) {
-    match app.state::<App>().start().await {
+/// Shows a profile that needed nothing from them.
+async fn start(app: AppHandle, engine: Engine) {
+    match app.state::<App>().start(engine).await {
         Some(events) => opened(&app, events),
         None => {
             let _ = app.emit("changed", ());
@@ -909,21 +917,21 @@ fn main() {
             let profile = Profile::claim(folder)?;
             let needs = profile.needs()?;
             let place = Place::new(profile, Marks::system()?, Relays::Public);
-            Ok((place, needs))
+            Ok(match needs {
+                Needs::Nothing => {
+                    let engine = place.engine(None)?;
+                    (place, Stage::Starting, Some(engine))
+                }
+                Needs::Choice => (place, Stage::Asks(Asks::Choice), None),
+                Needs::Passphrase => (place, Stage::Asks(Asks::Passphrase), None),
+            })
         })
     };
-    let (place, stage) = match folder.as_ref().map(claim) {
+    let (place, stage, engine) = match folder.as_ref().map(claim) {
         Some(None) => return,
-        Some(Some(Ok((place, needs)))) => {
-            let stage = match needs {
-                Needs::Nothing => Stage::Starting,
-                Needs::Choice => Stage::Asks(Asks::Choice),
-                Needs::Passphrase => Stage::Asks(Asks::Passphrase),
-            };
-            (Some(place), stage)
-        }
-        Some(Some(Err(why))) => (None, Stage::Failed(why.to_string())),
-        None => (None, Stage::Failed(NO_PROFILE.into())),
+        Some(Some(Ok((place, stage, engine)))) => (Some(place), stage, engine),
+        Some(Some(Err(why))) => (None, Stage::Failed(why.to_string()), None),
+        None => (None, Stage::Failed(NO_PROFILE.into()), None),
     };
     let ours = folder.filter(|_| place.is_some());
     let files = browser_files(ours.as_deref());
@@ -1004,7 +1012,9 @@ fn main() {
                 std::thread::spawn(move || show_when_asked(&handle, &folder));
                 std::thread::spawn(move || clear(&profile, &window_files));
             }
-            async_runtime::spawn(start(app.handle().clone()));
+            if let Some(engine) = engine {
+                async_runtime::spawn(start(app.handle().clone(), engine));
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

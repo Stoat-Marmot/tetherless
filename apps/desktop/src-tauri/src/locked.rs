@@ -60,12 +60,20 @@ impl Place {
         self.has_passphrase.load(Relaxed)
     }
 
+    /// Reads the profile, but connects to nobody yet.
+    pub fn engine(&self, passphrase: Option<&str>) -> Result<Engine, Error> {
+        Engine::open_profile(&self.profile, passphrase, self.marks.clone())
+    }
+
     async fn open(&self, passphrase: Option<&str>) -> Result<Node, Error> {
         // This takes a moment on purpose, so that guessing does too.
-        let engine =
-            block_in_place(|| Engine::open_profile(&self.profile, passphrase, self.marks.clone()))?;
+        let engine = block_in_place(|| self.engine(passphrase))?;
+        self.connect(engine, passphrase.is_some()).await
+    }
+
+    async fn connect(&self, engine: Engine, has_passphrase: bool) -> Result<Node, Error> {
         let node = Node::start(engine, self.relays.clone()).await?;
-        self.has_passphrase.store(passphrase.is_some(), Relaxed);
+        self.has_passphrase.store(has_passphrase, Relaxed);
         Ok(node)
     }
 }
@@ -85,14 +93,14 @@ fn why(e: &Error) -> String {
 }
 
 impl App {
-    /// Opens a profile that needs nothing from them. Nothing comes back if that failed, or if the
+    /// Connects a profile that needed nothing from them. Nothing comes back if that failed, or if the
     /// window was closed in the meantime.
-    pub async fn start(&self) -> Option<Receiver<Event>> {
+    pub async fn start(&self, engine: Engine) -> Option<Receiver<Event>> {
         let place = match &*self.stage.read().await {
             Stage::Starting => self.place.as_ref()?,
             _ => return None,
         };
-        match place.open(None).await {
+        match place.connect(engine, false).await {
             Ok(node) => {
                 self.show(node, |stage| matches!(stage, Stage::Starting))
                     .await
@@ -120,18 +128,37 @@ impl App {
         if !asked(&*self.stage.read().await) {
             return Err(NOT_ASKED.into());
         }
+        // A deletion that was held up can finish now. Then what they typed must not lock a new profile.
+        if asks == Asks::Passphrase {
+            let needs = block_in_place(|| place.profile.needs()).map_err(|e| why(&e.into()))?;
+            if needs == Needs::Choice {
+                self.ask_instead(Stage::Asks(Asks::Choice), asked).await;
+                return Err("That profile was deleted. You can start again now.".into());
+            }
+        }
         match place.open(passphrase).await {
             Ok(node) => self.show(node, asked).await.ok_or(NOT_OPEN.into()),
             Err(e) => {
-                // It may have been made before something else went wrong. Then it has this passphrase.
-                if let Ok(Needs::Passphrase) = place.profile.needs() {
-                    let mut stage = self.stage.write().await;
-                    if asked(&stage) {
-                        *stage = Stage::Asks(Asks::Passphrase);
+                // It may have been made before something else went wrong. Then it is as they chose.
+                match block_in_place(|| place.profile.needs()) {
+                    Ok(Needs::Passphrase) => {
+                        self.ask_instead(Stage::Asks(Asks::Passphrase), asked).await;
                     }
+                    Ok(Needs::Nothing) => {
+                        let why = format!("{e}. Close Tetherless and open it again.");
+                        self.ask_instead(Stage::Failed(why), asked).await;
+                    }
+                    Ok(Needs::Choice) | Err(_) => {}
                 }
                 Err(why(&e))
             }
+        }
+    }
+
+    async fn ask_instead(&self, next: Stage, wanted: impl Fn(&Stage) -> bool) {
+        let mut stage = self.stage.write().await;
+        if wanted(&stage) {
+            *stage = next;
         }
     }
 
@@ -206,15 +233,23 @@ impl App {
         let changed = block_in_place(|| place.profile.change_passphrase(current, new));
         let now = if changed.is_ok() { new } else { current };
         let events = match place.open(now).await {
-            Ok(node) => Some(self.show_node(&mut stage, node)),
+            Ok(node) => self.show_node(&mut stage, node),
             Err(e) => {
-                *stage = Stage::Failed(format!("{e}. Close Tetherless and open it again."));
-                None
+                let which = match changed {
+                    Ok(()) => "The change was made",
+                    Err(_) => "Nothing was changed",
+                };
+                let why = format!(
+                    "{which}, but your profile could not be opened again: {e}. Close Tetherless and \
+                     open it again."
+                );
+                *stage = Stage::Failed(why.clone());
+                return (None, Err(why));
             }
         };
         let changed = changed.map_err(|e| {
             format!("Nothing was changed: {e}. This needs free space for a copy of your messages.")
         });
-        (events, changed)
+        (Some(events), changed)
     }
 }

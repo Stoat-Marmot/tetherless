@@ -769,7 +769,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.hold.add("change_passphrase"), 0)`);
     await p.click(`document.querySelector("dialog button.main")`);
     await p.until("app.held.length === 1");
-    await p.key("Escape", 27);
+    // The browser closes a dialog on the second one, whatever the page says.
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
     await p.until(shows("Keep Tetherless open"));
     await p.get("app.answer()");
     await p.until(`${settle} && app.secret === "correct horse"`);
@@ -803,5 +804,38 @@ describe("the window", { concurrency: 4 }, () => {
     await p.press("Cancel");
     await p.until(settle);
     assert.equal(await p.get("app.secret"), null);
+  });
+
+  page("a passphrase change that fails says so, wherever they went meanwhile", {}, async (p) => {
+    await p.press("Settings");
+    await p.press("Turn on");
+    await fill(p, "correct horse", "correct horse");
+    await p.get(`(app.hold.add("change_passphrase"), app.fail.add("change_passphrase"), 0)`);
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until("app.held.length === 1");
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
+    // They click a notification, which leaves the settings.
+    await p.get(`app.fire("shown")`);
+    await p.until(`!document.querySelector(".settings")`);
+    await p.get("app.answer()");
+    await p.until(`document.querySelector("dialog")?.open && ${WHY}?.includes("disk is full")`);
+    await p.get(`(app.fail.clear(), 0)`);
+    await p.click(`document.querySelector("dialog button.main")`);
+    await p.until(`${settle} && ${notice("Passphrase turned on.")}`);
+  });
+
+  page("the passphrase button does not move away while the settings load", {}, async (p) => {
+    await p.get(`(app.hold.add("saved_settings"), 0)`);
+    await p.press("Settings");
+    await p.until("app.held.length === 1");
+    await sleep(100);
+    assert.equal(await p.get(set("Turn on")), false);
+    await p.get("app.answer()");
+    await p.until(set("Turn on"));
+  });
+
+  page("the page for the passphrase says what is wrong with the app", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    await p.get(`(app.fail.add("home"), app.fire("changed"))`);
+    await p.until(`${WHY}?.includes("Something went wrong")`);
   });
 });

@@ -236,3 +236,6 @@ Fix it, add a test, and add a line here.
 | One failed read lost a notification, if nothing else happened after it | Fails quietly |
 | An odd character in a message stopped its notification | Is hostile |
 | No test failed when a passphrase change saved the new key before the copy it opens | Break the code and see if a test fails |
+| Pressing Escape twice closed the box while a passphrase was being changed, so nobody heard if it failed | Fails quietly |
+| After a deletion that was held up, what someone typed became the passphrase of a new profile | Stops halfway |
+| The button for the passphrase moved while the settings loaded, so a click could miss it | Two things at once |

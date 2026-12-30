@@ -1269,7 +1269,6 @@ async fn a_passphrase_can_be_chosen_typed_and_changed() {
     let (dir, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let a = started(&dir, &relays);
     assert_eq!(asks(&a).await, Some(Asks::Choice));
-    assert!(a.start().await.is_none(), "not without asking");
     assert!(a.enter(Asks::Passphrase, ONE).await.is_err(), "not asked");
     assert!(crate::locked::long_enough(Some("sevench")).is_err());
     assert!(crate::locked::long_enough(Some("ééééßßßß")).is_ok());
@@ -1346,7 +1345,8 @@ async fn a_passphrase_can_be_chosen_typed_and_changed() {
         assert!(!a.place.as_ref().unwrap().has_passphrase());
         quit(a).await;
         let a = started(&dir, &relays);
-        assert!(a.start().await.is_some(), "it opens by itself");
+        let engine = a.place.as_ref().unwrap().engine(None).unwrap();
+        assert!(a.start(engine).await.is_some(), "it opens by itself");
         assert_eq!(all_texts(&a).await.len(), 3);
         let (_, on) = a.change_passphrase(None, ONE).await;
         on.unwrap();
@@ -1417,4 +1417,76 @@ async fn someone_who_forgot_it_can_start_again() {
     b.enter(Asks::Passphrase, ONE).await.unwrap();
     assert!(b.with(|n| Ok(n.with(|e| e.is_old_copy()))).await.unwrap());
     quit(b).await;
+}
+
+/// As when the disk is full. Only the old passphrase may open it then, and at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_fails_leaves_the_profile_open() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = started(&dir, &relays);
+    a.enter(Asks::Choice, ONE).await.unwrap();
+    a.with(|n| n.with(|e| e.create_community())).await.unwrap();
+    a.with(|n| n.send("kept")).await.unwrap();
+    let in_the_way = dir.path().join("profile.key.new");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let (events, changed) = a.change_passphrase(ONE, TWO).await;
+    assert!(events.is_some());
+    let why = changed.unwrap_err();
+    assert!(why.starts_with("Nothing was changed"), "{why}");
+    assert_eq!(all_texts(&a).await, ["kept"]);
+    quit(a).await;
+    std::fs::remove_dir(in_the_way).unwrap();
+    let a = started(&dir, &relays);
+    assert!(a.enter(Asks::Passphrase, TWO).await.is_err());
+    a.enter(Asks::Passphrase, ONE).await.unwrap();
+    quit(a).await;
+}
+
+/// Another program had the database open, so only the key could be deleted at first. Whatever they type
+/// then must not become the passphrase of a new profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_up_deletion_asks_again_before_making_a_profile() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = started(&dir, &relays);
+    a.enter(Asks::Choice, ONE).await.unwrap();
+    quit(a).await;
+    let a = started(&dir, &relays);
+    // A folder cannot be deleted like a file.
+    let in_the_way = dir.path().join("profile.db.new");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let why = a.start_again("DELETE").await.unwrap_err();
+    assert!(why.starts_with("Not everything could be deleted"), "{why}");
+    assert_eq!(asks(&a).await, Some(Asks::Passphrase));
+    assert!(a.enter(Asks::Passphrase, Some("x")).await.is_err());
+    std::fs::remove_dir(in_the_way).unwrap();
+    let why = a.enter(Asks::Passphrase, Some("x")).await.err().unwrap();
+    assert!(why.contains("was deleted"), "{why}");
+    assert_eq!(asks(&a).await, Some(Asks::Choice));
+    assert!(!dir.path().join("profile.key").exists());
+    quit(a).await;
+}
+
+/// The key was made, but the database could not be. The next try must fit that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_that_was_only_half_made_is_asked_about_as_it_is() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = started(&dir, &relays);
+    let in_the_way = dir.path().join("profile.db-wal");
+    std::fs::write(&in_the_way, "").unwrap();
+    assert!(a.enter(Asks::Choice, ONE).await.is_err());
+    assert_eq!(asks(&a).await, Some(Asks::Passphrase));
+    std::fs::remove_file(&in_the_way).unwrap();
+    a.enter(Asks::Passphrase, ONE).await.unwrap();
+    quit(a).await;
+    if !ALWAYS {
+        let dir = TempDir::new().unwrap();
+        let a = started(&dir, &relays);
+        std::fs::write(dir.path().join("profile.db-wal"), "").unwrap();
+        assert!(a.enter(Asks::Choice, None).await.is_err());
+        let stage = a.stage.read().await;
+        assert!(matches!(&*stage, crate::Stage::Failed(why) if why.contains("open it again")));
+    }
 }

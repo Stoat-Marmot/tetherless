@@ -8,6 +8,8 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
+    thread::sleep,
+    time::Duration,
 };
 
 use rusqlite::{
@@ -138,8 +140,11 @@ fn copy(folder: &Path, db: &Connection, key: &DatabaseKey) -> Result<(), Error> 
         return Err(Error::InUse);
     }
     drop(new);
+    check_copy(folder, key)
+}
 
-    // Read back from the file, since this is about to be the only one.
+/// Reads the copy back from the file, since it is about to be the only one.
+fn check_copy(folder: &Path, key: &DatabaseKey) -> Result<(), Error> {
     let new = connect(folder, NEW_DATABASE, key, false)?;
     let damaged = new.prepare("PRAGMA cipher_integrity_check")?.exists([])?;
     if damaged || !is_whole(&new)? {
@@ -177,7 +182,7 @@ pub fn finish_change(folder: &Path, key: &DatabaseKey) -> Result<(), Error> {
     sync_folder(folder)?;
     // SQLite would try to use it to repair the new one.
     remove(folder, &format!("{DATABASE}-journal"))?;
-    fs::rename(folder.join(NEW_DATABASE), folder.join(DATABASE))?;
+    patiently(|| fs::rename(folder.join(NEW_DATABASE), folder.join(DATABASE)))?;
     sync_folder(folder)
 }
 
@@ -209,8 +214,63 @@ pub fn finish_wipe(folder: &Path) -> Result<(), Error> {
 }
 
 fn remove(folder: &Path, name: &str) -> Result<(), Error> {
-    match fs::remove_file(folder.join(name)) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+    let gone = || match fs::remove_file(folder.join(name)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    Ok(patiently(gone)?)
+}
+
+/// On Windows, a virus scanner or a backup can hold a file for a moment.
+pub fn patiently(work: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 0..10 {
+        if work().is_ok() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(100));
+    }
+    work()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The old database is deleted after this, so it must notice.
+    #[test]
+    fn a_damaged_copy_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        let db = open(at, Some("correct horse")).unwrap();
+        let (key, _) = key::create(Some("battery staple")).unwrap();
+        copy(at, &db, &key).unwrap();
+        check_copy(at, &key).unwrap();
+        let whole = fs::read(at.join(NEW_DATABASE)).unwrap();
+        for place in [5000, whole.len() / 2, whole.len() - 1] {
+            let mut damaged = whole.clone();
+            damaged[place] ^= 1;
+            fs::write(at.join(NEW_DATABASE), damaged).unwrap();
+            assert!(matches!(check_copy(at, &key), Err(Error::BadCopy)));
+        }
+        fs::write(at.join(NEW_DATABASE), "").unwrap();
+        assert!(matches!(check_copy(at, &key), Err(Error::BadCopy)));
+    }
+
+    #[test]
+    fn a_file_that_is_busy_for_a_moment_is_tried_again() {
+        let tries = std::cell::Cell::new(0);
+        let work = |works_at| {
+            tries.set(0);
+            patiently(|| {
+                tries.set(tries.get() + 1);
+                match tries.get() >= works_at {
+                    true => Ok(()),
+                    false => Err(ErrorKind::PermissionDenied.into()),
+                }
+            })
+        };
+        assert!(work(3).is_ok());
+        assert_eq!(tries.get(), 3);
+        assert!(work(99).is_err(), "not for ever");
     }
 }

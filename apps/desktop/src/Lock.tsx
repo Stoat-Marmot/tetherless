@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useLayoutEffect, useRef, useState } from "react";
 import { changePassphrase, type Home, makeProfile, startAgain, unlock } from "./api";
 
 export const SHORTEST = 8;
@@ -101,13 +101,15 @@ const Problem = ({ text }: { text: string }) => (
 type Step = "ask" | "make" | "open" | "forgot" | "wipe";
 
 /** Before the profile is open: a new user may choose a passphrase, and later has to type it. */
-export function Lock({ home, done }: { home: Home; done: () => void }) {
+export function Lock({ home, failed, done }: { home: Home; failed: string; done: () => void }) {
   const first: Step = home.asks === "passphrase" ? "open" : home.passphrase.always ? "make" : "ask";
   const [step, setStep] = useState<Step>(first);
   const [wants, setWants] = useState(false);
   const [text, setText] = useState("");
   const [again, setAgain] = useState("");
-  const { error, setError, busy, run } = useWork();
+  const work = useWork();
+  const { setError, busy, run } = work;
+  const error = work.error || failed;
 
   function go(to: Step) {
     setError("");
@@ -256,9 +258,20 @@ const WAYS = {
   change: { title: "Change the passphrase", act: "Change", done: "Passphrase changed." },
   off: { title: "Turn off the passphrase?", act: "Turn off", done: "Passphrase turned off." },
 };
-type Way = keyof typeof WAYS;
+export type Way = keyof typeof WAYS;
 
-function Change({ way, owner, close }: { way: Way; owner: boolean; close: (done: boolean) => void }) {
+/**
+ * In front of everything, and not part of the settings: those can close while this is still busy, and
+ * then nobody would hear that it failed. `close` gets what to tell them, if it worked.
+ */
+export function ChangePassphrase({ way, home, working, close }: {
+  way: Way;
+  home?: Home;
+  /** Says whether it is busy, and must stay. */
+  working: RefObject<boolean>;
+  close: (note?: string) => void;
+}) {
+  const owner = home?.people.some((person) => person.you && person.role === "owner");
   const box = useRef<HTMLDialogElement>(null);
   const [current, setCurrent] = useState("");
   const [text, setText] = useState("");
@@ -276,8 +289,13 @@ function Change({ way, owner, close }: { way: Way; owner: boolean; close: (done:
     const why = way === "off" ? "" : wrong(text, again);
     if (why) return setError(why);
     void run(async () => {
-      await changePassphrase(way === "on" ? null : current, way === "off" ? null : text);
-      close(true);
+      working.current = true;
+      try {
+        await changePassphrase(way === "on" ? null : current, way === "off" ? null : text);
+      } finally {
+        working.current = false;
+      }
+      close(WAYS[way].done);
     });
   }
 
@@ -286,9 +304,10 @@ function Change({ way, owner, close }: { way: Way; owner: boolean; close: (done:
       ref={box}
       className="card"
       aria-labelledby="passphrase"
-      // It cannot be stopped halfway.
-      onCancel={(event) => busy && event.preventDefault()}
-      onClose={() => close(false)}
+      // It cannot be stopped halfway. The browser would obey a second Escape, whatever `onCancel` says.
+      onKeyDown={(event: KeyboardEvent) => working.current && event.key === "Escape" && event.preventDefault()}
+      onCancel={(event) => working.current && event.preventDefault()}
+      onClose={() => (working.current ? box.current?.showModal() : close())}
     >
       <form onSubmit={submit}>
         <h1 id="passphrase">{WAYS[way].title}</h1>
@@ -308,7 +327,7 @@ function Change({ way, owner, close }: { way: Way; owner: boolean; close: (done:
           <button className="main" disabled={busy}>
             {WAYS[way].act}
           </button>
-          <button type="button" className="plain" disabled={busy} onClick={() => close(false)}>
+          <button type="button" className="plain" disabled={busy} onClick={() => close()}>
             Cancel
           </button>
         </div>
@@ -318,15 +337,13 @@ function Change({ way, owner, close }: { way: Way; owner: boolean; close: (done:
 }
 
 /** In the settings. */
-export function PassphraseSetting({ home }: { home: Home }) {
-  const [way, setWay] = useState<Way>();
-  const [note, setNote] = useState("");
+export function PassphraseSetting({ home, note, open }: { home: Home; note: string; open: (way: Way) => void }) {
   const { on, always } = home.passphrase;
-  const owner = home.people.some((person) => person.you && person.role === "owner");
-  const open = (way: Way) => () => {
-    setNote("");
-    setWay(way);
-  };
+  const button = (way: Way, words: string) => (
+    <button className="plain" onClick={() => open(way)}>
+      {words}
+    </button>
+  );
   return (
     <fieldset>
       <legend>Passphrase</legend>
@@ -335,36 +352,14 @@ export function PassphraseSetting({ home }: { home: Home }) {
           {on ? "On. You type it each time Tetherless opens." : "Off. Windows locks your messages to your account."}
         </p>
         <div className="row">
-          {!on && (
-            <button className="plain" onClick={open("on")}>
-              Turn on
-            </button>
-          )}
-          {on && (
-            <button className="plain" onClick={open("change")}>
-              Change
-            </button>
-          )}
-          {on && !always && (
-            <button className="plain" onClick={open("off")}>
-              Turn off
-            </button>
-          )}
+          {!on && button("on", "Turn on")}
+          {on && button("change", "Change")}
+          {on && !always && button("off", "Turn off")}
         </div>
       </div>
       <p className="ok" role="status">
         {note}
       </p>
-      {way && (
-        <Change
-          way={way}
-          owner={owner}
-          close={(done) => {
-            setWay(undefined);
-            if (done) setNote(WAYS[way].done);
-          }}
-        />
-      )}
     </fieldset>
   );
 }
