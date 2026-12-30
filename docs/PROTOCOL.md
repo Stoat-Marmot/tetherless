@@ -182,38 +182,42 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split.
 - The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Deleting a profile keeps its count, or an older copy could be put back without anyone noticing. Someone who reads it repeatedly could see how often the profile sends.
 
-# Part 2: planned
-
-**Nothing in this part is built, except where it says so.** Numbers are proposals.
-
-## Desktop app (M2a)
-
-A first window exists. It can make or join a group, invite people and chat. The rest of this section is still planned.
+## Desktop app
 
 ### Making and joining a group
-This is built.
-
 - Joining can be stopped, but the friend's app may already have let them in. Then the others see them as a member, and joining again finishes it.
 - Making a group asks once more first, in case someone meant to join one.
 - An invite is copied for you. Windows is told to keep it out of its clipboard history and not to send it to your other devices. Its text never goes to the page inside the window, and is forgotten once you click Done.
 - Unused invites are listed with when they end and a button to cancel each. If they were cancelled because the group changed, the window says so.
 - Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
 - Someone who was removed keeps their history, and gets a button to use a new invite.
-- Comparing safety numbers, removing people and choosing admins still need the command-line client.
 
 ### Where the window opens
-This is built.
-
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
 - If that monitor is gone, the window opens fully in sight on another one, at the size it seemed to have. What was saved stays until the person moves the window, so it goes back once the monitor does. A move that Windows makes because a monitor was turned off is not saved.
 - A minimised window counts as being where it was last seen.
 - Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
+
+### Closing and notifications
+- Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
+- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off.
+- At first they show who wrote and where, or how many messages there are if several are unread. A person can choose to show less, or the message too. An invite is never shown.
+- The notification is taken away once the chat is read. These settings are saved in the encrypted profile.
+- Windows needs the app's name and icon for them. So the registry holds the path to an icon in the folder of the profile that was opened last, and keeps it after the app quits.
+
+# Part 2: planned
+
+**Nothing in this part is built**, though it sometimes mentions what works today. Numbers are proposals.
+
+## Desktop app (M2a)
+
+[Part 1](#desktop-app) describes what the window does today. Still to come:
+
+- Comparing safety numbers, removing people and choosing admins in the window. Today they need the command-line client.
 - For the Linux version, desktops that use Wayland still need work. They do not let an app choose its place, and our window would grow a little each time it opens.
 
-### Message order and late messages
-The order, marking late messages, loading older ones and [showing what is new](#what-is-new) are built. Still to come:
-
+### Messages nobody has confirmed
 - A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
 
 ### How long messages are kept

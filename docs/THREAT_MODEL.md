@@ -23,7 +23,7 @@ From M3, verified contacts you connect to directly will see your IP address too.
 
 | Adversary | Can do | Defence | Remaining risk |
 |---|---|---|---|
-| Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume |
+| Network observer | Record all traffic, decrypt later with a quantum computer | Hybrid ML-KEM + X25519 on every connection and in MLS | Sees endpoints, timing and volume. Peer IDs still use Ed25519, so a future quantum computer could pretend to be a peer, but is not expected to be able to forge group messages |
 | Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end | Learns who talks to whom through it |
 | Member carrying a message | Delay or drop it | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata. Carried direct messages (**planned**) would also show who they are for |
 | **Planned:** viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
@@ -33,7 +33,7 @@ From M3, verified contacts you connect to directly will see your IP address too.
 | **Planned:** bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
 | Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
-| Stolen device | Read local storage | Encrypted database, optional passphrase | None of this helps on an unlocked device |
+| Stolen device | Read local storage | Encrypted database, optional passphrase | On an unlocked PC, only the passphrase helps, and only while Tetherless is not running. By the clock counts as running. Older copies of a profile still open the way they did when they were made |
 
 ## Intended use
 One group of friends, not a public service. No independent audit has been arranged, so the app stays labelled experimental.
@@ -63,6 +63,7 @@ One group of friends, not a public service. No independent audit has been arrang
 - An inviter's app that was closed gives other members only 10 seconds to say that someone was removed. If nobody who knows is there, an invite that the removed person was given still works, until 24 hours after it was made.
 - If the desktop app crashes or is forced to close, a crash report that may hold chat text can stay on the disk, unencrypted, until the app next opens that profile.
 - Windows keeps the contents of notifications in a file of its own, outside the encrypted profile. Usually ours say who wrote and in which channel, but not what. In Settings, each person can leave out the name, or add the message. An invite is never shown in one. The app removes its notifications from Windows' list once the chat is read and when it quits, but we have not checked whether Windows then also deletes them from that file.
+- For notifications, the Windows registry keeps the path to an icon in the folder of the profile that was opened last, also after that profile is deleted. It shows where the profile was, and can include the Windows user name.
 - Windows can save parts of memory to the disk, for example when the PC runs low on memory or hibernates. Parts of messages or keys could then be left there, outside the encrypted profile. Disk encryption, such as BitLocker, protects them while the PC is off.
 - The post-quantum MLS suites follow an IETF draft and may change.
 - ML-DSA-44 is used without a classical signature beside it, and its implementation is young.
