@@ -1,6 +1,6 @@
 # Tetherless
 
-Text chat for a small group of friends, with post-quantum end-to-end encryption and no central message store. Voice, files and screen sharing are planned.
+Text chat for a small group of friends, with post-quantum end-to-end encryption and a goal to have zero reliance on a central server of any kind. Voice, files and screen sharing are planned.
 
 > **Experimental and unaudited.** Do not rely on it for sensitive conversations.
 
