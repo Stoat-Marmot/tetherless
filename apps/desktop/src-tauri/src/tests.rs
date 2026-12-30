@@ -1812,7 +1812,7 @@ fn the_window_uses_the_saved_place() {
          window(app,files,&settings(to,asks.is_some()))?;",
         "(None,_,_)=>placed(&window,to,saved),}window.show()}",
         ".opened(at.or(saved),saved.is_some(),exact);\
-         ifmaximised{let_=window.maximize();}\
+         ifmaximised&&!already{let_=window.maximize();}\
          async_runtime::spawn(follow(app.clone()));}",
         "settle_place(&app);match&*state.stage.read().await{\
          Stage::Starting=>continue,Stage::Open(node)=>save_place(places,node),",
@@ -1874,11 +1874,20 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
         "fnnote_place(app:&AppHandle){if!app.state::<App>().places.whole(){return;}",
         "Some(asks)=>monitors.first().map(|m|m.middle(small(asks),None)),",
         "leave_small(app).await;matchentered{",
-        "make_room(app,saved).await;",
+        "make_blank(app).await;",
+        "grow(&handle,true);",
+        "letslowly=slowly&&!places.still.load(Relaxed);\
+         if!to.is_some_and(|to|slowly&&glide(&window,to)){",
+        // Or it is no longer maximised, or Windows never animates it again.
+        "elseifto.maximised{not_smaller(window);let_=window.maximize();tetherless_front::maximise(",
+        "drop(still);let_=page.show();",
+        // Or the keyboard is lost, or taken from another program.
+        "ifstate.notices.in_front(){let_=page.set_focus();}there}",
         // Or the X could leave it running where nobody sees that it waits for the passphrase.
         "letopen=open&&self.places.whole();",
         "Stage::Open(node)=>node.with(|e|Place::load(e)),",
-        "ifwindow.is_minimized().unwrap_or(false){return;}",
+        "ifminimised(&window){return;}",
+        "ifminimised(&window){*lock(size)=Size::Grows(saved);return;}",
         "if!matches!(*lock(&app.places.size),Size::Small){return;}",
     ] {
         assert!(code.contains(used), "{used}");
@@ -1886,7 +1895,55 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     // It would give up the front, or take it from another program.
     let (_, grow) = code.split_once("fngrow(").unwrap();
     let (grow, _) = grow.split_once("#[tauri::command]").unwrap();
-    assert!(!grow.contains(".hide()") && !grow.contains(".show()") && !grow.contains("set_focus"));
+    for never in ["window.hide()", "window.show()", "window.set_focus()"] {
+        assert!(!grow.contains(never), "{never}");
+    }
+}
+
+#[test]
+fn the_window_grows_evenly() {
+    let [main, left, _] = monitors();
+    let small = main.middle((480.0, 250.0), Some((16, 39))).outer();
+    assert_eq!((small.width, small.height), (496, 289));
+    let edges = |at: Area| {
+        let (right, bottom) = (at.x + at.width as i32, at.y + at.height as i32);
+        [at.x, at.y, right, bottom]
+    };
+    for to in [
+        area(100, 80, 1400, 800),
+        area(small.x, small.y, 700, 500),
+        // On another monitor.
+        area(-900, -300, 800, 1200),
+        main.filled((16, 39)),
+        left.filled((16, 39)),
+    ] {
+        assert_eq!(small.towards(to, 0.0), small);
+        assert_eq!(small.towards(to, 1.0), to);
+        assert_eq!(small.towards(to, 7.0), to, "never further");
+        let (first, last) = (edges(small), edges(to));
+        let mut before = first;
+        for step in 1..=60 {
+            let now = edges(small.towards(to, f64::from(step) / 60.0));
+            for i in 0..4 {
+                let way = (last[i] - first[i]).signum();
+                assert!((now[i] - before[i]) * way >= 0, "never back");
+                assert!((last[i] - now[i]) * way >= 0, "never outside");
+                let most = f64::from((last[i] - first[i]).abs()) / 60.0 * 1.5 + 1.0;
+                assert!(f64::from((now[i] - before[i]).abs()) <= most, "no jump");
+            }
+            before = now;
+        }
+    }
+}
+
+#[test]
+fn a_maximised_window_grows_to_all_but_the_taskbar() {
+    let mut on = monitors()[0];
+    on.free = area(0, 40, 1920, 1040);
+    assert_eq!(on.filled((16, 39)), area(-8, 32, 1936, 1056));
+    let at = area(300, 200, 800, 600);
+    assert_eq!(on.without_taskbar(at), area(300, 160, 800, 600));
+    assert_eq!(on.with_taskbar(on.without_taskbar(at)), at);
 }
 
 /// Or it flashes in another colour when it opens.

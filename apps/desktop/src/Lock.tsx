@@ -119,7 +119,7 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
     const stop = onGrowing(() => {
       flushSync(() => setGrown(true));
       // By the second one, it was drawn without the question.
-      requestAnimationFrame(() => requestAnimationFrame(() => void blank()));
+      requestAnimationFrame(() => requestAnimationFrame(() => void blank(matchMedia("(prefers-reduced-motion: reduce)").matches)));
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);

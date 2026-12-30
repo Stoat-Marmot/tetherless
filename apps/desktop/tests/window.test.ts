@@ -788,8 +788,11 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until("app.held.length === 1");
     await p.until(shows("Opening…"));
     assert.ok(await p.get(`${seen} && ${blanks} === 0`), "not before");
+    // They may want nothing to move on its own.
+    await p.get("(window.matchMedia = () => ({ matches: true }), 0)");
     await p.get(`app.fire("growing")`);
     await p.until(`${blanks} === 1`);
+    await p.until("app.still === true");
     assert.equal(await p.get(seen), false);
     await p.get(`(app.answer(), app.hold.add("home"), 0)`);
     await p.until("app.held.length > 0");

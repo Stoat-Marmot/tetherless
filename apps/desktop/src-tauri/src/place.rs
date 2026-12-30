@@ -30,6 +30,30 @@ impl Area {
             along(self.y, self.height, other.y, other.height),
         )
     }
+
+    /// Where it is on its way there, from 0 to 1. It starts and ends slowly.
+    pub fn towards(self, to: Self, part: f64) -> Self {
+        let part = part.clamp(0.0, 1.0);
+        let part = part * part * (3.0 - 2.0 * part);
+        // By its edges, so that each only moves one way.
+        let edges = |a: i32, long: u32, b: i32, other: u32| {
+            let edge = |a: f64, b: f64| (a + (b - a) * part).round();
+            let start = edge(a.into(), b.into());
+            let end = edge(
+                f64::from(a) + f64::from(long),
+                f64::from(b) + f64::from(other),
+            );
+            (start as i32, (end - start) as u32)
+        };
+        let (x, width) = edges(self.x, self.width, to.x, to.width);
+        let (y, height) = edges(self.y, self.height, to.y, to.height);
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
 }
 
 /// A monitor. Its name can change when the PC restarts, so it is known by where it is.
@@ -54,6 +78,27 @@ impl Monitor {
             x: at.x.saturating_add(free.x.saturating_sub(all.x)),
             y: at.y.saturating_add(free.y.saturating_sub(all.y)),
             ..at
+        }
+    }
+
+    /// The other way round.
+    pub fn without_taskbar(&self, at: Area) -> Area {
+        let (all, free) = (self.screen.area, self.free);
+        Area {
+            x: at.x.saturating_sub(free.x.saturating_sub(all.x)),
+            y: at.y.saturating_sub(free.y.saturating_sub(all.y)),
+            ..at
+        }
+    }
+
+    /// Where a maximised window with this frame is. The frame is out of sight, but not the title bar.
+    pub fn filled(&self, frame: (u32, u32)) -> Area {
+        let (free, side) = (self.free, frame.0 / 2);
+        Area {
+            x: free.x.saturating_sub_unsigned(side),
+            y: free.y.saturating_sub_unsigned(side),
+            width: free.width.saturating_add(2 * side),
+            height: free.height.saturating_add(2 * side),
         }
     }
 
@@ -128,6 +173,15 @@ impl Place {
                 height,
             },
             ..self
+        }
+    }
+
+    /// With its frame.
+    pub fn outer(&self) -> Area {
+        Area {
+            width: self.window.width.saturating_add(self.frame.0),
+            height: self.window.height.saturating_add(self.frame.1),
+            ..self.window
         }
     }
 

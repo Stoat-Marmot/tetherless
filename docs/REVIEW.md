@@ -249,3 +249,5 @@ Fix it, add a test, and add a line here.
 | A page that is as large as its window was measured with a scrollbar, so the window first became too large | Try changes in the real app |
 | The passphrase page was still there for a moment after the window had grown | Try changes in the real app |
 | The window opened in white, and was black for a moment as it grew | Try changes in the real app |
+| The small window jumped to its full size. In small steps it trembled, since moving it and changing its size were two calls | Measure where it is each time the screen refreshes |
+| Minimised while it grew, the window came back at the size it had reached | Minimise, close and click away while something moves |

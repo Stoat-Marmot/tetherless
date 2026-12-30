@@ -223,7 +223,9 @@
       app.ended = "hidden";
       app.fire("hidden");
     },
-    blank: () => {},
+    blank: ({ still }) => {
+      app.still = still;
+    },
     fit: (size) => {
       app.fits.push(size);
     },

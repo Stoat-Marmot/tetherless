@@ -23,7 +23,7 @@ use std::{
 
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State,
-    Theme, Url, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
     image::Image,
     menu::{Menu, MenuItem},
@@ -107,6 +107,8 @@ struct Places {
     moved: Notify,
     /// The page shows nothing now, so the window can grow.
     blank: Notify,
+    /// They want nothing to move on its own.
+    still: AtomicBool,
     track: Mutex<Track>,
 }
 
@@ -986,7 +988,7 @@ fn moved(app: &AppHandle) {
     places.moved.notify_one();
     let waits = matches!(*lock(&places.size), Size::Grows(_));
     if waits {
-        grow(app);
+        grow(app, false);
     }
 }
 
@@ -1103,10 +1105,15 @@ fn placed(window: &WebviewWindow, to: Option<Place>, saved: Option<Place>) {
     // Before it is maximised, so it knows what to go back to. Only Windows says at once where the
     // window is, so elsewhere this starts with where it should be.
     let exact = cfg!(windows);
-    let now = place_of(window).map(|now| Place { maximised, ..now });
+    let now = place_of(window);
+    // Then it is not where it goes back to.
+    let already = now.is_some_and(|now| now.maximised);
+    let now = now
+        .filter(|_| !already)
+        .map(|now| Place { maximised, ..now });
     let at = if exact { now.or(to) } else { to.or(now) };
     lock(&app.state::<App>().places.track).opened(at.or(saved), saved.is_some(), exact);
-    if maximised {
+    if maximised && !already {
         let _ = window.maximize();
     }
     async_runtime::spawn(follow(app.clone()));
@@ -1122,30 +1129,18 @@ fn grows_to(window: &WebviewWindow, saved: Option<Place>) -> Option<Place> {
     Some(monitor(&on).middle(USUAL, frame))
 }
 
-/// Has the page fill the whole window with its plain colour before that grows. The browser part takes a
-/// moment to draw what is new, and that is black until then.
-async fn make_room(app: &AppHandle, saved: Option<Place>) {
+/// Has the page show nothing but its plain colour, before the window grows.
+async fn make_blank(app: &AppHandle) {
     let places = &app.state::<App>().places;
     let _ = app.emit("growing", ());
     // It does not answer while it is minimised.
     let _ = tokio::time::timeout(Duration::from_millis(250), places.blank.notified()).await;
-    if let Some(window) = app.get_webview_window("main").filter(|_| cfg!(windows))
-        && let Some(to) = grows_to(&window, saved)
-    {
-        let room = if to.maximised {
-            to.screen.area
-        } else {
-            to.window
-        };
-        let page: &Webview = window.as_ref();
-        let _ = page.set_size(PhysicalSize::new(room.width, room.height));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// The page shows nothing now.
 #[tauri::command]
-fn blank(app: State<'_, App>) {
+fn blank(app: State<'_, App>, still: bool) {
+    app.places.still.store(still, Relaxed);
     app.places.blank.notify_one();
 }
 
@@ -1157,7 +1152,7 @@ async fn leave_small(app: &AppHandle) {
         Stage::Open(node) => node.with(|e| Place::load(e)),
         _ => None,
     };
-    make_room(app, saved).await;
+    make_blank(app).await;
     {
         // Not twice, if they clicked twice.
         let mut size = lock(&state.places.size);
@@ -1170,7 +1165,7 @@ async fn leave_small(app: &AppHandle) {
     let handle = app.clone();
     // All in one go there, so nobody sees it halfway.
     let asked = app.run_on_main_thread(move || {
-        grow(&handle);
+        grow(&handle, true);
         let _ = done.send(());
     });
     if asked.is_ok() {
@@ -1180,15 +1175,16 @@ async fn leave_small(app: &AppHandle) {
 
 /// Moves it to where they left it. It is never hidden or shown for that, so it stays in front if they
 /// waited for it, and behind if they are using another window by now.
-fn grow(app: &AppHandle) {
+fn grow(app: &AppHandle, slowly: bool) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     // Then this comes again once it is not.
-    if window.is_minimized().unwrap_or(false) {
+    if minimised(&window) {
         return;
     }
-    let size = &app.state::<App>().places.size;
+    let places = &app.state::<App>().places;
+    let size = &places.size;
     let saved = match &*lock(size) {
         Size::Grows(saved) => *saved,
         _ => return,
@@ -1198,12 +1194,108 @@ fn grow(app: &AppHandle) {
     let to = grows_to(&window, saved);
     let _ = window.set_resizable(true);
     let _ = window.set_maximizable(true);
-    if let Some(to) = to {
-        put(&window, to);
+    let slowly = slowly && !places.still.load(Relaxed);
+    if !to.is_some_and(|to| slowly && glide(&window, to)) {
+        // Some ways to minimise it do not wait until it has grown.
+        if minimised(&window) {
+            *lock(size) = Size::Grows(saved);
+            return;
+        }
+        if let Some(to) = to {
+            put(&window, to);
+        }
+        not_smaller(&window);
     }
-    let _ = window.set_min_size(Some(LogicalSize::new(SMALLEST.0, SMALLEST.1)));
     *lock(size) = Size::Whole;
     placed(&window, to, saved);
+}
+
+/// How long the window takes to grow.
+#[cfg(windows)]
+const GROWS: Duration = Duration::from_millis(250);
+
+/// Grows as evenly as the monitor can show, and says whether it got there. The browser part is too slow
+/// for that and leaves black edges, so it is not shown meanwhile. The window has the same colour.
+#[cfg(windows)]
+fn glide(window: &WebviewWindow, to: Place) -> bool {
+    let state = window.state::<App>();
+    let Some(&handle) = state.notices.window.get() else {
+        return false;
+    };
+    let on = monitors(window.app_handle());
+    let on = on.iter().find(|on| on.screen == to.screen);
+    let (Some(from), Some(on)) = (place_of(window), on) else {
+        return false;
+    };
+    // Its size would change on the way.
+    if from.screen.scale != to.screen.scale {
+        return false;
+    }
+    let frame = from.frame;
+    let (start, back) = (from.outer(), Place { frame, ..to }.outer());
+    let end = if to.maximised { on.filled(frame) } else { back };
+    let page: &tauri::Webview = window.as_ref();
+    let _ = page.hide();
+    let still = tetherless_front::Still::new(handle);
+    let began = Instant::now();
+    loop {
+        // By the time, not by the step, so it is as smooth as the monitor is fast.
+        let part = began.elapsed().as_secs_f64() / GROWS.as_secs_f64();
+        if minimised(window)
+            || !tetherless_front::put(handle, start.towards(end, part).into())
+            || part >= 1.0
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    let there = if minimised(window) {
+        false
+    } else if to.maximised {
+        // This ends being maximised, so it comes first.
+        not_smaller(window);
+        // It is as large already, so nothing moves. Only then can it learn what to go back to, or it goes
+        // there first.
+        let _ = window.maximize();
+        tetherless_front::maximise(handle, on.without_taskbar(back).into())
+            && back_of(window) == Some(back)
+    } else {
+        not_smaller(window);
+        place_of(window).is_some_and(|now| now.window == to.window)
+    };
+    drop(still);
+    let _ = page.show();
+    // Hiding it took the keyboard away from it.
+    if state.notices.in_front() {
+        let _ = page.set_focus();
+    }
+    there
+}
+
+#[cfg(not(windows))]
+fn glide(_window: &WebviewWindow, _to: Place) -> bool {
+    false
+}
+
+#[cfg(windows)]
+impl From<Area> for tetherless_front::Back {
+    fn from(at: Area) -> Self {
+        Self {
+            left: at.x,
+            top: at.y,
+            right: at.x.saturating_add_unsigned(at.width),
+            bottom: at.y.saturating_add_unsigned(at.height),
+        }
+    }
+}
+
+fn minimised(window: &WebviewWindow) -> bool {
+    window.is_minimized().unwrap_or(false)
+}
+
+/// The whole window cannot become smaller than this.
+fn not_smaller(window: &WebviewWindow) {
+    let _ = window.set_min_size(Some(LogicalSize::new(SMALLEST.0, SMALLEST.1)));
 }
 
 /// How much room the page needs for what it asks, in real pixels. Its middle stays where it is.
