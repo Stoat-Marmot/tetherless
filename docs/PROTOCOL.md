@@ -201,6 +201,16 @@ This is built.
 - Someone who was removed keeps their history, and gets a button to use a new invite.
 - Comparing safety numbers, removing people and choosing admins still need the command-line client.
 
+### Where the window opens
+This is built.
+
+- The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
+- This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
+- If that monitor is gone, the window opens fully in sight on another one, at the size it seemed to have. What was saved stays until the person moves the window, so it goes back once the monitor does. A move that Windows makes because a monitor was turned off is not saved.
+- A minimised window counts as being where it was last seen.
+- Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
+- For the Linux version, desktops that use Wayland still need work. They do not let an app choose its place, and our window would grow a little each time it opens.
+
 ### Message order and late messages
 The order, marking late messages, loading older ones and [showing what is new](#what-is-new) are built. Still to come:
 

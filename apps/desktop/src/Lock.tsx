@@ -1,5 +1,5 @@
-import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useLayoutEffect, useRef, useState } from "react";
-import { changePassphrase, type Home, makeProfile, startAgain, unlock } from "./api";
+import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { changePassphrase, fit, type Home, makeProfile, startAgain, unlock } from "./api";
 
 export const SHORTEST = 8;
 
@@ -100,6 +100,8 @@ const Problem = ({ text }: { text: string }) => (
 
 type Step = "ask" | "make" | "open" | "forgot" | "wipe";
 
+const WIDTH = 480;
+
 /** Before the profile is open: a new user may choose a passphrase, and later has to type it. */
 export function Lock({ home, failed, done }: { home: Home; failed: string; done: () => void }) {
   const first: Step = home.asks === "passphrase" ? "open" : home.passphrase.always ? "make" : "ask";
@@ -110,6 +112,25 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
   const work = useWork();
   const { setError, busy, run } = work;
   const error = work.error || failed;
+  const card = useRef<HTMLElement>(null);
+
+  // The window is only as large as this page.
+  useEffect(() => {
+    const form = card.current?.firstElementChild;
+    if (!form) return;
+    const ask = () => {
+      const real = (size: number) => Math.ceil(size * devicePixelRatio);
+      if (card.current) void fit(real(WIDTH), real(card.current.scrollHeight));
+    };
+    const watch = new ResizeObserver(ask);
+    watch.observe(form);
+    // It cannot change while it is minimised.
+    window.addEventListener("resize", ask);
+    return () => {
+      watch.disconnect();
+      window.removeEventListener("resize", ask);
+    };
+  }, [step]);
 
   function go(to: Step) {
     setError("");
@@ -178,7 +199,7 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
           {choice(true, "Yes, add a passphrase", "For a shared PC, or if someone else knows your Windows password.")}
         </fieldset>
         <Problem text={error} />
-        {buttons("Continue")}
+        {buttons(busy ? "Opening…" : "Continue")}
       </>
     ),
     make: () => (
@@ -227,8 +248,8 @@ export function Lock({ home, failed, done }: { home: Home; failed: string; done:
     ),
   };
   return (
-    <div className="start">
-      <section className="panel card" key={step}>
+    <div className="start small">
+      <section className="card" key={step} ref={card}>
         <form onSubmit={submit}>{steps[step]()}</form>
       </section>
     </div>

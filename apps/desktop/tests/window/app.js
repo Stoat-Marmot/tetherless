@@ -44,6 +44,8 @@
     cancelled: 0,
     unread: 0,
     asks: setup.asks ?? null,
+    /** How much room it asked for. */
+    fits: [],
     /** The passphrase, if there is one. */
     secret: setup.secret ?? null,
     always: setup.always ?? false,
@@ -220,6 +222,9 @@
     keep_running: () => {
       app.ended = "hidden";
       app.fire("hidden");
+    },
+    fit: (size) => {
+      app.fits.push(size);
     },
     quit: () => {
       app.ended = "quit";

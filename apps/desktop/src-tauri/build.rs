@@ -26,6 +26,7 @@ fn main() {
         "change_settings",
         "using",
         "keep_running",
+        "fit",
         "quit",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(ours))

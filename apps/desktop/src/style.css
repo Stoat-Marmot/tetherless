@@ -162,6 +162,12 @@ main.away {
   place-items: center;
 }
 
+/* The window is small then, and shows nothing else. */
+.start.small {
+  inset: 0;
+  background: var(--solid);
+}
+
 .card,
 .card form {
   display: flex;

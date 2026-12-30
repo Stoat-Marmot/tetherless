@@ -20,10 +20,11 @@ use tokio::{
 };
 
 use crate::again;
-use crate::locked::{ALWAYS, Asks, Place};
+use crate::locked::{ALWAYS, Access, Asks};
 use crate::notify::{
     self, Change, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes,
 };
+use crate::place::{self, Area, Monitor, Place, Track};
 use crate::view::{self, Chat, Group, Link, PAGE, State, home};
 
 const SHORT: Duration = Duration::from_millis(500);
@@ -489,6 +490,7 @@ fn the_window_may_do_very_little() {
             "allow-change-settings",
             "allow-using",
             "allow-keep-running",
+            "allow-fit",
             "allow-quit",
             "core:event:allow-listen",
             "core:event:allow-unlisten"
@@ -533,7 +535,7 @@ fn the_window_may_do_very_little() {
 /// What the browser part keeps, and what the person can do with it by accident.
 #[test]
 fn the_window_keeps_nothing_and_has_no_browser_keys() {
-    let settings = crate::settings();
+    let settings = crate::settings(None, false);
     assert_eq!(settings.label, "main", "what it may do goes by this name");
     assert!(settings.incognito);
     assert!(!settings.general_autofill_enabled);
@@ -553,8 +555,8 @@ fn nothing_is_changed_after_the_settings() {
     let code: String = code.split_whitespace().collect();
     assert_eq!(
         code,
-        "app:&tauri::App,files:PathBuf)->tauri::Result<()>{\
-         WebviewWindowBuilder::from_config(app,&settings())?\
+        "app:&tauri::App,files:PathBuf,settings:&WindowConfig)->tauri::Result<()>{\
+         WebviewWindowBuilder::from_config(app,settings)?\
          .data_directory(files)\
          .on_navigation(is_ours)\
          .on_new_window(|_,_|NewWindowResponse::Deny)\
@@ -593,17 +595,19 @@ fn closing_asks_once_if_something_is_unsent() {
     // is told.
     let code: String = include_str!("main.rs").split_whitespace().collect();
     let used = ".on_window_event(|window,event|{\
+                ifletWindowEvent::Moved(_)|WindowEvent::Resized(_)=event{\
+                moved(window.app_handle());}\
                 letWindowEvent::CloseRequested{api,..}=eventelse{return;};\
                 letapp=window.state::<App>();\
                 matchapp.closes(){\
-                Closes::Quitifapp.closing.now()=>return,\
+                Closes::Quitifapp.closing.now()=>returnsettle_place(window.app_handle()),\
                 Closes::Quit=>{let_=window.emit(\"closing\",());}\
                 Closes::Tell=>{app.notices.told_x.store(true,Relaxed);\
                 let_=window.emit(\"keeping\",());}\
                 Closes::Hide=>hide(window.app_handle()),}\
                 api.prevent_close();})";
     assert!(code.contains(used));
-    let quit = "ifapp.state::<App>().closing.now(){let_=window.destroy();}\
+    let quit = "ifapp.state::<App>().closing.now(){settle_place(app);let_=window.destroy();}\
                 else{show(app);let_=app.emit(\"closing\",());}";
     assert!(code.contains(quit), "the menu by the clock asks too");
     let hide = code.split("fnhide(").nth(1).unwrap();
@@ -1022,11 +1026,12 @@ fn app(node: Node) -> crate::App {
     stands_for(None, crate::Stage::Open(node))
 }
 
-fn stands_for(place: Option<Place>, stage: crate::Stage) -> crate::App {
+fn stands_for(access: Option<Access>, stage: crate::Stage) -> crate::App {
     crate::App {
-        place,
+        access,
         stage: crate::RwLock::new(stage),
         closing: Default::default(),
+        places: Default::default(),
         shown: Default::default(),
         joining: Default::default(),
         notices: Default::default(),
@@ -1231,8 +1236,8 @@ fn started(dir: &TempDir, relays: &RelayMap) -> crate::App {
         Needs::Passphrase => crate::Stage::Asks(Asks::Passphrase),
     };
     let marks = Marks::Folder(dir.path().join("marks"));
-    let place = Place::new(profile, marks, Relays::Test(relays.clone()));
-    stands_for(Some(place), stage)
+    let access = Access::new(profile, marks, Relays::Test(relays.clone()));
+    stands_for(Some(access), stage)
 }
 
 async fn quit(app: crate::App) {
@@ -1254,7 +1259,9 @@ async fn all_texts(app: &crate::App) -> Vec<String> {
 
 async fn on_relay(app: &crate::App) {
     let started = Instant::now();
-    while !app.with(|node| Ok(node.on_relay())).await.unwrap() {
+    // An invite needs the address, and the app hears of that a moment after it is connected.
+    let ready = |node: &Node| Ok(node.on_relay() && node.with(|e| e.is_online()));
+    while !app.with(ready).await.unwrap() {
         assert!(started.elapsed() < Duration::from_secs(60));
         sleep(Duration::from_millis(50)).await;
     }
@@ -1276,7 +1283,7 @@ async fn a_passphrase_can_be_chosen_typed_and_changed() {
     let (first, second) = tokio::join!(a.enter(Asks::Choice, ONE), a.enter(Asks::Choice, ONE));
     assert!(first.is_ok());
     assert_eq!(second.err().unwrap(), "This was already done.");
-    assert!(a.place.as_ref().unwrap().has_passphrase());
+    assert!(a.access.as_ref().unwrap().has_passphrase());
 
     a.with(|n| n.with(|e| e.create_community())).await.unwrap();
     on_relay(&a).await;
@@ -1342,10 +1349,10 @@ async fn a_passphrase_can_be_chosen_typed_and_changed() {
     let (_, off) = a.change_passphrase(TWO, None).await;
     assert_eq!(off.is_err(), ALWAYS);
     if !ALWAYS {
-        assert!(!a.place.as_ref().unwrap().has_passphrase());
+        assert!(!a.access.as_ref().unwrap().has_passphrase());
         quit(a).await;
         let a = started(&dir, &relays);
-        let engine = a.place.as_ref().unwrap().engine(None).unwrap();
+        let engine = a.access.as_ref().unwrap().engine(None).unwrap();
         assert!(a.start(engine).await.is_some(), "it opens by itself");
         assert_eq!(all_texts(&a).await.len(), 3);
         let (_, on) = a.change_passphrase(None, ONE).await;
@@ -1489,4 +1496,392 @@ async fn a_profile_that_was_only_half_made_is_asked_about_as_it_is() {
         let stage = a.stage.read().await;
         assert!(matches!(&*stage, crate::Stage::Failed(why) if why.contains("open it again")));
     }
+}
+
+fn area(x: i32, y: i32, width: u32, height: u32) -> Area {
+    Area {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// With a taskbar at the bottom.
+fn monitor(area: Area, scale: f64) -> Monitor {
+    let free = Area {
+        height: area.height - 48,
+        ..area
+    };
+    Monitor {
+        screen: place::Screen { area, scale },
+        free,
+    }
+}
+
+/// The main one, one on its left that stands upright, and one on its right at another scale.
+fn monitors() -> [Monitor; 3] {
+    [
+        monitor(area(0, 0, 1920, 1080), 1.0),
+        monitor(area(-1080, -400, 1080, 1920), 1.0),
+        monitor(area(1920, 0, 3840, 2160), 1.5),
+    ]
+}
+
+fn place(window: Area, on: Monitor) -> Place {
+    Place {
+        window,
+        frame: (20, 50),
+        maximised: false,
+        screen: on.screen,
+    }
+}
+
+#[test]
+fn the_window_opens_where_it_was_left() {
+    let all = monitors();
+    for left in [
+        place(area(200, 100, 1100, 720), all[0]),
+        place(area(-1000, 600, 900, 1100), all[1]),
+        place(area(2500, 300, 1650, 1080), all[2]),
+        // At the edge, as Windows puts it, and partly over it.
+        place(area(-7, 0, 960, 1032), all[0]),
+        place(area(1700, 900, 1100, 720), all[0]),
+    ] {
+        for maximised in [false, true] {
+            let left = Place { maximised, ..left };
+            assert_eq!(left.fit(&all), Some(left));
+            // The order says which one is the main one. That does not matter.
+            let mut other = all;
+            other.reverse();
+            assert_eq!(left.fit(&other), Some(left));
+        }
+    }
+}
+
+#[test]
+fn the_window_never_opens_out_of_reach() {
+    let all = monitors();
+    let inside = |place: Place, m: Monitor| {
+        let (w, free) = (place.window, m.free);
+        place.screen == m.screen
+            && w.x >= free.x
+            && w.y >= free.y
+            && w.x + w.width as i32 <= free.x + free.width as i32
+            && w.y + w.height as i32 <= free.y + free.height as i32
+    };
+    // Its monitor is gone.
+    let left = place(area(-1000, 600, 900, 1100), all[1]);
+    let to = left.fit(&all[..1]).unwrap();
+    assert!(inside(to, all[0]), "{to:?}");
+    assert_eq!(to.window.width, 900);
+
+    // The scale differs, so it keeps the size that they see.
+    let left = place(area(2500, 300, 1650, 900), all[2]);
+    let to = left.fit(&all[..1]).unwrap();
+    assert!(inside(to, all[0]), "{to:?}");
+    assert_eq!((to.window.width, to.window.height), (1100, 600));
+
+    // It is still maximised there.
+    let left = Place {
+        maximised: true,
+        ..left
+    };
+    assert!(left.fit(&all[..1]).unwrap().maximised);
+
+    // The monitor is there, but the title bar is above it, behind the taskbar, or beside it.
+    for (x, y) in [(200, -700), (200, 1050), (1900, 100), (-1080, 100)] {
+        let left = place(area(x, y, 1100, 720), all[0]);
+        let to = left.fit(&all[..1]).unwrap();
+        assert!(inside(to, all[0]), "{to:?}");
+    }
+
+    // Numbers that make no sense do no harm.
+    for window in [
+        area(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+        area(i32::MIN, i32::MIN, u32::MAX, 0),
+    ] {
+        let to = place(window, all[1]).fit(&all[..1]).unwrap();
+        assert!(inside(to, all[0]), "{to:?}");
+    }
+    assert_eq!(left.fit(&[]), None);
+}
+
+/// It stays here for a while. What is saved then?
+fn stays(track: &mut Track, now: Place, screens: &[place::Screen]) -> Option<Place> {
+    track.note(Some(now), None, screens.to_vec());
+    track.settle();
+    track.take_unsaved()
+}
+
+#[test]
+fn only_their_own_moves_are_saved() {
+    let all = monitors();
+    let screens = all.map(|m| m.screen);
+    let first = place(area(200, 100, 1100, 720), all[0]);
+    let mut track = Track::default();
+    track.opened(Some(first), true, true);
+    assert_eq!(stays(&mut track, first, &screens), None);
+
+    let left = place(area(-1000, 600, 900, 1100), all[1]);
+    assert_eq!(stays(&mut track, left, &screens), Some(left));
+    track.not_saved(left);
+    assert_eq!(track.take_unsaved(), Some(left), "it tries again");
+    assert_eq!(track.take_unsaved(), None);
+
+    // They turn that monitor off, and Windows moves the window, in steps.
+    let step = place(area(0, 0, 900, 1100), all[0]);
+    track.note(Some(step), None, screens[..1].to_vec());
+    assert_eq!(stays(&mut track, first, &screens[..1]), None);
+    // Now they move it themselves.
+    let next = place(area(300, 100, 1100, 720), all[0]);
+    assert_eq!(stays(&mut track, next, &screens[..1]), Some(next));
+    // One that failed does not replace a newer one.
+    track.note(Some(first), None, screens.to_vec());
+    track.settle();
+    track.not_saved(next);
+    assert_eq!(track.take_unsaved(), Some(first));
+
+    // It opened elsewhere, because its monitor was gone.
+    track.opened(Some(first), true, true);
+    assert_eq!(stays(&mut track, first, &screens[..1]), None);
+
+    // The very first time, there is nothing better.
+    track.opened(Some(first), false, true);
+    assert_eq!(track.take_unsaved(), Some(first));
+}
+
+/// Some systems say only later where the window opened, or not while it is minimised.
+#[test]
+fn where_it_opened_is_not_a_move() {
+    let all = monitors();
+    let screens = all.map(|m| m.screen);
+    let wanted = place(area(200, 100, 1100, 720), all[0]);
+    let real = place(area(202, 140, 1100, 720), all[0]);
+    let mut track = Track::default();
+    track.opened(Some(wanted), true, false);
+    assert_eq!(stays(&mut track, real, &screens), None);
+    assert_eq!(stays(&mut track, wanted, &screens), Some(wanted));
+
+    track.opened(None, false, true);
+    assert_eq!(stays(&mut track, real, &screens), Some(real));
+    assert_eq!(stays(&mut track, wanted, &screens), Some(wanted));
+}
+
+/// They may move it and minimise it at once. And Windows would send a window that fills half a screen
+/// back to an older place.
+#[test]
+fn a_minimised_window_keeps_where_it_was_seen() {
+    let all = monitors();
+    let screens = all.map(|m| m.screen);
+    let start = place(area(200, 100, 1100, 720), all[0]);
+    let moved = place(area(-1000, 600, 900, 1100), all[1]);
+    let mut track = Track::default();
+    track.opened(Some(start), true, true);
+    track.note(Some(moved), None, screens.to_vec());
+    track.note(None, None, screens.to_vec());
+    track.settle();
+    assert_eq!(track.take_unsaved(), Some(moved));
+    track.note(None, None, screens.to_vec());
+    track.settle();
+    assert_eq!(track.take_unsaved(), None);
+}
+
+/// They may move it and maximise it at once, or drag it to the top of the screen. Only Windows knows
+/// what it goes back to then.
+#[test]
+fn a_maximised_window_remembers_what_it_goes_back_to() {
+    let all = monitors();
+    let screens = all.map(|m| m.screen);
+    let small = place(area(200, 100, 1100, 720), all[0]);
+    let maximised = |on: Monitor| Place {
+        maximised: true,
+        ..place(on.free, on)
+    };
+    let mut track = Track::default();
+    let mut after = |on: Monitor, back: Option<Area>| {
+        track.opened(Some(small), true, true);
+        // Along the way, and full before Windows says that it is maximised.
+        track.note(
+            Some(place(area(900, -20, 1100, 720), all[0])),
+            None,
+            screens.to_vec(),
+        );
+        let scale = on.screen.scale;
+        let full = Place {
+            frame: ((20.0 * scale) as u32, (50.0 * scale) as u32),
+            ..place(on.free, on)
+        };
+        track.note(Some(full), None, screens.to_vec());
+        track.note(Some(maximised(on)), back, screens.to_vec());
+        track.note(None, None, screens.to_vec());
+        track.settle();
+        let saved = track.take_unsaved().unwrap();
+        assert!(saved.maximised);
+        assert_eq!(
+            saved.screen, on.screen,
+            "it must open on the monitor that it fills"
+        );
+        saved.window
+    };
+    let outer = area(200, 100, 1120, 770);
+    assert_eq!(after(all[0], Some(outer)), small.window);
+    assert_eq!(after(all[1], Some(outer)), area(-880, -300, 1100, 720));
+    let there = area(-1000, 600, 920, 1150);
+    assert_eq!(after(all[1], Some(there)), area(-1000, 600, 900, 1100));
+    // The frame is thicker at another scale.
+    let there = area(2500, 300, 1680, 1155);
+    assert_eq!(after(all[2], Some(there)), area(2500, 300, 1650, 1080));
+
+    // A system that does not say so.
+    let moved = place(area(-1000, 600, 900, 1100), all[1]);
+    track.opened(Some(small), true, true);
+    track.note(Some(moved), None, screens.to_vec());
+    let there = stays(&mut track, maximised(all[1]), &screens).unwrap();
+    assert_eq!(there.window, moved.window);
+    track.opened(Some(small), true, true);
+    let there = stays(&mut track, maximised(all[1]), &screens).unwrap();
+    assert_eq!(there.window, area(-880, -300, 1100, 720));
+    assert_eq!(there.screen, all[1].screen);
+}
+
+#[test]
+fn a_taskbar_at_the_left_or_top_is_counted() {
+    let mut on = monitors()[1];
+    let at = area(-1000, 600, 900, 1100);
+    assert_eq!(on.with_taskbar(at), at);
+    on.free = area(-1020, -360, 1020, 1880);
+    assert_eq!(on.with_taskbar(at), area(-940, 640, 900, 1100));
+}
+
+#[test]
+fn the_place_is_saved_in_the_profile() {
+    let dir = TempDir::new().unwrap();
+    let open = || {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        Engine::open_with(dir.path(), None, marks).unwrap()
+    };
+    let mut engine = open();
+    assert_eq!(Place::load(&engine), None);
+    let left = Place {
+        maximised: true,
+        ..place(area(-1000, 600, 900, 1100), monitors()[2])
+    };
+    left.save(&mut engine).unwrap();
+    drop(engine);
+    let mut engine = open();
+    assert_eq!(Place::load(&engine), Some(left));
+    let mut odd = left;
+    odd.screen.scale = 0.0;
+    odd.save(&mut engine).unwrap();
+    assert_eq!(Place::load(&engine), None);
+    engine.save_place(b"nonsense").unwrap();
+    assert_eq!(Place::load(&engine), None);
+}
+
+/// Only a real window can be moved, so this checks that the answers above are used.
+#[test]
+fn the_window_uses_the_saved_place() {
+    let left = place(area(2500, 300, 1650, 1080), monitors()[2]);
+    let settings = crate::settings(Some(left), false);
+    assert_eq!((settings.width, settings.height), (1100.0, 720.0));
+    assert_eq!(settings.y, Some(200.0));
+    assert!(settings.visible);
+    let left = Place {
+        maximised: true,
+        ..left
+    };
+    let settings = crate::settings(Some(left), false);
+    assert!(
+        !settings.visible && !settings.maximized,
+        "or it shows before it is ready"
+    );
+    let settings = crate::settings(None, false);
+    assert_eq!((settings.x, settings.y), (None, None));
+
+    let code = include_str!("main.rs").lines();
+    let code = code.filter(|line| !line.trim_start().starts_with("//"));
+    let code: String = code.flat_map(str::split_whitespace).collect();
+    for used in [
+        "letplace=engine.as_ref().and_then(Place::load);open_window(app,window_files.clone(),place,asks)?;",
+        "fnmoved(app:&AppHandle){note_place(app);letplaces=&app.state::<App>().places;places.moved.notify_one();",
+        "ifletStage::Open(node)=last{\
+         lock(&state.places.track).settle();save_place(&state.places,&node);node.stop()",
+        "None=>saved.and_then(|place|place.fit(&monitors)),};\
+         ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
+         window(app,files,&settings(to,asks.is_some()))?;",
+        "ifasks.is_none(){placed(&window,to,saved)?;}Ok(())}",
+        ".opened(at.or(saved),saved.is_some(),exact);\
+         ifmaximised{let_=window.maximize();window.show()?;}\
+         async_runtime::spawn(follow(app.clone()));Ok(())}",
+        "settle_place(&app);match&*state.stage.read().await{\
+         Stage::Starting=>continue,Stage::Open(node)=>save_place(places,node),",
+        "Some(on.with_taskbar(Area{",
+        "fnclose(window:WebviewWindow)->Result<(),String>{settle_place(window.app_handle());",
+    ] {
+        assert!(code.contains(used), "{used}");
+    }
+    assert!(
+        !code.contains("cursor_position"),
+        "the mouse does not matter"
+    );
+}
+
+/// It must open in the middle of the main monitor, wherever the mouse is, and grow around its middle.
+#[test]
+fn the_small_window_is_in_the_middle_and_stays_in_sight() {
+    let [main, left, right] = monitors();
+    let to = main.middle((480.0, 250.0));
+    assert_eq!(to.window, area(720, 375, 480, 250));
+    let big = right.middle((480.0, 250.0)).window;
+    assert_eq!((big.width, big.height), (720, 375), "at its scale");
+
+    // The real frame, once Windows has made it.
+    let to = Place {
+        frame: (16, 39),
+        ..to
+    };
+    let grown = to.resized((480, 600), &main);
+    assert_eq!(grown.window, area(720, 200, 480, 600));
+    assert_eq!(grown.resized((480, 250), &main).window, to.window);
+
+    // They moved it to a corner of the one on the left.
+    let low = Place {
+        window: area(-500, 1200, 480, 250),
+        screen: left.screen,
+        ..to
+    };
+    let grown = low.resized((480, 600), &left).window;
+    assert_eq!(grown, area(-500, 1520 - 48 - 600 - 39, 480, 600));
+    // More than there is room for. The page scrolls then.
+    let grown = low.resized((4000, 4000), &left).window;
+    assert_eq!(grown, area(-1080, -400, 1080 - 16, 1920 - 48 - 39));
+}
+
+/// Only a real window shows this, so it reads the code.
+#[test]
+fn the_small_window_is_never_the_place_to_go_back_to() {
+    let settings = crate::settings(None, true);
+    assert!(!settings.resizable && !settings.maximizable && settings.visible);
+    assert_eq!((settings.min_width, settings.min_height), (None, None));
+
+    let code = include_str!("main.rs").lines();
+    let code = code.filter(|line| !line.trim_start().starts_with("//"));
+    let code: String = code.flat_map(str::split_whitespace).collect();
+    for used in [
+        "fnnote_place(app:&AppHandle){if!app.state::<App>().places.whole(){return;}",
+        "Some(asks)=>monitors.first().map(|m|m.middle(small(asks))),",
+        "leave_small(app).await;matchentered{",
+        // Or the X could leave it running where nobody sees that it waits for the passphrase.
+        "letopen=open&&self.places.whole();",
+        "Stage::Open(node)=>node.with(|e|Place::load(e)),",
+        "ifwindow.is_minimized().unwrap_or(false){return;}",
+        "if!matches!(*lock(&app.places.size),Size::Small){return;}",
+    ] {
+        assert!(code.contains(used), "{used}");
+    }
+    // It would give up the front, or take it from another program.
+    let (_, grow) = code.split_once("fngrow(").unwrap();
+    let (grow, _) = grow.split_once("#[tauri::command]").unwrap();
+    assert!(!grow.contains(".hide()") && !grow.contains(".show()") && !grow.contains("set_focus"));
 }

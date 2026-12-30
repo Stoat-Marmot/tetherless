@@ -35,7 +35,7 @@ pub enum Asks {
 }
 
 /// Where the profile is, and what it takes to open it.
-pub struct Place {
+pub struct Access {
     profile: Profile,
     marks: Marks,
     relays: Relays,
@@ -44,7 +44,7 @@ pub struct Place {
     one: Mutex<()>,
 }
 
-impl Place {
+impl Access {
     pub fn new(profile: Profile, marks: Marks, relays: Relays) -> Self {
         Self {
             profile,
@@ -96,11 +96,11 @@ impl App {
     /// Connects a profile that needed nothing from them. Nothing comes back if that failed, or if the
     /// window was closed in the meantime.
     pub async fn start(&self, engine: Engine) -> Option<Receiver<Event>> {
-        let place = match &*self.stage.read().await {
-            Stage::Starting => self.place.as_ref()?,
+        let access = match &*self.stage.read().await {
+            Stage::Starting => self.access.as_ref()?,
             _ => return None,
         };
-        match place.connect(engine, false).await {
+        match access.connect(engine, false).await {
             Ok(node) => {
                 self.show(node, |stage| matches!(stage, Stage::Starting))
                     .await
@@ -121,26 +121,26 @@ impl App {
         asks: Asks,
         passphrase: Option<&str>,
     ) -> Result<Receiver<Event>, String> {
-        let place = self.place.as_ref().ok_or(NOT_OPEN)?;
+        let access = self.access.as_ref().ok_or(NOT_OPEN)?;
         // A second click waits here, and is then too late. The window can still be closed.
-        let _one = place.one.lock().await;
+        let _one = access.one.lock().await;
         let asked = |stage: &Stage| matches!(stage, Stage::Asks(asked) if *asked == asks);
         if !asked(&*self.stage.read().await) {
             return Err(NOT_ASKED.into());
         }
         // A deletion that was held up can finish now. Then what they typed must not lock a new profile.
         if asks == Asks::Passphrase {
-            let needs = block_in_place(|| place.profile.needs()).map_err(|e| why(&e.into()))?;
+            let needs = block_in_place(|| access.profile.needs()).map_err(|e| why(&e.into()))?;
             if needs == Needs::Choice {
                 self.ask_instead(Stage::Asks(Asks::Choice), asked).await;
                 return Err("That profile was deleted. You can start again now.".into());
             }
         }
-        match place.open(passphrase).await {
+        match access.open(passphrase).await {
             Ok(node) => self.show(node, asked).await.ok_or(NOT_OPEN.into()),
             Err(e) => {
                 // It may have been made before something else went wrong. Then it is as they chose.
-                match block_in_place(|| place.profile.needs()) {
+                match block_in_place(|| access.profile.needs()) {
                     Ok(Needs::Passphrase) => {
                         self.ask_instead(Stage::Asks(Asks::Passphrase), asked).await;
                     }
@@ -185,13 +185,13 @@ impl App {
         if typed != CONFIRM {
             return Err("Type DELETE in capitals to confirm. Nothing was deleted.".into());
         }
-        let place = self.place.as_ref().ok_or(NOT_OPEN)?;
-        let _one = place.one.lock().await;
+        let access = self.access.as_ref().ok_or(NOT_OPEN)?;
+        let _one = access.one.lock().await;
         let mut stage = self.stage.write().await;
         if !matches!(*stage, Stage::Asks(Asks::Passphrase)) {
             return Err(NOT_ASKED.into());
         }
-        block_in_place(|| place.profile.wipe()).map_err(|e| {
+        block_in_place(|| access.profile.wipe()).map_err(|e| {
             format!(
                 "Not everything could be deleted yet: {e}. Try again, or open Tetherless again."
             )
@@ -219,20 +219,20 @@ impl App {
         // Joining can take a minute, and would hold this up.
         self.joining.stop.notify_waiters();
         let mut stage = self.stage.write().await;
-        let (Stage::Open(_), Some(place)) = (&*stage, &self.place) else {
+        let (Stage::Open(_), Some(access)) = (&*stage, &self.access) else {
             return (None, Err(NOT_OPEN.into()));
         };
         // Before anything is closed.
-        if let Err(e) = block_in_place(|| place.profile.check(current)) {
+        if let Err(e) = block_in_place(|| access.profile.check(current)) {
             let why = why(&e.into());
             return (None, Err(format!("{why} Nothing was changed.")));
         }
         if let Stage::Open(node) = std::mem::replace(&mut *stage, Stage::Starting) {
             node.stop().await;
         }
-        let changed = block_in_place(|| place.profile.change_passphrase(current, new));
+        let changed = block_in_place(|| access.profile.change_passphrase(current, new));
         let now = if changed.is_ok() { new } else { current };
-        let events = match place.open(now).await {
+        let events = match access.open(now).await {
             Ok(node) => self.show_node(&mut stage, node),
             Err(e) => {
                 let which = match changed {

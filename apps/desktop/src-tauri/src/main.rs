@@ -4,6 +4,7 @@
 mod again;
 mod locked;
 mod notify;
+mod place;
 #[cfg(windows)]
 mod popup;
 #[cfg(test)]
@@ -21,8 +22,8 @@ use std::{
 };
 
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, Url,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
     image::Image,
     menu::{Menu, MenuItem},
@@ -39,8 +40,11 @@ use tokio::sync::{
 };
 use zeroize::Zeroizing;
 
-use crate::locked::{Asks, Place};
-use crate::notify::{Change, Closes, Popups, Settings, Watch};
+use crate::{
+    locked::{Access, Asks},
+    notify::{Change, Closes, Popups, Settings, Watch},
+    place::{Area, Monitor, Place, Screen, Track},
+};
 
 const NO_PROFILE: &str = "This test version needs to be told which profile to open.";
 
@@ -75,12 +79,39 @@ enum Stage {
 
 struct App {
     /// `None` if there is no profile that this app can use.
-    place: Option<Place>,
+    access: Option<Access>,
     stage: RwLock<Stage>,
     closing: Closing,
     shown: Mutex<Option<Shown>>,
     joining: Joining,
     notices: Notices,
+    places: Places,
+}
+
+/// How large the window is.
+#[derive(Default)]
+enum Size {
+    /// For the passphrase, before the profile is open. Where it is does not count as its place.
+    Small,
+    /// It should grow, to this place if it was saved, but it is minimised.
+    Grows(Option<Place>),
+    #[default]
+    Whole,
+}
+
+/// Where the window is.
+#[derive(Default)]
+struct Places {
+    size: Mutex<Size>,
+    /// It moved, or changed its size.
+    moved: Notify,
+    track: Mutex<Track>,
+}
+
+impl Places {
+    fn whole(&self) -> bool {
+        matches!(*lock(&self.size), Size::Whole)
+    }
 }
 
 /// What it takes to tell them about messages while the chat is out of sight.
@@ -270,6 +301,7 @@ fn unsent(app: State<'_, App>, any: bool) {
 /// They want to close it anyway.
 #[tauri::command]
 fn close(window: WebviewWindow) -> Result<(), String> {
+    settle_place(window.app_handle());
     window.destroy().map_err(|e| e.to_string())
 }
 
@@ -295,7 +327,7 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
             let mut home = view::home(node).map_err(|e| e.to_string())?;
             home.unread = app.notices.unread.load(Relaxed);
             home.passphrase = view::Passphrase {
-                on: app.place.as_ref().is_some_and(Place::has_passphrase),
+                on: app.access.as_ref().is_some_and(Access::has_passphrase),
                 always: locked::ALWAYS,
             };
             if let Some(why) = &*lock(&app.notices.broken) {
@@ -398,6 +430,8 @@ impl App {
         // If it is busy, it is open.
         let open = self.stage.try_read();
         let open = open.map_or(true, |stage| matches!(*stage, Stage::Open(_)));
+        // Before that, there is nothing to keep running for.
+        let open = open && self.places.whole();
         let icon = self.notices.clock.get().is_some();
         let told = self.notices.told_x.load(Relaxed);
         notify::closes(self.notices.settings(), open, icon, told)
@@ -488,6 +522,7 @@ fn leave(app: &AppHandle) {
         return app.exit(0);
     };
     if app.state::<App>().closing.now() {
+        settle_place(app);
         let _ = window.destroy();
     } else {
         show(app);
@@ -765,7 +800,10 @@ async fn change_passphrase(
 
 /// Opens the profile, now that they said how.
 async fn enter(app: &AppHandle, asks: Asks, passphrase: Option<&str>) -> Result<(), String> {
-    match app.state::<App>().enter(asks, passphrase).await {
+    let entered = app.state::<App>().enter(asks, passphrase).await;
+    // First, or the chat shows in the small window.
+    leave_small(app).await;
+    match entered {
         Ok(events) => {
             opened(app, events);
             Ok(())
@@ -819,15 +857,23 @@ fn is_ours(url: &Url) -> bool {
     url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
 }
 
-fn settings() -> WindowConfig {
+fn settings(to: Option<Place>, small: bool) -> WindowConfig {
+    // Tauri wants these at a scale of 1.
+    let part = |part: fn(Area) -> f64| to.map(|to| part(to.window) / to.screen.scale);
     WindowConfig {
         label: "main".into(),
         url: WebviewUrl::App("index.html".into()),
         title: "Tetherless".into(),
-        width: 1100.0,
-        height: 720.0,
-        min_width: Some(640.0),
-        min_height: Some(420.0),
+        x: part(|a| a.x.into()),
+        y: part(|a| a.y.into()),
+        width: part(|a| a.width.into()).unwrap_or(USUAL.0),
+        height: part(|a| a.height.into()).unwrap_or(USUAL.1),
+        // Or an empty window shows before it is maximised.
+        visible: !to.is_some_and(|to| to.maximised),
+        min_width: (!small).then_some(SMALLEST.0),
+        min_height: (!small).then_some(SMALLEST.1),
+        resizable: !small,
+        maximizable: !small,
         // The browser part must not keep chats, or what was typed, in files of its own.
         incognito: true,
         general_autofill_enabled: false,
@@ -839,8 +885,289 @@ fn settings() -> WindowConfig {
     }
 }
 
-fn window(app: &tauri::App, files: PathBuf) -> tauri::Result<()> {
-    WebviewWindowBuilder::from_config(app, &settings())?
+/// The size of a window that was never moved, at a scale of 1.
+const USUAL: (f64, f64) = (1100.0, 720.0);
+/// They cannot make it smaller than this.
+const SMALLEST: (f64, f64) = (640.0, 420.0);
+
+/// About the size for each question. The page says how much it really needs.
+fn small(asks: Asks) -> (f64, f64) {
+    match asks {
+        Asks::Choice => (480.0, 330.0),
+        Asks::Passphrase => (480.0, 245.0),
+    }
+}
+
+/// A monitor, as Tauri describes it.
+fn monitor(from: &tauri::Monitor) -> Monitor {
+    let area = |at: &PhysicalPosition<i32>, size: &PhysicalSize<u32>| Area {
+        x: at.x,
+        y: at.y,
+        width: size.width,
+        height: size.height,
+    };
+    let free = from.work_area();
+    Monitor {
+        screen: Screen {
+            area: area(from.position(), from.size()),
+            scale: from.scale_factor(),
+        },
+        free: area(&free.position, &free.size),
+    }
+}
+
+/// Where the window is now, unless it is minimised. Then it is nowhere.
+fn place_of(window: &WebviewWindow) -> Option<Place> {
+    if window.is_minimized().ok()? {
+        return None;
+    }
+    let (at, size) = (window.outer_position().ok()?, window.inner_size().ok()?);
+    let outer = window.outer_size().ok()?;
+    Some(Place {
+        window: Area {
+            x: at.x,
+            y: at.y,
+            width: size.width,
+            height: size.height,
+        },
+        frame: (
+            outer.width.saturating_sub(size.width),
+            outer.height.saturating_sub(size.height),
+        ),
+        maximised: window.is_maximized().ok()?,
+        screen: monitor(&window.current_monitor().ok()??).screen,
+    })
+}
+
+/// What a maximised window goes back to. Only Windows says so.
+#[cfg(windows)]
+fn back_of(window: &WebviewWindow) -> Option<Area> {
+    if !window.is_maximized().ok()? {
+        return None;
+    }
+    let state = window.state::<App>();
+    let back = tetherless_front::goes_back_to(*state.notices.window.get()?)?;
+    let on = monitor(&window.current_monitor().ok()??);
+    Some(on.with_taskbar(Area {
+        x: back.left,
+        y: back.top,
+        width: back.right.abs_diff(back.left),
+        height: back.bottom.abs_diff(back.top),
+    }))
+}
+
+#[cfg(not(windows))]
+fn back_of(_window: &WebviewWindow) -> Option<Area> {
+    None
+}
+
+/// Notes where the window is for now.
+fn note_place(app: &AppHandle) {
+    if !app.state::<App>().places.whole() {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(monitors) = window.available_monitors() else {
+        return;
+    };
+    let screens = monitors.iter().map(|m| monitor(m).screen).collect();
+    let (now, back) = (place_of(&window), back_of(&window));
+    lock(&app.state::<App>().places.track).note(now, back, screens);
+}
+
+/// It moved, changed its size, or came back after it was minimised.
+fn moved(app: &AppHandle) {
+    note_place(app);
+    let places = &app.state::<App>().places;
+    places.moved.notify_one();
+    let waits = matches!(*lock(&places.size), Size::Grows(_));
+    if waits {
+        grow(app);
+    }
+}
+
+/// They leave the window here. This does not save it.
+fn settle_place(app: &AppHandle) {
+    note_place(app);
+    lock(&app.state::<App>().places.track).settle();
+}
+
+/// How long the window must stay where it is before that is saved.
+const SETTLED: Duration = Duration::from_secs(1);
+
+/// Saves where the window is each time they have moved it. The PC may shut down without warning.
+async fn follow(app: AppHandle) {
+    let state = app.state::<App>();
+    let places = &state.places;
+    loop {
+        while tokio::time::timeout(SETTLED, places.moved.notified())
+            .await
+            .is_ok()
+        {}
+        settle_place(&app);
+        match &*state.stage.read().await {
+            Stage::Starting => continue,
+            Stage::Open(node) => save_place(places, node),
+            _ => return,
+        }
+        places.moved.notified().await;
+    }
+}
+
+/// If it cannot be saved, the window opens where it did before. That is not worth a warning.
+fn save_place(places: &Places, node: &Node) {
+    let unsaved = lock(&places.track).take_unsaved();
+    if let Some(place) = unsaved
+        && node.with(|e| place.save(e)).is_err()
+    {
+        lock(&places.track).not_saved(place);
+    }
+}
+
+/// The monitors, the main one first.
+fn monitors(app: &AppHandle) -> Vec<Monitor> {
+    let main = app.primary_monitor().ok().flatten();
+    let all = app.available_monitors().unwrap_or_default();
+    main.iter().chain(&all).map(monitor).collect()
+}
+
+/// Opens the window where they left it, wherever the mouse is. If it has to ask something first, it is
+/// small and in the middle of the main monitor: only an open profile says where it was left.
+fn open_window(
+    app: &tauri::App,
+    files: PathBuf,
+    saved: Option<Place>,
+    asks: Option<Asks>,
+) -> tauri::Result<()> {
+    let monitors = monitors(app.handle());
+    let to = match asks {
+        Some(asks) => monitors.first().map(|m| m.middle(small(asks))),
+        None => saved.and_then(|place| place.fit(&monitors)),
+    };
+    if asks.is_some() {
+        *lock(&app.state::<App>().places.size) = Size::Small;
+    }
+    window(app, files, &settings(to, asks.is_some()))?;
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    if let Some(to) = to {
+        put(&window, to);
+    }
+    if asks.is_none() {
+        placed(&window, to, saved)?;
+    }
+    Ok(())
+}
+
+/// Tauri takes the place of a new window without saying which monitor's scale it is for, so it can be a
+/// little off. Moving it to another scale changes its size, so this checks both again.
+fn put(window: &WebviewWindow, to: Place) {
+    let at = PhysicalPosition::new(to.window.x, to.window.y);
+    let size = PhysicalSize::new(to.window.width, to.window.height);
+    for _ in 0..2 {
+        if window.outer_position().is_ok_and(|now| now != at) {
+            let _ = window.set_position(at);
+        }
+        if window.inner_size().is_ok_and(|now| now != size) {
+            let _ = window.set_size(size);
+        }
+    }
+}
+
+/// The window was put here, and is followed from now on.
+fn placed(window: &WebviewWindow, to: Option<Place>, saved: Option<Place>) -> tauri::Result<()> {
+    let app = window.app_handle();
+    let maximised = to.is_some_and(|to| to.maximised);
+    // Before it is maximised, so it knows what to go back to. Only Windows says at once where the
+    // window is, so elsewhere this starts with where it should be.
+    let exact = cfg!(windows);
+    let now = place_of(window).map(|now| Place { maximised, ..now });
+    let at = if exact { now.or(to) } else { to.or(now) };
+    lock(&app.state::<App>().places.track).opened(at.or(saved), saved.is_some(), exact);
+    if maximised {
+        let _ = window.maximize();
+        // Never `set_focus`: they may be using another window by now.
+        window.show()?;
+    }
+    async_runtime::spawn(follow(app.clone()));
+    Ok(())
+}
+
+/// Once nothing is asked any more, the small window becomes the whole one.
+async fn leave_small(app: &AppHandle) {
+    let state = app.state::<App>();
+    let saved = match &*state.stage.read().await {
+        Stage::Asks(_) | Stage::Closed => return,
+        Stage::Open(node) => node.with(|e| Place::load(e)),
+        _ => None,
+    };
+    if state.places.whole() {
+        return;
+    }
+    *lock(&state.places.size) = Size::Grows(saved);
+    let (done, grown) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    // All in one go there, so nobody sees it halfway.
+    let asked = app.run_on_main_thread(move || {
+        grow(&handle);
+        let _ = done.send(());
+    });
+    if asked.is_ok() {
+        let _ = grown.await;
+    }
+}
+
+/// Moves it to where they left it. It is never hidden or shown for that, so it stays in front if they
+/// waited for it, and behind if they are using another window by now.
+fn grow(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // Then this comes again once it is not.
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let size = &app.state::<App>().places.size;
+    let saved = match &*lock(size) {
+        Size::Grows(saved) => *saved,
+        _ => return,
+    };
+    // Or each step would start this again.
+    *lock(size) = Size::Small;
+    let to = match saved {
+        Some(place) => place.fit(&monitors(app)),
+        None => {
+            let on = window.current_monitor().ok().flatten();
+            on.map(|on| monitor(&on).middle(USUAL))
+        }
+    };
+    let _ = window.set_resizable(true);
+    let _ = window.set_maximizable(true);
+    if let Some(to) = to {
+        put(&window, to);
+    }
+    let _ = window.set_min_size(Some(LogicalSize::new(SMALLEST.0, SMALLEST.1)));
+    *lock(size) = Size::Whole;
+    let _ = placed(&window, to, saved);
+}
+
+/// How much room the page needs for what it asks, in real pixels. Its middle stays where it is.
+#[tauri::command]
+fn fit(app: State<'_, App>, window: WebviewWindow, width: u32, height: u32) {
+    if !matches!(*lock(&app.places.size), Size::Small) {
+        return;
+    }
+    let on = window.current_monitor().ok().flatten();
+    if let (Some(now), Some(on)) = (place_of(&window), on) {
+        put(&window, now.resized((width, height), &monitor(&on)));
+    }
+}
+
+fn window(app: &tauri::App, files: PathBuf, settings: &WindowConfig) -> tauri::Result<()> {
+    WebviewWindowBuilder::from_config(app, settings)?
         .data_directory(files)
         .on_navigation(is_ours)
         .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -904,6 +1231,9 @@ fn stop(app: &AppHandle, files: &Path) {
     async_runtime::block_on(async {
         let last = std::mem::replace(&mut *state.stage.write().await, Stage::Closed);
         if let Stage::Open(node) = last {
+            // The PC may be shutting down, right after they moved it.
+            lock(&state.places.track).settle();
+            save_place(&state.places, &node);
             node.stop().await;
         }
     });
@@ -916,42 +1246,50 @@ fn main() {
         again::open(folder, again::PATIENCE, || {
             let profile = Profile::claim(folder)?;
             let needs = profile.needs()?;
-            let place = Place::new(profile, Marks::system()?, Relays::Public);
+            let access = Access::new(profile, Marks::system()?, Relays::Public);
             Ok(match needs {
                 Needs::Nothing => {
-                    let engine = place.engine(None)?;
-                    (place, Stage::Starting, Some(engine))
+                    let engine = access.engine(None)?;
+                    (access, Stage::Starting, Some(engine))
                 }
-                Needs::Choice => (place, Stage::Asks(Asks::Choice), None),
-                Needs::Passphrase => (place, Stage::Asks(Asks::Passphrase), None),
+                Needs::Choice => (access, Stage::Asks(Asks::Choice), None),
+                Needs::Passphrase => (access, Stage::Asks(Asks::Passphrase), None),
             })
         })
     };
-    let (place, stage, engine) = match folder.as_ref().map(claim) {
+    let (access, stage, engine) = match folder.as_ref().map(claim) {
         Some(None) => return,
-        Some(Some(Ok((place, stage, engine)))) => (Some(place), stage, engine),
+        Some(Some(Ok((access, stage, engine)))) => (Some(access), stage, engine),
         Some(Some(Err(why))) => (None, Stage::Failed(why.to_string()), None),
         None => (None, Stage::Failed(NO_PROFILE.into()), None),
     };
-    let ours = folder.filter(|_| place.is_some());
+    let asks = match stage {
+        Stage::Asks(asks) => Some(asks),
+        _ => None,
+    };
+    let ours = folder.filter(|_| access.is_some());
     let files = browser_files(ours.as_deref());
     let window_files = files.clone();
     tauri::Builder::default()
         .manage(App {
-            place,
+            access,
             stage: RwLock::new(stage),
             closing: Closing::default(),
             shown: Mutex::default(),
             joining: Joining::default(),
             notices: Notices::default(),
+            places: Places::default(),
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Moved(_) | WindowEvent::Resized(_) = event {
+                moved(window.app_handle());
+            }
             let WindowEvent::CloseRequested { api, .. } = event else {
                 return;
             };
             let app = window.state::<App>();
             match app.closes() {
-                Closes::Quit if app.closing.now() => return,
+                Closes::Quit if app.closing.now() => return settle_place(window.app_handle()),
                 Closes::Quit => {
                     let _ = window.emit("closing", ());
                 }
@@ -987,10 +1325,12 @@ fn main() {
             change_settings,
             using,
             keep_running,
+            fit,
             quit
         ])
         .setup(move |app| {
-            window(app, window_files.clone())?;
+            let place = engine.as_ref().and_then(Place::load);
+            open_window(app, window_files.clone(), place, asks)?;
             let notices = &app.state::<App>().notices;
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {

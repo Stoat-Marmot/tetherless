@@ -735,6 +735,43 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(`document.querySelector("input[type=password]")`), null);
   });
 
+  page("the small window is as large as each question needs", { asks: "passphrase", secret: "correct horse" }, async (p) => {
+    /** Everything is in sight, and it does not take more room than it needs. */
+    async function fits() {
+      await sleep(150);
+      const { width, height } = await p.get("app.fits.at(-1)");
+      await p.size(height, width);
+      await sleep(150);
+      const [inside, spare] = await p.get(`(() => {
+        const [card, form] = [".card", ".card form"].map((at) => document.querySelector(at));
+        const [all, box] = [card, form].map((at) => at.getBoundingClientRect());
+        return [card.scrollHeight <= card.clientHeight && all.top >= 0 && all.bottom <= innerHeight, innerHeight - box.height];
+      })()`);
+      assert.ok(inside && spare < 60, `${width} x ${height}, ${spare} spare`);
+      return height;
+    }
+    const open = await fits();
+    assert.ok(open < 300, "it starts small");
+    await p.press("Open");
+    await p.until(WHY);
+    await fits();
+    await p.press("I forgot it");
+    await fits();
+    await p.press("Delete and start again");
+    assert.ok((await fits()) > open + 100, "it grows");
+    await p.press("Cancel");
+    assert.equal(await fits(), open, "and shrinks");
+    await p.press("I forgot it");
+    await p.press("Delete and start again");
+    await fill(p, "DELETE");
+    await p.press("Delete for good");
+    await p.until(`${TITLE} === "Do you want a passphrase?"`);
+    await fits();
+    await p.click(`document.querySelectorAll("input[name=wants]")[1]`);
+    await p.press("Continue");
+    await fits();
+  });
+
   page("forgetting it takes DELETE to start again", { asks: "passphrase", secret: "correct horse" }, async (p) => {
     await p.press("I forgot it");
     await p.press("Try again");

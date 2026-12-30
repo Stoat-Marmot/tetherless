@@ -141,6 +141,8 @@ export const onShown = (work: () => void) => listen("shown", work);
 /** They clicked the X for the first time, and the app will keep running. */
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
+/** Says how much room the page needs while the window is small, in real pixels. */
+export const fit = (width: number, height: number) => invoke<void>("fit", { width, height });
 export const quit = () => invoke<void>("quit");
 /** Says whether the window shows the chat and has the keyboard. Returns whether they are using the window. */
 export const setUsing = (chat: boolean, focus: boolean) => invoke<boolean>("using", { chat, focus });

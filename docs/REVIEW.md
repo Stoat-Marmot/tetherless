@@ -239,3 +239,9 @@ Fix it, add a test, and add a line here.
 | Pressing Escape twice closed the box while a passphrase was being changed, so nobody heard if it failed | Fails quietly |
 | After a deletion that was held up, what someone typed became the passphrase of a new profile | Stops halfway |
 | The button for the passphrase moved while the settings loaded, so a click could miss it | Two things at once |
+| An empty window showed for a moment before it was maximised | Try changes in the real app |
+| A move was forgotten if the window was maximised or minimised within a second | Stops halfway |
+| Dragging the window to the top of the screen made the app remember where the drag ended | Try changes in the real app |
+| A window that filled half a screen went back to an older place, if the app was closed while it was minimised | Arrives late |
+| The tests of where the window opens passed with most of the code that uses it taken out | Break the code and see if a test fails |
+| A test asked for an invite a moment before the app knew its own address, and failed at random | Run it many times |

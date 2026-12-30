@@ -129,8 +129,8 @@ export async function start(place?: string) {
       const { targetId } = await tell("Target.createTarget", { url: "about:blank", newWindow: true });
       const { sessionId } = await tell("Target.attachToTarget", { targetId, flatten: true });
       const ask = (method: string, params: object = {}) => tell(method, params, sessionId);
-      const size = (height: number) =>
-        ask("Emulation.setDeviceMetricsOverride", { width: 1100, height, deviceScaleFactor: 1, mobile: false });
+      const size = (height: number, width = 1100) =>
+        ask("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await Promise.all([ask("Page.enable"), ask("Runtime.enable"), size(height)]);
       await ask("Page.addScriptToEvaluateOnNewDocument", { source: `window.setup = ${JSON.stringify(setup)};${app}` });
       await ask("Page.navigate", { url: address });

@@ -410,6 +410,9 @@ const READ_TO: &str = "read";
 /// What the person chose in the app's settings, as the app wrote it. Never sent.
 const SETTINGS: &str = "settings";
 
+/// Where the app's window was left. Only the app knows what is in it.
+const PLACE: &str = "place";
+
 /// How many unused invites were cancelled because the group changed, until the person knows.
 const CANCELLED: &str = "cancelled";
 
@@ -1857,6 +1860,16 @@ impl Engine {
     pub fn save_settings(&mut self, settings: &[u8]) -> Result<(), Error> {
         self.get_in_step()?;
         set_meta(&self.db, SETTINGS, settings)
+    }
+
+    /// What the app saved with `save_place`.
+    pub fn place(&self) -> Result<Option<Vec<u8>>, Error> {
+        meta(&self.db, PLACE)
+    }
+
+    pub fn save_place(&mut self, place: &[u8]) -> Result<(), Error> {
+        self.get_in_step()?;
+        set_meta(&self.db, PLACE, place)
     }
 
     /// Members who sent something that only a newer version of the app understands.
