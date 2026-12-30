@@ -227,3 +227,4 @@ Fix it, add a test, and add a line here.
 | Cleaning up after a test browser that crashed could fail at random on Linux | Run it many times |
 | A random test failed by bad luck, because a short run never happened to do one of the things it counts | Run it many times |
 | A window that opened behind another thought that someone was looking at it, so it showed no notifications until they had used it and left | Try changes in the real app |
+| The box for messages blinked in a window behind another, as if it had the keyboard | Try changes in the real app |

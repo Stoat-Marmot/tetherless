@@ -146,8 +146,16 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(on(301));
     await sleep(SEEN);
     assert.deepEqual(await p.get("[app.using, app.saved]"), [false, []]);
+    // Nor does it look as if they could type there.
+    const BOX = `document.querySelector("main textarea")`;
+    const LOOKS = `[getComputedStyle(${BOX}).caretColor, getComputedStyle(${BOX}).outlineColor]`;
+    const NONE = "rgba(0, 0, 0, 0)";
+    await p.get(`${BOX}.focus()`);
+    assert.deepEqual(await p.get(LOOKS), [NONE, NONE]);
     await p.get("app.front = true");
     await p.until("app.using === true && app.read === 301");
+    assert.equal(await p.get(`${LOOKS}.includes("${NONE}")`), false);
+    assert.ok(await p.get(`document.activeElement === ${BOX}`), "they can type at once");
     await p.get("app.front = false");
     await p.until("app.using === false");
     await p.get("app.add(1)");
@@ -566,6 +574,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.type("half");
     await p.press("Settings");
     await p.until("app.using === false");
+    assert.equal(await p.get(`document.body.classList.contains("behind")`), false);
     await p.get("app.add(1)");
     await sleep(SEEN);
     assert.deepEqual(await p.get("app.saved"), []);

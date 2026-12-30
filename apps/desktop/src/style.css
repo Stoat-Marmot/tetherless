@@ -94,6 +94,12 @@ button {
   outline-offset: 2px;
 }
 
+/* The page can think that it has the keyboard while they type in another window. */
+.behind :focus {
+  outline-color: transparent;
+  caret-color: transparent;
+}
+
 ol,
 ul {
   list-style: none;

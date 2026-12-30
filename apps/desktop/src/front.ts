@@ -1,14 +1,14 @@
-// Whether they are looking at the chat, in a window that they are using.
+// Whether they are using this window.
 
 /** How often to ask, in milliseconds. It has to be well under the time that a message takes to be read. */
 const EVERY = 1000;
 
 /**
- * Asks the app whether they are using the window, and tells `tell` each time that changes. The page
- * cannot know: it can have the keyboard behind another window, and then hears nothing when they leave.
+ * Asks the app whether they are using the window, and tells `tell` at first and each time that changes. The
+ * page cannot know: it can have the keyboard behind another window, and then hears nothing when they leave.
  */
 export function front(ask: () => Promise<boolean>, tell: (is: boolean) => void) {
-  let is = false;
+  let is: boolean | undefined;
   let asked = 0;
   let waiting = false;
   function answer(now: boolean) {

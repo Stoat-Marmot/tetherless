@@ -130,7 +130,7 @@ export const onShown = (work: () => void) => listen("shown", work);
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
 export const quit = () => invoke<void>("quit");
-/** Whether they are looking at the chat, so there is no need to tell them about messages. */
+/** Says whether the window shows the chat and has the keyboard. Returns whether they are using the window. */
 export const setUsing = (chat: boolean, focus: boolean) => invoke<boolean>("using", { chat, focus });
 export const getSettings = () => invoke<Settings | null>("saved_settings");
 export const changeSettings = (to: Settings) => invoke<void>("change_settings", { to });

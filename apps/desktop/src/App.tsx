@@ -338,8 +338,11 @@ export function App() {
     const using = front(
       () => setUsing(!elsewhere && !away, document.hasFocus()),
       (is) => {
-        reading.here(is);
-        if (is) void load(true);
+        // It would look as if they could type here.
+        document.body.classList.toggle("behind", !is);
+        const here = is && !elsewhere;
+        reading.here(here);
+        if (here) void load(true);
       },
     );
     // The page may not notice that its window is gone, and then messages would count as read.

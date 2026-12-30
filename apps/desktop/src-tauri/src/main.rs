@@ -79,7 +79,7 @@ struct Notices {
     look: Notify,
     /// Whether the window shows the chat, and not the settings. The page says so.
     chat: AtomicBool,
-    /// What the page was told last.
+    /// Whether they were looking at the chat when that was last checked.
     using: AtomicBool,
     /// Our window's number in Windows.
     #[cfg(windows)]
@@ -114,9 +114,8 @@ impl Notices {
         *lock(&self.settings)
     }
 
-    /// Whether they are looking at the chat, in a window that they are using. Always asked again,
-    /// since nothing says when that ends.
-    fn using(&self) -> bool {
+    /// Whether they are using our window. Always asked again, since nothing says when that ends.
+    fn in_front(&self) -> bool {
         #[cfg(windows)]
         let front = self
             .window
@@ -124,16 +123,20 @@ impl Notices {
             .is_some_and(|window| tetherless_front::in_front(*window));
         #[cfg(not(windows))]
         let front = self.focus.load(Relaxed);
-        front && self.chat.load(Relaxed)
+        front
     }
 
-    /// The page asks this all the time, so only a change is worth looking again.
-    fn check_using(&self) -> bool {
+    /// Whether they are looking at the chat, in a window that they are using.
+    fn using(&self) -> bool {
+        self.chat.load(Relaxed) && self.in_front()
+    }
+
+    /// The page asks all the time, so only a change is worth looking again.
+    fn check_using(&self) {
         let using = self.using();
         if self.using.swap(using, Relaxed) != using {
             self.look.notify_one();
         }
-        using
     }
 
     fn show(&self, popup: &notify::Popup) {
@@ -351,8 +354,8 @@ async fn change_settings(app: State<'_, App>, to: Settings) -> Result<(), String
     .await
 }
 
-/// Whether they are looking at the chat, in a window that they are using. `chat` is whether the window
-/// shows it, and `focus` whether the page thinks that it has the keyboard.
+/// Whether they are using our window. `chat` is whether it shows the chat, and `focus` whether the page
+/// thinks that it has the keyboard.
 #[tauri::command]
 fn using(app: State<'_, App>, chat: bool, focus: bool) -> bool {
     app.notices.chat.store(chat, Relaxed);
@@ -360,7 +363,8 @@ fn using(app: State<'_, App>, chat: bool, focus: bool) -> bool {
     let _ = focus;
     #[cfg(not(windows))]
     app.notices.focus.store(focus, Relaxed);
-    app.notices.check_using()
+    app.notices.check_using();
+    app.notices.in_front()
 }
 
 /// They know now that the app keeps running, so the window can go.

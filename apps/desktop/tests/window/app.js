@@ -185,7 +185,10 @@
     unsent: ({ any }) => {
       app.unsent = any;
     },
-    using: ({ chat }) => (app.using = chat && app.front),
+    using: ({ chat }) => {
+      app.using = chat && app.front;
+      return app.front;
+    },
     saved_settings: () => app.settings,
     change_settings: ({ to }) => {
       app.settings = to;
