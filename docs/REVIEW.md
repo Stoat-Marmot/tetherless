@@ -323,3 +323,4 @@ Fix it, add a test, and add a line here.
 | With many channels, a new one opened but was out of sight in the list | Is huge |
 | "#games" could be made beside "games", and showed as "# #games" | Runs twice |
 | "# games was deleted" stayed on the screen after the channel was back | Leave and come back |
+| The check with damaged data could fail on a busy machine, because building its example group counted as part of the first try | Run it many times |
