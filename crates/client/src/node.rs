@@ -48,6 +48,9 @@ const ASKING_AGAIN: Backoff = Backoff::new(1, 60);
 /// How long to give the other members to connect before letting someone in. Well under `JOIN_WAIT`, or
 /// they would have given up by then.
 const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
+/// How long the app must have run without hearing from anyone before a removed person's chat may go
+/// anyway, much later. They may have only just opened it.
+const UNHEARD_WAIT: Duration = Duration::from_secs(10 * 60);
 /// `chores` looks four times a second, so after a gap this long the PC was asleep.
 const SLEPT: Duration = Duration::from_secs(5);
 /// How long each admin leaves the ones ranked above to make a repair first.
@@ -873,6 +876,8 @@ async fn dial_loop(inner: Arc<Inner>) {
 struct CatchUp {
     /// Since when we have been on a relay without a break.
     online_since: Option<Instant>,
+    /// Since when the PC has been awake with this app open.
+    awake_since: Option<Instant>,
     looked: Option<Instant>,
 }
 
@@ -880,6 +885,10 @@ impl CatchUp {
     fn is_done(&mut self, now: Instant, on_relay: bool, engine: &Engine, links: &Links) -> bool {
         let slept = self.looked.replace(now);
         let slept = slept.is_some_and(|before| now.duration_since(before) > SLEPT);
+        if slept {
+            self.awake_since = None;
+        }
+        self.awake_since.get_or_insert(now);
         if slept || !on_relay {
             // What we heard is old, and connections from before may still be listed.
             self.online_since = None;
@@ -887,11 +896,7 @@ impl CatchUp {
                 peer.told_steps.store(false, Ordering::Relaxed);
             }
         }
-        let told: BTreeSet<_> = links
-            .values()
-            .filter(|p| p.told_steps.load(Ordering::Relaxed))
-            .map(|p| p.member)
-            .collect();
+        let told = Self::told(links);
         let me = engine.me();
         let all = engine.roster().is_some_and(|r| {
             let mut others = r.members().iter().filter(|m| **m != me);
@@ -901,6 +906,27 @@ impl CatchUp {
             let since = *self.online_since.get_or_insert(now);
             all || now.duration_since(since) >= CATCH_UP_WAIT
         }
+    }
+
+    /// Who told us what happened since we were last asleep or offline.
+    fn told(links: &Links) -> BTreeSet<MemberId> {
+        let told = links.values();
+        let told = told.filter(|p| p.told_steps.load(Ordering::Relaxed));
+        told.map(|p| p.member).collect()
+    }
+
+    /// Whether someone who was removed has now heard from anyone still in the group, for
+    /// `Engine::delete_when_due`. Nothing while that may still come.
+    fn heard(&self, done: bool, engine: &Engine, links: &Links) -> Option<bool> {
+        if !engine.is_removed() {
+            return None;
+        }
+        let told = Self::told(links);
+        if done && told.iter().any(|m| engine.is_member(*m)) {
+            return Some(true);
+        }
+        let awake = self.looked?.duration_since(self.awake_since?);
+        (awake >= UNHEARD_WAIT).then_some(false)
     }
 }
 
@@ -916,10 +942,12 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
         count += 1;
 
         // Everyone who asked in the last quarter second joins in one step.
-        let ready = {
+        let (ready, heard) = {
             let on_relay = inner.net.on_relay();
             let engine = lock_engine(&inner.engine);
-            catch_up.is_done(Instant::now(), on_relay, &engine, &lock(&inner.links))
+            let links = lock(&inner.links);
+            let ready = catch_up.is_done(Instant::now(), on_relay, &engine, &links);
+            (ready, catch_up.heard(ready, &engine, &links))
         };
         let waiting = match ready {
             true => std::mem::take(&mut *lock(&inner.joins)),
@@ -996,7 +1024,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                 let _ = engine.catch_up();
             }
             let now = inner.started.elapsed().as_secs();
-            cleaning.run(now, &inner.engine, &inner.events);
+            cleaning.run(now, heard, &inner.engine, &inner.events);
             let failing = cleaning.is_failing();
             inner.cannot_clean.store(failing, Ordering::Relaxed);
             // It may have asked for something again.
@@ -1024,13 +1052,29 @@ impl Cleaning {
         self.wait != CLEAN_AGAIN
     }
 
-    /// Cleans up if it is time to. Says so if it cannot, but not again until it has worked.
-    fn run(&mut self, now: u64, engine: &Mutex<Engine>, events: &broadcast::Sender<Event>) {
-        if now < self.next {
+    /// Cleans up if it is time to. Says so if it cannot, but not again until it has worked. `heard` is
+    /// what `CatchUp::heard` says.
+    fn run(
+        &mut self,
+        now: u64,
+        heard: Option<bool>,
+        engine: &Mutex<Engine>,
+        events: &broadcast::Sender<Event>,
+    ) {
+        let due = now >= self.next;
+        if !due && (heard.is_none() || self.is_failing()) {
             return;
         }
-        if lock_engine(engine).expire().is_ok() {
-            (self.next, self.wait) = (now + CLEAN_EVERY, CLEAN_AGAIN);
+        let mut engine = lock_engine(engine);
+        let mut result = if due { engine.expire() } else { Ok(()) };
+        if let (Ok(()), Some(heard)) = (&result, heard) {
+            result = engine.delete_when_due(heard);
+        }
+        drop(engine);
+        if result.is_ok() {
+            if due {
+                (self.next, self.wait) = (now + CLEAN_EVERY, CLEAN_AGAIN);
+            }
             return;
         }
         if !self.is_failing() {
@@ -1302,6 +1346,82 @@ mod tests {
         assert!(!changes(me, post), "said already");
     }
 
+    /// They may have been let back in while the app was closed or the PC asleep.
+    #[test]
+    fn a_removed_persons_chat_goes_only_after_hearing_from_the_group() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+            let relay = "https://relay.example/".into();
+            engine.set_address([1; 32], relay).unwrap();
+            engine
+        });
+        a.create_community().unwrap();
+        for joiner in [&mut b, &mut c] {
+            let invite = a.create_invite().unwrap();
+            let package = joiner.start_join(&invite).unwrap();
+            let asked = a.check_join(joiner.me(), &invite.secret, &package);
+            a.admit(vec![asked.unwrap()]).unwrap();
+            for step in a.steps_missing_from(&BTreeSet::new()).unwrap() {
+                joiner.receive(step).unwrap();
+            }
+        }
+        assert!(b.is_current());
+        a.remove(b.me()).unwrap();
+        for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+            b.receive(step).unwrap();
+        }
+        assert!(b.is_removed());
+
+        let start = Instant::now();
+        let told = |member| {
+            let peer = Peer::new(member, mpsc::unbounded_channel().0);
+            peer.told_steps.store(true, Ordering::Relaxed);
+            peer
+        };
+        let (mut links, mut catch_up) = (Links::new(), CatchUp::default());
+        let mut at = |second, links: &Links, engine: &Engine| {
+            let now = start + Duration::from_secs(second);
+            let done = catch_up.is_done(now, true, engine, links);
+            catch_up.heard(done, engine, links)
+        };
+        links.insert(1, told(MemberId([9; 32])));
+        for second in (0..=12).step_by(4) {
+            assert_eq!(at(second, &links, &b), None, "nobody in the group");
+        }
+        links.insert(2, told(a.me()));
+        assert_eq!(at(16, &links, &b), Some(true));
+        assert_eq!(at(16, &links, &a), None, "still in the group");
+        assert_eq!(at(60, &links, &b), None, "asleep");
+        for second in (64..660).step_by(4) {
+            assert_eq!(at(second, &links, &b), None, "after {second} seconds");
+        }
+        assert_eq!(at(660, &links, &b), Some(false), "ten minutes awake");
+
+        // It does not wait for the next hourly cleaning, or go on trying each second if it fails.
+        b.clock_offset = 8 * 24 * 60 * 60;
+        let db = tetherless_store::open(dirs[1].path(), None).unwrap();
+        let set = |sql: &str| db.execute_batch(sql).unwrap();
+        set("CREATE TRIGGER full BEFORE DELETE ON steps BEGIN SELECT RAISE(ABORT, 'full'); END");
+        let b = Mutex::new(b);
+        let (events, mut seen) = broadcast::channel(4);
+        let mut cleaning = Cleaning::new(true);
+        for now in 1..CLEAN_AGAIN {
+            cleaning.run(now, None, &b, &events);
+            cleaning.run(now, Some(false), &b, &events);
+        }
+        assert!(seen.try_recv().is_err() && lock_engine(&b).is_removed());
+        for now in 0..CLEAN_AGAIN {
+            cleaning.run(100 + now, Some(true), &b, &events);
+        }
+        assert_eq!(seen.try_recv().unwrap(), Event::CleanupFailed);
+        assert!(seen.try_recv().is_err() && cleaning.is_failing());
+        set("DROP TRIGGER full");
+        cleaning.run(100 + CLEAN_AGAIN, Some(true), &b, &events);
+        assert!(lock_engine(&b).community().is_none() && !cleaning.is_failing());
+    }
+
     /// Keys that should be gone but are not must never go unnoticed.
     #[test]
     fn a_failed_cleanup_is_reported() {
@@ -1316,7 +1436,7 @@ mod tests {
         let mut cleaning = Cleaning::new(true);
         let mut failures = |from: u64, to: u64| {
             for now in from..to {
-                cleaning.run(now, &engine, &events);
+                cleaning.run(now, None, &engine, &events);
             }
             let said = std::iter::from_fn(|| seen.try_recv().ok()).count();
             // The window shows a warning for as long as it is failing.

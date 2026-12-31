@@ -73,7 +73,7 @@ export function Start({ home, failed, done }: {
             <h1>You were removed from the group</h1>
             <p className="soft">
               Its messages are hidden, and will be deleted from this PC
-              {home.deletes_at !== null && ` on ${day(home.deletes_at)}`}. If you are let back in before then, you get
+              {home.deletes_at !== null && ` after ${day(home.deletes_at)}`}. If you are let back in before then, you get
               them back.
             </p>
           </>

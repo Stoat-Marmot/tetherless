@@ -111,8 +111,15 @@ function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => 
   );
 }
 
+/** Starts afresh once a group is deleted, so that nothing about it is left in the next one. */
 export function App() {
-  const [home, setHome] = useState<Home>();
+  const [start, setStart] = useState<{ after: number; home?: Home }>({ after: 0 });
+  return <Group key={start.after} first={start.home} over={(home) => setStart(({ after }) => ({ after: after + 1, home }))} />;
+}
+
+/** `first` is what is known already. `over` is called when the group they were in is deleted. */
+function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
+  const [home, setHome] = useState(first);
   const [chat, setChat] = useState<Chat>({
     lines: [],
     older: false,
@@ -141,7 +148,11 @@ export function App() {
   const opening = useRef(false);
   const [changed, setChanged] = useState("");
   const [notes, setNotes] = useState<string[]>([]);
-  const [news] = useState(() => arrivals());
+  const [news] = useState(() => {
+    const news = arrivals();
+    if (first) news(first);
+    return news;
+  });
   /** The invite they just made, and whether the list had it yet. */
   const [made, setMade] = useState<Made>();
   const listed = useRef(false);
@@ -381,11 +392,11 @@ export function App() {
 
   // Nothing can be sent to a group they are not in, and the question would be behind that page.
   const unsent = isUnsent(draft) && !away;
-  const deleted = home?.group === "none";
-  useEffect(() => {
-    // It was for the group whose chat is gone.
-    if (deleted) writing.type("");
-  }, [deleted, writing]);
+  const hadGroup = useRef(false);
+  useLayoutEffect(() => {
+    if (home?.group === "in" || home?.group === "removed") hadGroup.current = true;
+    if (home?.group === "none" && hadGroup.current) over(home);
+  }, [home]);
   /** The question about closing is on the screen, and a popup would cover it. */
   const asking = useRef(false);
   const inSettings = useRef(false);

@@ -460,7 +460,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.type("half");
     await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
     await p.until(shows("You were removed from the group"));
-    assert.ok(await p.get(shows("will be deleted from this PC on")));
+    assert.ok(await p.get(shows("will be deleted from this PC after")));
     await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
     assert.equal(await p.get("app.using"), false);
     await p.press("Join a group");
@@ -488,19 +488,23 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(notice("Your group is ready."));
   });
 
-  page("a draft for a deleted chat is gone, and does not keep the window open", { fail: ["send"] }, async (p) => {
+  page("nothing about a deleted chat is left, and a draft for it does not keep the window open", { fail: ["send"] }, async (p) => {
     await p.get(`document.querySelector("main textarea").focus()`);
     await p.type("secret");
     await p.key("Enter", 13);
     await p.until("app.unsent");
+    await p.get(`(app.people = [...app.people, app.person("zed", { invited_by: "sam" })], app.fire("changed"))`);
+    await p.until(notice("zed joined."));
     await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
     await p.until("!app.unsent");
     await p.press("Delete now");
     await p.press("Delete now");
     await p.press("Make a group");
     await p.press("Make the group");
-    await p.until(`document.querySelector("main textarea")`);
+    await p.until(notice("Your group is ready."));
     assert.equal(await p.get(`document.querySelector("main textarea").value`), "");
+    const left = `[...document.querySelectorAll("main .notice, main .error")].map((e) => e.innerText).join()`;
+    assert.ok(!/zed|secret|Not sent/.test(await p.get(left)), await p.get(left));
   });
 
   page("an invite is copied by the app, and its text never comes here", {}, async (p) => {

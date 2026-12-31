@@ -455,13 +455,18 @@ const REMOVED: &str = "removed";
 /// How long what we have from a group is kept after that. The removal may be undone, or have been a
 /// bad admin's.
 const KEEP_AFTER_REMOVAL: u64 = 7 * 24 * 60 * 60;
+/// How much longer it is kept if we cannot tell whether we were let back in since.
+const KEEP_IF_UNSURE: u64 = 7 * 24 * 60 * 60;
 /// Someone may be coming back with a new invite right now, and needs what we have for that.
 const JOINING: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// What is not about a group, or stops us from using a key or a message number twice. Everything else
+/// The step that let us in, if we had been a member before and deleted what we had from then.
+const STARTED_AT: &str = "started_at";
+/// What is not about a group, or stops us from using a key or a message number twice, or others from taking
+/// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 10] = [
+const NOT_GROUP: [&str; 11] = [
     "identity", "endpoint", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS,
-    PLACE,
+    PLACE, ANNOUNCED,
 ];
 
 /// Must be in the same transaction as the encryption it counts.
@@ -1030,18 +1035,37 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Whether we could ever read what was sent at a step, as far as we know. Not if we deleted what
+    /// we had from when we were a member then, or the others would send it all again.
+    fn is_for_us(&self, step: HeaderId) -> Result<Option<bool>, Error> {
+        let Some(log) = &self.log else {
+            return Ok(None);
+        };
+        let Some(roster) = log.roster_at(step) else {
+            return Ok(None);
+        };
+        if !roster.members().contains(&self.me()) {
+            return Ok(Some(false));
+        }
+        let Some(start) = meta(&self.db, STARTED_AT)? else {
+            return Ok(Some(true));
+        };
+        let start = HeaderId(start.try_into().map_err(|_| Error::Damaged)?);
+        let let_in = log.ancestors(step).find(|id| log.adds(*id, self.me()));
+        let before = |id: HeaderId| id != start && log.ancestors(start).any(|at| at == id);
+        Ok(Some(let_in.is_some_and(|id| !before(id))))
+    }
+
     /// Older versions did not mark posts that were never meant for us, and would ask for them.
     fn sort_out_old_posts(&mut self) -> Result<(), Error> {
-        let Some(log) = &self.log else { return Ok(()) };
-        for state in [UNREADABLE, REQUESTED, ASK_ONCE_MORE] {
+        for state in [PENDING, UNREADABLE, REQUESTED, ASK_ONCE_MORE] {
             let steps: Vec<[u8; 32]> = self
                 .db
                 .prepare("SELECT DISTINCT step FROM posts WHERE state = ?1")?
                 .query_map([state], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             for step in steps {
-                let roster = log.roster_at(HeaderId(step));
-                if roster.is_some_and(|r| !r.members().contains(&self.me())) {
+                if self.is_for_us(HeaderId(step))? == Some(false) {
                     self.db.execute(
                         "UPDATE posts SET state = ?1 WHERE state = ?2 AND step = ?3",
                         params![NOT_OURS, state, step],
@@ -2711,17 +2735,15 @@ impl Engine {
                 }
             }
         }
-        let Some(log) = &self.log else { return Ok(()) };
         let steps: Vec<[u8; 32]> = self
             .db
             .prepare("SELECT DISTINCT step FROM posts WHERE state = ?1")?
             .query_map([AFTER_LATER], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for step in steps {
-            let Some(roster) = log.roster_at(HeaderId(step)) else {
+            let Some(ours) = self.is_for_us(HeaderId(step))? else {
                 continue;
             };
-            let ours = roster.members().contains(&self.me());
             self.db.execute(
                 "UPDATE posts SET state = ?1 WHERE state = ?2 AND step = ?3",
                 params![if ours { PENDING } else { NOT_OURS }, AFTER_LATER, step],
@@ -2735,9 +2757,9 @@ impl Engine {
             return Err(Error::TooLarge);
         }
         let log = self.log.as_ref().ok_or(Error::OutOfOrder)?;
-        let state = match log.roster_at(step) {
-            Some(roster) if roster.members().contains(&self.me()) => PENDING,
-            Some(_) => NOT_OURS,
+        let state = match self.is_for_us(step)? {
+            Some(true) => PENDING,
+            Some(false) => NOT_OURS,
             None if log.has_later(step) => AFTER_LATER,
             None => return Err(Error::OutOfOrder),
         };
@@ -2803,18 +2825,24 @@ impl Engine {
         self.note_removal()
     }
 
-    /// Whether we were in the group and are not any more. Someone who was only left out by a split is
-    /// not removed.
+    /// Whether we were in the group and are not any more, also if we have deleted what we had from it
+    /// and only heard of it again. Someone who was only left out by a split is not removed.
     pub fn is_removed(&self) -> bool {
         self.log.is_some()
-            && self.was_let_in()
             && !self.is_member(self.me())
             && !self.will_be_added_back()
+            && (self.was_let_in() || self.was_ever_member(self.me()) && !self.is_joining())
+    }
+
+    /// Whether they are using an invite now. They first hear what happened before it, such as that
+    /// they were let in and removed earlier.
+    pub fn is_joining(&self) -> bool {
+        !self.is_current() && self.asked_to_join.is_some_and(|at| at.elapsed() < JOINING)
     }
 
     /// Notes since when we are out of the group, or that we are back.
     fn note_removal(&mut self) -> Result<(), Error> {
-        if !self.is_removed() {
+        if self.is_current() {
             self.asked_to_join = None;
         }
         let noted = meta_number(&self.db, REMOVED)?.is_some();
@@ -2827,13 +2855,30 @@ impl Engine {
         Ok(())
     }
 
-    /// When everything from the group we were removed from will be deleted, in seconds since 1970.
+    /// When everything from the group we were removed from may be deleted, in seconds since 1970. It
+    /// happens once we have heard from the others since. See `delete_when_due`.
     pub fn deletes_at(&self) -> Result<Option<u64>, Error> {
         if !self.is_removed() {
             return Ok(None);
         }
         let since = meta_number(&self.db, REMOVED)?.unwrap_or(self.date()?);
         Ok(Some(since.saturating_add(KEEP_AFTER_REMOVAL)))
+    }
+
+    /// Deletes everything from the group we were removed from if it is time to. `heard` is whether the
+    /// others have told us lately what happened. If not, or if we cannot understand it, we may have
+    /// been let back in, so it waits for longer. Not for ever, since it has to go some day.
+    pub fn delete_when_due(&mut self, heard: bool) -> Result<(), Error> {
+        let Some(mut at) = self.deletes_at()? else {
+            return Ok(());
+        };
+        if !heard || self.cannot_follow().is_some() {
+            at = at.saturating_add(KEEP_IF_UNSURE);
+        }
+        if self.now() < at || self.is_joining() {
+            return Ok(());
+        }
+        self.delete_group()
     }
 
     /// Deletes everything from the group we were removed from: its messages, members and keys. We stay
@@ -2937,6 +2982,9 @@ impl Engine {
                     .any(|c| matches!(c, Change::Remove(_)));
             let back = brings_back(log, &header);
             let was_member = self.is_in_group();
+            let listed = |id| matches!(log.roster_at(id), Some(r) if r.members().contains(&me));
+            let starts_over =
+                joins && self.position.is_none() && log.ancestors(next).skip(1).any(listed);
             let (now, date) = (self.now(), self.date()?);
 
             // Reads first anything sent before this step, while its keys are still current.
@@ -2951,6 +2999,9 @@ impl Engine {
                 self.reused_keys.insert(next.0);
             }
             let saved = result.map_err(Error::from).and_then(|()| {
+                if starts_over {
+                    set_meta(&tx, STARTED_AT, &next.0)?;
+                }
                 if joins {
                     save_fresh_keys(&tx, self.old_copy)?;
                     set_meta(&tx, RESEND, &[])?;
@@ -2995,6 +3046,9 @@ impl Engine {
                 continue;
             }
             self.position = Some(next);
+            if starts_over {
+                self.sort_out_old_posts()?;
+            }
             if joins {
                 self.old_copy = None;
                 self.events.push(Event::Joined);
@@ -3600,7 +3654,8 @@ impl Engine {
 
     // Repairing after a split
 
-    /// True when we belong to the community but our keys are on another version of it.
+    /// True when we belong to the community but our keys are on another version of it, or we have none
+    /// because we deleted them before a removal was undone.
     pub fn is_stranded(&self) -> Result<bool, Error> {
         let Some(log) = &self.log else {
             return Ok(false);
@@ -3609,8 +3664,13 @@ impl Engine {
         if self.cannot_follow().is_some() {
             return Ok(false);
         }
+        // Without keys, what let us in may still have to arrive. If it did and does not work, that is
+        // because we deleted what it needs.
+        let path = log.winning_path().iter().rev();
+        let mut let_in = path.filter(|id| log.adds(**id, self.me()));
         let has_keys = self.group.is_some() || self.is_old_copy();
-        if self.is_current() || self.next_move()?.is_some() || !has_keys {
+        let could_have = has_keys || let_in.next().is_some_and(|id| self.broken.contains(id));
+        if self.is_current() || self.next_move()?.is_some() || !could_have {
             return Ok(false);
         }
         Ok(self.is_member(self.me()) || log.carry_over().add.contains(&self.me()))
@@ -3772,10 +3832,6 @@ impl Engine {
             set_meta(&self.db, LATEST, &now.to_le_bytes())?;
         }
         self.note_removal()?;
-        let joining = self.asked_to_join.is_some_and(|at| at.elapsed() < JOINING);
-        if !joining && self.deletes_at()?.is_some_and(|at| at <= now) {
-            self.delete_group()?;
-        }
         // We can no longer look for these, so ask for them instead.
         self.db.execute(
             "UPDATE posts SET state = ?1 WHERE state = ?2 AND received < ?3",

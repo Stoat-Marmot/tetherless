@@ -142,14 +142,18 @@ pub struct Unread {
 
 pub fn unread(node: &Node) -> Result<Unread, Error> {
     node.with(|e| {
-        // They cannot see those any more, and a pop-up that is still there goes too.
-        if e.is_removed() {
-            return Ok(Unread::default());
-        }
         let (news, late) = (e.news(None)?, e.unseen_late()?);
         let last = news
             .map_or(0, |n| n.last)
             .max(late.as_ref().map_or(0, |l| l.last));
+        // They cannot see those any more, and a pop-up that is still there goes too. The last one still
+        // counts as old, so it does not pop up if they are let back in.
+        if e.is_removed() {
+            return Ok(Unread {
+                last,
+                ..Unread::default()
+            });
+        }
         let mut found = Unread {
             count: news.map_or(0, |n| n.count) + late.map_or(0, |l| l.count),
             last,
