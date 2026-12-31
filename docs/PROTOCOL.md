@@ -33,7 +33,7 @@ Status: draft, version 0. Nothing here is stable.
 - Several people joining at once are added in one commit.
 - Every commit renews its author's keys. Members refuse a commit that does anything its signed step does not say.
 - Message lengths are rounded up to a multiple of 256 bytes.
-- A removed member is sent their own removal, and nothing after it.
+- A removed member is sent their own removal, and nothing after it. An app that needs an update to understand the removal goes on sending to them until then.
 
 ### Old keys
 - An epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed.
@@ -138,8 +138,10 @@ A step says which version it is. Every version starts with who made it and what 
 
 - It keeps such a step, passes it on, and says who made it and that an update is needed. It does the same for steps and messages that come after it. After an update it reads them all.
 - Until then the person can read, but not send, invite or change the group, since the app no longer knows for sure who is in it.
-- This only counts if the step would win a split. If someone more senior changes the group without it, everyone goes on from there. So no admin can stop those above them with a step that nobody understands. The app never does this by itself.
-- Only steps from the owner and admins are kept, up to 200 from each. After an update, the rest comes from other members.
+- This only counts if the step would win a split, wherever it is in the log. If someone more senior changes the group without it, everyone goes on from there. So no admin can stop those above them with a step that nobody understands.
+- That also undoes the change, which may have been a removal. So the app never does it by itself, and only accepts it from someone more senior who removes or demotes whoever made the change.
+- Only steps from the owner and admins are kept, up to 200 and 16 MiB from each. After an update, the rest comes from other members. Steps by members are ignored, since a later version may allow some.
+- If a kept step turns out to be wrong after an update, the app deletes it, and ignores what builds on it. Older apps may still pass it on, so it does not hang up on them.
 - Someone who cannot join because of this is told to update, and not that their invite is wrong.
 
 ### Limits
@@ -159,7 +161,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 2. They swap lists of steps and send what the other lacks, then do the same for encrypted messages.
 3. The connection stays open, and new items are passed on as they appear.
 
-- Anything of a kind that an app does not know, or larger than it takes, is skipped, and the connection stays open. Damaged data still ends it.
+- Anything of a kind that an app does not know is skipped, and the connection stays open. So is a message or the encrypted half of a step that is larger than it takes. Damaged data still ends it, and so does anything over 8 MiB or a step whose readable half is over 1 MiB.
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
 - A new item goes to everyone connected who may have it, except back to whoever it came from.
 - People announce their address when it changes and when someone joins. Each new address has a later date than the one before, so an old one that arrives late is ignored.

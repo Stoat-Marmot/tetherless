@@ -236,6 +236,8 @@ struct World {
     counted: BTreeMap<(usize, MemberId), usize>,
     /// Steps at which each person had authority.
     power: Vec<(usize, HeaderId)>,
+    /// Steps that no app understands, and who was given each.
+    unread: Vec<(usize, HeaderId)>,
     /// Who made which honest step on top of which.
     steps: BTreeMap<(MemberId, HeaderId), HeaderId>,
     /// Items made by `Corrupt` and `Forge`.
@@ -276,6 +278,7 @@ impl World {
             when: 0,
             counted: BTreeMap::new(),
             power: Vec::new(),
+            unread: Vec::new(),
             steps: BTreeMap::new(),
             fake: BTreeSet::new(),
         };
@@ -736,10 +739,18 @@ impl World {
         if old.is_empty() || p == 0 || p == to {
             return;
         }
-        let (_, parent) = *old[n as usize % old.len()];
+        let (_, mut parent) = *old[n as usize % old.len()];
+        // Sometimes builds on an earlier one, by anyone.
+        let known = self.unread.iter().rev().find(|(who, _)| *who == to);
+        if n % 2 == 1
+            && let Some((_, last)) = known
+        {
+            parent = *last;
+        }
         let payload = vec![0, 0, n];
         let header = Header::child(parent, self.see(p).me(), vec![], Payload::hash(&payload));
         let signed = self.see(p).identity().sign_header(header.newer()).unwrap();
+        self.unread.push((to, signed.header.id()));
         let engine = self.at(to);
         engine.take_outbox();
         let could = engine.is_current();
@@ -892,12 +903,20 @@ impl World {
     /// Nobody can go on after a step that no app understands, until someone more senior does.
     fn owner_overrides(&mut self) -> bool {
         let owner = self.at(0);
-        if owner.cannot_follow().is_none() {
+        let Some(who) = owner.cannot_follow() else {
             return false;
-        }
+        };
         let admins = owner.roster().unwrap().admins().to_vec();
-        let done = owner.set_admins(admins);
-        assert!(done.is_ok() || !owner.is_in(), "the owner is stuck");
+        let changed = owner.set_admins(admins.clone());
+        assert!(changed.is_err(), "undid something without meaning to");
+        let others = admins.iter().copied().filter(|a| *a != who).collect();
+        let done = owner.set_admins(others);
+        if done.is_ok() {
+            owner.set_admins(admins).unwrap();
+        }
+        // With an old copy of their profile, they first need an admin who can still add them back.
+        let waits = !owner.is_in() || matches!(done, Err(Error::OldCopy));
+        assert!(done.is_ok() || waits, "the owner is stuck: {done:?}");
         OVERRIDDEN.fetch_add(done.is_ok().into(), Relaxed);
         done.is_ok()
     }
@@ -1091,6 +1110,7 @@ fn the_rules_hold_whatever_happens() {
     world.act(Action::Strange(0, 0, 10));
     // Nor to get a step that nobody understands while it counts.
     world.act(Action::Newer(1, 2, 0));
+    world.settle();
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));

@@ -20,8 +20,15 @@ pub fn from_2(db: &mut Connection) -> Result<(), Error> {
 }
 
 fn change_2(tx: &Connection) -> Result<(), Error> {
-    tx.execute_batch("ALTER TABLE messages ADD COLUMN partly INTEGER NOT NULL DEFAULT 0")?;
-    {
+    // The older version may have been cut off at its very first start, before it made these.
+    let has = |table: &str| {
+        let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+        tx.query_row(count, [table], |r| r.get::<_, i64>(0))
+    };
+    if has("messages")? > 0 {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN partly INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if has("steps")? > 0 {
         let numbers: Vec<i64> = tx
             .prepare("SELECT seq FROM steps")?
             .query_map([], |r| r.get(0))?
@@ -149,6 +156,25 @@ mod tests {
                 assert!(matches!(opened, Err(Error::Upgrade)));
             }
             assert!(before == fs::read(dir.path().join(DATABASE)).unwrap());
+        }
+    }
+
+    /// It wrote the number of its format first, and then made its tables one by one.
+    #[test]
+    fn a_profile_that_was_cut_off_at_its_first_start_is_finished() {
+        let table = "CREATE TABLE steps (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE,
+                     signed BLOB NOT NULL, payload BLOB)";
+        for tables in ["", table] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, sealed) = key::create(Some("p")).unwrap();
+            crate::save_key(dir.path(), &sealed).unwrap();
+            let db = connect(dir.path(), DATABASE, &key, true).unwrap();
+            db.pragma_update(None, "user_version", 2).unwrap();
+            db.execute_batch(tables).unwrap();
+            drop(db);
+            let db = open(dir.path(), Some("p")).unwrap();
+            db.execute_batch("SELECT partly FROM messages; SELECT id FROM later_steps")
+                .unwrap();
         }
     }
 

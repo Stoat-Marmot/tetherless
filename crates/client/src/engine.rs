@@ -575,24 +575,19 @@ fn load_log(db: &Connection, check: &Verifier) -> Result<Option<Log>, Error> {
         }
     }
     if let Some(log) = &mut log {
-        for (_, signed, _) in later_steps(db)? {
-            // Any that we can read by now are dealt with in `read_later`.
-            let step = read_step(Some(log), &signed).ok_or(Error::Damaged)?;
-            if let Step::Later(later) = step {
-                let _ = log.keep_later(&later, check);
+        let mut kept = db.prepare(
+            "SELECT signed, length(signed) + coalesce(length(payload), 0) FROM later_steps
+             ORDER BY seq",
+        )?;
+        let mut kept = kept.query([])?;
+        while let Some(row) = kept.next()? {
+            // `read_later` deals with any that we can read by now, or that turn out to be wrong.
+            if let Some(Step::Later(later)) = read_step(Some(log), &row.get::<_, Vec<u8>>(0)?) {
+                let _ = log.restore_later(&later, row.get::<_, i64>(1)? as usize);
             }
         }
     }
     Ok(log)
-}
-
-/// The steps we keep without understanding them, in the order they came: number, step and payload.
-#[allow(clippy::type_complexity)]
-fn later_steps(db: &Connection) -> Result<Vec<(i64, Vec<u8>, Option<Vec<u8>>)>, Error> {
-    Ok(db
-        .prepare("SELECT seq, signed, payload FROM later_steps ORDER BY seq")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?)
 }
 
 /// Reads a step. We cannot follow one that builds on something we cannot read, whatever it says.
@@ -1347,6 +1342,12 @@ impl Engine {
         self.newer_group || self.cannot_follow().is_some() && !self.is_in_group()
     }
 
+    /// Whether removing or demoting that person would undo what they changed, and let us go on.
+    pub fn may_undo_newer(&self) -> bool {
+        let outranks = |l: &Log| l.beyond_us().is_some() && l.outranks_beyond(self.me());
+        self.is_in() && self.log.as_ref().is_some_and(outranks)
+    }
+
     /// Whether we were ever let in. While joining, we have some of the log before that.
     pub fn was_let_in(&self) -> bool {
         self.position.is_some()
@@ -1384,6 +1385,7 @@ impl Engine {
         if self.log.is_some() {
             return Err(Error::AlreadyInCommunity);
         }
+        self.newer_group = false;
         let tx = Nested::begin(&self.db)?;
         // Nothing came of an invite we tried earlier.
         tx.execute("DELETE FROM meta WHERE name = 'joining'", [])?;
@@ -1515,6 +1517,7 @@ impl Engine {
         if invite.is_expired(self.now()) {
             return Err(Error::Expired);
         }
+        self.newer_group = false;
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, "joining", &invite.community.0)?;
         let invited = invite.expires.saturating_sub(INVITE_SECONDS);
@@ -1641,7 +1644,7 @@ impl Engine {
         if !log.may_add(self.me.id()) {
             return Err(InsertError::Ignored.into());
         }
-        if !log.may_override(self.me.id()) {
+        if !log.may_override(self.me.id(), &changes) {
             return Err(Error::NeedsUpdate);
         }
 
@@ -2483,8 +2486,16 @@ impl Engine {
         let signed = match read_step(self.log.as_ref(), &bytes).ok_or(Error::BadItem)? {
             Step::Known(signed) => signed,
             Step::Later(later) => return self.receive_later(&later, bytes, payload),
+            Step::Wrong(wrong) => {
+                let log = self.log.as_mut().ok_or(Error::BadItem)?;
+                return match log.refuse(&wrong, &self.check) {
+                    InsertError::Ignored => Ok(false),
+                    e => Err(e.into()),
+                };
+            }
         };
         let id = signed.header.id();
+        let could_follow = self.cannot_follow().is_none();
         if let Some(p) = &payload {
             Payload::decode(p)?;
             if signed.header.commit != Payload::hash(p) {
@@ -2518,6 +2529,11 @@ impl Engine {
             }
             save_step(&self.db, id, &bytes, payload.as_deref())?;
             self.events.push(Event::MembersChanged);
+            // What we could not read may only count now.
+            if could_follow {
+                self.events
+                    .extend(self.cannot_follow().map(Event::CannotFollow));
+            }
         }
         self.outbox.push(Item::Step {
             signed: bytes,
@@ -2548,17 +2564,20 @@ impl Engine {
         }
         let could_follow = self.cannot_follow().is_none();
         let log = self.log.as_mut().ok_or(Error::OutOfOrder)?;
+        let payload_size = payload.as_ref().map_or(0, Vec::len);
         if log.has_later(step.id) {
-            let filled = self.db.execute(
-                "UPDATE later_steps SET payload = ?2 WHERE id = ?1 AND payload IS NULL
-                 AND ?2 IS NOT NULL",
-                params![step.id.0, payload],
-            )?;
-            if filled == 0 {
+            let lacks =
+                "SELECT EXISTS (SELECT 1 FROM later_steps WHERE id = ?1 AND payload IS NULL)";
+            let lacks: bool = self.db.query_row(lacks, [step.id.0], |r| r.get(0))?;
+            if payload.is_none() || !lacks || !log.grow_later(step.id, payload_size) {
                 return Ok(false);
             }
+            self.db.execute(
+                "UPDATE later_steps SET payload = ?2 WHERE id = ?1",
+                params![step.id.0, payload],
+            )?;
         } else {
-            match log.keep_later(step, &self.check) {
+            match log.keep_later(step, bytes.len() + payload_size, &self.check) {
                 Ok(()) => {}
                 Err(InsertError::Ignored) => return Ok(false),
                 Err(InsertError::MissingParent(_)) => return Err(Error::OutOfOrder),
@@ -2582,21 +2601,37 @@ impl Engine {
 
     /// Goes on with the steps that an older version of this app kept without understanding them.
     fn read_later(&mut self) -> Result<(), Error> {
-        for (seq, signed, payload) in later_steps(&self.db)? {
+        let kept: Vec<i64> = self
+            .db
+            .prepare("SELECT seq FROM later_steps ORDER BY seq")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for seq in kept {
             let Some(log) = &mut self.log else {
                 return Ok(());
             };
-            match read_step(Some(log), &signed).ok_or(Error::Damaged)? {
-                Step::Known(_) => {
-                    self.db
-                        .execute("DELETE FROM later_steps WHERE seq = ?1", [seq])?;
-                    // If it turns out to be wrong, it is as if it had only come now.
-                    match self.receive_step(signed, payload) {
-                        Err(e) if e.is_storage() => return Err(e),
-                        _ => {}
-                    }
+            // One at a time, since together they may be large.
+            let (signed, payload): (Vec<u8>, Option<Vec<u8>>) = self.db.query_row(
+                "SELECT signed, payload FROM later_steps WHERE seq = ?1",
+                [seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let size = signed.len() + payload.as_ref().map_or(0, Vec::len);
+            let step = read_step(Some(log), &signed);
+            if let Some(Step::Later(later)) = &step
+                && log.restore_later(later, size).is_ok()
+            {
+                continue;
+            }
+            self.db
+                .execute("DELETE FROM later_steps WHERE seq = ?1", [seq])?;
+            // If it turns out to be wrong, it is as if it had only come now. An admin with an
+            // altered app may have made it so, and that must not keep anyone out of their profile.
+            if step.is_some() {
+                match self.receive_step(signed, payload) {
+                    Err(e) if e.is_storage() => return Err(e),
+                    _ => {}
                 }
-                Step::Later(later) => drop(log.keep_later(&later, &self.check)),
             }
         }
         let Some(log) = &self.log else { return Ok(()) };

@@ -5,8 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Largest encoded header accepted from the network, including key and signature.
-pub const MAX_ENCODED: usize = 64 * 1024;
+/// Largest encoded header accepted from the network, including key and signature. The three bytes
+/// are for the length in front, which profiles from before it was there get when they are upgraded.
+pub const MAX_ENCODED: usize = 64 * 1024 + 3;
 /// The same for a step that only a newer version of the app understands. It may need more room.
 pub const MAX_LATER: usize = 1024 * 1024;
 /// Most changes allowed in one header.
@@ -106,6 +107,12 @@ impl Header {
         }
     }
 
+    /// Whether an app from before this version of the header keeps it without understanding it. Such
+    /// an app may pass it on in good faith, even if it is wrong.
+    pub(crate) fn may_be_kept_unread(&self) -> bool {
+        self.version > 0
+    }
+
     pub(crate) fn supported(&self) -> bool {
         self.version == VERSION && self.changes.len() <= MAX_CHANGES
     }
@@ -153,11 +160,20 @@ struct Sealed {
 pub enum Step {
     Known(SignedHeader),
     Later(Later),
+    /// Makes no sense, though we should understand it. An older app could not tell, so it may have
+    /// kept this and passed it on in good faith.
+    Wrong(Later),
 }
 
 impl Step {
     /// Parses untrusted bytes. Rejects oversized input, trailing data and non-canonical encodings.
     pub fn read(bytes: &[u8]) -> Option<Self> {
+        Self::read_as(bytes, VERSION)
+    }
+
+    /// For tests: the same, for an app that understands headers up to this version.
+    #[doc(hidden)]
+    pub fn read_as(bytes: &[u8], newest: u8) -> Option<Self> {
         if bytes.len() > MAX_LATER {
             return None;
         }
@@ -166,14 +182,18 @@ impl Step {
         if !rest.is_empty() || again != bytes {
             return None;
         }
-        if *sealed.header.first()? > VERSION {
+        let version = *sealed.header.first()?;
+        if version > newest {
             return Later::new(sealed).map(Self::Later);
         }
-        if bytes.len() > MAX_ENCODED {
-            return None;
-        }
-        let (header, rest) = postcard::take_from_bytes::<Header>(&sealed.header).ok()?;
-        (rest.is_empty() && header.encode() == sealed.header).then_some(Self::Known(SignedHeader {
+        let header = match postcard::take_from_bytes::<Header>(&sealed.header) {
+            Ok((header, [])) if bytes.len() <= MAX_ENCODED && header.encode() == sealed.header => {
+                header
+            }
+            _ if version > 0 => return Later::new(sealed).map(Self::Wrong),
+            _ => return None,
+        };
+        Some(Self::Known(SignedHeader {
             header,
             public_key: sealed.public_key,
             signature: sealed.signature,
@@ -261,7 +281,7 @@ impl SignedHeader {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         match Step::read(bytes)? {
             Step::Known(signed) => Some(signed),
-            Step::Later(_) => None,
+            Step::Later(_) | Step::Wrong(_) => None,
         }
     }
 

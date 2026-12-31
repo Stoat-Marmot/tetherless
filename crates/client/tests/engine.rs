@@ -4570,7 +4570,12 @@ fn a_change_from_a_newer_app_is_kept_and_passed_on_and_asks_for_an_update() {
         Err(Error::NeedsUpdate)
     ));
     assert!(!a.engine.needs_repair().unwrap());
+    // It may have been a removal, so nothing else that she does may undo it by accident.
+    assert!(a.engine.may_undo_newer() && !c.engine.may_undo_newer());
+    let other = a.engine.set_admins(vec![b.id(), c.id(), d.id()]);
+    assert!(matches!(other, Err(Error::NeedsUpdate)));
     a.engine.remove(b.id()).unwrap();
+    assert!(!a.engine.may_undo_newer());
     a.say("sorted");
     sync(&mut [&mut a, &mut c, &mut d]);
     assert_together(&[&a, &c, &d]);
@@ -4631,6 +4636,121 @@ fn what_came_before_an_update_is_read_after_it() {
     assert_eq!(db.query_row(left, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
+/// An admin's altered app sent nonsense that claimed to be from a newer version. Once this app is
+/// that version, it can tell. Nobody may lose their profile over it.
+#[test]
+fn nonsense_that_was_kept_for_an_update_does_not_stop_the_profile_opening() {
+    let [mut a, b, c, _d] = four();
+    let tip = b.engine.log_tip().unwrap();
+    let (_, step) = step_from_a_newer_app(&b, tip, b"unknown");
+    let Item::Step { signed, payload } = step.clone() else {
+        unreachable!()
+    };
+    let mut readable = signed.clone();
+    let (_, rest) = postcard::take_from_bytes::<usize>(&signed).unwrap();
+    let version = signed.len() - rest.len();
+    // As if version 1 had been the one we understand all along.
+    readable[version] = 0;
+    let forbidden = Header::child(tip, b.id(), vec![Change::Remove(a.id())], [1; 32]);
+    let forbidden = b.engine.identity().sign_header(forbidden).unwrap().encode();
+    let db = tetherless_store::open(c.dir.path(), None).unwrap();
+    for (n, signed) in [readable, vec![], forbidden].iter().enumerate() {
+        let insert = "INSERT INTO later_steps (id, signed, payload) VALUES (?1, ?2, ?3)";
+        db.execute(insert, params![[n as u8; 32], signed, payload])
+            .unwrap();
+    }
+    drop(db);
+    let mut c = c.restart();
+    assert!(c.engine.is_current());
+    let db = tetherless_store::open(c.dir.path(), None).unwrap();
+    let left = "SELECT count(*) FROM later_steps";
+    assert_eq!(db.query_row(left, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    c.say("fine");
+    give(&c, &mut a);
+    assert_eq!(a.texts(), ["fine"]);
+}
+
+/// The owner removed Bob after his newer app had made two changes. Someone new gets all of it.
+#[test]
+fn changes_that_no_longer_count_are_not_asked_for_again_and_again() {
+    let [mut a, b, _c, d] = four();
+    let tip = b.engine.log_tip().unwrap();
+    let (one, first) = step_from_a_newer_app(&b, tip, b"one");
+    let (_, second) = step_from_a_newer_app(&b, one, b"two");
+    // An ordinary member's too, such as leaving, in case a later version has that.
+    let (_, leave) = step_from_a_newer_app(&d, tip, b"leave");
+    for step in [first, second, leave] {
+        assert_eq!(a.engine.receive(step).unwrap(), None);
+    }
+    a.engine.remove(b.id()).unwrap();
+    let mut a = a.restart();
+    a.engine.set_address([1; 32], RELAY.into()).unwrap();
+    assert!(a.engine.is_current());
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    let have = e.engine.step_ids().unwrap();
+    let missing = a.engine.steps_missing_from(&have).unwrap();
+    assert_eq!(missing.len(), 2);
+    for step in missing {
+        assert_eq!(e.engine.receive(step).unwrap(), None, "or it asks again");
+    }
+    let body = vec![7; 40];
+    assert_eq!(
+        e.engine.receive(Item::Post { step: one, body }).unwrap(),
+        None
+    );
+    assert!(e.engine.is_current());
+}
+
+/// Bob's change beat Carol's, but the owner's newer app has built on Carol's.
+#[test]
+fn a_newer_change_on_the_losing_side_of_a_split_stops_us_too() {
+    let [a, mut b, mut c, d] = four();
+    c.engine.remove(d.id()).unwrap();
+    let losing = c.engine.log_tip().unwrap();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    let (_, step) = step_from_a_newer_app(&a, losing, b"owner");
+    give(&c, &mut b);
+    assert_ne!(b.engine.log_tip().unwrap(), losing);
+    b.engine.take_events();
+    b.engine.receive(step.clone()).unwrap();
+    assert_eq!(b.engine.take_events(), [Event::CannotFollow(a.id())]);
+    let mut b = b.restart();
+    assert_eq!(b.engine.cannot_follow(), Some(a.id()));
+    assert!(matches!(b.engine.send("lost"), Err(Error::NeedsUpdate)));
+}
+
+/// Only the encrypted halves are large, and those count too.
+#[test]
+fn one_admin_cannot_fill_the_disk_with_changes_that_nobody_understands() {
+    let [mut a, b, mut c, _d] = four();
+    let tip = b.engine.log_tip().unwrap();
+    let kept = |p: &Peer| {
+        let db = tetherless_store::open(p.dir.path(), None).unwrap();
+        let sizes = "SELECT sum(length(signed) + coalesce(length(payload), 0)) FROM later_steps";
+        db.query_row(sizes, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    for restarted in [false, true] {
+        for n in 0..6 {
+            let payload = vec![n + 6 * u8::from(restarted); 4 << 20];
+            let (_, step) = step_from_a_newer_app(&b, tip, &payload);
+            c.engine.receive(step.clone()).unwrap();
+            // The same, but the encrypted half only comes the second time.
+            let Item::Step { signed, .. } = step.clone() else {
+                unreachable!()
+            };
+            let payload = None;
+            a.engine.receive(Item::Step { signed, payload }).unwrap();
+            a.engine.receive(step).unwrap();
+        }
+        for p in [&a, &c] {
+            assert!((12 << 20..=16 << 20).contains(&kept(p)), "{}", kept(p));
+        }
+        (a, c) = (a.restart(), c.restart());
+    }
+}
+
 /// Nobody can join it, but they should hear that an update helps, and be able to join after it.
 #[test]
 fn a_group_made_by_a_newer_app_asks_for_an_update() {
@@ -4650,6 +4770,11 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let first = b.engine.receive(Item::Step { signed, payload });
     assert!(matches!(first, Err(Error::NeedsUpdate)));
     assert!(b.engine.cannot_join_yet());
+    // They join another group instead.
+    let mut c = Peer::new(3);
+    c.engine.create_community().unwrap();
+    admit(&mut c, &mut [&mut b]);
+    assert!(b.engine.is_in() && !b.engine.cannot_join_yet());
 }
 
 /// A newer app may allow more. Hanging up would lose everything else it has.

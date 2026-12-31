@@ -261,3 +261,14 @@ Fix it, add a test, and add a line here.
 | Someone joining through an app that needed an update was told to wait a moment and try again | Fails quietly |
 | A new kind of message left nothing in the chat of an older app, and came up as late after the update | Is from a newer version |
 | A passphrase change that was cut off just before an update would have locked the profile for good | Stops halfway |
+| Nonsense from an admin that was kept for an update would have stopped every profile opening after it | Is hostile |
+| A newer step on the losing side of a split was not noticed, so an older app went on alone | Arrives late |
+| What followed an ignored step from a newer version was asked for again every minute | Runs twice |
+| A step from a newer version on top of an ignored one was never kept, and nobody was told | Arrives late |
+| One admin could fill 1 GB of everyone's disk with steps that nobody understands, all read into memory at each start | Is huge |
+| Any change by the owner undid one from a newer version, even a removal, without a warning | Is from a newer version |
+| A step that a later version may let members make would have made older apps hang up | Is from a newer version |
+| After one invite to a group from a newer version, joining any other failed until a restart | Runs twice |
+| A profile that was cut off at its very first start could not be upgraded | Stops halfway |
+| A step just under the size limit was over it after the upgrade | Is huge |
+| After a restart, the terminal no longer said that an update was needed | Fails quietly |

@@ -19,6 +19,8 @@ const MAX_IGNORED: usize = 10_000;
 /// Most steps from one person that we keep without understanding them. After an update, the rest
 /// comes from other members.
 const MAX_LATER_EACH: usize = 200;
+/// Most bytes of such steps from one person, or an admin could fill everyone's disk.
+const MAX_LATER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InsertError {
@@ -55,12 +57,28 @@ struct Outcome {
 
 /// Steps that count, but that only a newer version of the app understands.
 struct Beyond {
-    /// Who made the first of them.
+    /// Who to name for it.
     author: MemberId,
     /// The step they build on.
     from: HeaderId,
     /// The most senior person who made any of them.
     rank: Rank,
+}
+
+/// A step that we cannot read.
+struct Unread {
+    parent: HeaderId,
+    author: MemberId,
+    /// With its encrypted half, in bytes.
+    size: usize,
+}
+
+/// A header that was not kept.
+struct Ignored {
+    parent: HeaderId,
+    author: MemberId,
+    /// Nothing can make it right, whoever builds on it.
+    wrong: bool,
 }
 
 /// Every valid header a device knows for one community.
@@ -69,13 +87,11 @@ pub struct Log {
     nodes: BTreeMap<HeaderId, Node>,
     outcome: OnceCell<Outcome>,
     written: BTreeMap<MemberId, usize>,
-    /// Headers not kept, with their parents.
-    ignored: BTreeMap<HeaderId, HeaderId>,
+    ignored: BTreeMap<HeaderId, Ignored>,
     /// Ignored headers that someone has built on, and who did.
     vouched: BTreeMap<HeaderId, MemberId>,
     ask_again: bool,
-    /// Steps we cannot read, with their parents and authors.
-    later: BTreeMap<HeaderId, (HeaderId, MemberId)>,
+    later: BTreeMap<HeaderId, Unread>,
 }
 
 /// Work from losing versions that `Log::carry_over` says to redo.
@@ -223,15 +239,15 @@ impl Log {
                 if !signed.is_authentic(check) {
                     return Err(InsertError::BadSignature);
                 }
-                if !wanted {
-                    return Err(self.ignore(id, parent));
-                }
-                let by = self.vouched.get(&id).copied().unwrap_or(author);
-                self.vouch(parent, by);
-                Err(InsertError::MissingParent(parent))
+                Err(self.build_on_ignored(id, parent, author, wanted))
+            }
+            Err(InsertError::Unsupported | InsertError::Denied(_))
+                if signed.header.may_be_kept_unread() =>
+            {
+                Err(self.refuse(&signed.into(), check))
             }
             Err(e) => Err(e),
-            Ok((parent, _)) if !wanted => Err(self.ignore(id, parent)),
+            Ok((parent, _)) if !wanted => Err(self.ignore(id, parent, author)),
             Ok((parent, roster)) => {
                 let admins = self.roster().admins().to_vec();
                 self.add(id, parent, signed, roster);
@@ -260,35 +276,104 @@ impl Log {
         Ok(())
     }
 
-    /// Notes a step that we cannot read. If it counts, we must not go on without it.
+    /// Notes a step that we cannot read. If it counts, we must not go on without it. `size` is that
+    /// of all we would keep of it.
     ///
-    /// Only from people who may change the group, as far as we know.
+    /// Only from people who may change the group, as far as we know. A newer version may let others
+    /// make some steps, so whoever passes those on has done nothing wrong.
     pub fn keep_later(
         &mut self,
         step: &Later,
+        size: usize,
         check: &impl SignatureCheck,
     ) -> Result<(), InsertError> {
         if self.has_later(step.id) {
             return Ok(());
         }
         let parent = step.parent.ok_or(InsertError::WrongCommunity)?;
-        match self.nodes.get(&parent) {
-            Some(node) if node.roster.rank(step.author) == Rank::NONE => {
+        let on_ignored = self.ignored.contains_key(&parent);
+        let had_a_say = match self.nodes.get(&parent) {
+            Some(node) if !node.roster.members().contains(&step.author) => {
                 return Err(Denied::NotAdmin.into());
             }
-            None if !self.has_later(parent) => return Err(InsertError::MissingParent(parent)),
-            _ => {}
-        }
-        let theirs = self.later.values().filter(|(_, by)| *by == step.author);
-        if !self.may_add(step.author) || theirs.count() >= MAX_LATER_EACH {
-            return Err(InsertError::Ignored);
-        }
+            Some(node) => node.roster.rank(step.author) != Rank::NONE,
+            None if on_ignored || self.has_later(parent) => true,
+            None => return Err(InsertError::MissingParent(parent)),
+        };
         if !step.is_authentic(check) {
             return Err(InsertError::BadSignature);
         }
-        self.later.insert(step.id, (parent, step.author));
-        self.outcome.take();
+        let wanted = had_a_say
+            && (self.is_vouched(step.id, step.author)
+                || self.may_add(step.author) && self.has_room_for(step.author, size));
+        if on_ignored {
+            return Err(self.build_on_ignored(step.id, parent, step.author, wanted));
+        }
+        if !wanted {
+            return Err(self.ignore(step.id, parent, step.author));
+        }
+        self.add_later(step, parent, size);
         Ok(())
+    }
+
+    /// Notes one this device chose to keep earlier. Its author may have lost their role since, but
+    /// someone may have built on it.
+    pub fn restore_later(&mut self, step: &Later, size: usize) -> Result<(), InsertError> {
+        let parent = step.parent.ok_or(InsertError::WrongCommunity)?;
+        if !self.nodes.contains_key(&parent) && !self.has_later(parent) {
+            return Err(InsertError::MissingParent(parent));
+        }
+        if !self.has_later(step.id) {
+            self.add_later(step, parent, size);
+        }
+        Ok(())
+    }
+
+    fn add_later(&mut self, step: &Later, parent: HeaderId, size: usize) {
+        let author = step.author;
+        let unread = Unread {
+            parent,
+            author,
+            size,
+        };
+        self.later.insert(step.id, unread);
+        self.vouched.remove(&step.id);
+        self.outcome.take();
+    }
+
+    fn has_room_for(&self, author: MemberId, size: usize) -> bool {
+        let theirs = || self.later.values().filter(|s| s.author == author);
+        theirs().count() < MAX_LATER_EACH
+            && theirs().map(|s| s.size).sum::<usize>() + size <= MAX_LATER_BYTES
+    }
+
+    /// Makes room for the encrypted half of a step that came without it.
+    pub fn grow_later(&mut self, id: HeaderId, by: usize) -> bool {
+        let Some(author) = self.later.get(&id).map(|s| s.author) else {
+            return false;
+        };
+        let fits = self.later.values().filter(|s| s.author == author);
+        let fits = fits.map(|s| s.size).sum::<usize>() + by <= MAX_LATER_BYTES;
+        if fits && let Some(step) = self.later.get_mut(&id) {
+            step.size += by;
+        }
+        fits
+    }
+
+    /// Never keeps this step or what builds on it. An older app may offer it again and again, and
+    /// has done nothing wrong.
+    pub fn refuse(&mut self, step: &Later, check: &impl SignatureCheck) -> InsertError {
+        let Some(parent) = step.parent else {
+            return InsertError::WrongCommunity;
+        };
+        if !step.is_authentic(check) {
+            return InsertError::BadSignature;
+        }
+        self.ignore(step.id, parent, step.author);
+        if let Some(ignored) = self.ignored.get_mut(&step.id) {
+            ignored.wrong = true;
+        }
+        InsertError::Ignored
     }
 
     /// Whether this is a step we keep but cannot read.
@@ -304,34 +389,82 @@ impl Log {
 
     /// Whether a step by this person would count for more than everything we cannot read. Otherwise
     /// an admin could stop the whole group with a step that nobody understands.
-    pub fn may_override(&self, id: MemberId) -> bool {
+    pub fn outranks_beyond(&self, id: MemberId) -> bool {
         let mut beyond = self.outcome().beyond_us.iter();
         beyond.all(|b| self.nodes[&b.from].roster.rank(id) < b.rank)
     }
 
+    /// Whether this person may make these changes without knowing what else has changed. That undoes
+    /// it, and it may have been a removal. So it takes more than rank: only removing or demoting
+    /// whoever did it shows that they mean to.
+    pub fn may_override(&self, id: MemberId, changes: &[Change]) -> bool {
+        let Some(author) = self.beyond_us() else {
+            return true;
+        };
+        self.outranks_beyond(id)
+            && changes.iter().any(|c| match c {
+                Change::Remove(m) => *m == author,
+                Change::SetAdmins(admins) => !admins.contains(&author),
+                _ => false,
+            })
+    }
+
+    /// Where the winning version would leave our path, if we could read everything.
     fn find_beyond(&self, path: &[HeaderId]) -> Vec<Beyond> {
         let mut found = Vec::new();
         if self.later.is_empty() {
             return found;
         }
         let mut after: BTreeMap<HeaderId, Vec<HeaderId>> = BTreeMap::new();
-        for (id, (parent, _)) in &self.later {
-            after.entry(*parent).or_default().push(*id);
+        for (id, step) in &self.later {
+            after.entry(step.parent).or_default().push(*id);
+        }
+        let authors_from = |first: HeaderId| {
+            let (mut queue, mut authors) = (vec![first], BTreeSet::new());
+            while let Some(id) = queue.pop() {
+                authors.insert(self.later[&id].author);
+                queue.extend(after.get(&id).into_iter().flatten());
+            }
+            authors
+        };
+        // Everyone who made one that builds on this header, or on one after it.
+        let mut unread: BTreeMap<HeaderId, BTreeSet<MemberId>> = BTreeMap::new();
+        for (from, firsts) in after.iter().filter(|(id, _)| self.nodes.contains_key(id)) {
+            let authors: BTreeSet<_> = firsts.iter().flat_map(|id| authors_from(*id)).collect();
+            for at in self.ancestors(*from) {
+                let all = unread.entry(at).or_default();
+                let before = all.len();
+                all.extend(&authors);
+                // Once one header has them all, so does every header before it.
+                if all.len() == before {
+                    break;
+                }
+            }
         }
         for (at, from) in path.iter().enumerate() {
-            let roster = &self.nodes[from].roster;
-            for first in after.get(from).into_iter().flatten() {
-                let (mut queue, mut rank) = (vec![*first], Rank::NONE);
-                while let Some(id) = queue.pop() {
-                    rank = rank.min(roster.rank(self.later[&id].1));
-                    queue.extend(after.get(&id).into_iter().flatten());
-                }
-                // The same rule as in `choose`.
-                let ours = path
-                    .get(at + 1)
-                    .map(|next| (self.most_senior(*from, *next), *next));
-                if ours.is_none_or(|ours| (rank, *first) < ours) {
-                    let author = self.later[first].1;
+            let node = &self.nodes[from];
+            let highest = |authors: &BTreeSet<MemberId>| {
+                let ranked = authors.iter().map(|a| (node.roster.rank(*a), *a));
+                ranked.min().expect("each step has an author")
+            };
+            let next = path.get(at + 1);
+            // The same rule as in `choose`.
+            let ours = next.map(|next| {
+                let read = self.most_senior(*from, *next);
+                let all = unread.get(next).map_or(read, |a| read.min(highest(a).0));
+                (all, *next)
+            });
+            let unreadable = after.get(from).into_iter().flatten().map(|first| {
+                let (rank, _) = highest(&authors_from(*first));
+                (rank, *first, self.later[first].author)
+            });
+            let others = node.children.iter().filter(|c| Some(*c) != next);
+            let others = others.filter_map(|child| {
+                let (rank, author) = highest(unread.get(child)?);
+                Some((rank.min(self.most_senior(*from, *child)), *child, author))
+            });
+            for (rank, id, author) in unreadable.chain(others) {
+                if ours.is_none_or(|ours| (rank, id) < ours) {
                     let from = *from;
                     found.push(Beyond { author, from, rank });
                 }
@@ -359,24 +492,58 @@ impl Log {
         std::mem::take(&mut self.ask_again)
     }
 
-    fn ignore(&mut self, id: HeaderId, parent: HeaderId) -> InsertError {
+    fn ignore(&mut self, id: HeaderId, parent: HeaderId, author: MemberId) -> InsertError {
         if self.ignored.len() >= MAX_IGNORED {
             self.ignored.clear();
         }
-        self.ignored.insert(id, parent);
+        let wrong = false;
+        let step = Ignored {
+            parent,
+            author,
+            wrong,
+        };
+        self.ignored.insert(id, step);
         InsertError::Ignored
+    }
+
+    /// What to answer to a header that builds on one we ignored.
+    fn build_on_ignored(
+        &mut self,
+        id: HeaderId,
+        parent: HeaderId,
+        author: MemberId,
+        wanted: bool,
+    ) -> InsertError {
+        let by = self.vouched.get(&id).copied().unwrap_or(author);
+        if wanted && self.vouch(parent, by) {
+            return InsertError::MissingParent(parent);
+        }
+        self.ignore(id, parent, author)
     }
 
     /// Notes that `by` built on an ignored header, so it and the ignored ones before it are kept
     /// when they next arrive. Without this, we could never follow `by`'s version.
-    fn vouch(&mut self, mut id: HeaderId, by: MemberId) {
+    ///
+    /// Returns false if they would only be ignored again. Asking for them would then never end.
+    fn vouch(&mut self, id: HeaderId, by: MemberId) -> bool {
+        let rank = self.roster().rank(by);
+        let mut ids = Vec::new();
+        let mut at = id;
+        while let Some(step) = self.ignored.get(&at) {
+            if step.wrong || self.roster().rank(step.author) <= rank {
+                return false;
+            }
+            ids.push(at);
+            at = step.parent;
+        }
         if self.vouched.len() >= MAX_IGNORED {
             self.vouched.clear();
         }
-        while let Some(parent) = self.ignored.remove(&id) {
+        for id in ids {
+            self.ignored.remove(&id);
             self.vouched.insert(id, by);
-            id = parent;
         }
+        true
     }
 
     /// Only someone who outranks the author can vouch, so nobody can lift their own limit.
