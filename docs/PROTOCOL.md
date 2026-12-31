@@ -138,8 +138,8 @@ A step says which version it is. Every version starts with who made it and what 
 
 - It keeps such a step, passes it on, and says who made it and that an update is needed. It does the same for steps and messages that come after it. After an update it reads them all.
 - Until then the person can read, but not send, invite or change the group, since the app no longer knows for sure who is in it.
-- This only counts if the step would win a split, wherever it is in the log. If someone more senior changes the group without it, everyone goes on from there. So no admin can stop those above them with a step that nobody understands.
-- That also undoes the change, which may have been a removal. So the app never does it by itself, and only accepts it from someone more senior who removes or demotes whoever made the change.
+- This only counts if the step would win a split, wherever it is in the log. If someone more senior changes the group without it, everyone goes on from there.
+- That also undoes the change, which may have been a removal. So the app never does it by itself, and only accepts it from the owner, by removing or demoting whoever made the change.
 - Only steps from the owner and admins are kept, up to 200 and 16 MiB from each. After an update, the rest comes from other members. Steps by members are ignored, since a later version may allow some.
 - If a kept step turns out to be wrong after an update, the app deletes it, and ignores what builds on it. Older apps may still pass it on, so it does not hang up on them.
 - Someone who cannot join because of this is told to update, and not that their invite is wrong.

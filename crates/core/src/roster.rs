@@ -30,8 +30,8 @@ pub enum Denied {
     NotAdmin,
     #[error("only the owner may set the admin list")]
     NotOwner,
-    #[error("the author does not outrank this person")]
-    NotOutranked,
+    #[error("only the owner may remove an admin, and nobody may remove the owner")]
+    NotRemovable,
     #[error("the change does not fit the current member list")]
     Conflict,
     #[error("the community is full")]
@@ -83,8 +83,33 @@ impl Roster {
         }
     }
 
+    /// Whether someone of this rank may remove a person. One bad admin must not be able to remove
+    /// the others, so that is for the owner.
+    pub fn may_remove(&self, by: Rank, id: MemberId) -> bool {
+        by != Rank::NONE
+            && match self.rank(id) {
+                Rank::OWNER => false,
+                Rank::NONE => true,
+                _ => by == Rank::OWNER,
+            }
+    }
+
     /// Applies every change in a header, or none of them.
     pub fn apply(&self, header: &Header) -> Result<Self, Denied> {
+        self.apply_if(header, |roster, by, id| roster.may_remove(by, id))
+    }
+
+    /// The same for a header saved earlier. Until 2026-12-31, an admin could remove those ranked
+    /// below them, and a group where that happened must still open.
+    pub fn apply_saved(&self, header: &Header) -> Result<Self, Denied> {
+        self.apply_if(header, |roster, by, id| by < roster.rank(id))
+    }
+
+    fn apply_if(
+        &self,
+        header: &Header,
+        may_remove: impl Fn(&Self, Rank, MemberId) -> bool,
+    ) -> Result<Self, Denied> {
         let rank = self.rank(header.author);
         if rank == Rank::NONE {
             return Err(Denied::NotAdmin);
@@ -98,6 +123,12 @@ impl Roster {
                 && !named.insert(*id)
             {
                 return Err(Denied::Conflict);
+            }
+            if let Change::Remove(id) = change
+                && next.members.contains(id)
+                && !may_remove(&next, rank, *id)
+            {
+                return Err(Denied::NotRemovable);
             }
             next.apply_one(header.author, rank, change)?;
         }
@@ -113,9 +144,7 @@ impl Roster {
                 ensure(self.members.len() <= MAX_MEMBERS, Denied::Full)
             }
             Change::Remove(id) => {
-                ensure(self.members.contains(id), Denied::Conflict)?;
-                ensure(rank < self.rank(*id), Denied::NotOutranked)?;
-                self.members.remove(id);
+                ensure(self.members.remove(id), Denied::Conflict)?;
                 self.admins.retain(|a| a != id);
                 Ok(())
             }

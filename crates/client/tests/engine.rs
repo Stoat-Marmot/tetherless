@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use tetherless_client::{
     Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
 };
-use tetherless_core::{Change, Header, HeaderId, MemberId, SignedHeader};
+use tetherless_core::{Change, Denied, Header, HeaderId, MemberId, SignedHeader};
 use tetherless_crypto::{Group, Invite, Mls, Newcomer, Payload, key_package};
 use tetherless_store::{Marks, rusqlite::params};
 
@@ -185,6 +185,15 @@ fn four() -> [Peer; 4] {
     [a, b, c, d]
 }
 
+/// The same, but Carol is an ordinary member, so Bob may remove her.
+fn with_one_admin() -> [Peer; 4] {
+    let mut all = four();
+    let bob = all[1].id();
+    all[0].engine.set_admins(vec![bob]).unwrap();
+    sync(&mut all.each_mut());
+    all
+}
+
 fn assert_together(group: &[&Peer]) {
     let first = group[0];
     for p in group {
@@ -249,7 +258,7 @@ fn message_arrives_after_its_sender_left() {
 /// Keys must last a week after a change replaces them, however long they were in use before it.
 #[test]
 fn a_message_sent_just_before_a_change_is_read_in_a_quiet_group() {
-    let [mut a, mut b, mut c, mut d] = four();
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
     for p in [&mut a, &mut b, &mut c, &mut d] {
         p.engine.clock_offset = 30 * DAY;
         p.engine.expire().unwrap();
@@ -268,7 +277,7 @@ fn a_message_sent_just_before_a_change_is_read_in_a_quiet_group() {
 fn replaced_keys_are_deleted_after_a_week() {
     for (days, expected) in [(6, vec!["late"]), (8, vec![])] {
         for restarts in [false, true] {
-            let [mut a, mut b, c, mut d] = four();
+            let [mut a, mut b, c, mut d] = with_one_admin();
             a.say("late");
             let late = a.engine.posts_missing_from(&Default::default()).unwrap();
             b.engine.remove(c.id()).unwrap();
@@ -295,7 +304,7 @@ fn replaced_keys_are_deleted_after_a_week() {
 /// The app may have been closed or asleep, so a change also deletes what is too old.
 #[test]
 fn a_change_deletes_old_keys_too() {
-    let [mut a, mut b, c, mut d] = four();
+    let [mut a, mut b, c, mut d] = with_one_admin();
     a.say("late");
     let late = a.engine.posts_missing_from(&Default::default()).unwrap();
     b.engine.remove(c.id()).unwrap();
@@ -778,7 +787,7 @@ fn someone_added_by_a_demoted_admin_is_told_after_other_steps() {
 /// Undoing a failed change can fail as well. The profile must still work later, and open again.
 #[test]
 fn a_disk_that_keeps_failing_does_no_lasting_harm() {
-    let [mut a, mut b, c, d] = four();
+    let [mut a, mut b, c, d] = with_one_admin();
     b.engine.remove(d.id()).unwrap();
     a.engine.limit_space(Some(0)).unwrap();
     a.engine.undo_fails = true;
@@ -1021,8 +1030,10 @@ fn unusable_step_from_a_dishonest_admin_is_replaced() {
         p.engine.receive(bad.clone()).unwrap();
         assert!(!p.engine.is_current());
     }
-    // Bob outranks Carol and removes her, which also undoes the bad step.
-    b.engine.remove(c.id()).unwrap();
+    // The owner removes Carol, which also undoes the bad step. Bob cannot, though he outranks her.
+    let denied = b.engine.remove(c.id()).unwrap_err();
+    assert!(matches!(denied, Error::Denied(Denied::NotRemovable)));
+    a.engine.remove(c.id()).unwrap();
     sync(&mut [&mut a, &mut b, &mut d]);
     b.say("sorted");
     sync(&mut [&mut a, &mut b, &mut d]);
@@ -1431,7 +1442,7 @@ fn a_message_on_an_ignored_step_does_not_make_us_ask_again() {
 /// A clock that was far ahead must not keep old keys for much longer than a week.
 #[test]
 fn a_clock_that_was_ahead_does_not_keep_old_keys() {
-    let [mut a, mut b, c, mut d] = four();
+    let [mut a, mut b, c, mut d] = with_one_admin();
     a.say("late");
     let late = a.engine.posts_missing_from(&Default::default()).unwrap();
     b.engine.remove(c.id()).unwrap();
@@ -1967,10 +1978,10 @@ fn a_failed_read_does_not_break_a_good_step() {
 /// Someone who could not read it asked for it, so the time says little about speed.
 #[test]
 fn a_message_sent_again_on_request_is_timed_separately() {
-    let [mut a, mut b, c, mut d] = four();
+    let [mut a, mut b, c, mut d] = with_one_admin();
     b.engine.remove(c.id()).unwrap();
     give(&b, &mut d);
-    a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+    a.engine.set_admins(vec![b.id(), d.id()]).unwrap();
     a.say("hello");
     let quick = a.say_and_find("read at once");
     a.confirmed(quick);
@@ -2048,8 +2059,8 @@ fn later(group: &mut [&mut Peer], seconds: u64) {
 #[test]
 fn a_message_everyone_has_is_not_sent_again_when_someone_is_added() {
     for returning in [false, true] {
-        let [mut a, mut b, mut c, mut d] = four();
-        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        let [mut a, mut b, mut c, mut d] = with_one_admin();
+        a.engine.set_admins(vec![b.id(), d.id()]).unwrap();
         // At the same moment, so Bob's change loses, and Dave has to ask for what he said.
         b.engine.remove(c.id()).unwrap();
         b.say("about Carol");
@@ -2243,8 +2254,8 @@ fn a_copy_that_expired_is_no_reason_to_refuse_another() {
 #[test]
 fn someone_invited_back_much_later_is_not_sent_what_everyone_has() {
     for days in [1, 8, 20, 33] {
-        let [mut a, mut b, mut c, mut d] = four();
-        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        let [mut a, mut b, mut c, mut d] = with_one_admin();
+        a.engine.set_admins(vec![b.id(), d.id()]).unwrap();
         b.engine.remove(c.id()).unwrap();
         b.say("about Carol");
         heal(&mut [&mut a, &mut b, &mut d], 240);
@@ -2519,12 +2530,12 @@ fn asking_for_an_old_request_does_not_bring_back_what_we_gave_up_on() {
 #[test]
 fn someone_who_comes_back_does_not_cause_a_copy_for_newcomers() {
     for carol_lies in [false, true] {
-        let [mut a, mut b, c, mut d] = four();
+        let [mut a, mut b, c, mut d] = with_one_admin();
         b.engine.remove(c.id()).unwrap();
         b.say("about Carol");
         give(&b, &mut d);
         assert_eq!(d.texts(), ["about Carol"]);
-        a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+        a.engine.set_admins(vec![b.id(), d.id()]).unwrap();
         heal(&mut [&mut a, &mut b], 240);
         let mut e = Peer::new(9);
         admit(&mut a, &mut [&mut e]);
@@ -4749,6 +4760,18 @@ fn one_admin_cannot_fill_the_disk_with_changes_that_nobody_understands() {
         }
         (a, c) = (a.restart(), c.restart());
     }
+}
+
+/// Bob removes Dave just as the owner makes Dave an admin. Only the owner may remove an admin, so
+/// nobody's app may do that for Bob afterwards.
+#[test]
+fn someone_who_was_just_made_an_admin_is_not_removed_by_another() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    b.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![b.id(), d.id()]).unwrap();
+    heal(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+    assert_together(&[&a, &b, &c, &d]);
+    assert_eq!(a.engine.roster().unwrap().admins(), [b.id(), d.id()]);
 }
 
 /// Nobody can join it, but they should hear that an update helps, and be able to join after it.

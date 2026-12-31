@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    header::{Change, HeaderId, Later, MemberId, SignatureCheck, SignedHeader},
+    header::{Change, Header, HeaderId, Later, MemberId, SignatureCheck, SignedHeader},
     roster::{Denied, Rank, Roster},
 };
 
@@ -232,7 +232,7 @@ impl Log {
         if self.nodes.contains_key(&id) {
             return Ok(id);
         }
-        let parent = self.examine(&signed, check);
+        let parent = self.examine(&signed, check, Roster::apply);
         let wanted = self.may_add(author) || self.is_vouched(id, author);
         match parent {
             Err(InsertError::MissingParent(parent)) if self.ignored.contains_key(&parent) => {
@@ -270,7 +270,7 @@ impl Log {
     ) -> Result<(), InsertError> {
         let id = signed.header.id();
         if !self.nodes.contains_key(&id) {
-            let (parent, roster) = self.examine(&signed, check)?;
+            let (parent, roster) = self.examine(&signed, check, Roster::apply_saved)?;
             self.add(id, parent, signed, roster);
         }
         Ok(())
@@ -559,6 +559,7 @@ impl Log {
         &self,
         signed: &SignedHeader,
         check: &impl SignatureCheck,
+        apply: impl Fn(&Roster, &Header) -> Result<Roster, Denied>,
     ) -> Result<(HeaderId, Roster), InsertError> {
         if !signed.header.supported() {
             return Err(InsertError::Unsupported);
@@ -568,7 +569,7 @@ impl Log {
             .nodes
             .get(&parent)
             .ok_or(InsertError::MissingParent(parent))?;
-        let roster = node.roster.apply(&signed.header)?;
+        let roster = apply(&node.roster, &signed.header)?;
         // Checked last because it is the slowest step.
         if !signed.is_authentic(check) {
             return Err(InsertError::BadSignature);
@@ -673,7 +674,7 @@ impl Log {
                         continue;
                     }
                     counts = true;
-                    removed.extend(removals(node).filter(|m| rank < roster.rank(*m)));
+                    removed.extend(removals(node).filter(|m| roster.may_remove(rank, *m)));
                     added.extend(node.signed.header.changes.iter().filter_map(|c| match c {
                         Change::Add(m) => Some(*m),
                         _ => None,

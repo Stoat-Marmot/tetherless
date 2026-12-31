@@ -1344,8 +1344,13 @@ impl Engine {
 
     /// Whether removing or demoting that person would undo what they changed, and let us go on.
     pub fn may_undo_newer(&self) -> bool {
-        let outranks = |l: &Log| l.beyond_us().is_some() && l.outranks_beyond(self.me());
-        self.is_in() && self.log.as_ref().is_some_and(outranks)
+        let may = |l: &Log| {
+            let rank = l.roster().rank(self.me());
+            l.outranks_beyond(self.me())
+                && l.beyond_us()
+                    .is_some_and(|who| l.roster().may_remove(rank, who))
+        };
+        self.is_in() && self.log.as_ref().is_some_and(may)
     }
 
     /// Whether we were ever let in. While joining, we have some of the log before that.
@@ -3560,7 +3565,11 @@ impl Engine {
             return Ok((changes, newcomers));
         }
         let lost = log.carry_over();
-        for id in lost.remove.iter().filter(|id| rank < roster.rank(**id)) {
+        for id in lost
+            .remove
+            .iter()
+            .filter(|id| roster.may_remove(rank, **id))
+        {
             changes.push(Change::Remove(*id));
         }
         for (id, request) in &self.rejoins {

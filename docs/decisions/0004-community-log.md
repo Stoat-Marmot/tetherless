@@ -17,7 +17,7 @@ Headers can be checked and compared without old MLS keys, so settling a split do
 Rank order is the owner, then admins in the order the owner listed them, then everyone else.
 
 - Owner and admins may add people and bots, remove bots, and re-add a member whose group state is broken.
-- They may remove only people ranked below them. The owner cannot be removed.
+- Admins may remove only ordinary members. Only the owner may remove an admin, so that one bad admin cannot remove the others. The owner cannot be removed. Until 2026-12-31, an admin could also remove admins ranked below them.
 - Only the owner sets the admin list.
 
 ### Choosing between versions
@@ -28,7 +28,7 @@ Starting at the first header, wherever a header has several valid children:
 2. Pick the version with the more senior person.
 3. If it is the same person, pick the lower header hash. They can rig this, but only against themselves and people below them.
 
-Removing or demoting someone always takes a person above them. So a removed or demoted admin who signs an old-dated version loses to the version that contains that decision. Once the owner has built on a version, nobody else can replace what came before.
+Removing or demoting an admin always takes the owner. So a removed or demoted admin who signs an old-dated version loses to the version that contains that decision. Once the owner has built on a version, nobody else can replace what came before.
 
 The answer never depends on the order headers arrived in.
 
@@ -46,7 +46,7 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 ### After a split
 
 - An admin on the winning version re-adds members who followed another version.
-- Removals and additions from the losing versions are applied again, but only those whose author still has the authority to make them.
+- Removals and additions from the losing versions are applied again, but only those whose author still has the authority to make them. So if someone was made an admin meanwhile, an admin's removal of them is not.
 - A member stuck on a losing version signs a request to be added back, naming the latest step they know. It stops counting once they are added again, so it cannot be replayed.
 - Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
 - Anyone added back after a losing version also sends again what they wrote there, since others may never have stored it.
@@ -67,7 +67,7 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 | Removed or demoted admin hopes honest admins will carry over their old-dated changes | Ignored, because the author no longer has the authority |
 | Removed or demoted admin signs endless old-dated headers | Ignored, and not passed on |
 | Ordinary member signs a header | Rejected as unauthorised |
-| Two admins remove each other | Impossible. Only the higher-ranked one can remove the other |
+| An admin removes the other admins | Impossible. Only the owner can remove an admin |
 
 ## Accepted weaknesses
 
@@ -85,6 +85,8 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - An admin's app adds the same person back at most about once a day if they keep asking. The first few times are faster.
 - A current admin can add up to 2,000 steps, each with up to 4 MB of data. Two admins working together can exceed that. The answer is to remove them.
 - An admin who reaches 2,000 steps can make no more changes. A hostile one could give some members one set of 2,000 and the others a different set, and so split the group. Removing them heals it.
+- While the owner is away, nobody can stop a bad admin. They can remove ordinary members, and stop the group with a step that nobody understands. A named successor would help if the owner is gone for good.
+- A profile where an admin had already removed another before 2026-12-31 still opens, but nobody new can join that group.
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.

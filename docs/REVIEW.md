@@ -272,3 +272,4 @@ Fix it, add a test, and add a line here.
 | A profile that was cut off at its very first start could not be upgraded | Stops halfway |
 | A step just under the size limit was over it after the upgrade | Is huge |
 | After a restart, the terminal no longer said that an update was needed | Fails quietly |
+| Someone the owner had just made an admin was still removed by another admin's app | Two things at once |

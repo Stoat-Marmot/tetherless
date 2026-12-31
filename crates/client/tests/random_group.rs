@@ -535,8 +535,11 @@ impl World {
             Action::Remove(p, q) => {
                 let (p, q) = (self.person(p), self.person(q));
                 let id = self.see(q).me();
+                let is_admin = |e: &Engine| e.roster().is_some_and(|r| r.admins().contains(&id));
+                let admin = is_admin(self.see(p));
                 match self.at(p).remove(id) {
                     Ok(()) => {
+                        assert!(p == 0 || !admin, "an admin removed another");
                         self.people[q].may_be_gone = true;
                         self.lose_authority(q);
                     }
