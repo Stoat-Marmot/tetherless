@@ -3,6 +3,7 @@
 mod key;
 mod mark;
 mod profile;
+mod upgrade;
 
 use std::{
     fs::{self, File},
@@ -19,7 +20,9 @@ pub use profile::{Held, Needs, Profile};
 pub use rusqlite;
 
 /// Goes up when saved data changes in a way that other versions of the app cannot use.
-const FORMAT: i64 = 2;
+const FORMAT: i64 = 3;
+/// The oldest one we can bring up to date. See `upgrade`.
+const OLDEST: i64 = 2;
 const DATABASE: &str = "profile.db";
 const KEY: &str = "profile.key";
 const NEW_KEY: &str = "profile.key.new";
@@ -32,6 +35,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("the database failed")]
     Database(#[from] rusqlite::Error),
+    #[error("this profile could not be brought up to date, so nothing in it was changed")]
+    Upgrade,
     #[error("the database could not be prepared")]
     Migration,
     #[error("the passphrase is wrong, or this profile belongs to another Windows account")]
@@ -156,10 +161,11 @@ fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
         .map_err(|_| Error::Locked)?;
     // Before anything is changed, so the version that made it can still use it.
-    match db.pragma_query_value(None, "user_version", |r| r.get(0))? {
-        FORMAT => {}
+    let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    match format {
+        OLDEST..=FORMAT => {}
         0 if tables == 0 => db.pragma_update(None, "user_version", FORMAT)?,
-        i64::MIN..FORMAT => return Err(Error::OldFormat),
+        i64::MIN..OLDEST => return Err(Error::OldFormat),
         _ => return Err(Error::NewerFormat),
     }
     // Overwrite deleted rows, so used-up message keys do not linger in free pages.
@@ -168,6 +174,9 @@ fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
     db.query_row("PRAGMA journal_mode = TRUNCATE", [], |_| Ok(()))?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
+    if format == OLDEST {
+        upgrade::from_2(&mut db)?;
+    }
 
     SqliteStorageProvider::<Json, _>::new(&mut db)
         .run_migrations()

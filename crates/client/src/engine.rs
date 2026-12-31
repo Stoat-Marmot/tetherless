@@ -14,11 +14,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
-    Change, Header, HeaderId, InsertError, Log, MemberId, Rank, Roster, SignedHeader,
+    Change, Header, HeaderId, InsertError, Later, Log, MemberId, Rank, Roster, SignedHeader, Step,
 };
 use tetherless_crypto::{
-    Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, Mls, Newcomer, Payload, Rejoin, Verifier,
-    key_package,
+    Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer, Payload,
+    Rejoin, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -71,6 +71,8 @@ const FAR: i64 = 4;
 const NOT_OURS: i64 = 5;
 /// Asked for before, and to be asked for again, after any we have not asked for yet.
 const ASK_ONCE_MORE: i64 = 6;
+/// Sent after a change to the group that only a newer version understands. Read after updating.
+const AFTER_LATER: i64 = 7;
 /// Most of our own share that sending messages again may use. Otherwise someone who keeps asking
 /// could use all of it, and nobody would take our new messages.
 const MAX_AGAIN: u64 = MAX_SHARE / 2;
@@ -121,6 +123,10 @@ impl Item {
 /// What is inside an encrypted post, after one byte that says which version of this list it uses.
 ///
 /// New kinds go at the end, and `KINDS` counts them. Changing an existing kind needs a new version.
+///
+/// Every kind and version from now on starts with a `Label`, so apps that do not know it can still
+/// show that something is there. After an update, its message is in the chat already, under the
+/// same tag and with `partly` set. Whoever adds the kind has to complete that one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Content {
     Text(Text),
@@ -169,6 +175,20 @@ enum Unusable {
     Newer,
     /// No version would ever write this.
     Invalid,
+}
+
+/// What apps show for content that they do not understand. It has its place in the chat like any
+/// other text. `None` if there is nothing to show, as with a request between apps.
+type Label = Option<Text>;
+
+/// Reads only the label. Whatever follows is for newer versions.
+fn label(bytes: &[u8]) -> Label {
+    let (label, _) = postcard::take_from_bytes::<Label>(bytes.get(2..)?).ok()?;
+    label.filter(fits)
+}
+
+fn fits(text: &Text) -> bool {
+    text.text.len() <= MAX_TEXT && text.after.len() <= MAX_AFTER
 }
 
 fn pack(content: &Content) -> Vec<u8> {
@@ -221,6 +241,9 @@ pub enum Event {
     /// This person sent something that only a newer version of the app understands. Reported for the
     /// first one.
     NeedsUpdate(MemberId),
+    /// This person changed the group in a way that only a newer version of the app understands. See
+    /// `Engine::cannot_follow`.
+    CannotFollow(MemberId),
     /// Old messages or keys could not be deleted. Reported once, and it keeps trying.
     CleanupFailed,
     /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
@@ -245,6 +268,8 @@ pub struct Message {
     pub held: bool,
     /// For our own messages: we still have a copy to pass on.
     pub carried: bool,
+    /// There is more to it, which only a newer version of the app can show.
+    pub partly: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,6 +372,9 @@ pub struct Engine {
     out_of_step: bool,
     /// Set until what an older version kept for us has been read. A full disk can prevent that.
     newer_unread: bool,
+    /// The group we were asked to join was made by a newer version, so we cannot read even its
+    /// start.
+    newer_group: bool,
     /// The last message there was when this opened. Older profiles do not say what has been read, so
     /// everything up to this counts as read until that is saved.
     had: i64,
@@ -546,7 +574,32 @@ fn load_log(db: &Connection, check: &Verifier) -> Result<Option<Log>, Error> {
             Some(l) => l.restore(signed, check).map_err(|_| Error::Damaged)?,
         }
     }
+    if let Some(log) = &mut log {
+        let mut kept = db.prepare(
+            "SELECT signed, length(signed) + coalesce(length(payload), 0) FROM later_steps
+             ORDER BY seq",
+        )?;
+        let mut kept = kept.query([])?;
+        while let Some(row) = kept.next()? {
+            // `read_later` deals with any that we can read by now, or that turn out to be wrong.
+            if let Some(Step::Later(later)) = read_step(Some(log), &row.get::<_, Vec<u8>>(0)?) {
+                let _ = log.restore_later(&later, row.get::<_, i64>(1)? as usize);
+            }
+        }
+    }
     Ok(log)
+}
+
+/// Reads a step. We cannot follow one that builds on something we cannot read, whatever it says.
+fn read_step(log: Option<&Log>, bytes: &[u8]) -> Option<Step> {
+    let after_later = |s: &SignedHeader| {
+        let known = s.header.parent.zip(log);
+        known.is_some_and(|(parent, log)| log.has_later(parent))
+    };
+    Some(match Step::read(bytes)? {
+        Step::Known(signed) if after_later(&signed) => Step::Later(signed.into()),
+        step => step,
+    })
 }
 
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -696,6 +749,37 @@ fn add_message(
     Ok(added)
 }
 
+/// Adds a message from someone to the chat. Returns it if it is new to us.
+fn show(
+    db: &Connection,
+    me: MemberId,
+    author: MemberId,
+    message: Text,
+    now: u64,
+    partly: bool,
+) -> Result<Option<Message>, Error> {
+    let Some(added) = add_message(db, me, author, &message, now)? else {
+        return Ok(None);
+    };
+    if partly {
+        db.execute(
+            "UPDATE messages SET partly = 1 WHERE seq = ?1",
+            [added.number],
+        )?;
+    }
+    Ok(Some(Message {
+        number: added.number,
+        author,
+        sent: i64::try_from(message.sent).unwrap_or(i64::MAX) as u64,
+        arrived: now,
+        late: added.late,
+        text: message.text,
+        held: false,
+        carried: false,
+        partly,
+    }))
+}
+
 /// Does what a post says. Returns the message, if it carried one that is new to us.
 fn act_on(
     db: &Connection,
@@ -737,20 +821,8 @@ fn act_on(
         other => other,
     };
     match content {
-        Content::Text(message)
-            if message.text.len() <= MAX_TEXT && message.after.len() <= MAX_AFTER =>
-        {
-            let added = add_message(db, me, author, &message, now)?;
-            return Ok(added.map(|added| Message {
-                number: added.number,
-                author,
-                sent: i64::try_from(message.sent).unwrap_or(i64::MAX) as u64,
-                arrived: now,
-                late: added.late,
-                text: message.text,
-                held: false,
-                carried: false,
-            }));
+        Content::Text(message) if fits(&message) => {
+            return show(db, me, author, message, now, false);
         }
         Content::Presence {
             endpoint,
@@ -912,6 +984,7 @@ impl Engine {
             said_cannot_send: false,
             out_of_step: false,
             newer_unread: true,
+            newer_group: false,
             had: 0,
             visible: RefCell::default(),
             undo_fails: false,
@@ -923,6 +996,7 @@ impl Engine {
         let start = |engine: &mut Self| {
             engine.start_counting_new()?;
             engine.sort_out_old_posts()?;
+            engine.read_later()?;
             engine.read_newer()?;
             engine.settle()
         };
@@ -1249,6 +1323,29 @@ impl Engine {
             && self.old_copy.is_none()
             && self.position == Some(log.tip())
             && self.is_member(self.me())
+            && log.beyond_us().is_none()
+    }
+
+    /// Whether we have been let in. A newer app may have changed the group since.
+    pub fn is_in(&self) -> bool {
+        self.is_current() || self.cannot_follow().is_some() && self.is_in_group()
+    }
+
+    /// Who changed the group in a way that only a newer version of the app understands. We may not
+    /// know who is in it now, so until we are updated, we only read.
+    pub fn cannot_follow(&self) -> Option<MemberId> {
+        self.log.as_ref().and_then(Log::beyond_us)
+    }
+
+    /// Whether an update is what it takes to join the group we were invited to.
+    pub fn cannot_join_yet(&self) -> bool {
+        self.newer_group || self.cannot_follow().is_some() && !self.is_in_group()
+    }
+
+    /// Whether removing or demoting that person would undo what they changed, and let us go on.
+    pub fn may_undo_newer(&self) -> bool {
+        let outranks = |l: &Log| l.beyond_us().is_some() && l.outranks_beyond(self.me());
+        self.is_in() && self.log.as_ref().is_some_and(outranks)
     }
 
     /// Whether we were ever let in. While joining, we have some of the log before that.
@@ -1288,6 +1385,7 @@ impl Engine {
         if self.log.is_some() {
             return Err(Error::AlreadyInCommunity);
         }
+        self.newer_group = false;
         let tx = Nested::begin(&self.db)?;
         // Nothing came of an invite we tried earlier.
         tx.execute("DELETE FROM meta WHERE name = 'joining'", [])?;
@@ -1419,6 +1517,7 @@ impl Engine {
         if invite.is_expired(self.now()) {
             return Err(Error::Expired);
         }
+        self.newer_group = false;
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, "joining", &invite.community.0)?;
         let invited = invite.expires.saturating_sub(INVITE_SECONDS);
@@ -1445,6 +1544,10 @@ impl Engine {
 
     /// Adds everyone waiting in one step. Each invite is used up in the same transaction.
     pub fn admit(&mut self, waiting: Vec<([u8; 32], Newcomer)>) -> Result<(), Error> {
+        // Only a person may decide to override that, not the app.
+        if self.cannot_follow().is_some() {
+            return Err(Error::NeedsUpdate);
+        }
         let (mut used, mut added) = (BTreeSet::new(), BTreeSet::new());
         let (mut newcomers, mut changes) = (Vec::new(), Vec::new());
         for (fingerprint, newcomer) in waiting {
@@ -1540,6 +1643,9 @@ impl Engine {
         roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
         if !log.may_add(self.me.id()) {
             return Err(InsertError::Ignored.into());
+        }
+        if !log.may_override(self.me.id(), &changes) {
+            return Err(Error::NeedsUpdate);
         }
 
         let tx = Nested::begin(&self.db)?;
@@ -1660,6 +1766,7 @@ impl Engine {
     fn why_not_current(&self) -> Error {
         match &self.log {
             None => Error::NotMember,
+            Some(_) if self.cannot_follow().is_some() => Error::NeedsUpdate,
             Some(_) if self.is_member(self.me()) || self.will_be_added_back() => Error::Behind,
             Some(_) => Error::Removed,
         }
@@ -1708,7 +1815,8 @@ impl Engine {
                      author = ?5 AND held = 0 AND EXISTS (
                          SELECT 1 FROM sent JOIN posts ON posts.id = sent.post
                          WHERE substr(message, 1, 18) = CAST(x'0100' || messages.id AS BLOB)
-                         AND body IS NOT NULL)
+                         AND body IS NOT NULL),
+                     partly
                  FROM messages
                  WHERE (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
                  ORDER BY at, turn, sent, tag LIMIT ?6",
@@ -1733,6 +1841,7 @@ impl Engine {
                         text: r.get(2)?,
                         held: r.get(3)?,
                         carried: r.get(7)?,
+                        partly: r.get(8)?,
                     })
                 },
             )?
@@ -2130,7 +2239,10 @@ impl Engine {
     pub fn step_ids(&self) -> Result<BTreeSet<HeaderId>, Error> {
         let ids: Vec<[u8; 32]> = self
             .db
-            .prepare("SELECT id FROM steps WHERE payload IS NOT NULL OR seq = 1")?
+            .prepare(
+                "SELECT id FROM steps WHERE payload IS NOT NULL OR seq = 1
+                 UNION ALL SELECT id FROM later_steps WHERE payload IS NOT NULL",
+            )?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         Ok(ids.into_iter().map(HeaderId).collect())
@@ -2195,7 +2307,10 @@ impl Engine {
     pub fn missing_steps(&self, have: &BTreeSet<HeaderId>) -> Result<Vec<HeaderId>, Error> {
         let ids: Vec<[u8; 32]> = self
             .db
-            .prepare("SELECT id FROM steps ORDER BY seq")?
+            .prepare(
+                "SELECT id FROM (SELECT 0 AS later, seq, id FROM steps
+                 UNION ALL SELECT 1, seq, id FROM later_steps) ORDER BY later, seq",
+            )?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let ids = ids.into_iter().map(HeaderId);
@@ -2219,7 +2334,10 @@ impl Engine {
         self.save_mark()?;
         Ok(self
             .db
-            .prepare_cached("SELECT signed, payload FROM steps WHERE id = ?1")?
+            .prepare_cached(
+                "SELECT signed, payload FROM steps WHERE id = ?1
+                 UNION ALL SELECT signed, payload FROM later_steps WHERE id = ?1",
+            )?
             .query_row([id.0], |r| {
                 Ok(Item::Step {
                     signed: r.get(0)?,
@@ -2365,8 +2483,19 @@ impl Engine {
     }
 
     fn receive_step(&mut self, bytes: Vec<u8>, payload: Option<Vec<u8>>) -> Result<bool, Error> {
-        let signed = SignedHeader::decode(&bytes).ok_or(Error::BadItem)?;
+        let signed = match read_step(self.log.as_ref(), &bytes).ok_or(Error::BadItem)? {
+            Step::Known(signed) => signed,
+            Step::Later(later) => return self.receive_later(&later, bytes, payload),
+            Step::Wrong(wrong) => {
+                let log = self.log.as_mut().ok_or(Error::BadItem)?;
+                return match log.refuse(&wrong, &self.check) {
+                    InsertError::Ignored => Ok(false),
+                    e => Err(e.into()),
+                };
+            }
+        };
         let id = signed.header.id();
+        let could_follow = self.cannot_follow().is_none();
         if let Some(p) = &payload {
             Payload::decode(p)?;
             if signed.header.commit != Payload::hash(p) {
@@ -2400,6 +2529,11 @@ impl Engine {
             }
             save_step(&self.db, id, &bytes, payload.as_deref())?;
             self.events.push(Event::MembersChanged);
+            // What we could not read may only count now.
+            if could_follow {
+                self.events
+                    .extend(self.cannot_follow().map(Event::CannotFollow));
+            }
         }
         self.outbox.push(Item::Step {
             signed: bytes,
@@ -2408,14 +2542,128 @@ impl Engine {
         Ok(true)
     }
 
+    /// Keeps a step that we cannot follow, and passes it on. It is read after an update. Never
+    /// means that anything can move on, so it returns false.
+    fn receive_later(
+        &mut self,
+        step: &Later,
+        bytes: Vec<u8>,
+        payload: Option<Vec<u8>>,
+    ) -> Result<bool, Error> {
+        if let Some(p) = &payload {
+            if p.len() > MAX_PAYLOAD {
+                return Err(Error::TooLarge);
+            }
+            if step.commit != Payload::hash(p) {
+                return Err(Error::BadItem);
+            }
+        }
+        if self.log.is_none() && self.community() == Some(step.id) {
+            self.newer_group = true;
+            return Err(Error::NeedsUpdate);
+        }
+        let could_follow = self.cannot_follow().is_none();
+        let log = self.log.as_mut().ok_or(Error::OutOfOrder)?;
+        let payload_size = payload.as_ref().map_or(0, Vec::len);
+        if log.has_later(step.id) {
+            let lacks =
+                "SELECT EXISTS (SELECT 1 FROM later_steps WHERE id = ?1 AND payload IS NULL)";
+            let lacks: bool = self.db.query_row(lacks, [step.id.0], |r| r.get(0))?;
+            if payload.is_none() || !lacks || !log.grow_later(step.id, payload_size) {
+                return Ok(false);
+            }
+            self.db.execute(
+                "UPDATE later_steps SET payload = ?2 WHERE id = ?1",
+                params![step.id.0, payload],
+            )?;
+        } else {
+            match log.keep_later(step, bytes.len() + payload_size, &self.check) {
+                Ok(()) => {}
+                Err(InsertError::Ignored) => return Ok(false),
+                Err(InsertError::MissingParent(_)) => return Err(Error::OutOfOrder),
+                Err(e) => return Err(e.into()),
+            }
+            self.db.execute(
+                "INSERT INTO later_steps (id, signed, payload) VALUES (?1, ?2, ?3)",
+                params![step.id.0, bytes, payload],
+            )?;
+        }
+        if could_follow {
+            self.events
+                .extend(self.cannot_follow().map(Event::CannotFollow));
+        }
+        self.outbox.push(Item::Step {
+            signed: bytes,
+            payload,
+        });
+        Ok(false)
+    }
+
+    /// Goes on with the steps that an older version of this app kept without understanding them.
+    fn read_later(&mut self) -> Result<(), Error> {
+        let kept: Vec<i64> = self
+            .db
+            .prepare("SELECT seq FROM later_steps ORDER BY seq")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for seq in kept {
+            let Some(log) = &mut self.log else {
+                return Ok(());
+            };
+            // One at a time, since together they may be large.
+            let (signed, payload): (Vec<u8>, Option<Vec<u8>>) = self.db.query_row(
+                "SELECT signed, payload FROM later_steps WHERE seq = ?1",
+                [seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let size = signed.len() + payload.as_ref().map_or(0, Vec::len);
+            let step = read_step(Some(log), &signed);
+            if let Some(Step::Later(later)) = &step
+                && log.restore_later(later, size).is_ok()
+            {
+                continue;
+            }
+            self.db
+                .execute("DELETE FROM later_steps WHERE seq = ?1", [seq])?;
+            // If it turns out to be wrong, it is as if it had only come now. An admin with an
+            // altered app may have made it so, and that must not keep anyone out of their profile.
+            if step.is_some() {
+                match self.receive_step(signed, payload) {
+                    Err(e) if e.is_storage() => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        let Some(log) = &self.log else { return Ok(()) };
+        let steps: Vec<[u8; 32]> = self
+            .db
+            .prepare("SELECT DISTINCT step FROM posts WHERE state = ?1")?
+            .query_map([AFTER_LATER], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for step in steps {
+            let Some(roster) = log.roster_at(HeaderId(step)) else {
+                continue;
+            };
+            let ours = roster.members().contains(&self.me());
+            self.db.execute(
+                "UPDATE posts SET state = ?1 WHERE state = ?2 AND step = ?3",
+                params![if ours { PENDING } else { NOT_OURS }, AFTER_LATER, step],
+            )?;
+        }
+        Ok(())
+    }
+
     fn receive_post(&mut self, id: PostId, step: HeaderId, body: Vec<u8>) -> Result<bool, Error> {
         if body.len() > MAX_BODY {
-            return Err(Error::BadItem);
+            return Err(Error::TooLarge);
         }
-        let Some(roster) = self.log.as_ref().and_then(|l| l.roster_at(step)) else {
-            return Err(Error::OutOfOrder);
+        let log = self.log.as_ref().ok_or(Error::OutOfOrder)?;
+        let state = match log.roster_at(step) {
+            Some(roster) if roster.members().contains(&self.me()) => PENDING,
+            Some(_) => NOT_OURS,
+            None if log.has_later(step) => AFTER_LATER,
+            None => return Err(Error::OutOfOrder),
         };
-        let ours = roster.members().contains(&self.me());
         // Every member passes on every post, so most arrivals are repeats. Do not write for those.
         let known: bool = self.db.query_row(
             "SELECT EXISTS (SELECT 1 FROM posts WHERE id = ?1)",
@@ -2425,7 +2673,6 @@ impl Engine {
         if known {
             return Ok(false);
         }
-        let state = if ours { PENDING } else { NOT_OURS };
         self.db.execute(
             "INSERT INTO posts (id, step, body, received, state) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id.0, step.0, body, self.date()? as i64, state],
@@ -2483,7 +2730,9 @@ impl Engine {
         if self.newer_unread {
             self.together(|e| {
                 e.start_counting_new()?;
-                e.read_newer()
+                e.read_later()?;
+                e.read_newer()?;
+                e.settle()
             })?;
             self.newer_unread = false;
         }
@@ -2791,6 +3040,10 @@ impl Engine {
                     "UPDATE posts SET newer = ?2 WHERE seq = ?1",
                     params![seq, keep],
                 )?;
+                if let Some(text) = label(&plain) {
+                    let new = show(&tx, self.me.id(), author, text, now, true)?;
+                    self.events.extend(new.map(Event::Message));
+                }
                 self.events
                     .extend(first.then_some(Event::NeedsUpdate(author)));
             }
@@ -3207,6 +3460,10 @@ impl Engine {
         let Some(log) = &self.log else {
             return Ok(false);
         };
+        // Perhaps we were added back in a step that we cannot read.
+        if self.cannot_follow().is_some() {
+            return Ok(false);
+        }
         let has_keys = self.group.is_some() || self.is_old_copy();
         if self.is_current() || self.next_move()?.is_some() || !has_keys {
             return Ok(false);

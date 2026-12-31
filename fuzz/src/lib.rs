@@ -92,8 +92,16 @@ impl Community {
         items.push(Item::Rejoin(rejoin));
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
-            variant(0, &(member.community().unwrap(), &proof, Some([7u8; 32]))),
-            variant(1, &proof),
+            variant(
+                0,
+                &(
+                    member.community().unwrap(),
+                    &proof,
+                    Some([7u8; 32]),
+                    vec![(0u8, vec![1u8, 0, 0, 0]), (9, vec![7])],
+                ),
+            ),
+            variant(1, &(&proof, vec![(0u8, vec![1u8, 0, 0, 0])])),
             variant(3, &member.step_ids().unwrap()),
             variant(5, &member.post_ids().unwrap()),
             variant(7, &member.post_ids().unwrap().first().unwrap()),

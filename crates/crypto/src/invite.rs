@@ -9,6 +9,8 @@ use tetherless_core::{HeaderId, MemberId};
 
 use crate::Error;
 
+/// Comes before the version number and a colon.
+const NAME: &str = "tetherless";
 const PREFIX: &str = "tetherless0:";
 const SECRET_DOMAIN: &[u8] = b"tetherless/invite/0\0";
 const MAX_TEXT: usize = 1024;
@@ -61,7 +63,8 @@ impl Invite {
 
     /// Whether this text could hold an invite, which must not go where others can read it.
     pub fn may_be_in(text: &str) -> bool {
-        text.contains(PREFIX)
+        text.match_indices(NAME)
+            .any(|(at, _)| version(&text[at..]).is_some())
     }
 
     /// Parses untrusted text. The caller still checks `is_expired`.
@@ -70,7 +73,12 @@ impl Invite {
         if text.len() > MAX_TEXT {
             return Err(Error::BadInvite);
         }
-        let body = text.strip_prefix(PREFIX).ok_or(Error::BadInvite)?;
+        let Some(body) = text.strip_prefix(PREFIX) else {
+            return Err(match version(text) {
+                Some(_) => Error::NewerInvite,
+                None => Error::BadInvite,
+            });
+        };
         let bytes = BASE64URL_NOPAD
             .decode(body.as_bytes())
             .map_err(|_| Error::BadInvite)?;
@@ -85,4 +93,11 @@ impl Invite {
     pub fn is_expired(&self, now: u64) -> bool {
         now >= self.expires
     }
+}
+
+/// The digits after the name, if this starts like an invite of any version.
+fn version(text: &str) -> Option<&str> {
+    let (digits, _) = text.strip_prefix(NAME)?.split_once(':')?;
+    let sound = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    sound.then_some(digits)
 }

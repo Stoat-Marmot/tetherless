@@ -53,6 +53,29 @@ const SLEPT: Duration = Duration::from_secs(5);
 /// How long each admin leaves the ones ranked above to make a repair first.
 const REPAIR_TURN: Duration = Duration::from_secs(3);
 
+/// What an app says about itself when it connects, each with a number that says what it is.
+/// Whatever we do not know is skipped, so more can be added.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct About(Vec<(u8, Vec<u8>)>);
+
+/// Goes up when apps should be able to tell that a friend's app is newer or older.
+pub const APP_VERSION: u32 = 1;
+
+impl About {
+    const VERSION: u8 = 0;
+
+    fn us() -> Self {
+        let version = APP_VERSION.to_le_bytes().to_vec();
+        Self(vec![(Self::VERSION, version)])
+    }
+
+    fn version(&self) -> Option<u32> {
+        let (_, bytes) = self.0.iter().find(|(what, _)| *what == Self::VERSION)?;
+        Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+    }
+}
+
+/// New kinds go at the end, and `FRAMES` counts them. Changing one needs a new `ALPN`.
 #[derive(Serialize, Deserialize)]
 enum Frame {
     /// From the dialler. `invite` is the fingerprint of an invite secret, never the secret.
@@ -60,10 +83,12 @@ enum Frame {
         community: HeaderId,
         proof: ConnectionProof,
         invite: Option<[u8; 32]>,
+        about: About,
     },
     /// From the listener, once it knows the dialler.
     Ready {
         proof: ConnectionProof,
+        about: About,
     },
     /// From a new person, only after the inviter has proved who they are.
     Join {
@@ -79,6 +104,20 @@ enum Frame {
 
 fn encode(frame: &Frame) -> Vec<u8> {
     postcard::to_allocvec(frame).expect("frames always encode")
+}
+
+const FRAMES: u8 = 8;
+/// Where `Frame::Item` is in the list, and how many kinds of `Item` there are.
+const ITEM: u8 = 6;
+const ITEMS: u8 = 3;
+
+/// Nothing if it is of a kind that only a newer version of the app knows.
+fn decode_frame(bytes: &[u8]) -> Result<Option<Frame>, Error> {
+    match bytes {
+        [kind, ..] if *kind >= FRAMES => Ok(None),
+        [ITEM, kind, ..] if *kind >= ITEMS => Ok(None),
+        _ => decode(bytes).map(Some),
+    }
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
@@ -120,6 +159,8 @@ struct Peer {
     too_slow: Arc<Notify>,
     since: Instant,
     monitor: Option<Monitor>,
+    /// Which version of the app they have.
+    version: Option<u32>,
 }
 
 impl Peer {
@@ -136,6 +177,7 @@ impl Peer {
             too_slow: Arc::default(),
             since: Instant::now(),
             monitor: None,
+            version: None,
         }
     }
 
@@ -283,10 +325,14 @@ impl Node {
             tokio::select! {
                 _ = &mut run => {
                     // The last thing it did may have been to let us in.
-                    if self.with(|e| e.is_current()) {
+                    if self.with(|e| e.is_in()) {
                         return Ok(());
                     }
+                    if self.with(|e| e.cannot_join_yet()) {
+                        return Err(Error::NeedsUpdate);
+                    }
                     return Err(match monitor.refusal() {
+                        Some(Refusal::NeedsUpdate) => Error::NeedsUpdate,
                         Some(Refusal::BadInvite) => Error::Refused,
                         Some(Refusal::NotNow) => Error::NotAdmitted,
                         None => Error::NoAnswer,
@@ -294,7 +340,10 @@ impl Node {
                 }
                 () = sleep(Duration::from_millis(50)) => {}
             }
-            if self.with(|e| e.is_current()) {
+            if self.with(|e| e.cannot_join_yet()) {
+                return Err(Error::NeedsUpdate);
+            }
+            if self.with(|e| e.is_in()) {
                 // The connection ends here. The dial loop makes a normal one straight away.
                 return Ok(());
             }
@@ -316,6 +365,13 @@ impl Node {
 
     pub fn connected(&self) -> BTreeSet<MemberId> {
         lock(&self.inner.links).values().map(|p| p.member).collect()
+    }
+
+    /// Which version of the app each connected member has, if they said.
+    pub fn versions(&self) -> HashMap<MemberId, u32> {
+        let links = lock(&self.inner.links);
+        let known = links.values().filter_map(|p| Some((p.member, p.version?)));
+        known.collect()
     }
 
     /// Sends a message. The time it takes to be confirmed counts from now, even if the engine is
@@ -372,15 +428,17 @@ impl Inner {
                 .identity()
                 .prove_connection(Side::Dialler, &link.channel)?,
             invite,
+            about: About::us(),
         })
     }
 
     /// Decides whether to talk to an incoming peer, before revealing who we are.
-    fn check_hello(&self, link: &Link, hello: Frame) -> Result<(MemberId, Frame, bool), Error> {
+    fn check_hello(&self, link: &Link, hello: Frame) -> Result<(Greeted, Frame), Error> {
         let Frame::Hello {
             community,
             proof,
             invite,
+            about,
         } = hello
         else {
             return Err(Error::BadItem);
@@ -400,8 +458,25 @@ impl Inner {
         let proof = engine
             .identity()
             .prove_connection(Side::Listener, &link.channel)?;
-        Ok((member, Frame::Ready { proof }, invited))
+        let ready = Frame::Ready {
+            proof,
+            about: About::us(),
+        };
+        let greeted = Greeted {
+            member,
+            invited,
+            version: about.version(),
+        };
+        Ok((greeted, ready))
     }
+}
+
+/// Who is at the other end.
+struct Greeted {
+    member: MemberId,
+    /// They have an invite of ours that works.
+    invited: bool,
+    version: Option<u32>,
 }
 
 /// Only the item that arrived is left out for whoever sent it. There may be others waiting, such as
@@ -447,14 +522,14 @@ async fn accept_loop(inner: Arc<Inner>) {
                     Err(e) if e.is_storage() => link.monitor.refuse(Refusal::NotNow),
                     _ => {}
                 }
-                let (member, ready, invited) = known?;
+                let (who, ready) = known?;
                 link.writer.write(&encode(&ready)).await?;
-                Ok::<_, Error>((link, member, invited))
+                Ok::<_, Error>((link, who))
             };
             let greeted = timeout(HANDSHAKE_WAIT, greeting).await;
             drop(permit);
-            if let Ok(Ok((link, member, invited))) = greeted {
-                run_link(inner, link, member, invited).await;
+            if let Ok(Ok((link, who))) = greeted {
+                run_link(inner, link, who).await;
             }
         });
     }
@@ -470,7 +545,7 @@ async fn dialled(
     let greeting = async {
         let hello = inner.channel_hello(&link, join.as_ref().map(|(s, _)| s.fingerprint()))?;
         link.writer.write(&encode(&hello)).await?;
-        let Frame::Ready { proof } = decode(&link.reader.read(MAX_HELLO).await?)? else {
+        let Frame::Ready { proof, about } = decode(&link.reader.read(MAX_HELLO).await?)? else {
             return Err(Error::BadItem);
         };
         let member = lock_engine(&inner.engine).verifier().check_connection(
@@ -486,10 +561,15 @@ async fn dialled(
                 .write(&encode(&Frame::Join { secret, package }))
                 .await?;
         }
-        Ok(())
+        Ok(about.version())
     };
-    if let Ok(Ok(())) = timeout(HANDSHAKE_WAIT, greeting).await {
-        run_link(inner, link, expected, false).await;
+    if let Ok(Ok(version)) = timeout(HANDSHAKE_WAIT, greeting).await {
+        let who = Greeted {
+            member: expected,
+            invited: false,
+            version,
+        };
+        run_link(inner, link, who).await;
     }
 }
 
@@ -517,10 +597,16 @@ fn add_link(links: &mut HashMap<u64, Peer>, id: u64, peer: Peer) {
     links.insert(id, peer);
 }
 
-async fn run_link(inner: Arc<Inner>, link: Link, member: MemberId, invited: bool) {
+async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
+    let Greeted {
+        member,
+        invited,
+        version,
+    } = who;
     let (queue, outgoing) = mpsc::unbounded_channel();
     let peer = Peer {
         monitor: Some(link.monitor),
+        version,
         ..Peer::new(member, queue)
     };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
@@ -646,7 +732,10 @@ async fn read_all(
     invited: bool,
 ) -> Result<(), Error> {
     loop {
-        match decode(&reader.read(MAX_FRAME).await?)? {
+        let Some(frame) = decode_frame(&reader.read(MAX_FRAME).await?)? else {
+            continue;
+        };
+        match frame {
             // We let them in, but the connection ended before they knew. Everything we have includes
             // what lets them in.
             Frame::Join { secret, .. } if lock_engine(&inner.engine).is_member(peer.member) => {
@@ -692,7 +781,8 @@ async fn read_all(
                     Ok(Some(id)) => peer.send(&Frame::Stored(id)),
                     Ok(None) => {}
                     Err(Error::OutOfOrder) => peer.behind.store(true, Ordering::Relaxed),
-                    Err(Error::Full) => {}
+                    // Neither is their fault, and what else they send may be fine.
+                    Err(Error::Full | Error::TooLarge | Error::NeedsUpdate) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -855,6 +945,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                     if !engine.is_member(peer.member) {
                         peer.refuse(match engine.invite_is_valid(&invite) {
                             Ok(false) => Refusal::BadInvite,
+                            Ok(true) if engine.cannot_follow().is_some() => Refusal::NeedsUpdate,
                             _ => Refusal::NotNow,
                         });
                         peers.remove(&link);
@@ -1174,7 +1265,7 @@ mod tests {
             }
             let mut offered = 0;
             while let Ok(frame) = sent.try_recv() {
-                if let Ok(Frame::Item(item)) = decode(&frame) {
+                if let Ok(Some(Frame::Item(item))) = decode_frame(&frame) {
                     assert_eq!(item.post_id(), Some(post));
                     offered += 1;
                 }

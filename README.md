@@ -104,7 +104,7 @@ Anything else you type is sent as a message.
 
 ### Before you rely on it
 
-**Saved formats can still change.** A newer version may not open an older profile. It leaves it unchanged, and you start a new group.
+**Saved formats can still change.** The app brings a profile from the version before up to date when it opens it. It leaves one from an earlier test version unchanged, and you start a new group.
 
 **There are no backups yet.** If you lose the profile folder or your Windows account, you lose that identity and its messages.
 

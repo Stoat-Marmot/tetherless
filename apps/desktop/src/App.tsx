@@ -58,6 +58,7 @@ function Message({ line, found }: { line: Line; found: boolean }) {
       <div className="body">
         <span className="name">{line.name}</span> <time>{times(line)}</time>
         <p dir="auto">{line.text}</p>
+        {line.partly && <span className="state">Update Tetherless to see all of this</span>}
         {line.state && <span className={`state ${line.state}`}>{STATES[line.state]}</span>}
       </div>
     </li>

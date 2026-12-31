@@ -154,6 +154,8 @@ pub struct Line {
     /// It says that it was written in the future, so one of the two clocks is wrong.
     pub clocks_differ: bool,
     pub text: String,
+    /// There is more to it, which needs a newer version.
+    pub partly: bool,
     pub state: Option<State>,
 }
 
@@ -185,11 +187,21 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     node.with(|e| {
         let me = e.me();
         let mut group = Group::In;
+        let changed;
         // What we have so far is from before we were let in.
         let joining = !e.was_let_in() && !e.is_member(me) && !e.will_be_added_back();
         let problem = if e.roster().is_none() || joining {
             group = Group::None;
             Some("You are not in a group yet.")
+        } else if let Some(who) = e.cannot_follow()
+            && (e.is_member(me) || e.will_be_added_back())
+        {
+            changed = format!(
+                "{} changed the group with a newer version of Tetherless. You can read, but not send \
+                 or invite anyone until you have it too.",
+                name(e, who)?
+            );
+            Some(changed.as_str())
         } else if e.will_be_added_back() {
             Some(
                 "The group was changed in two places at once, which left you out for now. You can \
@@ -338,6 +350,10 @@ pub fn why_not(error: &Error) -> String {
 /// What to do about it is different for each, so they must not be mixed up.
 pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
     let why = match error {
+        Error::NeedsUpdate | Error::Crypto(tetherless_crypto::Error::NewerInvite) => {
+            "This group uses a newer version of Tetherless than yours or your friend's. Once you both \
+             have the newest version, click Join again. The invite still works until it expires."
+        }
         Error::Crypto(tetherless_crypto::Error::BadInvite) | Error::Net(NetError::BadAddress) => {
             "This invite is not complete. Copy the whole invite and paste it again."
         }
@@ -388,6 +404,7 @@ pub fn chat(node: &Node, around: Option<i64>, read: i64) -> Result<Chat, Error> 
                 late: m.late,
                 clocks_differ: m.sent > m.arrived.saturating_add(CLOCKS_DIFFER),
                 text: printable(&m.text),
+                partly: m.partly,
                 state: (m.author == me).then_some(match (m.held, m.carried) {
                     (true, _) => State::Reached,
                     (false, true) => State::Waiting,

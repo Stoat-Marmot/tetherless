@@ -11,6 +11,14 @@ CREATE TABLE IF NOT EXISTS steps (
     payload BLOB
 ) STRICT;
 
+-- Steps that only a newer version of the app understands. Read after updating.
+CREATE TABLE IF NOT EXISTS later_steps (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    id      BLOB NOT NULL UNIQUE,
+    signed  BLOB NOT NULL,
+    payload BLOB
+) STRICT;
+
 -- Encrypted messages carried for others. `body` is cleared after 7 days; the ID stays so an
 -- expired message is not accepted again.
 CREATE TABLE IF NOT EXISTS posts (
@@ -56,7 +64,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 1 if it went above what was already here, until the person has been shown it. Then 2.
     late    INTEGER NOT NULL DEFAULT 0,
     -- 1 while no other message names it.
-    newest  INTEGER NOT NULL DEFAULT 1
+    newest  INTEGER NOT NULL DEFAULT 1,
+    -- 1 if this is only its label, because the rest needs a newer version of the app. See `Label`.
+    partly  INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS messages_by_id ON messages (author, id);

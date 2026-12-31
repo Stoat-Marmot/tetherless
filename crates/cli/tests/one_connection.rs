@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Contact, Engine, Error, Event, Marks, Node};
-use tetherless_core::{HeaderId, Rank};
+use tetherless_client::{Contact, Engine, Error, Event, Item, Marks, Node, node::APP_VERSION};
+use tetherless_core::{Header, HeaderId, Rank};
 use tetherless_crypto::{Identity, Side};
-use tetherless_net::{Net, Relays};
+use tetherless_net::{Link, Net, Relays};
 use tokio::time::{sleep, timeout};
 
 async fn start(relays: &RelayMap) -> (TempDir, Node) {
@@ -118,13 +118,22 @@ async fn nobody_can_answer_in_place_of_someone_else() {
     }
 }
 
-/// Says hello as an app would, and reads what comes back. The first number means `Hello`.
-async fn greet(net: &Net, to: &Contact, me: &Identity, community: HeaderId) -> bool {
+/// Says hello as an app would. The first number means `Hello`.
+async fn say_hello(net: &Net, to: &Contact, me: &Identity, community: HeaderId) -> Link {
     let mut link = net.connect(&to.endpoint, &to.relay).await.unwrap();
     let proof = me.prove_connection(Side::Dialler, &link.channel).unwrap();
-    let hello = (0u8, community, proof, None::<[u8; 32]>);
+    // The last part is what a newer app might say about itself. It is version 7, and something we
+    // do not know.
+    let about = vec![(0u8, vec![7u8, 0, 0, 0]), (200, vec![1, 2, 3])];
+    let hello = (0u8, community, proof, None::<[u8; 32]>, about);
     let hello = postcard::to_allocvec(&hello).unwrap();
     link.writer.write(&hello).await.unwrap();
+    link
+}
+
+/// Whether anything comes back.
+async fn greet(net: &Net, to: &Contact, me: &Identity, community: HeaderId) -> bool {
+    let mut link = say_hello(net, to, me, community).await;
     timeout(Duration::from_secs(10), link.reader.read(32 * 1024))
         .await
         .expect("answers or hangs up")
@@ -438,4 +447,75 @@ async fn an_app_that_was_closed_hears_of_a_removal_before_letting_anyone_in() {
     });
     assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
     assert_eq!(carol.with(|e| e.roster().unwrap().members().len()), 2);
+}
+
+/// Hanging up would cut an older app off from everything that it does understand.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_a_newer_app_sends_does_not_end_the_connection() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_b_dir, bob) = all.pop().unwrap();
+    let (_a_dir, alice) = all.pop().unwrap();
+    let id = bob.with(|e| e.me());
+    assert_eq!(alice.versions(), [(id, APP_VERSION)].into());
+    let to = contact(&alice);
+    let community = alice.with(|e| e.community()).unwrap();
+    let step = alice.with(|e| e.log_tip()).unwrap();
+    let secret = bob.with(|e| e.identity().to_secret_bytes());
+    let me = Identity::from_secret_bytes(&secret).unwrap();
+    bob.stop().await;
+    let net = Net::start([7; 32], Relays::Test(relays)).await.unwrap();
+
+    let large = postcard::to_allocvec(&(6u8, 1u8, step, vec![7u8; 40_000])).unwrap();
+    for (what, frame, stays) in [
+        ("a new kind of frame", vec![8, 1, 2], true),
+        ("a new kind of item", vec![6, 3, 9], true),
+        ("a message that is too large", large, true),
+        ("an empty frame", vec![], false),
+        ("a damaged frame", vec![7, 1], false),
+    ] {
+        let mut link = say_hello(&net, &to, &me, community).await;
+        link.reader.read(32 * 1024).await.unwrap();
+        until("it says its version", || {
+            alice.versions().get(&id) == Some(&7)
+        })
+        .await;
+        link.writer.write(&frame).await.unwrap();
+        let ended = timeout(Duration::from_secs(4), async {
+            while link.reader.read(8 << 20).await.is_ok() {}
+        });
+        assert_eq!(ended.await.is_err(), stays, "{what}");
+    }
+}
+
+/// Bob's app is older than Alice's, and she changed the group while they were connected. Eve has an
+/// old app too, and an invite to that group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_from_a_newer_app_reaches_friends_and_newcomers() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_b_dir, bob) = all.pop().unwrap();
+    let (_a_dir, alice) = all.pop().unwrap();
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    let id = alice.with(|e| e.me());
+    // Her app is as old as the others in this test, so she has to be told too.
+    alice.with(|e| {
+        let step = Header::child(e.log_tip().unwrap(), id, Vec::new(), [7; 32]).newer();
+        let signed = e.identity().sign_header(step).unwrap().encode();
+        let payload = None;
+        e.receive(Item::Step { signed, payload }).unwrap();
+    });
+    until("Bob hears of it", || {
+        bob.with(|e| e.cannot_follow()) == Some(id)
+    })
+    .await;
+    let refused = bob.send("hello").unwrap_err();
+    assert!(matches!(refused, Error::NeedsUpdate), "{refused}");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(alice.connected().len(), 1, "still connected");
+
+    let (_e_dir, eve) = start(&relays).await;
+    let answer = eve.join(&invite).await;
+    assert!(matches!(answer, Err(Error::NeedsUpdate)), "{answer:?}");
+    assert_eq!(alice.with(|e| e.unused_invites()).unwrap().len(), 1);
 }

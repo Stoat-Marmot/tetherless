@@ -14,6 +14,7 @@
     late: false,
     clocks_differ: false,
     text: `message ${number}`,
+    partly: false,
     state: null,
     ...more,
   });

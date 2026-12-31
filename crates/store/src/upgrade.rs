@@ -1,0 +1,198 @@
+//! Brings profiles from older versions of the app up to date.
+//!
+//! Each upgrade is one transaction, with the new format number in it. So if the power goes, or the
+//! disk is full, the profile is as it was and the older version can still open it.
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::Error;
+
+/// How long a public key and a signature are in the log. There is only one kind so far.
+const KEY: usize = 1312;
+const SIGNATURE: usize = 2420;
+
+/// Format 3 says how long the header of each step is, and marks messages that we can only show in
+/// part.
+pub fn from_2(db: &mut Connection) -> Result<(), Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    change_2(&tx)?;
+    Ok(tx.commit()?)
+}
+
+fn change_2(tx: &Connection) -> Result<(), Error> {
+    // The older version may have been cut off at its very first start, before it made these.
+    let has = |table: &str| {
+        let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+        tx.query_row(count, [table], |r| r.get::<_, i64>(0))
+    };
+    if has("messages")? > 0 {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN partly INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if has("steps")? > 0 {
+        let numbers: Vec<i64> = tx
+            .prepare("SELECT seq FROM steps")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut read = tx.prepare("SELECT signed FROM steps WHERE seq = ?1")?;
+        let mut write = tx.prepare("UPDATE steps SET signed = ?2 WHERE seq = ?1")?;
+        for number in numbers {
+            let old: Vec<u8> = read.query_row([number], |r| r.get(0))?;
+            let new = with_length(&old).ok_or(Error::Upgrade)?;
+            write.execute((number, new))?;
+        }
+    }
+    Ok(tx.pragma_update(None, "user_version", 3)?)
+}
+
+/// Puts the length of the header in front. What was signed stays the same, byte for byte.
+fn with_length(signed: &[u8]) -> Option<Vec<u8>> {
+    let length = |n: usize| postcard::to_allocvec(&n).ok();
+    let (key, signature) = (length(KEY)?, length(SIGNATURE)?);
+    let header = signed
+        .len()
+        .checked_sub(key.len() + KEY + signature.len() + SIGNATURE)?;
+    let after = &signed[header..];
+    let sound = after.starts_with(&key) && after[key.len() + KEY..].starts_with(&signature);
+    let mut new = sound.then(|| length(header))??;
+    new.extend(signed);
+    Some(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{DATABASE, KEY as KEY_FILE, NEW_DATABASE, Profile, connect, key, open};
+
+    const HEADER: [u8; 300] = [5; 300];
+
+    /// As they were: a header, then a key and a signature, each with its length.
+    fn old_step() -> Vec<u8> {
+        let rest = postcard::to_allocvec(&(vec![1u8; KEY], vec![2u8; SIGNATURE])).unwrap();
+        [&HEADER[..], &rest].concat()
+    }
+
+    /// Makes a profile what version 2 of the format had.
+    fn undo(db: &Connection, step: &[u8]) {
+        db.execute("DELETE FROM steps", []).unwrap();
+        for id in 0..50 {
+            db.execute(
+                "INSERT INTO steps (id, signed) VALUES (?1, ?2)",
+                ([id; 32], step),
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            "ALTER TABLE messages DROP COLUMN partly; DROP TABLE later_steps;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+
+    fn old_profile(step: &[u8]) -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        undo(&open(dir.path(), Some("p")).unwrap(), step);
+        dir
+    }
+
+    fn assert_up_to_date(folder: &Path, passphrase: &str) {
+        let new = [&[172, 2][..], &old_step()].concat();
+        for _ in 0..2 {
+            let db = open(folder, Some(passphrase)).unwrap();
+            let format: i64 = db
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(format, 3);
+            let count = "SELECT count(*) FROM steps WHERE signed = ?1";
+            let right: i64 = db.query_row(count, [&new], |r| r.get(0)).unwrap();
+            assert_eq!(right, 50);
+            db.execute_batch("SELECT partly FROM messages; SELECT id FROM later_steps")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_older_profile_is_brought_up_to_date() {
+        assert_up_to_date(old_profile(&old_step()).path(), "p");
+    }
+
+    /// Part of the change is on the disk already, but the end never came.
+    #[test]
+    fn an_upgrade_that_was_cut_off_starts_again() {
+        let dir = old_profile(&old_step());
+        let key = key::unlock(&fs::read(dir.path().join(KEY_FILE)).unwrap(), Some("p")).unwrap();
+        let before = fs::read(dir.path().join(DATABASE)).unwrap();
+        let mut db = connect(dir.path(), DATABASE, &key, false).unwrap();
+        // Writes each page at once, as it would with a large profile.
+        db.execute_batch("PRAGMA cache_size = 1; PRAGMA cache_spill = 1")
+            .unwrap();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        change_2(&tx).unwrap();
+        let cut_off = tempfile::tempdir().unwrap();
+        for name in [DATABASE, "profile.db-journal", KEY_FILE] {
+            fs::copy(dir.path().join(name), cut_off.path().join(name)).unwrap();
+        }
+        drop(tx);
+        let half = fs::read(cut_off.path().join(DATABASE)).unwrap();
+        assert!(half != before, "nothing was written yet");
+        assert_up_to_date(cut_off.path(), "p");
+    }
+
+    /// The older version must still be able to open it.
+    #[test]
+    fn an_upgrade_that_fails_changes_nothing() {
+        let mut odd = old_step();
+        odd[HEADER.len()] ^= 1;
+        for step in [odd, vec![1, 2, 3]] {
+            let dir = old_profile(&step);
+            let before = fs::read(dir.path().join(DATABASE)).unwrap();
+            for _ in 0..2 {
+                let opened = open(dir.path(), Some("p"));
+                assert!(matches!(opened, Err(Error::Upgrade)));
+            }
+            assert!(before == fs::read(dir.path().join(DATABASE)).unwrap());
+        }
+    }
+
+    /// It wrote the number of its format first, and then made its tables one by one.
+    #[test]
+    fn a_profile_that_was_cut_off_at_its_first_start_is_finished() {
+        let table = "CREATE TABLE steps (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE,
+                     signed BLOB NOT NULL, payload BLOB)";
+        for tables in ["", table] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, sealed) = key::create(Some("p")).unwrap();
+            crate::save_key(dir.path(), &sealed).unwrap();
+            let db = connect(dir.path(), DATABASE, &key, true).unwrap();
+            db.pragma_update(None, "user_version", 2).unwrap();
+            db.execute_batch(tables).unwrap();
+            drop(db);
+            let db = open(dir.path(), Some("p")).unwrap();
+            db.execute_batch("SELECT partly FROM messages; SELECT id FROM later_steps")
+                .unwrap();
+        }
+    }
+
+    /// The older version saved the new key, and was closed before the database took its place.
+    #[test]
+    fn a_passphrase_change_from_before_the_update_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path(), Some("p")).unwrap());
+        let profile = Profile::claim(dir.path()).unwrap();
+        profile.change_passphrase(Some("p"), Some("new")).unwrap();
+        drop(profile);
+        let key = fs::read(dir.path().join(KEY_FILE)).unwrap();
+        let key = key::unlock(&key, Some("new")).unwrap();
+        undo(
+            &connect(dir.path(), NEW_DATABASE, &key, false).unwrap(),
+            &old_step(),
+        );
+        assert_up_to_date(dir.path(), "new");
+        assert!(!dir.path().join(NEW_DATABASE).exists());
+    }
+}

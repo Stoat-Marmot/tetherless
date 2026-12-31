@@ -86,7 +86,7 @@ async fn classical_only_peer_is_refused() {
             .unwrap();
         let addr = addr.clone();
         let dial = tokio::spawn(async move {
-            let conn = client.connect(addr, b"tetherless/1").await.ok()?;
+            let conn = client.connect(addr, b"tetherless/2").await.ok()?;
             let (mut send, recv) = conn.open_bi().await.ok()?;
             send.write_all(b"hello").await.ok()?;
             Some((client, conn, send, recv))

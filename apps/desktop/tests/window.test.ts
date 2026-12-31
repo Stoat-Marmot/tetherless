@@ -92,6 +92,15 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(JUMP), null);
   });
 
+  page("a message says that an update shows the rest of it", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get("app.add(1, { text: 'Poll: pizza?', partly: true })");
+    await p.until(on(301));
+    const text = (n: number) => p.get(`document.querySelector("[data-number='${n}']").innerText`);
+    assert.match(await text(301), /Poll: pizza\?\s+Update Tetherless to see all of this/);
+    assert.doesNotMatch(await text(300), /Update/);
+  });
+
   page("what they missed is not hidden by a live message that came first", {}, async (p) => {
     await p.until(AT_END);
     await p.get("app.add(1)");

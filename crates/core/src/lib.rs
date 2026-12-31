@@ -4,6 +4,6 @@ pub mod header;
 pub mod log;
 pub mod roster;
 
-pub use header::{Change, Header, HeaderId, MemberId, SignatureCheck, SignedHeader};
+pub use header::{Change, Header, HeaderId, Later, MemberId, SignatureCheck, SignedHeader, Step};
 pub use log::{InsertError, Log};
 pub use roster::{Denied, Rank, Roster};

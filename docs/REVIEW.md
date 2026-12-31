@@ -8,6 +8,7 @@ Tests written by the person who wrote the code share that person's blind spots. 
 |---|---|
 | **Runs twice** | Two windows, two copies, the same item twice, the same button pressed twice |
 | **Is old** | An old profile, an old message, an app that has been offline for weeks |
+| **Is from a newer version** | A message, a step, an invite, a profile or a kind of request that this version has never heard of. Is it kept, passed on and explained, and is it read after the update? |
 | **Is huge** | Thousands of messages, 2,000 steps, 15 people, the largest item allowed |
 | **Arrives late** | Out of order, only partly, or never. What tells the user? |
 | **Stops halfway** | Killed, a panic, or a full disk, between any two lines. What is saved, and what was already sent? |
@@ -255,3 +256,19 @@ Fix it, add a test, and add a line here.
 | Minimised while it grew, the window came back at the size it had reached | Minimise, close and click away while something moves |
 | If the chat could not be read right after the right passphrase, the window was empty and did not say why | Make each request fail once |
 | The chat could show in the small window for a moment, before it grew | Two things at once |
+| A step or message of a kind that only a newer app knows made older apps hang up, without saying why | Is from a newer version |
+| Older apps threw away changes to the group that they did not understand, and called what came after them damaged | Is from a newer version |
+| Someone joining through an app that needed an update was told to wait a moment and try again | Fails quietly |
+| A new kind of message left nothing in the chat of an older app, and came up as late after the update | Is from a newer version |
+| A passphrase change that was cut off just before an update would have locked the profile for good | Stops halfway |
+| Nonsense from an admin that was kept for an update would have stopped every profile opening after it | Is hostile |
+| A newer step on the losing side of a split was not noticed, so an older app went on alone | Arrives late |
+| What followed an ignored step from a newer version was asked for again every minute | Runs twice |
+| A step from a newer version on top of an ignored one was never kept, and nobody was told | Arrives late |
+| One admin could fill 1 GB of everyone's disk with steps that nobody understands, all read into memory at each start | Is huge |
+| Any change by the owner undid one from a newer version, even a removal, without a warning | Is from a newer version |
+| A step that a later version may let members make would have made older apps hang up | Is from a newer version |
+| After one invite to a group from a newer version, joining any other failed until a restart | Runs twice |
+| A profile that was cut off at its very first start could not be upgraded | Stops halfway |
+| A step just under the size limit was over it after the upgrade | Is huge |
+| After a restart, the terminal no longer said that an update was needed | Fails quietly |

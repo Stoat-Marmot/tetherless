@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use iroh::{RelayMap, RelayUrl, test_utils::run_relay_server};
 use tempfile::TempDir;
-use tetherless_client::{Engine, Marks, Node};
+use tetherless_client::{Engine, Item, Marks, Node};
+use tetherless_core::header::Header;
 use tetherless_net::Relays;
 use tokio::{
     io::{
@@ -250,6 +251,38 @@ async fn connects_even_if_old_data_cannot_be_deleted() {
     a.see("could not be deleted").await;
     a.until("/invite", |answer| !answer.contains("not connected"))
         .await;
+}
+
+/// The change came while the app ran before, so there is no event to show this time. The owner is
+/// also told how to go on without it, and what that undoes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_from_a_newer_app_is_explained_at_every_start() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&map).await;
+    let (mut b, bob) = Client::new(&map).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    a.type_in(&format!("/admins {bob}")).await;
+    b.until("/members", |answer| answer.contains("admin")).await;
+    a.stop().await;
+    b.stop().await;
+    let open = |c: &Client| {
+        let marks = Marks::Folder(c.dir.path().join("marks"));
+        Engine::open_with(c.dir.path(), None, marks).unwrap()
+    };
+    let (mut alice, bob) = (open(&a), open(&b));
+    let step = Header::child(alice.log_tip().unwrap(), bob.me(), Vec::new(), [7; 32]).newer();
+    let signed = bob.identity().sign_header(step).unwrap().encode();
+    let payload = None;
+    alice.receive(Item::Step { signed, payload }).unwrap();
+    drop((alice, bob));
+    for _ in 0..2 {
+        a.open().await;
+        let text = a.see("with a newer version").await;
+        assert!(text.contains("removing them"), "{text}");
+        a.stop().await;
+    }
 }
 
 /// The window calls nothing new that the terminal has shown. A full disk must not hide the history.

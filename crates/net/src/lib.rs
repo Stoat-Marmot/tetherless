@@ -15,7 +15,7 @@ use rustls::{
 };
 use tokio::time::timeout;
 
-const ALPN: &[u8] = b"tetherless/1";
+const ALPN: &[u8] = b"tetherless/2";
 const CHANNEL_LABEL: &[u8] = b"tetherless/identity/0";
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 
@@ -226,6 +226,8 @@ pub enum Refusal {
     BadInvite = 1,
     /// It still works, but something went wrong on our side.
     NotNow = 2,
+    /// One of the two apps is too old for this group.
+    NeedsUpdate = 3,
 }
 
 impl Monitor {
@@ -239,7 +241,7 @@ impl Monitor {
         let Some(ConnectionError::ApplicationClosed(why)) = self.0.close_reason() else {
             return None;
         };
-        let all = [Refusal::BadInvite, Refusal::NotNow];
+        let all = [Refusal::BadInvite, Refusal::NotNow, Refusal::NeedsUpdate];
         all.into_iter()
             .find(|r| why.error_code == (*r as u32).into())
     }
