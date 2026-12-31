@@ -687,6 +687,12 @@ async fn make_group(app: State<'_, App>) -> Result<(), String> {
     Ok(())
 }
 
+/// Deletes what is left of the group they were removed from.
+#[tauri::command]
+async fn delete_group(app: State<'_, App>) -> Result<(), String> {
+    app.with(|node| node.with(|e| e.delete_group())).await
+}
+
 /// Makes an invite and copies it.
 #[tauri::command]
 async fn invite(app: State<'_, App>) -> Result<view::Made, String> {
@@ -1469,6 +1475,7 @@ fn main() {
             send,
             unsent,
             close,
+            delete_group,
             make_group,
             invite,
             copy_invite,

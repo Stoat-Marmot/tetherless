@@ -1,19 +1,19 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { type Home, join, makeGroup, stopJoining } from "./api";
+import { deleteGroup, type Home, join, makeGroup, stopJoining } from "./api";
 import { OwnerWarning } from "./Lock";
+import { day } from "./words";
 
-type Step = "start" | "sure" | "join" | "joining";
+type Step = "start" | "sure" | "delete" | "join" | "joining";
 
-/** What someone sees while they are in no group, and when they come back with a new invite. */
-export function Start({ home, failed, done, back }: {
+/** What someone sees while they are in no group, also after they were removed from one. */
+export function Start({ home, failed, done }: {
   home: Home;
   failed: string;
-  /** They made a group or are in one. */
+  /** They made a group or are in one, or what was left of the old one is gone. */
   done: () => void;
-  /** Leaves this again, if they were in a group before. */
-  back?: () => void;
 }) {
-  const [step, setStep] = useState<Step>(back ? "join" : "start");
+  const removed = home.group === "removed";
+  const [step, setStep] = useState<Step>("start");
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,12 +30,12 @@ export function Start({ home, failed, done, back }: {
     setStep(to);
   }
 
-  async function make() {
+  async function run(work: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await makeGroup();
+      await work();
       done();
     } catch (why) {
       setError(`${why}`);
@@ -68,17 +68,57 @@ export function Start({ home, failed, done, back }: {
   const steps: Record<Step, () => ReactNode> = {
     start: () => (
       <>
-        <h1>Welcome to Tetherless</h1>
-        <p className="soft">You are not in a group yet.</p>
+        {removed ? (
+          <>
+            <h1>You were removed from the group</h1>
+            <p className="soft">
+              Its messages are hidden, and will be deleted from this PC
+              {home.deletes_at !== null && ` on ${day(home.deletes_at)}`}. If you are let back in before then, you get
+              them back.
+            </p>
+          </>
+        ) : (
+          <>
+            <h1>Welcome to Tetherless</h1>
+            <p className="soft">You are not in a group yet.</p>
+          </>
+        )}
         {problem}
         <button className="pick" autoFocus onClick={() => go("join")}>
           <b>Join a group</b>
-          <span className="soft">A friend sent you an invite.</span>
+          <span className="soft">{removed ? "Come back with a new invite. You keep your old messages." : "A friend sent you an invite."}</span>
         </button>
-        <button className="pick" onClick={() => go("sure")}>
+        <button className="pick" onClick={() => go(removed ? "delete" : "sure")}>
           <b>Make a group</b>
-          <span className="soft">You become its owner and invite your friends.</span>
+          <span className="soft">
+            {removed ? "Delete the old messages first." : "You become its owner and invite your friends."}
+          </span>
         </button>
+        {removed && (
+          <div className="row">
+            <button className="plain" onClick={() => go("delete")}>
+              Delete now
+            </button>
+          </div>
+        )}
+      </>
+    ),
+    delete: () => (
+      <>
+        <h1>Delete the old messages now?</h1>
+        <p>Everything from the group you were removed from is deleted from this PC. This cannot be undone.</p>
+        <p className="soft">
+          You stay the same person, so they can still invite you back. After this, you can also make or join another group.
+        </p>
+        {problem}
+        <div className="row">
+          <button className="main" onClick={() => void run(deleteGroup)}>
+            Delete now
+          </button>
+          <button className="plain" autoFocus onClick={() => go("start")}>
+            Back
+          </button>
+        </div>
       </>
     ),
     sure: () => (
@@ -89,7 +129,7 @@ export function Start({ home, failed, done, back }: {
         <p className="soft">If a friend already has a group, go back and choose Join a group instead.</p>
         {problem}
         <div className="row">
-          <button className="main" autoFocus onClick={() => void make()}>
+          <button className="main" autoFocus onClick={() => void run(makeGroup)}>
             Make the group
           </button>
           <button className="plain" onClick={() => go("start")}>
@@ -122,7 +162,7 @@ export function Start({ home, failed, done, back }: {
         {!home.on_relay && <p className="soft">You are not connected to a relay yet, and joining needs one.</p>}
         <div className="row">
           <button className="main">Join</button>
-          <button type="button" className="plain" onClick={() => (back ? back() : go("start"))}>
+          <button type="button" className="plain" onClick={() => go("start")}>
             Back
           </button>
         </div>

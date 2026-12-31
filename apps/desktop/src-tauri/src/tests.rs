@@ -161,7 +161,7 @@ async fn two_windows_chat() {
         "it arrived there when it was written"
     );
 
-    // Removed: they can still read, but the box to write in goes away.
+    // Removed: the page gets nothing from the group any more.
     a.with(|e| e.remove(bob)).unwrap();
     until("b is told", || !home(&b).unwrap().can_write).await;
     assert!(
@@ -171,7 +171,9 @@ async fn two_windows_chat() {
             .unwrap()
             .contains("no longer in this group")
     );
-    assert_eq!(texts(&b).len(), 4);
+    assert!(texts(&b).is_empty());
+    let out = home(&b).unwrap();
+    assert!(out.people.is_empty() && out.deletes_at.is_some());
     a.stop().await;
     b.stop().await;
 }
@@ -339,10 +341,28 @@ async fn inviting_and_joining() {
     assert_eq!((after.invites.len(), after.cancelled), (0, 1));
     a.with(|e| e.saw_cancelled()).unwrap();
     assert_eq!(home(&a).unwrap().cancelled, 0);
+    a.send("just before").unwrap();
     until("b is told", || home(&b).unwrap().group == Group::Removed).await;
+    assert_eq!(notify::unread(&b).unwrap(), notify::Unread::default());
     let (_, text) = view::invite(&a).unwrap();
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
-    assert_eq!(home(&b).unwrap().group, Group::In);
+    let back = home(&b).unwrap();
+    assert_eq!((back.group, back.deletes_at), (Group::In, None));
+
+    // The same, after they deleted what they had.
+    a.with(|e| e.remove(bob)).unwrap();
+    until("b is told again", || {
+        home(&b).unwrap().group == Group::Removed
+    })
+    .await;
+    b.with(|e| e.delete_group()).unwrap();
+    assert_eq!(home(&b).unwrap().group, Group::None);
+    until("b hangs up", || b.connected().is_empty()).await;
+    let (_, text) = view::invite(&a).unwrap();
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("a sees them again", || home(&a).unwrap().people.len() == 2).await;
+    a.send("hello again").unwrap();
+    until("it arrives", || texts(&b) == ["hello again"]).await;
     a.stop().await;
     b.stop().await;
 }
@@ -485,6 +505,7 @@ fn the_window_may_do_very_little() {
             "allow-send",
             "allow-unsent",
             "allow-close",
+            "allow-delete-group",
             "allow-make-group",
             "allow-invite",
             "allow-copy-invite",

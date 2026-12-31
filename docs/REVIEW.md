@@ -288,3 +288,5 @@ Fix it, add a test, and add a line here.
 | Someone invited to a group that an older version had repaired was listed as a member, but never got in and was not told why | Is from an older version |
 | On Linux, a profile that was just closed could still seem to be open for a moment, if the app was starting another program just then | Two things at once |
 | Two profiles that were the first to open at the same moment could fail, because SQLite said it was ready before its encryption was. No test shows it each time | Run it many times |
+| Right after joining, a check that waits for someone who is coming back also kept a removed person's chat from being deleted on time | Two things at once |
+| A test looked at a box in the moment between the browser closing it and the page opening it again, and failed at random | Run it many times |

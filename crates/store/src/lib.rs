@@ -95,6 +95,21 @@ pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+/// Empties every table except one. What was in them is overwritten. The database goes on numbering
+/// messages where it was.
+pub fn empty_all_but(db: &Connection, keep: &str) -> Result<(), Error> {
+    let find = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+                AND name != 'openmls_sqlite_storage_migrations' AND name != ?1";
+    let mut find = db.prepare(find)?;
+    let tables: Vec<String> = find
+        .query_map([keep], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for table in tables {
+        db.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    Ok(())
+}
+
 /// Opens a profile, creating it if the folder has none.
 pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error> {
     fs::create_dir_all(folder)?;

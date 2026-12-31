@@ -155,7 +155,7 @@ export async function start(place?: string) {
           await sleep(25);
         }
       }
-      await until(`document.querySelector("li[data-number]") && (${setup.group !== "none" && !setup.asks} || document.querySelector(".start"))`);
+      await until(`document.querySelector("${setup.group || setup.asks ? ".start" : "li[data-number]"}")`);
       return {
         get,
         until,

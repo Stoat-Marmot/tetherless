@@ -415,6 +415,10 @@ impl Inner {
         let mut engine = lock_engine(&self.engine);
         send_new(&mut engine, &lock(&self.links), from);
         for event in engine.take_events() {
+            if event == Event::Deleted {
+                // We have nothing to do with these people any more.
+                lock(&self.links).clear();
+            }
             // Nobody listening is fine. Everything is in the database.
             let _ = self.events.send(event);
         }

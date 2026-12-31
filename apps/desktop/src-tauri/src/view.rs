@@ -43,6 +43,8 @@ pub struct Home {
     pub cancelled: u64,
     /// Other people's messages that they have not read. Not counted while they look at the chat.
     pub unread: u64,
+    /// When the chat of the group they were removed from is deleted, in seconds since 1970.
+    pub deletes_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -62,7 +64,8 @@ pub enum Group {
     Unknown,
     None,
     In,
-    /// They were removed, and can come back with a new invite.
+    /// They were removed. The chat is hidden, and deleted at `Home::deletes_at`. Until then, they get
+    /// it back if they are let in again.
     Removed,
 }
 
@@ -235,7 +238,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                  read, but not send until the app of an admin who is online adds you back. That \
                  happens by itself.",
             )
-        } else if !e.is_member(me) {
+        } else if e.is_removed() {
             group = Group::Removed;
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if e.is_old_copy() {
@@ -277,7 +280,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         let mut people = Vec::new();
         let inviters = e.inviters();
-        if let Some(roster) = e.roster() {
+        // The page gets nothing about a group they were removed from.
+        if let Some(roster) = e.roster().filter(|_| group != Group::Removed) {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
             for id in ids {
@@ -330,6 +334,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             on_relay,
             people,
             unread: 0,
+            deletes_at: e.deletes_at()?,
         })
     })
 }
@@ -476,7 +481,8 @@ pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
             "This invite uses a relay that this app does not trust, so it cannot be used."
         }
         Error::AlreadyInCommunity => {
-            "This invite is for a different group. For now, the app can only be in one."
+            "This invite is for a different group. For now, the app can only be in one. If you were \
+             removed from the other one, go back and choose Delete now first."
         }
         other => return why_not(other),
     };
@@ -491,6 +497,12 @@ pub fn chat(node: &Node, around: Option<i64>, read: i64) -> Result<Chat, Error> 
     node.with(|e| {
         let me = e.me();
         let read = read.max(e.read()?);
+        if e.is_removed() {
+            return Ok(Chat {
+                read,
+                ..Chat::default()
+            });
+        }
         let found = e.page(around, PAGE, PAGE)?;
         let lines = found.messages.into_iter().map(|m| {
             Ok(Line {

@@ -179,7 +179,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - A new person sends the invite secret only after the inviter has proved who they are.
 - Each side of a connection signs a secret exported from that connection's TLS session, which ties the person to the connection.
 - Contacts are verified by comparing a 60-digit safety number.
-- Someone who was removed can be invited back with the same profile. They keep their history and safety number. They cannot read what was sent while they were out, unless a member missed one of those messages and its author sends it again.
+- Someone who was removed can be invited back with the same profile. Within 7 days they also get back their history and the safety numbers they checked. They cannot read what was sent while they were out, unless a member missed one of those messages and its author sends it again.
 - If the inviter has not heard about a change that outranks theirs, the invite is on the losing side of a split and does not count, so the new person needs another one.
 
 ## Storage
@@ -190,6 +190,8 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
+- 7 days after an app learns that its person was removed, it deletes the messages, members, contacts and keys of that group. It keeps the identity, the settings, and the counts that stop a key from being used twice. If they are let back in before that, or the removal is undone, nothing is deleted. It waits so that a removal by mistake, or by a bad admin, does not cost anyone their history.
+- If a removal is undone only after that, the others see them as a member, but their app no longer knows the group. An admin has to remove them once more and send a new invite.
 
 ### Noticing an old copy
 Message keys must never be used twice, which an old copy of a profile could do.
@@ -206,7 +208,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - An invite is copied for you. Windows is told to keep it out of its clipboard history and not to send it to your other devices. Its text never goes to the page inside the window, and is forgotten once you click Done.
 - Unused invites are listed with when they end and a button to cancel each. If they were cancelled because the group changed, the window says so.
 - Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
-- Someone who was removed keeps their history, and gets a button to use a new invite.
+- Someone who was removed no longer sees the chat or the members. They get the page for joining or making a group, which says when the chat will be deleted, with a button to delete it now. To make or join another group, they have to delete it first.
 
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.

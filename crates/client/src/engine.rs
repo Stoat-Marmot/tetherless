@@ -240,6 +240,8 @@ pub enum Event {
     StatusChanged,
     Joined,
     Removed,
+    /// Everything from the group we were removed from is gone. See `Engine::delete_group`.
+    Deleted,
     MembersChanged,
     /// This person sent something that only a newer version of the app understands. Reported for the
     /// first one.
@@ -378,6 +380,8 @@ pub struct Engine {
     /// The group we were asked to join was made by a newer version, so we cannot read even its
     /// start.
     newer_group: bool,
+    /// When we last asked to join.
+    asked_to_join: Option<Instant>,
     /// The last message there was when this opened. Older profiles do not say what has been read, so
     /// everything up to this counts as read until that is saved.
     had: i64,
@@ -446,6 +450,19 @@ const PLACE: &str = "place";
 
 /// How many unused invites were cancelled because the group changed, until the person knows.
 const CANCELLED: &str = "cancelled";
+/// When we learned that we were removed from the group, for as long as we are out of it.
+const REMOVED: &str = "removed";
+/// How long what we have from a group is kept after that. The removal may be undone, or have been a
+/// bad admin's.
+const KEEP_AFTER_REMOVAL: u64 = 7 * 24 * 60 * 60;
+/// Someone may be coming back with a new invite right now, and needs what we have for that.
+const JOINING: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// What is not about a group, or stops us from using a key or a message number twice. Everything else
+/// goes when a group is deleted, so what is added later does too, unless it is named here.
+const NOT_GROUP: [&str; 10] = [
+    "identity", "endpoint", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS,
+    PLACE,
+];
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -988,6 +1005,7 @@ impl Engine {
             out_of_step: false,
             newer_unread: true,
             newer_group: false,
+            asked_to_join: None,
             had: 0,
             visible: RefCell::default(),
             undo_fails: false,
@@ -1568,6 +1586,7 @@ impl Engine {
         set_meta(&tx, INVITED, &invited.to_le_bytes())?;
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
+        self.asked_to_join = Some(Instant::now());
         Ok(package)
     }
 
@@ -2780,7 +2799,75 @@ impl Engine {
         self.read_far()?;
         self.ask_for_missing()?;
         self.send_again()?;
-        self.ask_to_rejoin()
+        self.ask_to_rejoin()?;
+        self.note_removal()
+    }
+
+    /// Whether we were in the group and are not any more. Someone who was only left out by a split is
+    /// not removed.
+    pub fn is_removed(&self) -> bool {
+        self.log.is_some()
+            && self.was_let_in()
+            && !self.is_member(self.me())
+            && !self.will_be_added_back()
+    }
+
+    /// Notes since when we are out of the group, or that we are back.
+    fn note_removal(&mut self) -> Result<(), Error> {
+        if !self.is_removed() {
+            self.asked_to_join = None;
+        }
+        let noted = meta_number(&self.db, REMOVED)?.is_some();
+        if self.is_removed() && !noted {
+            set_meta(&self.db, REMOVED, &self.date()?.to_le_bytes())?;
+        } else if !self.is_removed() && noted {
+            self.db
+                .execute("DELETE FROM meta WHERE name = ?1", [REMOVED])?;
+        }
+        Ok(())
+    }
+
+    /// When everything from the group we were removed from will be deleted, in seconds since 1970.
+    pub fn deletes_at(&self) -> Result<Option<u64>, Error> {
+        if !self.is_removed() {
+            return Ok(None);
+        }
+        let since = meta_number(&self.db, REMOVED)?.unwrap_or(self.date()?);
+        Ok(Some(since.saturating_add(KEEP_AFTER_REMOVAL)))
+    }
+
+    /// Deletes everything from the group we were removed from: its messages, members and keys. We stay
+    /// the same person, so we can be invited back, and are free to join or make another group.
+    pub fn delete_group(&mut self) -> Result<(), Error> {
+        self.together(|engine| {
+            // They may have been let back in while they were asked.
+            if !engine.is_removed() {
+                return Err(Error::Behind);
+            }
+            let tx = Nested::begin(&engine.db)?;
+            tetherless_store::empty_all_but(&tx, "meta")?;
+            let names: Vec<String> = tx
+                .prepare("SELECT name FROM meta")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for name in names.iter().filter(|n| !NOT_GROUP.contains(&n.as_str())) {
+                tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
+            }
+            Ok(tx.commit()?)
+        })?;
+        (self.log, self.group, self.position) = (None, None, None);
+        *self.visible.borrow_mut() = Default::default();
+        self.broken.clear();
+        self.rejoins.clear();
+        self.adding_back.clear();
+        self.found_far.clear();
+        self.refused.clear();
+        self.outbox.clear();
+        self.timings = Timings::default();
+        (self.answering, self.compare_again) = (false, false);
+        self.asked_to_join = None;
+        self.events.push(Event::Deleted);
+        Ok(())
     }
 
     /// Does what was put off to limit its cost. Call this every second or so.
@@ -3684,6 +3771,11 @@ impl Engine {
         if was_ahead || now > meta_number(&self.db, LATEST)?.unwrap_or(0) {
             set_meta(&self.db, LATEST, &now.to_le_bytes())?;
         }
+        self.note_removal()?;
+        let joining = self.asked_to_join.is_some_and(|at| at.elapsed() < JOINING);
+        if !joining && self.deletes_at()?.is_some_and(|at| at <= now) {
+            self.delete_group()?;
+        }
         // We can no longer look for these, so ask for them instead.
         self.db.execute(
             "UPDATE posts SET state = ?1 WHERE state = ?2 AND received < ?3",
@@ -3737,7 +3829,8 @@ impl Engine {
             [now as i64, (now + INVITE_SECONDS) as i64],
             |r| r.get(0),
         )?;
-        let later = later || self.date()? > now;
+        let removed = meta_number(&self.db, REMOVED)?.unwrap_or(0);
+        let later = later || self.date()? > now || removed > now;
         let noticed = meta_number(&self.db, CLOCK_BACK)?;
         match noticed {
             Some(_) if !later => {
@@ -3775,6 +3868,10 @@ impl Engine {
             "UPDATE invites SET expires = ?1 WHERE expires > ?1",
             [invites],
         )?;
+        let now = now as u64;
+        if meta_number(&self.db, REMOVED)?.is_some_and(|at| at > now) {
+            set_meta(&self.db, REMOVED, &now.to_le_bytes())?;
+        }
         Ok(())
     }
 

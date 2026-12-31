@@ -127,10 +127,8 @@ export function App() {
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
-  /** They were removed, and want to use a new invite. */
-  const [again, setAgain] = useState(false);
   /** The chat is behind the page for opening the profile, or for making or joining a group. */
-  const away = !!home?.asks || home?.group === "none" || (home?.group === "removed" && again);
+  const away = !!home?.asks || home?.group === "none" || home?.group === "removed";
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -209,7 +207,6 @@ export function App() {
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
         if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
-        if (home.group !== "removed") setAgain(false);
         setHome(home);
       },
       showChat: (chat) => {
@@ -382,7 +379,13 @@ export function App() {
     void load(false);
   }
 
-  const unsent = isUnsent(draft);
+  // Nothing can be sent to a group they are not in, and the question would be behind that page.
+  const unsent = isUnsent(draft) && !away;
+  const deleted = home?.group === "none";
+  useEffect(() => {
+    // It was for the group whose chat is gone.
+    if (deleted) writing.type("");
+  }, [deleted, writing]);
   /** The question about closing is on the screen, and a popup would cover it. */
   const asking = useRef(false);
   const inSettings = useRef(false);
@@ -398,7 +401,6 @@ export function App() {
     const stop = onClosing(() => {
       setClosing(true);
       // Nothing may be in front of the question.
-      setAgain(false);
       setSettings(false);
       setKeeping(false);
       setMade(undefined);
@@ -520,7 +522,6 @@ export function App() {
           home={home}
           failed={failed}
           done={() => void load(true)}
-          back={home.group === "removed" ? () => setAgain(false) : undefined}
         />
       )}
       {changing && (
@@ -676,10 +677,7 @@ export function App() {
           )}
           {problem && (
             <p className="notice problem">
-              {problem}{" "}
-              {!failed && home?.group === "removed" && (
-                <button onClick={() => setAgain(true)}>Use a new invite</button>
-              )}
+              {problem}
             </p>
           )}
           {closing && unsent && (

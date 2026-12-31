@@ -142,6 +142,10 @@ pub struct Unread {
 
 pub fn unread(node: &Node) -> Result<Unread, Error> {
     node.with(|e| {
+        // They cannot see those any more, and a pop-up that is still there goes too.
+        if e.is_removed() {
+            return Ok(Unread::default());
+        }
         let (news, late) = (e.news(None)?, e.unseen_late()?);
         let last = news
             .map_or(0, |n| n.last)
