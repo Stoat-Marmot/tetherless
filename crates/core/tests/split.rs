@@ -582,6 +582,7 @@ fn someone_added_back_before_requests_were_kept_is_only_accepted_from_our_own_pr
     let mut ours = w.heard_backwards();
     ours.restore(old.clone(), &Fake).unwrap();
     assert_eq!(ours.tip(), old.header.id());
+    assert!(ours.shuts_out_newcomers() && !w.log.shuts_out_newcomers());
     // Whoever passes it on may have done nothing wrong.
     assert_eq!(w.log.insert(old, &Fake), Err(InsertError::Ignored));
     assert_eq!(w.log.tip(), base);
@@ -983,6 +984,7 @@ fn a_group_where_an_admin_removed_another_still_opens() {
         log.restore(step.clone(), &Fake).unwrap();
     }
     assert_eq!(log.tip(), removal.header.id());
+    assert!(log.shuts_out_newcomers() && !w.log.shuts_out_newcomers());
     assert!(!log.roster().members().contains(&id(2)));
 
     let mut log = Log::new(steps[0].clone(), &Fake).unwrap();

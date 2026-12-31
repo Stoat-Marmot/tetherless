@@ -1450,6 +1450,9 @@ impl Engine {
         if self.my_rank() == Rank::NONE {
             return Err(Error::NotAdmin);
         }
+        if self.shuts_out_newcomers() {
+            return Err(Error::OldGroup);
+        }
         let (endpoint, relay) = self.address.clone().ok_or(Error::Offline)?;
         let secret = InviteSecret::generate()?;
         let expires = self.now() + INVITE_SECONDS;
@@ -1465,6 +1468,10 @@ impl Engine {
             expires,
             secret,
         })
+    }
+
+    fn shuts_out_newcomers(&self) -> bool {
+        self.log.as_ref().is_some_and(Log::shuts_out_newcomers)
     }
 
     pub fn invite_is_valid(&self, fingerprint: &[u8; 32]) -> Result<bool, Error> {
@@ -1574,6 +1581,10 @@ impl Engine {
         let fingerprint = secret.fingerprint();
         let newcomer = Newcomer::parse(&mls(&self.db)?, package)?;
         if !self.invite_is_valid(&fingerprint)? || newcomer.id != peer || self.is_member(peer) {
+            return Err(Error::BadInvite);
+        }
+        // An invite from before the update. They would be listed, but never get in.
+        if self.shuts_out_newcomers() {
             return Err(Error::BadInvite);
         }
         Ok((fingerprint, newcomer))

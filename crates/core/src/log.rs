@@ -658,6 +658,16 @@ impl Log {
         Ok(())
     }
 
+    /// Whether the group's version has a step that was only allowed before 2026-12-31. We have it from
+    /// then, but a new member's app would refuse it, and everything after it.
+    pub fn shuts_out_newcomers(&self) -> bool {
+        self.winning_path().iter().any(|id| {
+            let header = &self.nodes[id].signed.header;
+            let before = header.parent.and_then(|p| self.roster_at(p));
+            before.is_some_and(|roster| roster.apply(header).is_err())
+        })
+    }
+
     /// Whether this step gave a member fresh group keys.
     pub fn adds(&self, id: HeaderId, member: MemberId) -> bool {
         self.get(id).is_some_and(|s| s.header.adds(member))

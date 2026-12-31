@@ -51,6 +51,8 @@ pub enum Error {
     Removed,
     #[error("only the owner and admins can do this")]
     NotAdmin,
+    #[error("nobody new can join this group, because an older version of the app changed it")]
+    OldGroup,
     #[error("still catching up with the group, try again shortly")]
     Behind,
     #[error(

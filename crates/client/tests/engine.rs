@@ -5017,6 +5017,43 @@ fn an_admin_cannot_lock_anyone_out_by_adding_them_back() {
     assert_eq!(all[0].texts(), ["still here"]);
 }
 
+/// An app from before added Carol back without her request. Nobody new could follow that, so they
+/// would be listed as a member and never get in.
+#[test]
+fn nobody_is_invited_to_a_group_that_newcomers_cannot_follow() {
+    let [mut a, b, mut c, _d] = four();
+    a.engine.set_address([1; 32], RELAY.into()).unwrap();
+    let before = a.engine.create_invite().unwrap();
+    let tip = b.engine.log_tip().unwrap();
+    let package = c.package(0, 1, 0);
+    let (id, item) = altered_step(&b, tip, vec![Change::Readd(c.id())], Some(&package));
+    let Item::Step { signed, payload } = item else {
+        unreachable!()
+    };
+    for p in [&a, &c] {
+        let db = tetherless_store::open(p.dir.path(), None).unwrap();
+        let insert = "INSERT INTO steps (id, signed, payload) VALUES (?1, ?2, ?3)";
+        db.execute(insert, params![id.0, signed, payload]).unwrap();
+    }
+    (a, c) = (a.restart(), c.restart());
+    a.engine.set_address([1; 32], RELAY.into()).unwrap();
+    // They can still use it.
+    for p in [&mut a, &mut c] {
+        p.engine.recover().unwrap();
+        assert_eq!(p.engine.log_tip(), Some(id));
+    }
+    a.say("still here");
+    give(&a, &mut c);
+    assert_together(&[&a, &c]);
+    assert_eq!(c.texts(), ["still here"]);
+
+    assert!(matches!(a.engine.create_invite(), Err(Error::OldGroup)));
+    let mut e = Peer::new(5);
+    let package = e.engine.start_join(&before).unwrap();
+    let asked = a.engine.check_join(e.id(), &before.secret, &package);
+    assert!(matches!(asked, Err(Error::BadInvite)));
+}
+
 /// Carol really asked once. Bob uses that again later, when her keys no longer work.
 #[test]
 fn a_request_to_be_added_back_works_only_once() {

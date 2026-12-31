@@ -556,7 +556,6 @@ impl Group {
     }
 }
 
-/// Who a set of changes adds to and removes from the MLS group. Re-adding does both.
 /// Whom joining keys are for, and their hash.
 fn named_keys(package: &KeyPackage) -> Result<(MemberId, [u8; 32]), Error> {
     let leaf = package.leaf_node();
@@ -583,6 +582,7 @@ fn are_requested(changes: &[Change], keys: &BTreeSet<(MemberId, [u8; 32])>) -> b
     })
 }
 
+/// Who a set of changes adds to and removes from the MLS group. Adding someone back does both.
 fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
     let (mut adds, mut removes) = (BTreeSet::new(), BTreeSet::new());
     for change in changes {
