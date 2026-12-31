@@ -129,7 +129,18 @@ The window draws a line above the first message you have not read, if you missed
 - A profile from before this was saved starts with everything read. In the command-line client, `/history` counts as reading everything.
 
 ### Messages from a newer version
+Every new kind of message starts with a label that older apps can read: a short text, and its place in the chat. An older app shows that text where the message belongs, and says that an update shows the rest. A new kind that is not for people, such as a request between apps, says that there is nothing to show.
+
 What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again after an update. Other damaged contents are ignored.
+
+### Changes from a newer version
+A step says which version it is. Every version starts with who made it and what it follows, and ends with the hash of its encrypted half. So an app that does not know the rest can still check the signature and where the step goes.
+
+- It keeps such a step, passes it on, and says who made it and that an update is needed. It does the same for steps and messages that come after it. After an update it reads them all.
+- Until then the person can read, but not send, invite or change the group, since the app no longer knows for sure who is in it.
+- This only counts if the step would win a split. If someone more senior changes the group without it, everyone goes on from there. So no admin can stop those above them with a step that nobody understands. The app never does this by itself.
+- Only steps from the owner and admins are kept, up to 200 from each. After an update, the rest comes from other members.
+- Someone who cannot join because of this is told to update, and not that their invite is wrong.
 
 ### Limits
 - A message can hold up to 8 KiB of text, and a community up to 256 people.
@@ -144,10 +155,11 @@ Joining keys carry dates, but the app ignores them, so they never keep anyone ou
 If the clock goes back, it may be the clock that is wrong now. New items are dated by the latest time seen so far, and stored dates are corrected only after the clock has stayed back for a day.
 
 ## How two members sync
-1. The dialler proves who they are. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
+1. The dialler proves who they are, and says which version of the app they have. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
 2. They swap lists of steps and send what the other lacks, then do the same for encrypted messages.
 3. The connection stays open, and new items are passed on as they appear.
 
+- Anything of a kind that an app does not know, or larger than it takes, is skipped, and the connection stays open. Damaged data still ends it.
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
 - A new item goes to everyone connected who may have it, except back to whoever it came from.
 - People announce their address when it changes and when someone joins. Each new address has a later date than the one before, so an old one that arrives late is ignored.
@@ -155,6 +167,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - Each side answers one list at a time, and sends what is missing in small amounts. If more than 32 MB is waiting to go to one peer, the connection ends, and they catch up when they reconnect.
 
 ## Invites and contacts
+- An invite starts with its version, so an older app can say that it needs an update instead of calling it damaged.
 - An invite is single-use, expires after 24 hours, and names the inviter's identity, relay-only endpoint and relay. The inviter's app must be open when it is used.
 - The inviter's profile keeps only a fingerprint of the invite and when it expires. They can see which of theirs are unused, and cancel them.
 - When someone is removed, each owner's and admin's app cancels all its unused invites as soon as it learns of it, since that person may still have one. Invites made after that still work. An app that is added back, or whose owner is no longer an admin, also cancels its own.
@@ -168,7 +181,8 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - If the inviter has not heard about a change that outranks theirs, the invite is on the losing side of a split and does not count, so the new person needs another one.
 
 ## Storage
-- One SQLCipher database per profile, with a random key. It says which version of the format it uses, and an app leaves a profile from another version unchanged. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- One SQLCipher database per profile, with a random key. It says which version of the format it uses. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
+- A profile from the version before is brought up to date when it opens. That is one transaction, so if it is cut off or the disk is full, nothing has changed and the older app can still use it. Once it is done, the older app cannot. A profile from a newer version, or from the first test versions, is left unchanged.
 - Turning the passphrase on or off, or changing it, also changes the database key. The app closes the profile, copies the database page by page under the new key, reads the copy back to check it, and saves the new key file. From then on only the new passphrase works. The next time the profile opens, which is at once, the copy takes the place of the old database. If the app is stopped before the key file is saved, nothing has changed. If it is stopped after, the next start finishes the job.
 - A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
@@ -238,8 +252,8 @@ There are no accounts: a person is their identity key.
 
 ### Profiles and versions
 - Encrypted backups, and moving to another PC ([decision](decisions/0006-backup-and-recovery.md)).
-- Apps tell each other their version when they connect, and an old one gets a clear answer.
-- Message contents, saved profiles, steps and invites already say which version they are. Everything signed, saved or sent will say which version and encryption it uses, so the group can move to stronger encryption later. It can never move back to weaker.
+- The app tells people when a friend's app is older or newer than theirs. Apps already tell each other.
+- Message contents, saved profiles, steps, connections and invites already say which version they are. Everything signed, saved or sent will say which version and encryption it uses, so the group can move to stronger encryption later. It can never move back to weaker.
 
 ## Direct connections (M3)
 - Each app gets a second endpoint, **direct**, with an unrelated key. Its ID is given only to verified contacts, inside an encrypted message.

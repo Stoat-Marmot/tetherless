@@ -4,7 +4,7 @@ pub mod group;
 pub mod identity;
 pub mod invite;
 
-pub use group::{Group, KEEP_EPOCHS, Mls, Newcomer, Payload, key_package};
+pub use group::{Group, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer, Payload, key_package};
 pub use identity::{ConnectionProof, Identity, Rejoin, Side, Verifier, safety_number};
 pub use invite::{Invite, InviteSecret};
 
@@ -14,6 +14,8 @@ pub enum Error {
     Crypto,
     #[error("the signature or key is wrong")]
     BadSignature,
+    #[error("this invite was made by a newer version of the app")]
+    NewerInvite,
     #[error("this is not a valid invite")]
     BadInvite,
     #[error("the encrypted group failed")]

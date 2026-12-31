@@ -61,10 +61,16 @@ pub enum Error {
     Offline,
     #[error("the invite is wrong, used or expired")]
     BadInvite,
+    #[error(
+        "the group was changed by a newer version of the app. Reading still works, but the rest needs an update"
+    )]
+    NeedsUpdate,
     #[error("the message is empty or longer than 8 KB (8,192 bytes)")]
     BadLength,
     #[error("received something invalid")]
     BadItem,
+    #[error("larger than this version of the app takes")]
+    TooLarge,
     #[error("something it depends on has not arrived yet")]
     OutOfOrder,
     #[error("this person has sent too many messages this week")]

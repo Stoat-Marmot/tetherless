@@ -18,7 +18,7 @@ use rusqlite::{
 };
 
 use crate::{
-    DATABASE, Error, FORMAT, KEY, NEW_DATABASE, NEW_KEY, connect,
+    DATABASE, Error, FORMAT, KEY, NEW_DATABASE, NEW_KEY, OLDEST, connect,
     key::{self, DatabaseKey},
     lock, open, open_with, save_key, sync_folder,
 };
@@ -160,7 +160,8 @@ fn check_copy(folder: &Path, key: &DatabaseKey) -> Result<(), Error> {
 /// An empty file also opens, with any key.
 fn is_whole(db: &Connection) -> Result<bool, rusqlite::Error> {
     let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    Ok(format == FORMAT)
+    // Whoever changed the passphrase may have updated the app before the next start.
+    Ok((OLDEST..=FORMAT).contains(&format))
 }
 
 /// If the key was changed but the database not yet, puts the new one in place. That also deletes the

@@ -7,9 +7,16 @@ use sha2::{Digest, Sha256};
 
 /// Largest encoded header accepted from the network, including key and signature.
 pub const MAX_ENCODED: usize = 64 * 1024;
+/// The same for a step that only a newer version of the app understands. It may need more room.
+pub const MAX_LATER: usize = 1024 * 1024;
 /// Most changes allowed in one header.
 pub const MAX_CHANGES: usize = 256;
 
+/// The newest kind of header we understand. A new kind of change needs a new version, and a header
+/// uses the lowest one that has all of its changes.
+///
+/// Every version starts with the version, parent and author, and ends with the commit. Apps that do
+/// not know the version rely on that. See `Later`.
 const VERSION: u8 = 0;
 const MEMBER_DOMAIN: &[u8] = b"tetherless/member-id/0\0";
 const HEADER_DOMAIN: &[u8] = b"tetherless/header/0\0";
@@ -103,16 +110,27 @@ impl Header {
         self.version == VERSION && self.changes.len() <= MAX_CHANGES
     }
 
+    /// For tests: the same, as if a newer version of the app had written it.
+    #[doc(hidden)]
+    pub fn newer(self) -> Self {
+        Self {
+            version: VERSION + 1,
+            ..self
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("a header always encodes")
+    }
+
     /// The bytes an author signs.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = HEADER_DOMAIN.to_vec();
-        out.extend(postcard::to_allocvec(self).expect("a header always encodes"));
-        out
+        signed_bytes(&self.encode())
     }
 
     /// Leaves the signature out, so re-signing cannot change the ID.
     pub fn id(&self) -> HeaderId {
-        HeaderId(Sha256::digest(self.signing_bytes()).into())
+        header_id(&self.encode())
     }
 }
 
@@ -121,7 +139,105 @@ pub trait SignatureCheck {
     fn verify(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool;
 }
 
+/// How a signed header is saved and sent. The header is a block of bytes of its own, so an app that
+/// cannot read it can still check who signed it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Sealed {
+    header: Vec<u8>,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+/// A signed header from the network or the database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Known(SignedHeader),
+    Later(Later),
+}
+
+impl Step {
+    /// Parses untrusted bytes. Rejects oversized input, trailing data and non-canonical encodings.
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_LATER {
+            return None;
+        }
+        let (sealed, rest) = postcard::take_from_bytes::<Sealed>(bytes).ok()?;
+        let again = postcard::to_allocvec(&sealed).expect("a header always encodes");
+        if !rest.is_empty() || again != bytes {
+            return None;
+        }
+        if *sealed.header.first()? > VERSION {
+            return Later::new(sealed).map(Self::Later);
+        }
+        if bytes.len() > MAX_ENCODED {
+            return None;
+        }
+        let (header, rest) = postcard::take_from_bytes::<Header>(&sealed.header).ok()?;
+        (rest.is_empty() && header.encode() == sealed.header).then_some(Self::Known(SignedHeader {
+            header,
+            public_key: sealed.public_key,
+            signature: sealed.signature,
+        }))
+    }
+}
+
+/// A step that only a newer version of the app understands, or one that builds on such a step. We
+/// know where it goes and who made it, but not what it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Later {
+    pub id: HeaderId,
+    pub parent: Option<HeaderId>,
+    pub author: MemberId,
+    pub commit: [u8; 32],
+    sealed: Sealed,
+}
+
+impl Later {
+    fn new(sealed: Sealed) -> Option<Self> {
+        type Start = (u8, Option<HeaderId>, MemberId);
+        let ((_, parent, author), rest) =
+            postcard::take_from_bytes::<Start>(&sealed.header).ok()?;
+        Some(Self {
+            id: header_id(&sealed.header),
+            parent,
+            author,
+            commit: *rest.last_chunk()?,
+            sealed,
+        })
+    }
+
+    pub(crate) fn is_authentic(&self, check: &impl SignatureCheck) -> bool {
+        let Sealed {
+            header,
+            public_key,
+            signature,
+        } = &self.sealed;
+        MemberId::from_public_key(public_key) == self.author
+            && check.verify(public_key, &signed_bytes(header), signature)
+    }
+}
+
+impl From<SignedHeader> for Later {
+    fn from(signed: SignedHeader) -> Self {
+        Self {
+            id: signed.header.id(),
+            parent: signed.header.parent,
+            author: signed.header.author,
+            commit: signed.header.commit,
+            sealed: signed.seal(),
+        }
+    }
+}
+
+fn signed_bytes(header: &[u8]) -> Vec<u8> {
+    [HEADER_DOMAIN, header].concat()
+}
+
+fn header_id(header: &[u8]) -> HeaderId {
+    HeaderId(Sha256::digest(signed_bytes(header)).into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedHeader {
     pub header: Header,
     pub public_key: Vec<u8>,
@@ -129,17 +245,24 @@ pub struct SignedHeader {
 }
 
 impl SignedHeader {
-    pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(self).expect("a header always encodes")
+    fn seal(self) -> Sealed {
+        Sealed {
+            header: self.header.encode(),
+            public_key: self.public_key,
+            signature: self.signature,
+        }
     }
 
-    /// Parses untrusted bytes. Rejects oversized input, trailing data and non-canonical encodings.
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(&self.clone().seal()).expect("a header always encodes")
+    }
+
+    /// Like `Step::read`, but only for what this version understands.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > MAX_ENCODED {
-            return None;
+        match Step::read(bytes)? {
+            Step::Known(signed) => Some(signed),
+            Step::Later(_) => None,
         }
-        let (header, rest) = postcard::take_from_bytes::<Self>(bytes).ok()?;
-        (rest.is_empty() && header.encode() == bytes).then_some(header)
     }
 
     pub(crate) fn is_authentic(&self, check: &impl SignatureCheck) -> bool {

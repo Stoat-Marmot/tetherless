@@ -11,7 +11,8 @@ use std::{
 use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
-use tetherless_client::{Engine, Marks, Needs, Node, Profile};
+use tetherless_client::{Engine, Item, Marks, Needs, Node, Profile};
+use tetherless_core::Header;
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
 use tokio::{
@@ -384,10 +385,12 @@ async fn someone_who_is_joining_does_not_look_removed() {
 fn every_reason_for_not_joining_says_what_to_do() {
     use tetherless_client::Error;
     let bad = Invite::from_text("tetherless0:half").unwrap_err();
+    let newer = Invite::from_text("tetherless1:whatever").unwrap_err();
     let why = |e: Error, on_relay| view::why_not_joined(&e, on_relay);
     let expected = [
         (why(bad.into(), true), "Copy the whole invite"),
         (why(Error::Expired, true), "has expired"),
+        (why(newer.into(), true), "both have the newest version"),
         (why(Error::Refused, true), "already used or cancelled"),
         (
             why(Error::NoAnswer, true),
@@ -748,6 +751,27 @@ fn give(from: &Engine, to: &mut Engine) {
             let _ = to.receive(item);
         }
     }
+}
+
+/// They can still read, so the window has to say why nothing else works, and what helps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_from_a_newer_version_is_explained() {
+    let dir = TempDir::new().unwrap();
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+    engine.create_community().unwrap();
+    let (tip, me) = (engine.log_tip().unwrap(), engine.me());
+    let step = Header::child(tip, me, Vec::new(), [7; 32]).newer();
+    let signed = engine.identity().sign_header(step).unwrap().encode();
+    let payload = None;
+    engine.receive(Item::Step { signed, payload }).unwrap();
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let node = Node::start(engine, Relays::Test(relays)).await.unwrap();
+    let seen = home(&node).unwrap();
+    assert!(!seen.can_invite && !seen.can_write && seen.group == Group::In);
+    let problem = seen.problem.unwrap();
+    assert!(problem.contains("newer version") && !problem.contains("by itself"));
+    node.stop().await;
 }
 
 /// Bob adds Cara while Alice changes something else, and Alice's version wins. A new invite would

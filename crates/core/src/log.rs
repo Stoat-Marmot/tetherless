@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    header::{Change, HeaderId, MemberId, SignatureCheck, SignedHeader},
+    header::{Change, HeaderId, Later, MemberId, SignatureCheck, SignedHeader},
     roster::{Denied, Rank, Roster},
 };
 
@@ -16,6 +16,9 @@ use crate::{
 pub const MAX_PER_ADMIN: usize = 2_000;
 /// Most ignored headers remembered, in case someone senior turns out to have built on them.
 const MAX_IGNORED: usize = 10_000;
+/// Most steps from one person that we keep without understanding them. After an update, the rest
+/// comes from other members.
+const MAX_LATER_EACH: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InsertError {
@@ -47,6 +50,17 @@ struct Node {
 struct Outcome {
     path: Vec<HeaderId>,
     carry_over: CarryOver,
+    beyond_us: Vec<Beyond>,
+}
+
+/// Steps that count, but that only a newer version of the app understands.
+struct Beyond {
+    /// Who made the first of them.
+    author: MemberId,
+    /// The step they build on.
+    from: HeaderId,
+    /// The most senior person who made any of them.
+    rank: Rank,
 }
 
 /// Every valid header a device knows for one community.
@@ -60,6 +74,8 @@ pub struct Log {
     /// Ignored headers that someone has built on, and who did.
     vouched: BTreeMap<HeaderId, MemberId>,
     ask_again: bool,
+    /// Steps we cannot read, with their parents and authors.
+    later: BTreeMap<HeaderId, (HeaderId, MemberId)>,
 }
 
 /// Work from losing versions that `Log::carry_over` says to redo.
@@ -96,6 +112,7 @@ impl Log {
             ignored: BTreeMap::new(),
             vouched: BTreeMap::new(),
             ask_again: false,
+            later: BTreeMap::new(),
         })
     }
 
@@ -243,6 +260,86 @@ impl Log {
         Ok(())
     }
 
+    /// Notes a step that we cannot read. If it counts, we must not go on without it.
+    ///
+    /// Only from people who may change the group, as far as we know.
+    pub fn keep_later(
+        &mut self,
+        step: &Later,
+        check: &impl SignatureCheck,
+    ) -> Result<(), InsertError> {
+        if self.has_later(step.id) {
+            return Ok(());
+        }
+        let parent = step.parent.ok_or(InsertError::WrongCommunity)?;
+        match self.nodes.get(&parent) {
+            Some(node) if node.roster.rank(step.author) == Rank::NONE => {
+                return Err(Denied::NotAdmin.into());
+            }
+            None if !self.has_later(parent) => return Err(InsertError::MissingParent(parent)),
+            _ => {}
+        }
+        let theirs = self.later.values().filter(|(_, by)| *by == step.author);
+        if !self.may_add(step.author) || theirs.count() >= MAX_LATER_EACH {
+            return Err(InsertError::Ignored);
+        }
+        if !step.is_authentic(check) {
+            return Err(InsertError::BadSignature);
+        }
+        self.later.insert(step.id, (parent, step.author));
+        self.outcome.take();
+        Ok(())
+    }
+
+    /// Whether this is a step we keep but cannot read.
+    pub fn has_later(&self, id: HeaderId) -> bool {
+        self.later.contains_key(&id)
+    }
+
+    /// Who changed the group in a way that we cannot follow, if that change counts. It does not if
+    /// someone more senior has built on something else since.
+    pub fn beyond_us(&self) -> Option<MemberId> {
+        self.outcome().beyond_us.first().map(|b| b.author)
+    }
+
+    /// Whether a step by this person would count for more than everything we cannot read. Otherwise
+    /// an admin could stop the whole group with a step that nobody understands.
+    pub fn may_override(&self, id: MemberId) -> bool {
+        let mut beyond = self.outcome().beyond_us.iter();
+        beyond.all(|b| self.nodes[&b.from].roster.rank(id) < b.rank)
+    }
+
+    fn find_beyond(&self, path: &[HeaderId]) -> Vec<Beyond> {
+        let mut found = Vec::new();
+        if self.later.is_empty() {
+            return found;
+        }
+        let mut after: BTreeMap<HeaderId, Vec<HeaderId>> = BTreeMap::new();
+        for (id, (parent, _)) in &self.later {
+            after.entry(*parent).or_default().push(*id);
+        }
+        for (at, from) in path.iter().enumerate() {
+            let roster = &self.nodes[from].roster;
+            for first in after.get(from).into_iter().flatten() {
+                let (mut queue, mut rank) = (vec![*first], Rank::NONE);
+                while let Some(id) = queue.pop() {
+                    rank = rank.min(roster.rank(self.later[&id].1));
+                    queue.extend(after.get(&id).into_iter().flatten());
+                }
+                // The same rule as in `choose`.
+                let ours = path
+                    .get(at + 1)
+                    .map(|next| (self.most_senior(*from, *next), *next));
+                if ours.is_none_or(|ours| (rank, *first) < ours) {
+                    let author = self.later[first].1;
+                    let from = *from;
+                    found.push(Beyond { author, from, rank });
+                }
+            }
+        }
+        found
+    }
+
     /// Whether a person's next header would be kept.
     pub fn may_add(&self, author: MemberId) -> bool {
         match self.roster().rank(author) {
@@ -342,7 +439,12 @@ impl Log {
         self.outcome.get_or_init(|| {
             let path = self.find_path();
             let carry_over = self.find_carry_over(&path);
-            Outcome { path, carry_over }
+            let beyond_us = self.find_beyond(&path);
+            Outcome {
+                path,
+                carry_over,
+                beyond_us,
+            }
         })
     }
 
@@ -449,14 +551,17 @@ impl Log {
         if node.children.len() < 2 {
             return node.children.first().copied();
         }
-        let most_senior = |child: HeaderId| {
-            let authors = self.nodes[&child].authors.iter();
-            authors.map(|a| node.roster.rank(*a)).min()
-        };
         node.children
             .iter()
             .copied()
-            .min_by_key(|child| (most_senior(*child), *child))
+            .min_by_key(|child| (self.most_senior(parent, *child), *child))
+    }
+
+    /// The highest rank, as it was at `parent`, of anyone whose work is in this child's version.
+    fn most_senior(&self, parent: HeaderId, child: HeaderId) -> Rank {
+        let roster = &self.nodes[&parent].roster;
+        let authors = self.nodes[&child].authors.iter();
+        authors.map(|a| roster.rank(*a)).min().unwrap_or(Rank::NONE)
     }
 }
 

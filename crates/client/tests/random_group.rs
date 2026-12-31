@@ -16,7 +16,7 @@ use std::{
 use common::Profile;
 use proptest::prelude::*;
 use tetherless_client::{Engine, Error, Item};
-use tetherless_core::{Change, Header, HeaderId, MemberId, Rank, SignedHeader};
+use tetherless_core::{Change, Header, HeaderId, MemberId, Rank, SignedHeader, Step};
 use tetherless_crypto::Payload;
 use tetherless_store::Error as StoreError;
 
@@ -35,6 +35,7 @@ static KEPT_WORKING: AtomicUsize = AtomicUsize::new(0);
 static NEW_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static SOME_BELOW: AtomicUsize = AtomicUsize::new(0);
 static READ_OLDER: AtomicUsize = AtomicUsize::new(0);
+static OVERRIDDEN: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
@@ -77,6 +78,9 @@ enum Action {
     Corrupt(u8, u8, u16, u8),
     /// Someone who used to be an admin signs a step dated from when they were.
     Forge(u8, u8),
+    /// An admin gives someone a step that no app here understands, on top of any that they had
+    /// authority at. A newer app could do that, and so could an altered one.
+    Newer(u8, u8, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +130,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => (who(), who()).prop_map(|(a, b)| Action::Panic(a, b)),
         2 => (who(), who(), any::<u16>(), 1u8..).prop_map(|(a, b, n, x)| Action::Corrupt(a, b, n, x)),
         2 => (who(), any::<u8>()).prop_map(|(a, n)| Action::Forge(a, n)),
+        2 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Newer(a, b, n)),
     ]
 }
 
@@ -254,6 +259,7 @@ fn is_refusal(e: &Error) -> bool {
             | Error::OldCopy
             | Error::NotAdmin
             | Error::NotMember
+            | Error::NeedsUpdate
             | Error::Denied(_)
             | Error::Log(_)
     )
@@ -439,7 +445,10 @@ impl World {
         let Item::Step { signed, .. } = item else {
             return;
         };
-        let header = SignedHeader::decode(signed).unwrap().header;
+        let Some(SignedHeader { header, .. }) = SignedHeader::decode(signed) else {
+            assert!(matches!(Step::read(signed), Some(Step::Later(_))));
+            return;
+        };
         let (id, Some(parent)) = (header.id(), header.parent) else {
             return;
         };
@@ -631,6 +640,7 @@ impl World {
             }
             Action::Corrupt(p, q, n, x) => self.corrupt(self.person(p), self.person(q), n, x),
             Action::Forge(p, n) => self.forge(self.person(p), n),
+            Action::Newer(p, q, n) => self.newer(self.person(p), self.person(q), n),
         }
         self.look();
     }
@@ -720,6 +730,31 @@ impl World {
         let _ = self.at(q).receive(item);
     }
 
+    fn newer(&mut self, p: usize, to: usize, n: u8) {
+        let old: Vec<_> = self.power.iter().filter(|(who, _)| *who == p).collect();
+        // The owner's would count for good.
+        if old.is_empty() || p == 0 || p == to {
+            return;
+        }
+        let (_, parent) = *old[n as usize % old.len()];
+        let payload = vec![0, 0, n];
+        let header = Header::child(parent, self.see(p).me(), vec![], Payload::hash(&payload));
+        let signed = self.see(p).identity().sign_header(header.newer()).unwrap();
+        let engine = self.at(to);
+        engine.take_outbox();
+        let could = engine.is_current();
+        match engine.receive(Item::Step {
+            signed: signed.encode(),
+            payload: Some(payload),
+        }) {
+            Ok(None) | Err(Error::OutOfOrder) => {}
+            other => panic!("{other:?}"),
+        }
+        let stopped = engine.cannot_follow().is_some();
+        assert!(!could || engine.is_current() != stopped);
+        engine.take_events();
+    }
+
     fn forge(&mut self, p: usize, n: u8) {
         let old: Vec<_> = self.power.iter().filter(|(who, _)| *who == p).collect();
         if old.is_empty() {
@@ -755,7 +790,7 @@ impl World {
         let engine = self.see(who);
         let steps = engine.steps_missing_from(&BTreeSet::new()).unwrap();
         let headers = steps.iter().filter_map(|item| match item {
-            Item::Step { signed, .. } => Some(SignedHeader::decode(signed).unwrap().header),
+            Item::Step { signed, .. } => SignedHeader::decode(signed).map(|s| s.header),
             _ => None,
         });
         let headers: BTreeMap<_, _> = headers.map(|h| (h.id(), h)).collect();
@@ -854,6 +889,19 @@ impl World {
         }
     }
 
+    /// Nobody can go on after a step that no app understands, until someone more senior does.
+    fn owner_overrides(&mut self) -> bool {
+        let owner = self.at(0);
+        if owner.cannot_follow().is_none() {
+            return false;
+        }
+        let admins = owner.roster().unwrap().admins().to_vec();
+        let done = owner.set_admins(admins);
+        assert!(done.is_ok() || !owner.is_in(), "the owner is stuck");
+        OVERRIDDEN.fetch_add(done.is_ok().into(), Relaxed);
+        done.is_ok()
+    }
+
     fn settle(&mut self) {
         for _ in 0..30 {
             self.when += 1;
@@ -872,6 +920,7 @@ impl World {
             admins.sort_by_key(|p| self.see(*p).my_rank());
             match admins.first() {
                 Some(p) => self.at(*p).repair().unwrap(),
+                None if self.owner_overrides() => {}
                 None => return,
             }
         }
@@ -916,8 +965,8 @@ impl World {
         for engine in self.people.iter().flat_map(|p| &p.engine) {
             for item in engine.steps_missing_from(&BTreeSet::new()).unwrap() {
                 if let Item::Step { signed, .. } = item {
-                    let header = SignedHeader::decode(&signed).unwrap().header;
-                    headers.insert(header.id(), header);
+                    let known = SignedHeader::decode(&signed);
+                    headers.extend(known.map(|s| (s.header.id(), s.header)));
                 }
             }
         }
@@ -1040,6 +1089,8 @@ fn the_rules_hold_whatever_happens() {
     assert_eq!(READ_OLDER.load(Relaxed), 1);
     // Nor to have more messages at the end of the chat than one can name.
     world.act(Action::Strange(0, 0, 10));
+    // Nor to get a step that nobody understands while it counts.
+    world.act(Action::Newer(1, 2, 0));
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));
@@ -1061,6 +1112,9 @@ fn the_rules_hold_whatever_happens() {
     let [cancelled, working] = [&KEPT_CANCELLED, &KEPT_WORKING].map(|n| n.load(Relaxed));
     println!("{cancelled} unused invites cancelled, {working} checks that found one working");
     assert!(cancelled > 0 && working > 0, "too few invites were kept");
+    let overridden = OVERRIDDEN.load(Relaxed);
+    println!("{overridden} steps that nobody understood were overridden");
+    assert!(overridden > 0, "no step from a newer app ever counted");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.

@@ -60,6 +60,8 @@ export type Line = {
   /** It says it was written in the future. */
   clocks_differ: boolean;
   text: string;
+  /** There is more to it, which needs a newer version. */
+  partly: boolean;
   state: "waiting" | "reached" | "stopped" | null;
 };
 

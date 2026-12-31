@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 use tetherless_core::{
-    Change, Denied, Header, HeaderId, InsertError, Log, MemberId, Rank, SignatureCheck,
-    SignedHeader,
+    Change, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank, SignatureCheck,
+    SignedHeader, Step,
 };
 
 /// Stands in for real signatures: the "signature" repeats the key and message.
@@ -349,11 +349,10 @@ fn steps_from_a_newer_version_or_with_too_many_changes_are_refused() {
     assert_eq!(w.by(1, base, many), Err(InsertError::Unsupported));
 
     let mut encoded = sign(1, Header::child(base, id(1), vec![], [9; 32])).encode();
-    assert_eq!(encoded[0], 0, "the version comes first");
-    encoded[0] = 1;
-    let newer = SignedHeader::decode(&encoded).unwrap().header;
-    let newer = w.log.insert(sign(1, newer), &Fake);
-    assert_eq!(newer, Err(InsertError::Unsupported));
+    assert_eq!(encoded[1], 0, "the version comes after the length");
+    encoded[1] = 1;
+    assert_eq!(SignedHeader::decode(&encoded), None);
+    assert!(matches!(Step::read(&encoded), Some(Step::Later(_))));
 }
 
 /// Someone's work was ignored, and now counts again. Others must be asked for it once.
@@ -564,17 +563,107 @@ proptest! {
     #[test]
     fn decoding_is_strict(bytes in prop::collection::vec(any::<u8>(), 0..300), extra in 1usize..5) {
         if let Some(h) = SignedHeader::decode(&bytes) {
-            prop_assert_eq!(h.encode(), bytes);
+            prop_assert_eq!(h.encode(), &bytes[..]);
         }
         let good = sign(1, Header::child(HeaderId([1; 32]), id(1), vec![Change::Add(id(3))], [2; 32]));
         let mut encoded = good.encode();
-        // The number of changes, written in two bytes where one is enough.
-        const COUNT: usize = 1 + 1 + 32 + 32;
+        // The number of changes, written in two bytes where one is enough. After the length.
+        const COUNT: usize = 2 + 1 + 1 + 32 + 32;
         prop_assert_eq!(encoded[COUNT], 1);
-        let longer = [&encoded[..COUNT], &[0x81, 0], &encoded[COUNT + 1..]].concat();
-        prop_assert_eq!(SignedHeader::decode(&longer), None);
+        let mut longer = [&encoded[..COUNT], &[0x81, 0], &encoded[COUNT + 1..]].concat();
+        prop_assert_eq!(Step::read(&longer), None);
+        // With the right length too, so only the odd number is left to refuse.
+        longer[0] += 1;
+        prop_assert_eq!(Step::read(&longer), None);
         prop_assert_eq!(SignedHeader::decode(&encoded), Some(good));
         encoded.extend(vec![0; extra]);
         prop_assert_eq!(SignedHeader::decode(&encoded), None);
     }
+}
+
+/// A step with a kind of change that we have never heard of. The rest is as the format promises.
+fn from_a_newer_version(n: u8, parent: HeaderId, salt: u8) -> Later {
+    let mut header = vec![1];
+    header.extend(postcard::to_allocvec(&(Some(parent), id(n))).unwrap());
+    header.extend([1, 200, 7, 7, 7]);
+    header.extend([salt; 32]);
+    let signed = [b"tetherless/header/0\0", &header[..]].concat();
+    let signature = [key(n), signed].concat();
+    let bytes = postcard::to_allocvec(&(header, key(n), signature)).unwrap();
+    let Some(Step::Later(later)) = Step::read(&bytes) else {
+        panic!("not read");
+    };
+    assert_eq!((later.parent, later.author), (Some(parent), id(n)));
+    assert_eq!(later.commit, [salt; 32]);
+    assert!(SignedHeader::decode(&bytes).is_none());
+    later
+}
+
+/// Whoever goes on without it would split from those who have it. But no admin may stop someone
+/// more senior that way.
+#[test]
+fn a_step_from_a_newer_version_counts_until_someone_senior_builds_on_another() {
+    let (mut w, base) = World::new();
+    let step = from_a_newer_version(1, base, 1);
+    w.log.keep_later(&step, &Fake).unwrap();
+    assert_eq!(w.log.beyond_us(), Some(id(1)));
+    assert_eq!(w.log.tip(), base, "we stay where we were");
+    assert_eq!(
+        [OWNER, 1, 2, 3].map(|n| w.log.may_override(id(n))),
+        [true, false, false, false]
+    );
+    // What Carol does would lose to it.
+    w.by(2, base, vec![Change::Add(id(10))]).unwrap();
+    assert_eq!(w.log.beyond_us(), Some(id(1)));
+    // The owner builds on Carol's.
+    w.by(OWNER, w.log.tip(), vec![Change::Remove(id(1))])
+        .unwrap();
+    assert_eq!(w.log.beyond_us(), None);
+    assert!(w.log.may_override(id(2)));
+}
+
+/// Someone senior may have built on it, so it counts for as much as they do.
+#[test]
+fn a_step_from_a_newer_version_is_worth_what_was_built_on_it() {
+    let (mut w, base) = World::new();
+    let first = from_a_newer_version(2, base, 1);
+    let next = from_a_newer_version(OWNER, first.id, 2);
+    let missing = InsertError::MissingParent(first.id);
+    assert_eq!(w.log.keep_later(&next, &Fake), Err(missing));
+    w.log.keep_later(&first, &Fake).unwrap();
+    assert!(w.log.may_override(id(1)));
+    w.log.keep_later(&next, &Fake).unwrap();
+    assert!(!w.log.may_override(id(1)) && !w.log.may_override(id(OWNER)));
+    w.by(1, base, vec![]).unwrap();
+    assert_eq!(w.log.beyond_us(), Some(id(2)), "Bob's own does not beat it");
+}
+
+#[test]
+fn steps_from_a_newer_version_are_only_kept_from_admins_and_only_so_many() {
+    let (mut w, base) = World::new();
+    let member = from_a_newer_version(3, base, 1);
+    let kept = w.log.keep_later(&member, &Fake);
+    assert_eq!(kept, Err(InsertError::Denied(Denied::NotAdmin)));
+
+    struct Forged;
+    impl SignatureCheck for Forged {
+        fn verify(&self, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+    let step = from_a_newer_version(1, base, 1);
+    let kept = w.log.keep_later(&step, &Forged);
+    assert_eq!(kept, Err(InsertError::BadSignature));
+
+    for n in 0..=255 {
+        let kept = w.log.keep_later(&from_a_newer_version(1, base, n), &Fake);
+        let expected = if n < 200 {
+            Ok(())
+        } else {
+            Err(InsertError::Ignored)
+        };
+        assert_eq!(kept, expected, "{n}");
+    }
+    let other = from_a_newer_version(2, base, 1);
+    assert_eq!(w.log.keep_later(&other, &Fake), Ok(()));
 }

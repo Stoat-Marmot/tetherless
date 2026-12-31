@@ -130,12 +130,18 @@ fn cancelled(engine: &mut Engine) -> Option<String> {
 fn describe(engine: &Engine, event: &Event) -> Option<String> {
     match event {
         Event::Message(m) => Some(format!(
-            "<{}> {}{}",
+            "<{}> {}{}{}",
             label(engine, m.author),
             one_line(&m.text),
+            partly(m),
             late(m)
         )),
         Event::NeedsUpdate(who) => Some(needs_update(engine, *who)),
+        Event::CannotFollow(who) => Some(format!(
+            "{} changed the group with a newer version of Tetherless. You can read, but not send or \
+             invite anyone until you have it too.",
+            label(engine, *who)
+        )),
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some("You were removed from the community.".into()),
@@ -157,6 +163,13 @@ fn needs_update(engine: &Engine, who: MemberId) -> String {
          version of Tetherless.",
         label(engine, who)
     )
+}
+
+fn partly(m: &Message) -> &'static str {
+    match m.partly {
+        true => " (update Tetherless to see all of this)",
+        false => "",
+    }
 }
 
 fn late(m: &Message) -> &'static str {
@@ -210,9 +223,10 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                     _ => "",
                 };
                 format!(
-                    "<{}> {}{}{state}",
+                    "<{}> {}{}{}{state}",
                     label(e, m.author),
                     one_line(&m.text),
+                    partly(m),
                     late(m)
                 )
             };

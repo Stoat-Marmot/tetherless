@@ -124,3 +124,23 @@ proptest! {
         prop_assert!(Invite::from_text(&good[..cut.min(good.len() - 1)]).is_err());
     }
 }
+
+/// A newer app's invite must not look broken, and must not be shown to others either.
+#[test]
+fn an_invite_from_a_newer_version_is_recognised() {
+    for text in ["tetherless1:abc", " tetherless27:anything at all"] {
+        assert_eq!(Invite::from_text(text), Err(Error::NewerInvite), "{text}");
+        assert!(Invite::may_be_in(&format!("look: tetherless {text}")));
+    }
+    for text in [
+        "tetherless:abc",
+        "tetherlessX:abc",
+        "tetherless1",
+        "tetherless0:abc!",
+    ] {
+        assert_eq!(Invite::from_text(text), Err(Error::BadInvite), "{text}");
+    }
+    assert!(!Invite::may_be_in(
+        "tetherless: a chat app, and tetherless 1:0"
+    ));
+}
