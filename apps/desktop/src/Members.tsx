@@ -57,10 +57,12 @@ function Menu({ person, ask }: { person: Person; ask: (change: MemberChange) => 
   useEffect(() => {
     if (!open) return;
     const hide = () => menu.current?.hidePopover();
-    addEventListener("scroll", hide, true);
+    // The chat also scrolls, with each new message.
+    const moved = (event: Event) => event.target instanceof Node && event.target.contains(button.current) && hide();
+    addEventListener("scroll", moved, true);
     addEventListener("resize", hide);
     return () => {
-      removeEventListener("scroll", hide, true);
+      removeEventListener("scroll", moved, true);
       removeEventListener("resize", hide);
     };
   }, [open]);
@@ -101,7 +103,7 @@ function Menu({ person, ask }: { person: Person; ask: (change: MemberChange) => 
 }
 
 function words({ name, undoes }: Person, change: MemberChange) {
-  const undone = `This also undoes what ${name} changed with a newer version of Tetherless. That may have been removing someone.`;
+  const undone = `This also undoes recent changes to the group that your app cannot use. They may have added or removed someone.`;
   const also = undoes ? [undone] : [];
   switch (change) {
     case "promote":
@@ -139,6 +141,8 @@ function words({ name, undoes }: Person, change: MemberChange) {
 export function MemberPopup({ person, change, done }: { person: Person; change: MemberChange; done: () => void }) {
   const box = useRef<HTMLDialogElement>(null);
   const no = useRef<HTMLButtonElement>(null);
+  /** The app is doing it, and they have to hear if that fails. */
+  const working = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useLayoutEffect(() => {
@@ -151,19 +155,30 @@ export function MemberPopup({ person, change, done }: { person: Person; change: 
   const { title, facts, yes } = words(person, change);
 
   async function go() {
+    working.current = true;
     setBusy(true);
     setError("");
     try {
-      await changeMember(person.id, change);
+      await changeMember(person.id, change, person.undoes);
+      working.current = false;
       box.current?.close();
     } catch (why) {
+      working.current = false;
       setError(`${why}`);
       setBusy(false);
     }
   }
 
   return (
-    <dialog ref={box} className="card" aria-labelledby="change" onClose={done}>
+    <dialog
+      ref={box}
+      className="card"
+      aria-labelledby="change"
+      // The browser would obey a second Escape, whatever `onCancel` says.
+      onKeyDown={(event) => working.current && event.key === "Escape" && event.preventDefault()}
+      onCancel={(event) => working.current && event.preventDefault()}
+      onClose={() => (working.current ? box.current?.showModal() : done())}
+    >
       <h1 id="change">{title}</h1>
       <ul className="facts">
         {facts.map((fact) => (
@@ -177,7 +192,7 @@ export function MemberPopup({ person, change, done }: { person: Person; change: 
         <button className={change === "remove" ? "main deletes" : "main"} disabled={busy} onClick={() => void go()}>
           {yes}
         </button>
-        <button ref={no} className="plain" onClick={() => box.current?.close()}>
+        <button ref={no} className="plain" disabled={busy} onClick={() => box.current?.close()}>
           Cancel
         </button>
       </div>

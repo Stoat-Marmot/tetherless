@@ -545,7 +545,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!document.querySelector("dialog")`);
     await choose(p, "Bob", "Take away admin role");
     await p.until(shows("Take away Bob\u2019s admin role?"));
-    assert.ok(!(await p.get(shows("newer version"))));
+    assert.ok(!(await p.get(shows("also undoes"))));
     await p.press("Take away");
     await p.until(`!document.querySelector("dialog")`);
     await choose(p, "Cara", "Remove from group");
@@ -607,11 +607,38 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(!(await p.get(`document.querySelector("dialog")`)), "it does not come back by itself");
   });
 
-  page("they are told if it undoes a change from a newer version", {}, async (p) => {
+  page("whoever said yes hears if it fails, even after Escape", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await choose(p, "Cara", "Remove from group");
+    await p.get(`(app.hold.add("change_member"), app.fail.add("change_member"))`);
+    await p.press("Remove");
+    await p.until(`document.querySelector("dialog .main").disabled`);
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
+    await p.click(`document.querySelector("dialog .plain")`);
+    assert.ok(await p.get(`document.querySelector("dialog").open`));
+    await p.get("app.answer()");
+    await p.until(`document.querySelector("dialog .error").innerText !== ""`);
+    await p.key("Escape", 27);
+    await p.until(`!document.querySelector("dialog")`);
+  });
+
+  page("a new message does not close the menu", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await p.until(more("Bob"));
+    await p.click(more("Bob"));
+    await p.until(menu);
+    await p.get(`document.querySelector(".chat ol").addEventListener("scroll", () => (window.scrolled = true))`);
+    await p.get(`app.add(5, { text: "a long one ".repeat(60) })`);
+    await p.until("window.scrolled");
+    await p.get("new Promise((done) => setTimeout(done, 200))");
+    assert.ok(await p.get(`Boolean(${menu})`));
+  });
+
+  page("they are told if it undoes something", {}, async (p) => {
     await p.get(`(app.people = ${members}, app.people[1].undoes = true, app.fire("changed"))`);
     for (const change of ["Take away admin role", "Remove from group"]) {
       await choose(p, "Bob", change);
-      await p.until(shows("also undoes what Bob changed with a newer version"));
+      await p.until(shows("also undoes recent changes"));
       await p.press("Cancel");
       await p.until(`!document.querySelector("dialog")`);
     }

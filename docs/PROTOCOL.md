@@ -230,7 +230,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 
 [Part 1](#desktop-app) describes what the window does today. Still to come:
 
-- Comparing safety numbers, removing people and choosing admins in the window. Today they need the command-line client.
+- Comparing safety numbers in the window. Today that needs the command-line client.
 - For the Linux version, desktops that use Wayland still need work. They do not let an app choose its place, and our window would grow a little each time it opens.
 
 ### Messages nobody has confirmed

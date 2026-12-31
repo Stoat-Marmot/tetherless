@@ -5,5 +5,5 @@ pub mod log;
 pub mod roster;
 
 pub use header::{Change, Header, HeaderId, Later, MemberId, SignatureCheck, SignedHeader, Step};
-pub use log::{InsertError, Log};
+pub use log::{InsertError, Log, takes_power_from};
 pub use roster::{Denied, Rank, Roster};

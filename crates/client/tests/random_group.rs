@@ -36,6 +36,8 @@ static NEW_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static SOME_BELOW: AtomicUsize = AtomicUsize::new(0);
 static READ_OLDER: AtomicUsize = AtomicUsize::new(0);
 static OVERRIDDEN: AtomicUsize = AtomicUsize::new(0);
+/// How often a step that nobody can use stopped someone.
+static STUCK: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
@@ -81,6 +83,9 @@ enum Action {
     /// An admin gives someone a step that no app here understands, on top of any that they had
     /// authority at. A newer app could do that, and so could an altered one.
     Newer(u8, u8, u8),
+    /// An admin with an altered app gives someone a step that nobody can use, from any time they had
+    /// authority. It can win over an honest one that everyone has already followed.
+    Unusable(u8, u8, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +136,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => (who(), who(), any::<u16>(), 1u8..).prop_map(|(a, b, n, x)| Action::Corrupt(a, b, n, x)),
         2 => (who(), any::<u8>()).prop_map(|(a, n)| Action::Forge(a, n)),
         2 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Newer(a, b, n)),
+        1 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Unusable(a, b, n)),
     ]
 }
 
@@ -240,6 +246,8 @@ struct World {
     unread: Vec<(usize, HeaderId)>,
     /// Who made which honest step on top of which.
     steps: BTreeMap<(MemberId, HeaderId), HeaderId>,
+    /// Who has made a step that stops others.
+    bad: BTreeSet<usize>,
     /// Items made by `Corrupt` and `Forge`.
     fake: BTreeSet<[u8; 32]>,
 }
@@ -280,6 +288,7 @@ impl World {
             power: Vec::new(),
             unread: Vec::new(),
             steps: BTreeMap::new(),
+            bad: BTreeSet::new(),
             fake: BTreeSet::new(),
         };
         world.arrive();
@@ -647,6 +656,7 @@ impl World {
             Action::Corrupt(p, q, n, x) => self.corrupt(self.person(p), self.person(q), n, x),
             Action::Forge(p, n) => self.forge(self.person(p), n),
             Action::Newer(p, q, n) => self.newer(self.person(p), self.person(q), n),
+            Action::Unusable(p, q, n) => self.unusable(self.person(p), self.person(q), n),
         }
         self.look();
     }
@@ -754,6 +764,7 @@ impl World {
         let header = Header::child(parent, self.see(p).me(), vec![], Payload::hash(&payload));
         let signed = self.see(p).identity().sign_header(header.newer()).unwrap();
         self.unread.push((to, signed.header.id()));
+        self.bad.insert(p);
         let engine = self.at(to);
         engine.take_outbox();
         let could = engine.is_current();
@@ -766,6 +777,43 @@ impl World {
         }
         let stopped = engine.cannot_follow().is_some();
         assert!(!could || engine.is_current() != stopped);
+        engine.take_events();
+    }
+
+    fn unusable(&mut self, p: usize, to: usize, n: u8) {
+        let old: Vec<_> = self.power.iter().filter(|(who, _)| *who == p).collect();
+        // Nobody could undo the owner's.
+        if old.is_empty() || p == 0 || p == to {
+            return;
+        }
+        // Often the latest, as older ones rarely count.
+        let at = if n % 2 == 1 {
+            old.len() - 1
+        } else {
+            n as usize % old.len()
+        };
+        let (_, mut parent) = *old[at];
+        // Or on an honest step by anyone, which may then win after all.
+        if n.is_multiple_of(3) && !self.steps.is_empty() {
+            parent = *self
+                .steps
+                .values()
+                .nth(n as usize % self.steps.len())
+                .unwrap();
+        }
+        self.bad.insert(p);
+        let payload = vec![0, 0];
+        let header = Header::child(parent, self.see(p).me(), vec![], Payload::hash(&payload));
+        let signed = self.see(p).identity().sign_header(header).unwrap();
+        self.fake.insert(signed.header.id().0);
+        let engine = self.at(to);
+        engine.take_outbox();
+        let could = engine.is_current();
+        let _ = engine.receive(Item::Step {
+            signed: signed.encode(),
+            payload: Some(payload),
+        });
+        STUCK.fetch_add((could && !engine.is_current()).into(), Relaxed);
         engine.take_events();
     }
 
@@ -903,15 +951,27 @@ impl World {
         }
     }
 
-    /// Nobody can go on after a step that no app understands, until someone more senior does.
+    /// Nobody can go on after a step that no app understands or can use, until the owner does.
     fn owner_overrides(&mut self) -> bool {
+        let bad: Vec<_> = self.bad.iter().map(|p| self.see(*p).me()).collect();
         let owner = self.at(0);
-        let Some(who) = owner.cannot_follow() else {
+        let blocked = owner.held_up_by();
+        // Everyone else has sorted it out by now, so one of those must be behind it. Demoting them
+        // has to help.
+        let guilty = blocked.iter().copied().find(|who| bad.contains(who));
+        assert!(
+            blocked.is_empty() || guilty.is_some(),
+            "an innocent is blamed"
+        );
+        let Some(who) = guilty.or(owner.cannot_follow()) else {
             return false;
         };
         let admins = owner.roster().unwrap().admins().to_vec();
-        let changed = owner.set_admins(admins.clone());
-        assert!(changed.is_err(), "undid something without meaning to");
+        // Any change by the owner may replace a step that nobody can use.
+        if owner.cannot_follow().is_some() {
+            let changed = owner.set_admins(admins.clone());
+            assert!(changed.is_err(), "undid something without meaning to");
+        }
         let others = admins.iter().copied().filter(|a| *a != who).collect();
         let done = owner.set_admins(others);
         if done.is_ok() {
@@ -1114,6 +1174,9 @@ fn the_rules_hold_whatever_happens() {
     // Nor to get a step that nobody understands while it counts.
     world.act(Action::Newer(1, 2, 0));
     world.settle();
+    // Nor to get one that nobody can use.
+    world.act(Action::Unusable(1, 2, 1));
+    world.settle();
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));
@@ -1138,6 +1201,9 @@ fn the_rules_hold_whatever_happens() {
     let overridden = OVERRIDDEN.load(Relaxed);
     println!("{overridden} steps that nobody understood were overridden");
     assert!(overridden > 0, "no step from a newer app ever counted");
+    let stuck = STUCK.load(Relaxed);
+    println!("{stuck} times a step that nobody can use stopped someone");
+    assert!(stuck > 0, "none ever did");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.

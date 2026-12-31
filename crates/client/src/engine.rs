@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
     Change, Header, HeaderId, InsertError, Later, Log, MemberId, Rank, Roster, SignedHeader, Step,
+    takes_power_from,
 };
 use tetherless_crypto::{
     Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer, Payload,
@@ -1353,6 +1354,35 @@ impl Engine {
         self.is_in() && !self.is_old_copy() && self.log.as_ref().is_some_and(may)
     }
 
+    /// The admins who may have made what keeps us from going on, if removing or demoting one of them
+    /// would undo it. Only for the owner. Two admins who changed something at once also get here, but
+    /// that repairs itself, so this must never be done without asking.
+    pub fn held_up_by(&self) -> BTreeSet<MemberId> {
+        let none = BTreeSet::new();
+        let (Some(log), Some(at)) = (&self.log, self.position) else {
+            return none;
+        };
+        if self.is_current() || self.is_old_copy() || !self.is_in_group() {
+            return none;
+        }
+        let Some(before) = log.roster_at(at) else {
+            return none;
+        };
+        let is_owner = [log.roster(), before]
+            .iter()
+            .all(|r| r.rank(self.me()) == Rank::OWNER);
+        if !is_owner || !log.outranks_beyond(self.me()) || !log.owner_would_win_from(at) {
+            return none;
+        }
+        let may = |who: &MemberId| {
+            [log.roster(), before]
+                .iter()
+                .all(|r| r.admins().contains(who) && r.may_remove(Rank::OWNER, *who))
+        };
+        let authors = log.authors_in_the_way(at).into_iter();
+        authors.filter(may).collect()
+    }
+
     /// Whether we were ever let in. While joining, we have some of the log before that.
     pub fn was_let_in(&self) -> bool {
         self.position.is_some()
@@ -1630,6 +1660,12 @@ impl Engine {
     ) -> Result<(), Error> {
         self.check_may_encrypt()?;
         let (now, date) = (self.now(), self.date()?);
+        // An admin can sign two steps, so that everyone follows the one that loses. Or one that
+        // nobody can use. Neither may keep the owner from acting on them.
+        let undoes = self
+            .held_up_by()
+            .iter()
+            .any(|who| takes_power_from(*who, &changes));
         let log = self.log.as_mut().ok_or(Error::NotMember)?;
         let at = self.position.ok_or(Error::NotMember)?;
         let group = self.group.as_mut().ok_or(Error::NotMember)?;
@@ -1637,8 +1673,11 @@ impl Engine {
         // Normally we build on the latest step. If that step is unusable, someone who outranks
         // its author may replace it.
         let path = log.winning_path();
-        let index = path.iter().position(|p| *p == at).ok_or(Error::Behind)?;
-        if let Some(next) = path.get(index + 1) {
+        let index = path.iter().position(|p| *p == at);
+        if index.is_none() && !undoes {
+            return Err(Error::Behind);
+        }
+        if let Some(next) = index.and_then(|i| path.get(i + 1)).filter(|_| !undoes) {
             let author = log.get(*next).ok_or(Error::Damaged)?.header.author;
             if !self.broken.contains(next) || roster.rank(self.me.id()) >= roster.rank(author) {
                 return Err(Error::Behind);

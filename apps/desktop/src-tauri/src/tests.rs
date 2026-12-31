@@ -13,7 +13,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tetherless_client::{Engine, Item, Marks, Needs, Node, Profile, show::short};
 use tetherless_core::Header;
-use tetherless_crypto::Invite;
+use tetherless_crypto::{Invite, Payload};
 use tetherless_net::Relays;
 use tokio::{
     sync::Notify,
@@ -803,6 +803,14 @@ async fn members_can_be_changed_by_those_who_may() {
     }
     let [alice, bob, cara] = [a.me(), b.me(), c.me()].map(short);
     // Bob's newer app changes something that nobody here understands, once the rest is tried.
+    let unusable = |a: &Engine| {
+        let payload = vec![0, 0];
+        let hash = Payload::hash(&payload);
+        let step = Header::child(a.log_tip().unwrap(), b.me(), Vec::new(), hash);
+        let signed = b.identity().sign_header(step).unwrap().encode();
+        let payload = Some(payload);
+        Item::Step { signed, payload }
+    };
     let odd = |a: &Engine| {
         let step = Header::child(a.log_tip().unwrap(), b.me(), Vec::new(), [7; 32]).newer();
         let signed = b.identity().sign_header(step).unwrap().encode();
@@ -826,7 +834,7 @@ async fn members_can_be_changed_by_those_who_may() {
     assert_eq!(can(&node, &cara), [Promote, Remove]);
     // Twice, as with two clicks.
     for _ in 0..2 {
-        view::change_member(&node, &cara, Promote).unwrap();
+        view::change_member(&node, &cara, Promote, false).unwrap();
     }
     assert_eq!(can(&node, &cara), [Demote, Remove]);
     let roles = |node: &Node| node.with(|e| e.roster().unwrap().admins().to_vec());
@@ -835,8 +843,19 @@ async fn members_can_be_changed_by_those_who_may() {
         [bob.clone(), cara.clone()]
     );
     for _ in 0..2 {
-        view::change_member(&node, &cara, Demote).unwrap();
+        view::change_member(&node, &cara, Demote, false).unwrap();
     }
+
+    node.with(|e| e.receive(unusable(e))).unwrap();
+    let seen = home(&node).unwrap();
+    assert!(seen.problem.unwrap().contains("may be broken"));
+    assert_eq!(
+        (can(&node, &cara), can(&node, &bob)),
+        (vec![], vec![Demote, Remove])
+    );
+    view::change_member(&node, &bob, Demote, true).unwrap();
+    assert!(home(&node).unwrap().can_write);
+    view::change_member(&node, &bob, Promote, false).unwrap();
 
     node.with(|e| e.receive(odd(e))).unwrap();
     let seen = home(&node).unwrap();
@@ -850,8 +869,13 @@ async fn members_can_be_changed_by_those_who_may() {
         .map(|p| p.id.clone())
         .collect();
     assert_eq!(undoes, std::slice::from_ref(&bob));
+    let unasked = view::change_member(&node, &bob, Remove, false);
+    assert!(
+        matches!(unasked, Err(tetherless_client::Error::Behind)),
+        "it arrived after they read the question"
+    );
     for _ in 0..2 {
-        view::change_member(&node, &bob, Remove).unwrap();
+        view::change_member(&node, &bob, Remove, true).unwrap();
     }
     let seen = home(&node).unwrap();
     assert_eq!((seen.people.len(), seen.problem), (2, None));
@@ -861,7 +885,7 @@ async fn members_can_be_changed_by_those_who_may() {
     let node = Node::start(b, Relays::Test(relays)).await.unwrap();
     assert_eq!(can(&node, &alice), []);
     assert_eq!(can(&node, &cara), [Remove]);
-    let refused = view::change_member(&node, &alice, Remove).unwrap_err();
+    let refused = view::change_member(&node, &alice, Remove, false).unwrap_err();
     assert_eq!(
         view::why_not(&refused),
         "Only the owner can remove an admin."

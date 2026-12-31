@@ -4906,3 +4906,180 @@ fn a_profile_from_the_version_before_is_brought_up_to_date() {
     assert_together(&[&a, &b, &d, &e]);
     assert_eq!((b.texts(), d.texts()), (a.texts(), a.texts()));
 }
+
+/// Signs a step as an altered app would, without following it.
+fn altered_step(
+    by: &Peer,
+    tip: HeaderId,
+    changes: Vec<Change>,
+    package: Option<&[u8]>,
+) -> (HeaderId, Item) {
+    let db = tetherless_store::open(by.dir.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let find = "SELECT value FROM meta WHERE name = 'group'";
+    let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    let mut group = Group::load(&mls, &id).unwrap().unwrap();
+    let newcomers: Vec<_> = package
+        .map(|p| Newcomer::parse(&mls, p).unwrap())
+        .into_iter()
+        .collect();
+    let me = by.engine.identity();
+    let payload = group.commit(&mls, me, tip, &changes, &newcomers);
+    let payload = payload.unwrap().encode();
+    db.execute_batch("ROLLBACK").unwrap();
+    let header = Header::child(tip, by.id(), changes, Payload::hash(&payload));
+    let id = header.id();
+    let signed = me.sign_header(header).unwrap().encode();
+    let payload = Some(payload);
+    (id, Item::Step { signed, payload })
+}
+
+/// Everyone follows Bob's first step, and then his second one wins. Only he has the keys for that.
+#[test]
+fn an_admin_who_signs_two_steps_cannot_keep_the_owner_from_removing_them() {
+    for (newer, demote) in [(false, false), (false, true), (true, false), (true, true)] {
+        let [mut a, b, mut c, mut d] = four();
+        let tip = b.engine.log_tip().unwrap();
+        let mut two = [0; 2].map(|_| altered_step(&b, tip, vec![], None));
+        two.sort_by_key(|(id, _)| *id);
+        let [(low, wins), (_, loses)] = two;
+        for item in [loses, wins] {
+            for p in [&mut a, &mut c, &mut d] {
+                p.engine.receive(item.clone()).unwrap();
+            }
+        }
+        if newer {
+            let (_, item) = step_from_a_newer_app(&b, low, b"odd");
+            for p in [&mut a, &mut c, &mut d] {
+                p.engine.receive(item.clone()).unwrap();
+            }
+        }
+        assert!(!a.engine.is_current());
+        assert_eq!(a.engine.held_up_by(), BTreeSet::from([b.id()]));
+        assert!(c.engine.held_up_by().is_empty(), "only the owner may");
+        let other = a.engine.remove(d.id());
+        assert!(other.is_err(), "only what helps, as it undoes something");
+        assert!(!a.engine.needs_repair().unwrap(), "never by itself");
+
+        match demote {
+            true => a.engine.set_admins(vec![c.id()]).unwrap(),
+            false => a.engine.remove(b.id()).unwrap(),
+        }
+        heal(&mut [&mut a, &mut c, &mut d], 240);
+        assert_together(&[&a, &c, &d]);
+        assert!(a.engine.held_up_by().is_empty());
+        assert_eq!(a.engine.is_member(b.id()), demote);
+    }
+}
+
+/// Joining keys work once. Bob adds the owner back with the ones they already used.
+#[test]
+fn an_admin_cannot_lock_the_owner_out_with_their_old_keys() {
+    let [mut a, mut b, mut c, mut d] = four();
+    // Alice's own app no longer has the private half.
+    let gone = TempDir::new().unwrap();
+    let db = tetherless_store::open(gone.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let package = key_package(&mls, a.engine.identity()).unwrap();
+    let tip = b.engine.log_tip().unwrap();
+    let (_, item) = altered_step(&b, tip, vec![Change::Readd(a.id())], Some(&package));
+    for p in [&mut a, &mut b, &mut c, &mut d] {
+        p.engine.receive(item.clone()).unwrap();
+    }
+    assert!(!a.engine.is_current());
+    assert_eq!(a.engine.held_up_by(), BTreeSet::from([b.id()]));
+    a.engine.remove(b.id()).unwrap();
+    heal(&mut [&mut a, &mut c, &mut d], 240);
+    assert_together(&[&a, &c, &d]);
+}
+
+#[test]
+fn taking_away_an_admin_role_later_does_not_remove_them() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    b.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![b.id(), d.id()]).unwrap();
+    heal(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+    later(&mut [&mut a, &mut b, &mut c, &mut d], 60 * DAY);
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    heal(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+    assert_together(&[&a, &b, &c, &d]);
+    assert!(a.engine.is_member(d.id()));
+}
+
+/// It was allowed before. Whoever passes it on must not be cut off.
+#[test]
+fn an_old_removal_of_an_admin_is_ignored_without_blame() {
+    let [mut a, b, mut c, _d] = four();
+    let tip = b.engine.log_tip().unwrap();
+    let carol = c.id();
+    let (_, item) = altered_step(&b, tip, vec![Change::Remove(carol)], None);
+    for p in [&mut a, &mut c] {
+        assert!(matches!(p.engine.receive(item.clone()), Ok(None)));
+        assert!(p.engine.is_current() && p.engine.is_member(carol));
+    }
+}
+
+/// An accepted weakness: nobody can check that Carol asked. But it only lasts while the owner is
+/// away.
+#[test]
+fn an_admin_locked_out_with_old_keys_is_let_back_in_by_the_owner() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let gone = TempDir::new().unwrap();
+    let db = tetherless_store::open(gone.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let package = key_package(&mls, c.engine.identity()).unwrap();
+    let tip = b.engine.log_tip().unwrap();
+    let (_, item) = altered_step(&b, tip, vec![Change::Readd(c.id())], Some(&package));
+    for p in [&mut a, &mut b, &mut c, &mut d] {
+        p.engine.receive(item.clone()).unwrap();
+    }
+    assert!(!c.engine.is_current());
+    heal(&mut [&mut a, &mut c, &mut d], 240);
+    assert_together(&[&a, &c, &d]);
+}
+
+/// Carol's honest step lost to Bob's. He builds on hers, so that it wins after all and she seems to
+/// be in the way.
+#[test]
+fn an_admin_cannot_hide_behind_another() {
+    for kind in ["unusable", "incomplete", "newer"] {
+        let [mut a, b, c, mut d] = four();
+        let tip = b.engine.log_tip().unwrap();
+        let (carols, honest) = altered_step(&c, tip, vec![], None);
+        let mut tries = std::iter::repeat_with(|| altered_step(&b, tip, vec![], None));
+        let (_, bobs) = tries.find(|(id, _)| *id > carols).unwrap();
+        for p in [&mut a, &mut d] {
+            p.engine.receive(bobs.clone()).unwrap();
+            p.engine.receive(honest.clone()).unwrap();
+            assert!(p.engine.is_current(), "Bob outranks Carol");
+        }
+        let bad = vec![0, 0];
+        let item = match kind {
+            "newer" => {
+                // Carol has a newer app too, and Bob builds on what she did with it.
+                let (hers, first) = step_from_a_newer_app(&c, carols, b"hers");
+                for p in [&mut a, &mut d] {
+                    p.engine.receive(first.clone()).unwrap();
+                }
+                step_from_a_newer_app(&b, hers, b"odd").1
+            }
+            _ => {
+                let header = Header::child(carols, b.id(), vec![], Payload::hash(&bad));
+                let signed = b.engine.identity().sign_header(header).unwrap().encode();
+                let payload = (kind == "unusable").then_some(bad);
+                Item::Step { signed, payload }
+            }
+        };
+        for p in [&mut a, &mut d] {
+            p.engine.receive(item.clone()).unwrap();
+        }
+        assert!(!a.engine.is_current(), "{kind}");
+        let both = BTreeSet::from([b.id(), c.id()]);
+        assert_eq!(a.engine.held_up_by(), both, "{kind}");
+        a.engine.remove(b.id()).unwrap();
+        heal(&mut [&mut a, &mut d], 240);
+        assert_together(&[&a, &d]);
+        assert!(a.engine.is_member(c.id()) && !a.engine.is_member(b.id()));
+    }
+}

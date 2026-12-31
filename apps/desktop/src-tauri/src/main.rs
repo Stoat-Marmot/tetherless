@@ -727,8 +727,9 @@ async fn change_member(
     app: State<'_, App>,
     id: String,
     change: view::MemberChange,
+    undoes: bool,
 ) -> Result<(), String> {
-    app.with(|node| view::change_member(node, &id, change))
+    app.with(|node| view::change_member(node, &id, change, undoes))
         .await
 }
 

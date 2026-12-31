@@ -63,6 +63,8 @@ struct Beyond {
     from: HeaderId,
     /// The most senior person who made any of them.
     rank: Rank,
+    /// Everyone who made one.
+    authors: BTreeSet<MemberId>,
 }
 
 /// A step that we cannot read.
@@ -246,6 +248,12 @@ impl Log {
             {
                 Err(self.refuse(&signed.into(), check))
             }
+            // It was allowed until 2026-12-31, so whoever passes it on may have done nothing wrong.
+            Err(InsertError::Denied(Denied::NotRemovable))
+                if self.examine(&signed, check, Roster::apply_saved).is_ok() =>
+            {
+                Err(self.refuse(&signed.into(), check))
+            }
             Err(e) => Err(e),
             Ok((parent, _)) if !wanted => Err(self.ignore(id, parent, author)),
             Ok((parent, roster)) => {
@@ -396,17 +404,54 @@ impl Log {
 
     /// Whether this person may make these changes without knowing what else has changed. That undoes
     /// it, and it may have been a removal. So it takes more than rank: only removing or demoting
-    /// whoever did it shows that they mean to.
+    /// someone who did it shows that they mean to.
     pub fn may_override(&self, id: MemberId, changes: &[Change]) -> bool {
-        let Some(author) = self.beyond_us() else {
-            return true;
+        let beyond = &self.outcome().beyond_us;
+        let authors = beyond.iter().flat_map(|b| &b.authors);
+        let mut authors = authors.filter(|a| self.roster().rank(**a) != Rank::NONE);
+        beyond.is_empty()
+            || self.outranks_beyond(id) && authors.any(|a| takes_power_from(*a, changes))
+    }
+
+    /// Everyone who may have made what keeps us from going on after `at`. An altered app can build on
+    /// an honest step so that it counts, so the first author may be innocent.
+    pub fn authors_in_the_way(&self, at: HeaderId) -> BTreeSet<MemberId> {
+        let author = |id: &HeaderId| self.nodes[id].signed.header.author;
+        let path = self.winning_path();
+        let mut authors: BTreeSet<_> = match path.iter().position(|id| *id == at) {
+            Some(index) => path.get(index + 1).map(author).into_iter().collect(),
+            None => {
+                let ours: BTreeSet<_> = self.ancestors(at).collect();
+                path.iter()
+                    .filter(|id| !ours.contains(id))
+                    .map(author)
+                    .collect()
+            }
         };
-        self.outranks_beyond(id)
-            && changes.iter().any(|c| match c {
-                Change::Remove(m) => *m == author,
-                Change::SetAdmins(admins) => !admins.contains(&author),
-                _ => false,
-            })
+        let beyond = self.outcome().beyond_us.iter();
+        authors.extend(beyond.flat_map(|b| &b.authors));
+        authors
+    }
+
+    /// Whether the owner's version would win if they built on this header. It always does, unless
+    /// they built on another version too, as with an old copy of their profile.
+    pub fn owner_would_win_from(&self, at: HeaderId) -> bool {
+        let has_owner =
+            |parent: &HeaderId, child: &HeaderId| self.most_senior(*parent, *child) == Rank::OWNER;
+        let mut child = at;
+        for parent in self.ancestors(at).skip(1) {
+            let others = self.nodes[&parent].children.iter();
+            // The same rule as in `choose`, once ours has the owner's work too.
+            if others
+                .filter(|c| **c < child)
+                .any(|c| has_owner(&parent, c))
+            {
+                return false;
+            }
+            child = parent;
+        }
+        // Theirs may get any hash, so here we cannot know.
+        !self.nodes[&at].children.iter().any(|c| has_owner(&at, c))
     }
 
     /// Where the winning version would leave our path, if we could read everything.
@@ -455,18 +500,30 @@ impl Log {
                 (all, *next)
             });
             let unreadable = after.get(from).into_iter().flatten().map(|first| {
-                let (rank, _) = highest(&authors_from(*first));
-                (rank, *first, self.later[first].author)
+                let authors = authors_from(*first);
+                (
+                    highest(&authors).0,
+                    *first,
+                    self.later[first].author,
+                    authors,
+                )
             });
             let others = node.children.iter().filter(|c| Some(*c) != next);
             let others = others.filter_map(|child| {
-                let (rank, author) = highest(unread.get(child)?);
-                Some((rank.min(self.most_senior(*from, *child)), *child, author))
+                let authors = unread.get(child)?.clone();
+                let (rank, author) = highest(&authors);
+                let rank = rank.min(self.most_senior(*from, *child));
+                Some((rank, *child, author, authors))
             });
-            for (rank, id, author) in unreadable.chain(others) {
+            for (rank, id, author, authors) in unreadable.chain(others) {
                 if ours.is_none_or(|ours| (rank, id) < ours) {
                     let from = *from;
-                    found.push(Beyond { author, from, rank });
+                    found.push(Beyond {
+                        author,
+                        from,
+                        rank,
+                        authors,
+                    });
                 }
             }
         }
@@ -658,11 +715,22 @@ impl Log {
         // Removals the winning version has made since. Anyone back after that was invited
         // again, and anyone still gone should stay gone.
         let mut settled = BTreeSet::new();
+        // Whom the owner has made or kept an admin since. If they take that away later, an admin's
+        // old removal must not come back.
+        let mut kept = BTreeSet::new();
+        let note = |id: &HeaderId, settled: &mut BTreeSet<_>, kept: &mut BTreeSet<_>| {
+            settled.extend(removals(&self.nodes[id]));
+            for change in &self.nodes[id].signed.header.changes {
+                if let Change::SetAdmins(admins) = change {
+                    kept.extend(admins.iter().copied());
+                }
+            }
+        };
         // Latest first, so each step sees only the removals after it.
         for id in path.iter().rev() {
             let children = &self.nodes[id].children;
             if children.len() < 2 {
-                settled.extend(removals(&self.nodes[id]));
+                note(id, &mut settled, &mut kept);
                 continue;
             }
             let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
@@ -674,7 +742,9 @@ impl Log {
                         continue;
                     }
                     counts = true;
-                    removed.extend(removals(node).filter(|m| roster.may_remove(rank, *m)));
+                    removed.extend(removals(node).filter(|m| {
+                        roster.may_remove(rank, *m) && (rank == Rank::OWNER || !kept.contains(m))
+                    }));
                     added.extend(node.signed.header.changes.iter().filter_map(|c| match c {
                         Change::Add(m) => Some(*m),
                         _ => None,
@@ -683,7 +753,7 @@ impl Log {
             }
             // Some devices lack steps by people without authority, so those must change nothing.
             if !counts {
-                settled.extend(removals(&self.nodes[id]));
+                note(id, &mut settled, &mut kept);
                 continue;
             }
             let absent = |m: &MemberId| !roster.members().contains(m);
@@ -694,7 +764,7 @@ impl Log {
                     .into_iter()
                     .filter(|m| !absent(m) && !settled.contains(m)),
             );
-            settled.extend(removals(&self.nodes[id]));
+            note(id, &mut settled, &mut kept);
         }
         out.add.retain(|m| !gone.contains(m));
         out
@@ -731,6 +801,15 @@ impl Log {
         let authors = self.nodes[&child].authors.iter();
         authors.map(|a| roster.rank(*a)).min().unwrap_or(Rank::NONE)
     }
+}
+
+/// Whether these changes remove or demote that person.
+pub fn takes_power_from(who: MemberId, changes: &[Change]) -> bool {
+    changes.iter().any(|c| match c {
+        Change::Remove(m) => *m == who,
+        Change::SetAdmins(admins) => !admins.contains(&who),
+        _ => false,
+    })
 }
 
 fn removals(node: &Node) -> impl Iterator<Item = MemberId> {

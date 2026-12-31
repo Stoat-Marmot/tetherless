@@ -1,5 +1,7 @@
 //! Attacks on the rule that settles group splits.
 
+use std::collections::BTreeSet;
+
 use proptest::prelude::*;
 use tetherless_core::{
     Change, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank, SignatureCheck,
@@ -302,7 +304,7 @@ fn permissions() {
     // One bad admin could remove all the others.
     assert_eq!(
         w.by(1, base, vec![Change::Remove(id(2))]),
-        denied(Denied::NotRemovable)
+        Err(InsertError::Ignored)
     );
     assert_eq!(
         w.by(1, base, vec![Change::Remove(id(1))]),
@@ -557,8 +559,16 @@ proptest! {
             }
         }
         for left in waiting {
-            let rank = w.log.roster().rank(left.header.author);
-            prop_assert_eq!(rank, Rank::NONE, "only powerless people are ignored");
+            let (header, before) = (&left.header, left.header.parent.unwrap());
+            let before = w.log.roster_at(before).unwrap();
+            // Allowed in an older version, so it is refused without blame.
+            let removes_admin = header.changes.iter().any(|c| match c {
+                Change::Remove(m) => before.rank(*m) != Rank::NONE,
+                _ => false,
+            });
+            let refused = removes_admin && before.rank(header.author) != Rank::OWNER;
+            let powerless = w.log.roster().rank(header.author) == Rank::NONE;
+            prop_assert!(powerless || refused, "nothing else is ignored");
         }
         prop_assert_eq!(other.winning_path(), w.log.winning_path());
         prop_assert_eq!(other.roster(), w.log.roster());
@@ -862,7 +872,7 @@ fn a_group_where_an_admin_removed_another_still_opens() {
     let mut log = Log::new(steps[0].clone(), &Fake).unwrap();
     log.insert(steps[1].clone(), &Fake).unwrap();
     let denied = InsertError::Denied(Denied::NotRemovable);
-    assert_eq!(log.insert(removal, &Fake), Err(denied));
+    assert_eq!(log.insert(removal, &Fake), Err(InsertError::Ignored));
     // Never the owner, or an admin above them.
     for (by, who) in [(1, OWNER), (2, 1)] {
         let step = Header::child(base, id(by), vec![Change::Remove(id(who))], [9; 32]);
@@ -882,4 +892,65 @@ fn a_removal_is_not_redone_once_the_owner_made_them_an_admin() {
         assert_eq!(w.log.carry_over().remove.contains(&id(3)), redone);
         w.assert_order_does_not_matter();
     }
+}
+
+/// Otherwise the owner's decision would only be put off, and an admin could plan for it.
+#[test]
+fn a_removal_is_not_redone_once_an_admin_is_demoted_again() {
+    let admins = |list: &[u8]| Change::SetAdmins(list.iter().map(|n| id(*n)).collect());
+    let (mut w, base) = World::new();
+    w.by(1, base, vec![Change::Remove(id(3))]).unwrap();
+    let won = w.by(OWNER, base, vec![admins(&[1, 3])]).unwrap();
+    let next = w.by(OWNER, won, vec![Change::Add(id(60))]).unwrap();
+    w.by(OWNER, next, vec![admins(&[1])]).unwrap();
+    assert!(!w.log.carry_over().remove.contains(&id(3)));
+}
+
+/// With an old copy of the profile, the owner can have built on both versions. The prediction has to
+/// match what then happens.
+#[test]
+fn whether_the_owner_would_win_is_known_before() {
+    let mut seen = BTreeSet::new();
+    for more in 60..80 {
+        let (mut w, base) = World::new();
+        let one = w.by(1, base, vec![Change::Add(id(more))]).unwrap();
+        let two = w.by(1, base, vec![Change::Add(id(more + 40))]).unwrap();
+        for at in [base, one, two] {
+            assert!(w.log.owner_would_win_from(at));
+        }
+        let owners = w.by(OWNER, one, vec![]).unwrap();
+        assert!(w.log.owner_would_win_from(owners));
+        for at in [base, one] {
+            assert!(!w.log.owner_would_win_from(at), "it depends on the hash");
+        }
+        let later = w.by(1, two, vec![]).unwrap();
+        let wins = w.log.owner_would_win_from(later);
+        let new = w.by(OWNER, later, vec![]).unwrap();
+        assert_eq!(w.log.tip() == new, wins);
+        seen.insert(wins);
+    }
+    assert_eq!(seen.len(), 2, "it went both ways");
+}
+
+/// With an old copy of the profile, the owner removed an admin on the version that lost. Naming the
+/// admins again on the other one must not undo that.
+#[test]
+fn a_removal_by_the_owner_is_redone_even_if_they_named_the_admins_since() {
+    let admins = |list: &[u8]| Change::SetAdmins(list.iter().map(|n| id(*n)).collect());
+    let mut lost = 0;
+    for more in 60..80 {
+        let (mut w, base) = World::new();
+        let removal = vec![Change::Remove(id(2)), Change::Add(id(more + 40))];
+        let removal = w.by(OWNER, base, removal).unwrap();
+        let named = vec![admins(&[1, 2]), Change::Add(id(more))];
+        let named = w.by(OWNER, base, named).unwrap();
+        // The lower hash wins, so sometimes this one does.
+        if w.log.tip() == named {
+            lost += 1;
+            assert!(w.log.carry_over().remove.contains(&id(2)));
+        } else {
+            assert_eq!(w.log.tip(), removal);
+        }
+    }
+    assert!(lost > 0);
 }

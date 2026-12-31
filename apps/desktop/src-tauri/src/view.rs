@@ -97,7 +97,7 @@ pub struct Person {
     pub ping: Option<u64>,
     /// What this person may do about them now.
     pub can: Vec<MemberChange>,
-    /// Doing it also undoes what they changed with a newer version.
+    /// Doing it also undoes recent changes that our app cannot use, by them or someone else.
     pub undoes: bool,
 }
 
@@ -203,18 +203,25 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         let changed;
         // What we have so far is from before we were let in.
         let joining = !e.was_let_in() && !e.is_member(me) && !e.will_be_added_back();
+        let caught;
+        let blocks = e.held_up_by();
+        let mut suspects = Vec::new();
+        for who in &blocks {
+            suspects.push(name(e, *who)?);
+        }
+        let suspects = suspects.join(" or ");
         let problem = if e.roster().is_none() || joining {
             group = Group::None;
             Some("You are not in a group yet.")
         } else if let Some(who) = e.cannot_follow()
             && (e.is_member(me) || e.will_be_added_back())
         {
-            let undo = match e.may_undo_newer() {
-                true => {
-                    " If you do not trust them, you can remove them or take away their admin role \
-                     under Members. Then you can go on now."
-                }
-                false => "",
+            let undo = match blocks.is_empty() {
+                true => String::new(),
+                false => format!(
+                    " If you do not trust {suspects}, you can remove them or take away their admin \
+                     role under Members. Then you can go on now."
+                ),
             };
             changed = format!(
                 "{} changed the group with a newer version of Tetherless. You can read, but not send \
@@ -238,11 +245,19 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             )
         } else if !e.is_current() {
             // They are on the member list, but do not have the group's keys.
-            Some(
+            let undo = match blocks.is_empty() {
+                true => String::new(),
+                false => format!(
+                    " If it stays like this, a change by {suspects} may be broken. If you do not \
+                     trust them, you can remove them or take away their admin role under Members."
+                ),
+            };
+            caught = format!(
                 "The group was changed in two places at once, and your app is still catching up. \
                  You can read, but not send or invite anyone yet. That happens by itself once an \
-                 admin is online.",
-            )
+                 admin is online.{undo}"
+            );
+            Some(caught.as_str())
         } else {
             None
         };
@@ -262,7 +277,6 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         let mut people = Vec::new();
         let inviters = e.inviters();
-        let undoes = e.cannot_follow().filter(|_| e.may_undo_newer());
         if let Some(roster) = e.roster() {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
@@ -290,11 +304,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                         (Some(_), _) => Link::Relay,
                     },
                     ping: quality.map(|q| q.delay.as_millis() as u64),
-                    can: match problem.is_none() || undoes == Some(id) {
+                    can: match problem.is_none() || blocks.contains(&id) {
                         true => changes_to(roster, me, id),
                         false => Vec::new(),
                     },
-                    undoes: undoes == Some(id),
+                    undoes: blocks.contains(&id),
                 });
             }
         }
@@ -356,8 +370,14 @@ fn changes_to(roster: &Roster, me: MemberId, id: MemberId) -> Vec<MemberChange> 
     can
 }
 
-/// Does nothing if it is already so, as when someone else was faster.
-pub fn change_member(node: &Node, id: &str, change: MemberChange) -> Result<(), Error> {
+/// Does nothing if it is already so, as when someone else was faster. `undoes` is whether they were
+/// told that it undoes something.
+pub fn change_member(
+    node: &Node,
+    id: &str,
+    change: MemberChange,
+    undoes: bool,
+) -> Result<(), Error> {
     node.with(|e| {
         let roster = e.roster().ok_or(Error::NotMember)?;
         let mut found = roster.members().iter().filter(|m| short(**m) == id);
@@ -367,6 +387,10 @@ pub fn change_member(node: &Node, id: &str, change: MemberChange) -> Result<(), 
         // The page only knows the start of an ID. Never guess whom they meant.
         if found.next().is_some() {
             return Err(Error::UnknownPerson);
+        }
+        // It came after they were asked. The page asks again, with the warning.
+        if !e.held_up_by().is_empty() && !undoes {
+            return Err(Error::Behind);
         }
         let mut admins = roster.admins().to_vec();
         match change {
