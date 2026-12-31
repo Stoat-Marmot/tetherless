@@ -460,7 +460,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.type("half");
     await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
     await p.until(shows("You were removed from the group"));
-    assert.ok(await p.get(shows("will be deleted from this PC after")));
+    assert.ok(await p.get(shows("will be deleted from this PC between ")));
     await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
     // The app is told just after the page has changed.
     await p.until("app.using === false");
@@ -684,6 +684,24 @@ describe("the window", { concurrency: 4 }, () => {
       await p.press("Cancel");
       await p.until(`!document.querySelector("dialog")`);
     }
+  });
+
+  page("new keys after a removal are said for a moment", {}, async (p) => {
+    const strip = `document.querySelector(".rolling p")`;
+    await p.until(`document.querySelector("li[data-number]")`);
+    assert.equal(await p.get(strip), null);
+    const place = `document.querySelector(".messages ol").getBoundingClientRect().top`;
+    const top = await p.get(place);
+    await p.get(`(app.rolled = 1, app.fire("changed"))`);
+    await p.until(strip);
+    assert.equal(await p.get(`${strip}.innerText`), "Rolling to new keys");
+    assert.equal(await p.get(place), top, "the chat stays where it is");
+    await p.get(`app.fire("changed")`);
+    await p.until(`!${strip}`);
+    await p.get(`app.fire("changed")`);
+    assert.equal(await p.get(strip), null, "once");
+    await p.get(`(app.rolled = 2, app.fire("changed"))`);
+    await p.until(strip);
   });
 
   page("cancelled invites are told about once", {}, async (p) => {

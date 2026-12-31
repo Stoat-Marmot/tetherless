@@ -137,3 +137,42 @@ CREATE TABLE IF NOT EXISTS contacts (
     -- When they say they moved to this address, so an older one that arrives late is ignored.
     since    INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+
+-- Where each person could be reached, now and before. An old copy of a profile answers where it did
+-- then, so a few earlier ones are kept.
+CREATE TABLE IF NOT EXISTS addresses (
+    member   BLOB NOT NULL,
+    endpoint BLOB NOT NULL,
+    relay    TEXT NOT NULL,
+    since    INTEGER NOT NULL,
+    PRIMARY KEY (member, endpoint)
+) STRICT;
+
+-- The latest one of each member that they signed, to pass on to whoever missed it.
+CREATE TABLE IF NOT EXISTS signed_addresses (
+    member BLOB PRIMARY KEY,
+    since  INTEGER NOT NULL,
+    record BLOB NOT NULL
+) STRICT;
+
+-- Others who may know our own address, besides everyone in the group since we told it. Once one of
+-- them is not a member, we need another.
+CREATE TABLE IF NOT EXISTS knows_address (
+    member BLOB PRIMARY KEY
+) STRICT;
+
+-- Members who have not shown that they know our latest address, and the one they know. If theirs
+-- changed too while we were apart, neither of us could find the other, so we go back to it at times.
+CREATE TABLE IF NOT EXISTS not_heard (
+    member BLOB PRIMARY KEY,
+    secret BLOB NOT NULL,
+    since  INTEGER NOT NULL
+) STRICT;
+
+-- Whom we removed and still have to tell. Nobody else will, and they cannot reach anyone.
+CREATE TABLE IF NOT EXISTS to_tell (
+    member BLOB PRIMARY KEY,
+    since  INTEGER NOT NULL,
+    knocks INTEGER NOT NULL DEFAULT 0,
+    next   INTEGER NOT NULL
+) STRICT;

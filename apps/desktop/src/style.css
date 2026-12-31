@@ -873,3 +873,46 @@ textarea::placeholder {
   border: 0;
   background: var(--direct);
 }
+
+/* Over the messages, so that they stay where they are. */
+.rolling {
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 auto;
+  display: grid;
+  justify-items: center;
+  padding-bottom: 8px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.rolling p {
+  margin-top: 8px;
+  padding: 6px 16px;
+  border-radius: 16px;
+  font-weight: 600;
+  color: var(--on-accent);
+  background: var(--accent);
+  animation: slide 4s ease both;
+}
+
+@keyframes slide {
+  0%,
+  100% {
+    transform: translateY(-150%);
+  }
+
+  10%,
+  90% {
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rolling p {
+    animation-name: stay;
+  }
+
+  @keyframes stay {
+  }
+}

@@ -41,6 +41,8 @@ pub struct Home {
     pub invites: Vec<Invited>,
     /// How many of those were cancelled because the group changed, until they say they know.
     pub cancelled: u64,
+    /// How often the group moved to new keys and addresses since the profile was opened.
+    pub rolled: u64,
     /// Other people's messages that they have not read. Not counted while they look at the chat.
     pub unread: u64,
     /// When the chat of the group they were removed from is deleted, in seconds since 1970.
@@ -347,6 +349,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             notices,
             on_relay,
             people,
+            rolled: e.renewed(),
             unread: 0,
             deletes_at: e.deletes_at()?,
         })

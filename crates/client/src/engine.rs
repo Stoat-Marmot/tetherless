@@ -6,6 +6,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -18,8 +19,8 @@ use tetherless_core::{
     takes_power_from,
 };
 use tetherless_crypto::{
-    Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer, Payload,
-    Rejoin, Verifier, key_package,
+    Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer,
+    Payload, Rejoin, SignedAddress, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -112,6 +113,7 @@ pub enum Item {
         body: Vec<u8>,
     },
     Rejoin(Rejoin),
+    Address(SignedAddress),
 }
 
 impl Item {
@@ -342,6 +344,14 @@ pub struct Engine {
     /// The step our MLS group is at.
     position: Option<HeaderId>,
     address: Option<([u8; 32], String)>,
+    /// The post in which we last told everyone our address.
+    announced: Option<PostId>,
+    /// The version of the log for which we last looked at who knows our address.
+    address_checked: Option<(usize, HeaderId, bool)>,
+    /// How often we moved to a new address since starting.
+    renewed: u64,
+    /// When we next go back to an old address for a moment.
+    go_back_at: Option<u64>,
     /// Steps whose encrypted half did not work. Not retried until restart.
     broken: BTreeSet<HeaderId>,
     rejoins: BTreeMap<MemberId, Rejoin>,
@@ -430,6 +440,27 @@ const OLD_COPY: &str = "old_copy";
 const RESEND: &str = "resend";
 /// The address we last told everyone, as we said it.
 const ANNOUNCED: &str = "announced";
+/// The secret of our endpoint.
+const ENDPOINT: &str = "endpoint";
+/// The one before, which still answers until another member has the new one.
+const OLD_ENDPOINT: &str = "old_endpoint";
+/// The steps we told our address at. Everyone who was in the group at one of these or later may know
+/// it, on any version. Missing if an older version of the app told people, or this is an old copy.
+const TOLD_AT: &str = "told_at";
+/// How many earlier addresses of each person are kept.
+const EARLIER_ADDRESSES: i64 = 8;
+/// How long and how often we try to tell someone that we removed them. They could tell from each
+/// attempt that we are online, so there are only a few.
+const TELL_FOR: u64 = 14 * 24 * 60 * 60;
+const MAX_KNOCKS: i64 = 20;
+const FIRST_KNOCK: u64 = 60;
+/// The time between two, in seconds, is random.
+const KNOCK_AGAIN: Range<u64> = 45 * 60..75 * 60;
+/// When to go back to an old address for a moment, after starting and after the last time.
+const GO_BACK_FIRST: Range<u64> = 60..10 * 60;
+const GO_BACK_AGAIN: Range<u64> = 60 * 60..2 * 60 * 60;
+/// How long we do that for someone who has not been seen since our address changed.
+const GO_BACK_FOR: u64 = 30 * 24 * 60 * 60;
 /// When we last looked for posts to ask for again.
 const ASKED_AGAIN: &str = "asked_again";
 /// When we first noticed dates later than now.
@@ -464,9 +495,9 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 11] = [
-    "identity", "endpoint", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS,
-    PLACE, ANNOUNCED,
+const NOT_GROUP: [&str; 10] = [
+    "identity", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS, PLACE,
+    ANNOUNCED,
 ];
 
 /// Must be in the same transaction as the encryption it counts.
@@ -486,6 +517,8 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
                 let tx = Nested::begin(db)?;
                 forget_key_packages(&tx)?;
                 set_meta(&tx, OLD_COPY, &marked.to_le_bytes())?;
+                // People may have learned our address since this copy was made.
+                tx.execute("DELETE FROM meta WHERE name = ?1", [TOLD_AT])?;
                 tx.commit()?;
             }
             Ok((marked, Some(marked)))
@@ -853,14 +886,8 @@ fn act_on(
             endpoint,
             relay,
             since,
-        } if relay.len() <= 256 && relay.starts_with("https://") => {
-            // Different people can carry an old and a new one, so they may arrive in any order.
-            db.execute(
-                "INSERT INTO contacts (member, endpoint, relay, since) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3, since = ?4
-                 WHERE ?4 >= since",
-                params![author.0, endpoint, relay, since as i64],
-            )?;
+        } if is_relay(&relay) => {
+            save_address(db, author, &endpoint, &relay, since)?;
         }
         Content::Copies { post, all } => {
             note_copies(db, author, post, &all, now)?;
@@ -1003,6 +1030,10 @@ impl Engine {
             mark,
             marked: Cell::new(marked),
             timings: Timings::default(),
+            announced: None,
+            address_checked: None,
+            renewed: 0,
+            go_back_at: None,
             old_copy,
             clock_offset: 0,
             reused_keys: BTreeSet::new(),
@@ -1104,6 +1135,7 @@ impl Engine {
         let (outbox, events) = (self.outbox.len(), self.events.len());
         let rejoin = self.rejoins.get(&self.me.id()).cloned();
         let waits = (self.asking, self.looking_far);
+        let address = (self.address.clone(), self.announced);
         self.db.execute_batch("SAVEPOINT together")?;
         let result = work(self);
         // Changes made before any other error are kept. Each part undoes its own unfinished work.
@@ -1116,6 +1148,7 @@ impl Engine {
             self.outbox.truncate(outbox);
             self.events.truncate(events);
             (self.asking, self.looking_far) = waits;
+            (self.address, self.announced) = address;
             self.undo()?;
             // Its keys were saved earlier, so it still works.
             self.rejoins.extend(rejoin.map(|r| (r.member(), r)));
@@ -1137,6 +1170,7 @@ impl Engine {
         // Nothing can be encrypted without the group, even if a line below fails.
         self.out_of_step = true;
         self.group = None;
+        self.address_checked = None;
         *self.visible.borrow_mut() = Default::default();
         if self.undo_fails {
             return Err(rusqlite::Error::InvalidQuery.into());
@@ -1297,13 +1331,395 @@ impl Engine {
 
     /// The key for our relay-only endpoint. Kept, so invites still work after a restart.
     pub fn endpoint_secret(&self) -> Result<[u8; 32], Error> {
-        if let Some(saved) = meta(&self.db, "endpoint")? {
+        if let Some(saved) = meta(&self.db, ENDPOINT)? {
             return saved.try_into().map_err(|_| Error::Damaged);
         }
-        let mut secret = [0; 32];
-        getrandom::fill(&mut secret).map_err(|_| Error::Random)?;
-        set_meta(&self.db, "endpoint", &secret)?;
+        let secret = random_secret()?;
+        let tx = Nested::begin(&self.db)?;
+        set_meta(&tx, ENDPOINT, &secret)?;
+        // Nobody can know it yet.
+        set_meta(&tx, TOLD_AT, &encode_steps(&[]))?;
+        tx.commit()?;
         Ok(secret)
+    }
+
+    /// The key for the endpoint we had before someone was removed, while no other member is known to
+    /// have the new address.
+    pub fn old_endpoint_secret(&self) -> Result<Option<[u8; 32]>, Error> {
+        let old = meta(&self.db, OLD_ENDPOINT)?;
+        old.map(|b| b.try_into().map_err(|_| Error::Damaged))
+            .transpose()
+    }
+
+    /// How often we moved to a new address since starting, which is each time that someone was removed
+    /// and the group moved to new keys.
+    pub fn renewed(&self) -> u64 {
+        self.renewed
+    }
+
+    /// Where we say that we can be reached.
+    pub fn address(&self) -> Option<&([u8; 32], String)> {
+        self.address.as_ref()
+    }
+
+    /// Whether someone who may know our address should not. `welcome` is who may.
+    fn is_known_to_others(
+        &self,
+        log: &Log,
+        told: Option<&[HeaderId]>,
+        welcome: &BTreeSet<MemberId>,
+    ) -> Result<bool, Error> {
+        let others: Vec<[u8; 32]> = self
+            .db
+            .prepare_cached("SELECT member FROM knows_address")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if others.iter().any(|m| !welcome.contains(&MemberId(*m))) {
+            return Ok(true);
+        }
+        let now = log.roster();
+        // Whoever is no admin any more may have let people in that we never hear of.
+        let has_changed = |then: &Roster| {
+            let is_out = |m: &MemberId| !welcome.contains(m);
+            let demoted = |m: &MemberId| then.rank(*m) != Rank::NONE && now.rank(*m) == Rank::NONE;
+            then.members().iter().any(|m| is_out(m) || demoted(m))
+        };
+        Ok(log.iter().any(|(id, _, then)| {
+            has_changed(then)
+                && told.is_none_or(|told| log.ancestors(id).any(|at| told.contains(&at)))
+        }))
+    }
+
+    /// Takes a new address once someone who may know ours is not a member any more. They could go on
+    /// seeing when we are online. Only those who are still in the group hear of the new one.
+    fn renew_address(&mut self) -> Result<(), Error> {
+        let Some(log) = &self.log else { return Ok(()) };
+        let version = (log.size(), log.tip(), self.is_current());
+        if self.address_checked == Some(version) {
+            return Ok(());
+        }
+        let members = log.roster().members().clone();
+        // We also connect to those who are only out because of a split, and will be back.
+        let back = log.carry_over().add.clone();
+        let mut welcome = members.clone();
+        welcome.extend(&back);
+        let secret = self.endpoint_secret()?;
+        let told = meta(&self.db, TOLD_AT)?.map(|t| decode_steps(&t));
+        let told = told.transpose()?;
+        if !self.is_current() {
+            // We connect to everyone in this version already, and it may still lose.
+            if let Some(mut told) = told {
+                tell_at(log, &mut told);
+                let tx = Nested::begin(&self.db)?;
+                set_meta(&tx, TOLD_AT, &encode_steps(&told))?;
+                add_to_known(&tx, &back)?;
+                tx.commit()?;
+            }
+            self.address_checked = Some(version);
+            return Ok(());
+        }
+        let renew = self.is_known_to_others(log, told.as_deref(), &welcome)?;
+        let mut told = told.filter(|_| !renew).unwrap_or_default();
+        tell_at(log, &mut told);
+        let tx = Nested::begin(&self.db)?;
+        set_meta(&tx, TOLD_AT, &encode_steps(&told))?;
+        let mut new = None;
+        if renew {
+            let next = random_secret()?;
+            if meta(&tx, OLD_ENDPOINT)?.is_none() {
+                set_meta(&tx, OLD_ENDPOINT, &secret)?;
+            }
+            set_meta(&tx, ENDPOINT, &next)?;
+            // Whoever missed an earlier change as well knows the one from before that.
+            for member in members.iter().filter(|m| **m != self.me.id()) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO not_heard VALUES (?1, ?2, ?3)",
+                    params![member.0, secret, self.now() as i64],
+                )?;
+            }
+            tx.execute("DELETE FROM knows_address", [])?;
+            // They lead to the old one.
+            cancel_invites(&tx, self.now())?;
+            new = Some(tetherless_net::endpoint_id(&next));
+        }
+        add_to_known(&tx, &back)?;
+        // There is nobody to lose touch with.
+        if members.len() == 1 {
+            tx.execute("DELETE FROM meta WHERE name = ?1", [OLD_ENDPOINT])?;
+        }
+        for member in &members {
+            tx.execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
+        }
+        tx.commit()?;
+        if let Some(new) = new {
+            self.renewed += 1;
+            self.announced = None;
+            // It most likely gets the same relay. If not, `set_address` follows.
+            if let Some((endpoint, _)) = &mut self.address {
+                *endpoint = new;
+            }
+        }
+        if self.address.is_some() && (renew || self.signed_address()?.is_none()) {
+            self.announce()?;
+        }
+        self.address_checked = Some(version);
+        Ok(())
+    }
+
+    /// A member has our latest address, and passes it on. So the old one has had its use, except for
+    /// members we have not heard from.
+    pub fn knows_our_address(&mut self, member: MemberId) -> Result<(), Error> {
+        let tx = Nested::begin(&self.db)?;
+        tx.execute("DELETE FROM meta WHERE name = ?1", [OLD_ENDPOINT])?;
+        tx.execute("DELETE FROM not_heard WHERE member = ?1", [member.0])?;
+        Ok(tx.commit()?)
+    }
+
+    /// How new the address is that we last signed.
+    pub fn address_date(&self) -> Result<Option<u64>, Error> {
+        Ok(self.signed_address()?.map(|s| s.address.since))
+    }
+
+    /// Whether something new has not been passed on yet.
+    pub fn has_outbox(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
+    /// Whether this is the post in which we last told everyone our address.
+    pub fn is_our_address(&self, post: PostId) -> bool {
+        self.announced == Some(post)
+    }
+
+    /// The secret of an old address to go back to for a moment, if it is time. A member whose address
+    /// changed while they and we were apart may know only that one. It is not kept open, since those
+    /// who were removed know it too.
+    pub fn time_to_go_back(&mut self) -> Result<Option<[u8; 32]>, Error> {
+        if !self.is_current() {
+            return Ok(None);
+        }
+        let now = self.now();
+        let Some(at) = self.go_back_at else {
+            self.go_back_at = Some(now + random_in(GO_BACK_FIRST)?);
+            return Ok(None);
+        };
+        // The clock may have been put back since.
+        if now < at && at - now <= GO_BACK_AGAIN.end {
+            return Ok(None);
+        }
+        self.go_back_at = Some(now + random_in(GO_BACK_AGAIN)?);
+        let oldest = now.saturating_sub(GO_BACK_FOR) as i64;
+        self.db
+            .execute("DELETE FROM not_heard WHERE since < ?1", [oldest])?;
+        let members: Vec<([u8; 32], [u8; 32])> = self
+            .db
+            .prepare_cached("SELECT member, secret FROM not_heard ORDER BY random()")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut members = members.into_iter();
+        let found = members.find(|(m, _)| self.is_member(MemberId(*m)));
+        Ok(found.map(|(_, secret)| secret))
+    }
+
+    /// What we last signed about our address, if those who are up to date can use it.
+    fn signed_address(&self) -> Result<Option<SignedAddress>, Error> {
+        let find = "SELECT record FROM signed_addresses WHERE member = ?1";
+        let saved: Option<Vec<u8>> = self
+            .db
+            .query_row(find, [self.me().0], |r| r.get(0))
+            .optional()?;
+        let Some(saved) = saved else { return Ok(None) };
+        let saved: SignedAddress = postcard::from_bytes(&saved).map_err(|_| Error::Damaged)?;
+        let applies = self.reach().contains(&saved.address.step);
+        let same = self.address.as_ref().is_some_and(|(endpoint, relay)| {
+            saved.address.endpoint == *endpoint && saved.address.relay == *relay
+        });
+        Ok((applies && same).then_some(saved))
+    }
+
+    /// Someone's address from another member. We only use it if we know who had been removed when they
+    /// said so, or we could pass it on to those people.
+    fn receive_address(&mut self, signed: SignedAddress) -> Result<(), Error> {
+        let (member, address) = (signed.member(), &signed.address);
+        if member == self.me() {
+            return self.receive_our_address(signed);
+        }
+        if !self.is_member(member)
+            || !is_relay(&address.relay)
+            || i64::try_from(address.since).is_err()
+            || !self.reach().contains(&address.step)
+        {
+            return Ok(());
+        }
+        let known = self.address_dates()?.get(&member).copied();
+        if known.is_some_and(|since| since >= address.since) || !self.check.check_address(&signed) {
+            return Ok(());
+        }
+        let tx = Nested::begin(&self.db)?;
+        save_signed_address(&tx, member, &signed)?;
+        let (endpoint, relay) = (&address.endpoint, &address.relay);
+        save_address(&tx, member, endpoint, relay, address.since)?;
+        tx.commit()?;
+        self.outbox.push(Item::Address(signed));
+        Ok(())
+    }
+
+    /// Something we said that is newer than what we know of. We went back to an old copy of the profile
+    /// since, so others would take what we say now for something old.
+    fn receive_our_address(&mut self, signed: SignedAddress) -> Result<(), Error> {
+        let Address {
+            endpoint,
+            relay,
+            since,
+            ..
+        } = signed.address.clone();
+        let find = "SELECT since FROM signed_addresses WHERE member = ?1";
+        let ours: Option<i64> = self
+            .db
+            .query_row(find, [self.me().0], |r| r.get(0))
+            .optional()?;
+        let is_newer = ours.is_none_or(|ours| (ours as u64) < since);
+        if !is_newer || i64::try_from(since).is_err() || !self.check.check_address(&signed) {
+            return Ok(());
+        }
+        let tx = Nested::begin(&self.db)?;
+        let said = pack(&Content::Presence {
+            endpoint,
+            relay,
+            since,
+        });
+        set_meta(&tx, ANNOUNCED, &said)?;
+        tx.execute(
+            "DELETE FROM signed_addresses WHERE member = ?1",
+            [self.me.id().0],
+        )?;
+        tx.commit()?;
+        // Until then, `renew_address` does this once we are.
+        match self.is_current() {
+            true => self.announce(),
+            false => Ok(()),
+        }
+    }
+
+    /// How new the signed address is that we have of each member.
+    pub fn address_dates(&self) -> Result<BTreeMap<MemberId, u64>, Error> {
+        let all: Vec<([u8; 32], i64)> = self
+            .db
+            .prepare_cached("SELECT member, since FROM signed_addresses")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let all = all
+            .into_iter()
+            .map(|(m, since)| (MemberId(m), since as u64));
+        Ok(all.filter(|(m, _)| self.is_member(*m)).collect())
+    }
+
+    /// The addresses of members that a peer lacks, or has older ones of.
+    pub fn addresses_missing_from(
+        &self,
+        have: &BTreeMap<MemberId, u64>,
+    ) -> Result<Vec<Item>, Error> {
+        self.save_mark()?;
+        let mut items = Vec::new();
+        for (member, since) in self.address_dates()? {
+            if have.get(&member).is_some_and(|theirs| *theirs >= since) {
+                continue;
+            }
+            let find = "SELECT record FROM signed_addresses WHERE member = ?1";
+            let record: Vec<u8> = self.db.query_row(find, [member.0], |r| r.get(0))?;
+            let record = postcard::from_bytes(&record).map_err(|_| Error::Damaged)?;
+            items.push(Item::Address(record));
+        }
+        Ok(items)
+    }
+
+    /// Whom to connect to, each with all their addresses, latest first. Never someone who is out of
+    /// the group: whoever connects shows their own address.
+    pub fn to_dial(&self) -> Result<Vec<Vec<Contact>>, Error> {
+        let Some(log) = &self.log else {
+            return Ok(Vec::new());
+        };
+        let mut members = log.roster().members().clone();
+        members.extend(&log.carry_over().add);
+        members.remove(&self.me());
+        let all = members.into_iter().map(|member| self.addresses_of(member));
+        let mut all = all.collect::<Result<Vec<_>, _>>()?;
+        all.retain(|addresses| !addresses.is_empty());
+        Ok(all)
+    }
+
+    /// Only that person can answer at any of these, so the old ones are safe to try.
+    fn addresses_of(&self, member: MemberId) -> Result<Vec<Contact>, Error> {
+        let contact = |r: &rusqlite::Row<'_>| {
+            Ok(Contact {
+                member,
+                endpoint: r.get(0)?,
+                relay: r.get(1)?,
+            })
+        };
+        let latest = "SELECT endpoint, relay FROM contacts
+                      WHERE member = ?1 AND endpoint IS NOT NULL";
+        let latest = self.db.query_row(latest, [member.0], contact).optional()?;
+        let Some(latest) = latest else {
+            return Ok(Vec::new());
+        };
+        let earlier: Vec<Contact> = self
+            .db
+            .prepare_cached(
+                "SELECT endpoint, relay FROM addresses WHERE member = ?1 AND endpoint != ?2
+                 ORDER BY since DESC",
+            )?
+            .query_map(params![member.0, latest.endpoint], contact)?
+            .collect::<Result<_, _>>()?;
+        Ok([vec![latest], earlier].concat())
+    }
+
+    /// Whether we removed this person and they may not know it yet.
+    pub fn is_to_be_told(&self, member: MemberId) -> Result<bool, Error> {
+        let find = "SELECT EXISTS (SELECT 1 FROM to_tell WHERE member = ?1)";
+        Ok(self.db.query_row(find, [member.0], |r| r.get(0))?)
+    }
+
+    /// They know now, or could.
+    pub fn was_told(&mut self, member: MemberId) -> Result<(), Error> {
+        self.db
+            .execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
+        Ok(())
+    }
+
+    /// Someone we removed whom it is time to try and tell. Counts as an attempt.
+    pub fn next_to_tell(&mut self) -> Result<Option<Contact>, Error> {
+        if !self.is_current() {
+            return Ok(None);
+        }
+        let now = self.now();
+        // A clock that was ahead would otherwise put it off for years.
+        self.db.execute(
+            "DELETE FROM to_tell WHERE since < ?1 OR since > ?2 OR knocks >= ?3",
+            params![
+                now.saturating_sub(TELL_FOR) as i64,
+                (now + TELL_FOR) as i64,
+                MAX_KNOCKS
+            ],
+        )?;
+        let find = "SELECT member, knocks FROM to_tell WHERE next <= ?1 ORDER BY next LIMIT 1";
+        let due: Option<([u8; 32], i64)> = self
+            .db
+            .query_row(find, [now as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((member, knocks)) = due else {
+            return Ok(None);
+        };
+        let next = now + random_in(KNOCK_AGAIN)?;
+        self.db.execute(
+            "UPDATE to_tell SET knocks = knocks + 1, next = ?2 WHERE member = ?1",
+            params![member, next as i64],
+        )?;
+        let mut addresses = self.addresses_of(MemberId(member))?;
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let at = knocks as usize % addresses.len();
+        Ok(Some(addresses.swap_remove(at)))
     }
 
     pub fn now(&self) -> u64 {
@@ -1767,6 +2183,14 @@ impl Engine {
         save_position(&tx, id, group)?;
         if changes.iter().any(|c| matches!(c, Change::Remove(_))) {
             cancel_invites(&tx, now)?;
+        }
+        for change in &changes {
+            if let Change::Remove(who) = change {
+                tx.execute(
+                    "INSERT OR REPLACE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
+                    params![who.0, now as i64, (now + FIRST_KNOCK) as i64],
+                )?;
+            }
         }
         for fingerprint in used_invites {
             tx.execute("DELETE FROM invites WHERE fingerprint = ?1", [fingerprint])?;
@@ -2237,6 +2661,9 @@ impl Engine {
             })) => Some((since, old_endpoint == endpoint && old_relay == relay)),
             _ => None,
         };
+        // If the group changed so that nobody can use what we signed, they need a later one.
+        let signed = self.signed_address()?;
+        let last = last.map(|(since, same)| (since, same && signed.is_some()));
         let since = match last {
             Some((since, true)) => since,
             // Even if our clock was ahead then.
@@ -2245,14 +2672,30 @@ impl Engine {
         };
         let content = pack(&Content::Presence {
             endpoint,
-            relay,
+            relay: relay.clone(),
             since,
         });
-        self.post(&content, |tx| set_meta(tx, ANNOUNCED, &content))
+        let signed = match signed.filter(|s| s.address.since == since) {
+            Some(signed) => signed,
+            None => self.me.sign_address(Address {
+                endpoint,
+                relay,
+                since,
+                step: self.position.ok_or(Error::NotMember)?,
+            })?,
+        };
+        let me = self.me();
+        self.post(&content, |tx| {
+            save_signed_address(tx, me, &signed)?;
+            set_meta(tx, ANNOUNCED, &content)
+        })?;
+        self.announced = self.outbox.last().and_then(Item::post_id);
+        self.outbox.push(Item::Address(signed));
+        Ok(())
     }
 
-    /// Everyone we know how to reach who is or was a member. Past members are included so they can
-    /// learn that they were removed.
+    /// The latest address we have of everyone who is or was a member, for tests.
+    #[doc(hidden)]
     pub fn contacts(&self) -> Result<Vec<Contact>, Error> {
         let all: Vec<Contact> = self
             .db
@@ -2274,12 +2717,15 @@ impl Engine {
     }
 
     pub fn save_contact(&mut self, c: &Contact) -> Result<(), Error> {
-        self.db.execute(
-            "INSERT INTO contacts (member, endpoint, relay) VALUES (?1, ?2, ?3)
-             ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3",
-            params![c.member.0, c.endpoint, c.relay],
-        )?;
-        Ok(())
+        let find = "SELECT since FROM contacts WHERE member = ?1";
+        let since: Option<i64> = self
+            .db
+            .query_row(find, [c.member.0], |r| r.get(0))
+            .optional()?;
+        let since = since.unwrap_or(0) as u64;
+        // They see ours when we connect, and may not be in the group we end up in.
+        add_to_known(&self.db, &[c.member].into())?;
+        save_address(&self.db, c.member, &c.endpoint, &c.relay, since)
     }
 
     /// Records that the safety numbers matched.
@@ -2580,6 +3026,7 @@ impl Engine {
                 }
                 Ok(None)
             }
+            Item::Address(signed) => self.receive_address(signed).map(|()| None),
         }
     }
 
@@ -2822,7 +3269,8 @@ impl Engine {
         self.ask_for_missing()?;
         self.send_again()?;
         self.ask_to_rejoin()?;
-        self.note_removal()
+        self.note_removal()?;
+        self.renew_address()
     }
 
     /// Whether we were in the group and are not any more, also if we have deleted what we had from it
@@ -2898,6 +3346,8 @@ impl Engine {
             for name in names.iter().filter(|n| !NOT_GROUP.contains(&n.as_str())) {
                 tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
             }
+            // The next group gets another address, since everyone in this one knows the last.
+            engine.endpoint_secret()?;
             Ok(tx.commit()?)
         })?;
         (self.log, self.group, self.position) = (None, None, None);
@@ -2909,6 +3359,12 @@ impl Engine {
         self.refused.clear();
         self.outbox.clear();
         self.timings = Timings::default();
+        (self.announced, self.address_checked) = (None, None);
+        self.go_back_at = None;
+        let new = tetherless_net::endpoint_id(&self.endpoint_secret()?);
+        if let Some((endpoint, _)) = &mut self.address {
+            *endpoint = new;
+        }
         (self.answering, self.compare_again) = (false, false);
         self.asked_to_join = None;
         self.events.push(Event::Deleted);
@@ -3982,6 +4438,88 @@ fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
         "UPDATE posts SET state = ?1 WHERE state = ?2
          AND (received >= ?3 OR id IN (SELECT post FROM answered WHERE lacking = 1))",
         params![ASK_ONCE_MORE, REQUESTED, oldest_to_ask_for(now)],
+    )?;
+    Ok(())
+}
+
+/// Notes that everyone in this version of the group may know our address.
+fn tell_at(log: &Log, told: &mut Vec<HeaderId>) {
+    if !log.ancestors(log.tip()).any(|at| told.contains(&at)) {
+        told.push(log.tip());
+    }
+}
+
+fn encode_steps(steps: &[HeaderId]) -> Vec<u8> {
+    postcard::to_allocvec(steps).expect("steps always encode")
+}
+
+fn decode_steps(bytes: &[u8]) -> Result<Vec<HeaderId>, Error> {
+    postcard::from_bytes(bytes).map_err(|_| Error::Damaged)
+}
+
+fn random_secret() -> Result<[u8; 32], Error> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(|_| Error::Random)?;
+    Ok(secret)
+}
+
+fn random_in(range: Range<u64>) -> Result<u64, Error> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).map_err(|_| Error::Random)?;
+    Ok(range.start + u64::from_le_bytes(random) % (range.end - range.start))
+}
+
+fn is_relay(relay: &str) -> bool {
+    relay.len() <= 256 && relay.starts_with("https://")
+}
+
+fn add_to_known(db: &Connection, members: &BTreeSet<MemberId>) -> Result<(), Error> {
+    for member in members {
+        db.execute(
+            "INSERT OR IGNORE INTO knows_address VALUES (?1)",
+            [member.0],
+        )?;
+    }
+    Ok(())
+}
+
+/// Different people can carry an old and a new one, so they may arrive in any order.
+fn save_address(
+    db: &Connection,
+    member: MemberId,
+    endpoint: &[u8; 32],
+    relay: &str,
+    since: u64,
+) -> Result<(), Error> {
+    let row = params![member.0, endpoint, relay, since as i64];
+    db.execute(
+        "INSERT INTO contacts (member, endpoint, relay, since) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (member) DO UPDATE SET endpoint = ?2, relay = ?3, since = ?4
+         WHERE ?4 >= since",
+        row,
+    )?;
+    db.execute(
+        "INSERT INTO addresses VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (member, endpoint) DO UPDATE SET relay = ?3, since = ?4 WHERE ?4 >= since",
+        row,
+    )?;
+    db.execute(
+        "DELETE FROM addresses WHERE member = ?1 AND endpoint NOT IN
+         (SELECT endpoint FROM addresses WHERE member = ?1 ORDER BY since DESC LIMIT ?2)",
+        params![member.0, EARLIER_ADDRESSES],
+    )?;
+    Ok(())
+}
+
+fn save_signed_address(
+    db: &Connection,
+    member: MemberId,
+    signed: &SignedAddress,
+) -> Result<(), Error> {
+    let record = postcard::to_allocvec(signed).expect("addresses always encode");
+    db.execute(
+        "INSERT OR REPLACE INTO signed_addresses VALUES (?1, ?2, ?3)",
+        params![member.0, signed.address.since as i64, record],
     )?;
     Ok(())
 }

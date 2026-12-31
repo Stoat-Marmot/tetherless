@@ -1,7 +1,7 @@
 //! Runs an engine over real connections: finds members, passes items on, and does repairs.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -53,6 +53,15 @@ const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
 const UNHEARD_WAIT: Duration = Duration::from_secs(10 * 60);
 /// `chores` looks four times a second, so after a gap this long the PC was asleep.
 const SLEPT: Duration = Duration::from_secs(5);
+/// How long an old address still answers once it is not needed, so that those who are connected to it
+/// hear why it goes.
+const OLD_ADDRESS_WAIT: Duration = Duration::from_secs(5);
+/// How long we go back to an old address for. Longer than the longest pause of `dial_loop`.
+const GO_BACK_FOR: Duration = Duration::from_secs(2 * 60);
+/// How long to stay connected to someone to tell them that they were removed.
+const TELL_WAIT: Duration = Duration::from_secs(20);
+/// How long someone has to show that they know, before we ask again.
+const TOLD_WAIT: Duration = Duration::from_secs(10);
 /// How long each admin leaves the ones ranked above to make a repair first.
 const REPAIR_TURN: Duration = Duration::from_secs(3);
 
@@ -103,16 +112,18 @@ enum Frame {
     HavePosts(BTreeSet<PostId>),
     Item(Item),
     Stored(PostId),
+    /// How new the address is that we have of each member.
+    HaveAddresses(BTreeMap<MemberId, u64>),
 }
 
 fn encode(frame: &Frame) -> Vec<u8> {
     postcard::to_allocvec(frame).expect("frames always encode")
 }
 
-const FRAMES: u8 = 8;
+const FRAMES: u8 = 9;
 /// Where `Frame::Item` is in the list, and how many kinds of `Item` there are.
 const ITEM: u8 = 6;
-const ITEMS: u8 = 3;
+const ITEMS: u8 = 4;
 
 /// Nothing if it is of a kind that only a newer version of the app knows.
 fn decode_frame(bytes: &[u8]) -> Result<Option<Frame>, Error> {
@@ -144,6 +155,20 @@ struct Asked {
     /// Which posts we have.
     list: bool,
     posts: Option<BTreeSet<PostId>>,
+    addresses: Option<BTreeMap<MemberId, u64>>,
+}
+
+/// How far we are in telling someone that they were removed. They answer each list of steps once they
+/// have handled what we sent before it.
+#[derive(Default)]
+struct Telling {
+    /// How often we sent our list of steps, and how often they answered.
+    lists: usize,
+    answers: usize,
+    /// We gave them what they lacked when they connected.
+    caught_up: bool,
+    /// The answer that shows that they know, and when we asked for it.
+    waiting_for: Option<(usize, Instant)>,
 }
 
 /// The sending side of one connection.
@@ -158,6 +183,7 @@ struct Peer {
     told_steps: Arc<AtomicBool>,
     asking: Arc<Mutex<Backoff>>,
     asked: Arc<Mutex<Asked>>,
+    telling: Arc<Mutex<Telling>>,
     wake: Arc<Notify>,
     too_slow: Arc<Notify>,
     since: Instant,
@@ -176,6 +202,7 @@ impl Peer {
             told_steps: Arc::default(),
             asking: Arc::new(Mutex::new(ASKING_AGAIN)),
             asked: Arc::default(),
+            telling: Arc::default(),
             wake: Arc::default(),
             too_slow: Arc::default(),
             since: Instant::now(),
@@ -197,6 +224,11 @@ impl Peer {
             Ok(_) => drop(self.queue.send(bytes)),
             Err(_) => self.too_slow.notify_one(),
         }
+    }
+
+    fn send_steps(&self, have: BTreeSet<HeaderId>) {
+        lock(&self.telling).lists += 1;
+        self.send(&Frame::HaveSteps(have));
     }
 
     fn refuse(&self, why: Refusal) {
@@ -236,7 +268,9 @@ type Links = HashMap<u64, Peer>;
 
 struct Inner {
     engine: Mutex<Engine>,
-    net: Net,
+    /// The latest is last. The others are addresses we had before.
+    nets: Mutex<Vec<Net>>,
+    relays: Relays,
     links: Mutex<Links>,
     joins: Mutex<Vec<Waiting>>,
     events: broadcast::Sender<Event>,
@@ -268,13 +302,14 @@ fn lock_engine(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 
 impl Node {
     pub async fn start(mut engine: Engine, relays: Relays) -> Result<Self, Error> {
-        let net = Net::start(engine.endpoint_secret()?, relays).await?;
+        let net = Net::start(engine.endpoint_secret()?, relays.clone()).await?;
         // A full disk must not stop us connecting. `chores` tries again and reports it.
         let clean = engine.expire().is_ok();
         engine.take_outbox();
         let inner = Arc::new(Inner {
             engine: Mutex::new(engine),
-            net,
+            nets: Mutex::new(vec![net.clone()]),
+            relays,
             links: Mutex::default(),
             joins: Mutex::default(),
             events: broadcast::channel(1024).0,
@@ -283,8 +318,8 @@ impl Node {
             cannot_clean: AtomicBool::new(false),
         });
         let mut tasks = JoinSet::new();
-        tasks.spawn(share_address(inner.clone()));
-        tasks.spawn(accept_loop(inner.clone()));
+        tasks.spawn(keep_addresses(inner.clone(), net));
+        tasks.spawn(tell_removed(inner.clone()));
         tasks.spawn(dial_loop(inner.clone()));
         tasks.spawn(chores(inner.clone(), clean));
         Ok(Self { inner, tasks })
@@ -311,7 +346,7 @@ impl Node {
         };
         let link = self
             .inner
-            .net
+            .net()
             .connect(&contact.endpoint, &contact.relay)
             .await
             .map_err(|e| match e {
@@ -358,7 +393,7 @@ impl Node {
 
     /// Whether a relay is connected to us right now. `Engine::is_online` stays true once it was.
     pub fn on_relay(&self) -> bool {
-        self.inner.net.on_relay()
+        self.inner.net().on_relay()
     }
 
     /// Whether `Event::CleanupFailed` still holds.
@@ -399,7 +434,12 @@ impl Node {
 
     pub async fn stop(mut self) {
         self.tasks.abort_all();
-        self.inner.net.close().await;
+        let nets = std::mem::take(&mut *lock(&self.inner.nets));
+        let mut closing = JoinSet::new();
+        for net in nets {
+            closing.spawn(async move { net.close().await });
+        }
+        closing.join_all().await;
         while self.tasks.join_next().await.is_some() {}
         // Tasks those had started may take a moment longer. The profile stays locked until then.
         let finished = async {
@@ -412,6 +452,12 @@ impl Node {
 }
 
 impl Inner {
+    /// Our latest address. Everything we start ourselves comes from there.
+    fn net(&self) -> Net {
+        let nets = lock(&self.nets);
+        nets.last().expect("there is always one").clone()
+    }
+
     /// Sends new items to every connected peer who may have them. `from` is an item that has just
     /// arrived, and the connection it came from.
     fn pump(&self, from: Option<(u64, &Item)>) {
@@ -498,22 +544,201 @@ fn send_new(engine: &mut Engine, links: &HashMap<u64, Peer>, from: Option<(u64, 
     }
 }
 
-/// Tells members where to reach us, once we have a relay and whenever it changes.
-async fn share_address(inner: Arc<Inner>) {
-    let mut known: Option<String> = None;
-    loop {
-        let (endpoint, relay) = inner.net.address(known.as_deref()).await;
-        // If this fails, the address is still kept for invites, and is shared at the next start.
-        let _ = lock_engine(&inner.engine).set_address(endpoint, relay.clone());
-        inner.pump(None);
-        known = Some(relay);
+/// An address of ours that answers.
+struct Listening {
+    secret: [u8; 32],
+    net: Net,
+    /// It stays at least until then.
+    until: Instant,
+    _tasks: JoinSet<()>,
+}
+
+impl Listening {
+    fn new(inner: &Arc<Inner>, secret: [u8; 32], net: Net) -> Self {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(accept_loop(inner.clone(), net.clone()));
+        tasks.spawn(share_address(inner.clone(), net.clone()));
+        Self {
+            secret,
+            net,
+            until: Instant::now(),
+            _tasks: tasks,
+        }
     }
 }
 
-async fn accept_loop(inner: Arc<Inner>) {
+/// Moves to a new address when the engine has one, and answers at old ones for as long as needed.
+async fn keep_addresses(inner: Arc<Inner>, net: Net) {
+    let mut tick = interval(Duration::from_millis(250));
+    let mut closing = JoinSet::new();
+    let mut retry = Instant::now();
+    let first = lock_engine(&inner.engine).endpoint_secret();
+    let mut listening: Vec<Listening> = Vec::new();
+    // The engine may have moved on already.
+    match first {
+        Ok(secret) if tetherless_net::endpoint_id(&secret) == net.id() => {
+            listening.push(Listening::new(&inner, secret, net));
+        }
+        _ => {
+            closing.spawn(async move { net.close().await });
+        }
+    }
+    loop {
+        tick.tick().await;
+        while closing.try_join_next().is_some() {}
+        let (current, old, back) = {
+            let mut engine = lock_engine(&inner.engine);
+            let (Ok(current), Ok(old)) = (engine.endpoint_secret(), engine.old_endpoint_secret())
+            else {
+                continue;
+            };
+            (current, old, engine.time_to_go_back().ok().flatten())
+        };
+        let now = Instant::now();
+        for (secret, stay) in [
+            (old, OLD_ADDRESS_WAIT),
+            (Some(current), OLD_ADDRESS_WAIT),
+            (back, GO_BACK_FOR),
+        ] {
+            let Some(secret) = secret else { continue };
+            if let Some(is) = listening.iter_mut().find(|l| l.secret == secret) {
+                is.until = is.until.max(now + stay);
+                continue;
+            }
+            if now < retry {
+                continue;
+            }
+            match Net::start(secret, inner.relays.clone()).await {
+                Ok(net) => {
+                    let mut new = Listening::new(&inner, secret, net);
+                    new.until = now + stay;
+                    listening.push(new);
+                }
+                Err(_) => retry = now + Duration::from_secs(5),
+            }
+        }
+        // Until the new one works, the one before it is better than none.
+        if !listening.iter().any(|l| l.secret == current) {
+            continue;
+        }
+        listening.sort_by_key(|l| l.secret == current);
+        let (keep, end) = listening.into_iter().partition(|l| l.until > now);
+        listening = keep;
+        *lock(&inner.nets) = listening.iter().map(|l| l.net.clone()).collect();
+        for Listening { net, .. } in end {
+            closing.spawn(async move { net.close().await });
+        }
+    }
+}
+
+/// Tells members where to reach us, once we have a relay and whenever it changes.
+async fn share_address(inner: Arc<Inner>, net: Net) {
+    let mut known: Option<String> = None;
+    loop {
+        let (endpoint, relay) = net.address(known.as_deref()).await;
+        let address = (endpoint, relay);
+        {
+            let mut engine = lock_engine(&inner.engine);
+            let latest = engine.endpoint_secret();
+            let latest = latest.is_ok_and(|s| tetherless_net::endpoint_id(&s) == endpoint);
+            // Moving to a new address has told everyone already, if the relay is the same.
+            if latest && engine.address() != Some(&address) {
+                // If this fails, the address is still kept for invites, and is shared at the next
+                // start.
+                let _ = engine.set_address(endpoint, address.1.clone());
+            }
+        }
+        inner.pump(None);
+        known = Some(address.1);
+    }
+}
+
+/// Tells people whom we removed that they are out. They no longer know where any of us are.
+async fn tell_removed(inner: Arc<Inner>) {
+    let mut tick = interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        let next = {
+            let mut engine = lock_engine(&inner.engine);
+            for peer in lock(&inner.links).values() {
+                let _ = check_told(&mut engine, peer);
+            }
+            engine.next_to_tell()
+        };
+        let Ok(Some(contact)) = next else { continue };
+        let connected = lock(&inner.links)
+            .values()
+            .any(|p| p.member == contact.member);
+        if connected {
+            continue;
+        }
+        // Whoever connects shows their address, so this one is used once and thrown away.
+        let knock = async {
+            let net = Net::start(random_secret()?, inner.relays.clone()).await?;
+            let work = async {
+                let link = net.connect(&contact.endpoint, &contact.relay).await?;
+                let link = dialled(inner.clone(), link, contact.member, None);
+                let told = async {
+                    let is_told = || {
+                        let mut engine = lock_engine(&inner.engine);
+                        for peer in lock(&inner.links).values() {
+                            let _ = check_told(&mut engine, peer);
+                        }
+                        !engine.is_to_be_told(contact.member).unwrap_or(false)
+                    };
+                    while !is_told() {
+                        sleep(Duration::from_millis(250)).await;
+                    }
+                };
+                tokio::select! {
+                    () = link => {}
+                    () = told => {}
+                    () = sleep(TELL_WAIT) => {}
+                }
+                Ok::<_, Error>(())
+            };
+            let result = work.await;
+            net.close().await;
+            result
+        };
+        // If they are not there, it tries again later.
+        let _ = knock.await;
+    }
+}
+
+/// Notes whether someone we removed knows it by now, and otherwise asks them something that they answer
+/// after hearing of it.
+fn check_told(engine: &mut Engine, peer: &Peer) -> Result<(), Error> {
+    if !engine.is_to_be_told(peer.member)? || engine.has_outbox() {
+        return Ok(());
+    }
+    let mut telling = lock(&peer.telling);
+    match telling.waiting_for {
+        Some((answer, _)) if telling.answers >= answer => {
+            drop(telling);
+            engine.was_told(peer.member)
+        }
+        Some((_, since)) if since.elapsed() < TOLD_WAIT => Ok(()),
+        _ if !telling.caught_up => Ok(()),
+        _ => {
+            telling.waiting_for = Some((telling.lists + 1, Instant::now()));
+            drop(telling);
+            peer.send_steps(engine.step_ids_for(peer.member)?);
+            Ok(())
+        }
+    }
+}
+
+fn random_secret() -> Result<[u8; 32], Error> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(|_| Error::Random)?;
+    Ok(secret)
+}
+
+async fn accept_loop(inner: Arc<Inner>, net: Net) {
     let limit = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let mut running = JoinSet::new();
-    while let Some(incoming) = inner.net.accept().await {
+    while let Some(incoming) = net.accept().await {
         while running.try_join_next().is_some() {}
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
@@ -626,7 +851,7 @@ async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
     let waiting = peer.waiting.clone();
     let have = lock_engine(&inner.engine).step_ids_for(member);
     if let Ok(have) = have {
-        peer.send(&Frame::HaveSteps(have));
+        peer.send_steps(have);
     }
     tokio::select! {
         _ = write_all(link.writer, outgoing, waiting) => {}
@@ -664,8 +889,13 @@ async fn write_all(
 async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
     let mut quick = 0;
     loop {
-        let Asked { steps, list, posts } = std::mem::take(&mut *lock(&peer.asked));
-        if steps.is_none() && !list && posts.is_none() {
+        let Asked {
+            steps,
+            list,
+            posts,
+            addresses,
+        } = std::mem::take(&mut *lock(&peer.asked));
+        if steps.is_none() && !list && posts.is_none() && addresses.is_none() {
             peer.wake.notified().await;
             continue;
         }
@@ -683,6 +913,7 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
                 }
             }
             peer.send(&Frame::StepsDone);
+            lock(&peer.telling).caught_up = true;
         }
         if list {
             peer.room().await;
@@ -690,6 +921,17 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             // A removed member must not learn even how many messages there are.
             if engine.may_post(peer.member) {
                 peer.send(&Frame::HavePosts(engine.post_ids()?));
+            }
+            if engine.is_member(peer.member) {
+                peer.send(&Frame::HaveAddresses(engine.address_dates()?));
+            }
+        }
+        if let Some(have) = addresses {
+            let engine = lock_engine(engine);
+            for item in engine.addresses_missing_from(&have)? {
+                if engine.may_send(peer.member, &item) {
+                    peer.send(&Frame::Item(item));
+                }
             }
         }
         if let Some(have) = posts {
@@ -776,9 +1018,20 @@ async fn read_all(
             Frame::HaveSteps(have) => peer.ask(|a| a.steps = Some(have)),
             Frame::StepsDone => {
                 peer.told_steps.store(true, Ordering::Relaxed);
+                lock(&peer.telling).answers += 1;
                 peer.ask(|a| a.list = true);
             }
             Frame::HavePosts(have) => peer.ask(|a| a.posts = Some(have)),
+            Frame::HaveAddresses(have) => {
+                let mut engine = lock_engine(&inner.engine);
+                if engine.is_member(peer.member) {
+                    let ours = engine.address_date()?;
+                    if ours.is_some() && have.get(&engine.me()).copied() == ours {
+                        engine.knows_our_address(peer.member)?;
+                    }
+                    peer.ask(|a| a.addresses = Some(have));
+                }
+            }
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
             Frame::Item(item) => {
@@ -811,7 +1064,11 @@ fn stored(
 ) -> Result<(), Error> {
     let now = Instant::now();
     let mut engine = lock_engine(engine);
-    let changed = engine.is_member(peer.member) && engine.confirm(id, now, peer.since)?;
+    let is_member = engine.is_member(peer.member);
+    if is_member && engine.is_our_address(id) {
+        engine.knows_our_address(peer.member)?;
+    }
+    let changed = is_member && engine.confirm(id, now, peer.since)?;
     drop(engine);
     if changed {
         pump();
@@ -821,43 +1078,58 @@ fn stored(
 
 /// Keeps trying to reach every member we are not connected to.
 async fn dial_loop(inner: Arc<Inner>) {
-    let mut retry: HashMap<MemberId, (Instant, Duration)> = HashMap::new();
+    let mut retry: HashMap<MemberId, (Instant, Duration, usize)> = HashMap::new();
     let mut running = JoinSet::new();
     let dialling: Arc<Mutex<BTreeSet<MemberId>>> = Arc::default();
     let mut tick = interval(Duration::from_millis(500));
     loop {
         tick.tick().await;
         while running.try_join_next().is_some() {}
-        let (contacts, me) = {
-            let engine = lock_engine(&inner.engine);
-            // A person still joining talks only to their inviter, inside `Node::join`.
-            let contacts = if engine.roster().is_some() {
-                engine.contacts()
-            } else {
-                Ok(vec![])
-            };
-            (contacts.unwrap_or_default(), engine.me())
-        };
+        // Before asking whom to call. The other way around, someone who is removed in between would be
+        // called from our next address.
+        let net = inner.net();
+        // A person still joining talks only to their inviter, inside `Node::join`.
+        let contacts = lock_engine(&inner.engine).to_dial().unwrap_or_default();
         let connected: BTreeSet<_> = lock(&inner.links).values().map(|p| p.member).collect();
-        for contact in contacts {
-            let member = contact.member;
-            if member == me || connected.contains(&member) || lock(&dialling).contains(&member) {
+        for mut addresses in contacts {
+            let member = addresses[0].member;
+            if connected.contains(&member) || lock(&dialling).contains(&member) {
                 continue;
             }
-            let (next, wait) = retry
-                .entry(member)
-                .or_insert((Instant::now(), Duration::from_secs(1)));
+            let (next, wait, tries) =
+                retry
+                    .entry(member)
+                    .or_insert((Instant::now(), Duration::from_secs(1), 0));
             if Instant::now() < *next {
                 continue;
             }
             *next = Instant::now() + *wait;
             *wait = (*wait * 2).min(Duration::from_secs(60));
+            // An earlier one works if they went back to an old copy of their profile, or cannot find us
+            // either. We try those in turn.
+            let latest = addresses.remove(0);
+            let earlier = match addresses.len() {
+                0 => None,
+                many => Some(addresses.swap_remove(*tries % many)),
+            };
+            *tries += 1;
             lock(&dialling).insert(member);
-            let (inner, dialling) = (inner.clone(), dialling.clone());
+            let (inner, net, dialling) = (inner.clone(), net.clone(), dialling.clone());
             running.spawn(async move {
-                let link = inner.net.connect(&contact.endpoint, &contact.relay).await;
+                let latest = net.connect(&latest.endpoint, &latest.relay);
+                let link = match &earlier {
+                    None => latest.await.ok(),
+                    Some(e) => {
+                        let earlier = net.connect(&e.endpoint, &e.relay);
+                        tokio::select! {
+                            Ok(link) = latest => Some(link),
+                            Ok(link) = earlier => Some(link),
+                            else => None,
+                        }
+                    }
+                };
                 lock(&dialling).remove(&member);
-                if let Ok(link) = link {
+                if let Some(link) = link {
                     dialled(inner, link, member, None).await;
                 }
             });
@@ -943,7 +1215,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
 
         // Everyone who asked in the last quarter second joins in one step.
         let (ready, heard) = {
-            let on_relay = inner.net.on_relay();
+            let on_relay = inner.net().on_relay();
             let engine = lock_engine(&inner.engine);
             let links = lock(&inner.links);
             let ready = catch_up.is_done(Instant::now(), on_relay, &engine, &links);
@@ -1017,7 +1289,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                     }
                     if again || ask_all {
                         let have = engine.step_ids_for(peer.member).unwrap_or_default();
-                        peer.send(&Frame::HaveSteps(have));
+                        peer.send_steps(have);
                     }
                 }
                 // If this fails, it tries again next time.

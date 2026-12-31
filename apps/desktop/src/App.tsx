@@ -148,6 +148,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const opening = useRef(false);
   const [changed, setChanged] = useState("");
   const [notes, setNotes] = useState<string[]>([]);
+  /** Set while they are told that the group moves to new keys. */
+  const [rolling, setRolling] = useState(0);
+  const rolled = useRef(first?.group === "in" ? first.rolled : undefined);
   const [news] = useState(() => {
     const news = arrivals();
     if (first) news(first);
@@ -215,6 +218,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       showHome: (home) => {
         // The chat does not fit in the small window. `done` reads this again.
         if (opening.current && !home.asks) return;
+        const before = rolled.current;
+        rolled.current = home.group === "in" ? home.rolled : undefined;
+        if (before !== undefined && home.group === "in" && home.rolled > before) setRolling(home.rolled);
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
         if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
@@ -623,6 +629,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             </p>
           )}
           <div className="messages">
+            <div className="rolling" role="status">
+              {rolling > 0 && (
+                <p key={rolling} onAnimationEnd={() => setRolling(0)}>
+                  Rolling to new keys
+                </p>
+              )}
+            </div>
             <ol
               ref={list}
               tabIndex={0}

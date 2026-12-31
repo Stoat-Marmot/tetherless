@@ -19,7 +19,8 @@ use tetherless_client::{
     Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
 };
 use tetherless_core::{Change, Denied, Header, HeaderId, MemberId, SignedHeader};
-use tetherless_crypto::{Group, Invite, Mls, Newcomer, Payload, Rejoin, key_package};
+use tetherless_crypto::{Address, Group, Invite, Mls, Newcomer, Payload, Rejoin, key_package};
+use tetherless_net::endpoint_id;
 use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
@@ -1706,7 +1707,8 @@ fn settings_survive_a_deleted_chat() {
         let mut find = db
             .prepare(
                 "SELECT name, value FROM meta WHERE name NOT IN
-                 ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend')
+                 ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend',
+                  'endpoint', 'told_at')
                  ORDER BY name",
             )
             .unwrap();
@@ -1714,12 +1716,16 @@ fn settings_survive_a_deleted_chat() {
         all.unwrap().map(Result::unwrap).collect()
     };
     let before = kept(&d);
+    let secret = d.engine.endpoint_secret().unwrap();
     let names: Vec<_> = before.iter().map(|(name, _)| name.as_str()).collect();
     for name in ["announced", "encrypted", "identity", "place", "settings"] {
         assert!(names.contains(&name), "{name} is not in {names:?}");
     }
     d.engine.delete_group().unwrap();
     assert_eq!(kept(&d), before);
+    let new = d.engine.endpoint_secret().unwrap();
+    assert_ne!(new, secret, "the old group knows where that was");
+    assert_eq!(d.engine.address().unwrap().0, endpoint_id(&new));
 }
 
 /// Everything they missed happened while the app was closed.
@@ -4781,9 +4787,9 @@ fn being_added_back_cancels_invites() {
 /// They could not work, and must not start to again if that person is made an admin once more.
 #[test]
 fn someone_who_is_no_longer_an_admin_has_no_invites() {
-    let [mut a, mut b, ..] = four();
+    let [mut a, mut b, c, _d] = four();
     let kept = b.engine.create_invite().unwrap();
-    a.engine.set_admins(vec![b.id()]).unwrap();
+    a.engine.set_admins(vec![c.id(), b.id()]).unwrap();
     sync(&mut [&mut a, &mut b]);
     assert!(works(&b, &kept), "still an admin");
     a.engine.set_admins(vec![]).unwrap();
@@ -4978,7 +4984,8 @@ fn what_came_before_an_update_is_read_after_it() {
         .engine
         .posts_missing_from(&d.engine.post_ids().unwrap())
         .unwrap();
-    assert_eq!((steps.len(), posts.len()), (2, 2));
+    // One says where she is now.
+    assert_eq!((steps.len(), posts.len()), (2, 3));
     let db = tetherless_store::open(d.dir.path(), None).unwrap();
     for item in steps.into_iter().chain(posts) {
         let id = item.post_id();
@@ -4995,7 +5002,7 @@ fn what_came_before_an_update_is_read_after_it() {
                 db.execute(insert, params![id.unwrap().0, step.0, body, now])
                     .unwrap();
             }
-            Item::Rejoin(_) => unreachable!(),
+            Item::Rejoin(_) | Item::Address(_) => unreachable!(),
         }
     }
     drop(db);
@@ -5621,4 +5628,415 @@ fn an_admin_cannot_hide_behind_another() {
         assert_together(&[&a, &d]);
         assert!(a.engine.is_member(c.id()) && !a.engine.is_member(b.id()));
     }
+}
+
+/// Passes on what they know of each other's addresses, as a connection does.
+fn give_addresses(from: &mut Peer, to: &mut Peer) {
+    let have = to.engine.address_dates().unwrap();
+    if have.get(&from.id()).copied() == from.engine.address_date().unwrap() {
+        from.engine.knows_our_address(to.id()).unwrap();
+    }
+    for item in from.engine.addresses_missing_from(&have).unwrap() {
+        if from.engine.may_send(to.id(), &item) {
+            to.engine.receive(item).unwrap();
+        }
+    }
+}
+
+/// Only what `to` would try first.
+fn calls(from: &Peer, to: &Peer) -> Option<[u8; 32]> {
+    let all = from.engine.to_dial().unwrap();
+    let mut all = all.iter().filter(|a| a[0].member == to.id());
+    all.next().map(|a| a[0].endpoint)
+}
+
+fn endpoint(p: &Peer) -> [u8; 32] {
+    p.engine.address().unwrap().0
+}
+
+/// Someone who was removed could otherwise see for ever when each of them is online.
+#[test]
+fn everyone_moves_to_a_new_address_after_a_removal() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let before = [&a, &b, &c].map(endpoint);
+    a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!([&a, &b, &c].map(endpoint), before, "nobody was removed");
+    let invite = b.engine.create_invite().unwrap().secret.fingerprint();
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!b.engine.invite_is_valid(&invite).unwrap(), "leads nowhere");
+    assert_eq!(b.engine.cancelled_invites().unwrap(), 1);
+    let demoted = [&a, &b, &c].map(endpoint);
+    assert_ne!(demoted, before, "Dave may have let someone in");
+    let before = demoted;
+
+    b.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(d.engine.is_removed());
+    let after = [&a, &b, &c].map(endpoint);
+    for (n, p) in [&a, &b, &c].into_iter().enumerate() {
+        assert_ne!(after[n], before[n]);
+        let secret = p.engine.endpoint_secret().unwrap();
+        assert_eq!(after[n], endpoint_id(&secret));
+        assert!(p.engine.old_endpoint_secret().unwrap().is_some());
+        assert_eq!(calls(p, &d), None, "that would show him the new one");
+        assert_eq!(calls(&d, p), Some(before[n]), "he only knows the old one");
+    }
+    for (p, q) in [(&a, &b), (&b, &c), (&c, &a)] {
+        assert_eq!(calls(p, q), Some(endpoint(q)));
+        assert_eq!(calls(q, p), Some(endpoint(p)));
+    }
+    // The old one goes once a member has the new one, and it does not change again.
+    give_addresses(&mut a, &mut b);
+    give_addresses(&mut a, &mut b);
+    assert!(a.engine.old_endpoint_secret().unwrap().is_none());
+    a.engine.set_admins(vec![c.id(), b.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let a = a.restart();
+    assert_eq!(a.engine.endpoint_secret().unwrap().len(), 32);
+    let secret = a.engine.endpoint_secret().unwrap();
+    assert_eq!(endpoint_id(&secret), after[0]);
+}
+
+/// Carol was away, and only Bob is there to tell her. What he says must be from Alice, and he must not
+/// tell anyone who might tell Dave.
+#[test]
+fn addresses_are_passed_on_by_others() {
+    let [mut a, mut b, mut c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    a.engine.take_outbox();
+    give(&a, &mut b);
+    give_addresses(&mut a, &mut b);
+    let latest = endpoint(&a);
+    let item = |p: &Peer, whose: &Peer| {
+        let mut have = p.engine.address_dates().unwrap();
+        have.remove(&whose.id());
+        let mut all = p.engine.addresses_missing_from(&have).unwrap();
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    };
+    let real = item(&b, &a);
+    assert!(b.engine.may_send(c.id(), &real) && !b.engine.may_send(d.id(), &real));
+
+    // She does not know yet that Dave is out, and would pass it on to him.
+    c.engine.receive(real.clone()).unwrap();
+    assert_ne!(calls(&c, &a), Some(latest));
+    give_steps(&b, &mut c);
+    let Item::Address(signed) = &real else {
+        unreachable!()
+    };
+    let changed = |change: &dyn Fn(&mut Address)| {
+        let mut signed = signed.clone();
+        change(&mut signed.address);
+        Item::Address(signed)
+    };
+    let sign = |by: &Peer, change: &dyn Fn(&mut Address)| {
+        let mut address = signed.address.clone();
+        change(&mut address);
+        Item::Address(by.engine.identity().sign_address(address).unwrap())
+    };
+    for (what, bad) in [
+        ("another endpoint", changed(&|a| a.endpoint = [9; 32])),
+        ("a later date", changed(&|a| a.since += 1)),
+        ("by someone who is out", sign(&d, &|_| {})),
+        ("no such step", sign(&a, &|a| a.step = HeaderId([9; 32]))),
+        (
+            "no relay",
+            sign(&a, &|a| a.relay = "http://1.2.3.4/".into()),
+        ),
+        ("too long", sign(&a, &|a| a.relay += &"x".repeat(300))),
+        ("a date that is none", sign(&a, &|a| a.since = u64::MAX)),
+    ] {
+        let _ = c.engine.receive(bad);
+        assert_ne!(calls(&c, &a), Some(latest), "{what}");
+        assert!(!c.engine.address_dates().unwrap().contains_key(&d.id()));
+        assert_ne!(calls(&c, &a), Some([9; 32]), "{what}");
+    }
+    c.engine.take_outbox();
+    c.engine.receive(real.clone()).unwrap();
+    assert_eq!(calls(&c, &a), Some(latest));
+    assert_eq!(
+        c.engine.take_outbox(),
+        std::slice::from_ref(&real),
+        "and passes it on"
+    );
+    c.engine.receive(real.clone()).unwrap();
+    assert!(c.engine.take_outbox().is_empty(), "only once");
+    let older = sign(&a, &|a| (a.since, a.endpoint) = (a.since - 1, [7; 32]));
+    c.engine.receive(older).unwrap();
+    assert_eq!(calls(&c, &a), Some(latest));
+}
+
+/// What Bob signed names a step that lost, so those who have only the winning one cannot use it.
+#[test]
+fn an_address_is_signed_again_after_a_split() {
+    let [mut a, mut b, c, d] = four();
+    admit(&mut b, &mut [&mut Peer::new(5)]);
+    let moved = "https://other.example/";
+    b.engine.set_address(endpoint(&b), moved.into()).unwrap();
+    let signed = b.engine.address_date().unwrap().unwrap();
+    a.engine.set_admins(vec![b.id(), c.id(), d.id()]).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    a.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_together(&[&a, &b]);
+    assert!(b.engine.address_date().unwrap().unwrap() > signed);
+    give_addresses(&mut b, &mut a);
+    assert_eq!(
+        a.engine.address_dates().unwrap().get(&b.id()).copied(),
+        b.engine.address_date().unwrap()
+    );
+}
+
+/// Bob's clock was ahead, and then he put back an old copy of his profile, which forgot that.
+#[test]
+fn an_address_counts_although_a_later_one_was_forgotten() {
+    let [mut a, mut b, ..] = four();
+    b = b.restart();
+    let row = |p: &Peer| {
+        let db = tetherless_store::open(p.dir.path(), None).unwrap();
+        let old: Vec<u8> = db
+            .query_row("SELECT value FROM meta WHERE name = 'announced'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let signed: Vec<u8> = db
+            .query_row(
+                "SELECT record FROM signed_addresses WHERE member = ?1",
+                [p.id().0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (old, signed)
+    };
+    let (announced, signed) = row(&b);
+    b.engine.clock_offset = 400 * DAY;
+    b.engine
+        .set_address([8; 32], "https://ahead.example/".into())
+        .unwrap();
+    give_addresses(&mut b, &mut a);
+    assert_eq!(calls(&a, &b), Some([8; 32]));
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let since = "UPDATE meta SET value = ?1 WHERE name = 'announced'";
+    db.execute(since, [announced]).unwrap();
+    let first = b.engine.address_dates().unwrap()[&b.id()];
+    db.execute(
+        "UPDATE signed_addresses SET record = ?1, since = ?2 WHERE member = ?3",
+        params![signed, first as i64 - 400 * DAY as i64, b.id().0],
+    )
+    .unwrap();
+    drop(db);
+    b.engine.clock_offset = 0;
+    b.engine.set_address([9; 32], RELAY.into()).unwrap();
+    give_addresses(&mut b, &mut a);
+    assert_eq!(calls(&a, &b), Some([8; 32]), "that looks later");
+    give_addresses(&mut a, &mut b);
+    give_addresses(&mut b, &mut a);
+    assert_eq!(calls(&a, &b), Some([9; 32]));
+}
+
+/// Bob removed Dave and moved, but that lost. While he waits to be added back, Dave is a member again
+/// and his app may call him. Then the removal is made once more, and nobody else is new.
+#[test]
+fn an_address_shown_while_waiting_to_be_added_back_is_not_kept() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.engine.remove(d.id()).unwrap();
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    give(&a, &mut b);
+    assert!(!b.engine.is_current() && b.engine.is_member(d.id()));
+    let shown = endpoint(&b);
+    assert_eq!(calls(&b, &d), Some([4; 32]), "from there");
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert!(b.engine.is_current() && !b.engine.is_member(d.id()));
+    assert_ne!(endpoint(&b), shown);
+}
+
+/// A profile from before this kept no list of who knows its address.
+#[test]
+fn an_older_profile_changes_its_address_only_if_someone_was_removed() {
+    for removed in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        if removed {
+            a.engine.remove(d.id()).unwrap();
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        }
+        let db = tetherless_store::open(a.dir.path(), None).unwrap();
+        db.execute_batch(
+            "DROP TABLE knows_address; DROP TABLE not_heard; DROP TABLE to_tell;
+             DROP TABLE addresses; DROP TABLE signed_addresses;
+             DELETE FROM meta WHERE name IN ('told_at', 'old_endpoint');",
+        )
+        .unwrap();
+        drop(db);
+        let secret = |p: &Peer| {
+            let db = tetherless_store::open(p.dir.path(), None).unwrap();
+            let find = "SELECT value FROM meta WHERE name = 'endpoint'";
+            db.query_row(find, [], |r| r.get::<_, Vec<u8>>(0)).unwrap()
+        };
+        let before = secret(&a);
+        let a = a.restart();
+        let after = secret(&a);
+        assert_eq!(after != before, removed);
+        let old = a.engine.old_endpoint_secret().unwrap();
+        assert_eq!(old.map(Vec::from), removed.then_some(before));
+        let a = a.restart();
+        assert_eq!(secret(&a), after, "only once");
+    }
+}
+
+/// Someone may have joined after the copy was made, or learned the address in some way that it does
+/// not say, so it counts everyone who was ever removed.
+#[test]
+fn an_old_copy_does_not_go_back_to_an_address_someone_removed_knows() {
+    for joined_later in [false, true] {
+        let [mut a, mut b, mut c] = [1, 2, 3].map(Peer::new);
+        a.engine.create_community().unwrap();
+        admit(&mut a, &mut [&mut b]);
+        if !joined_later {
+            admit(&mut a, &mut [&mut c]);
+            a.engine.remove(c.id()).unwrap();
+            sync(&mut [&mut a, &mut b]);
+        }
+        let copy = tempfile::tempdir().unwrap();
+        let copy_to = |from: &TempDir, to: &TempDir| {
+            for file in std::fs::read_dir(from.path()).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    std::fs::copy(file.path(), to.path().join(file.file_name())).unwrap();
+                }
+            }
+        };
+        b = b.restart();
+        let known = b.engine.endpoint_secret().unwrap();
+        let dir = std::mem::replace(&mut b.dir, tempfile::tempdir().unwrap());
+        drop(b);
+        copy_to(&dir, &copy);
+        b = Peer {
+            started: Instant::now(),
+            engine: open(&dir),
+            dir,
+        };
+        if joined_later {
+            admit(&mut a, &mut [&mut c]);
+            sync(&mut [&mut a, &mut b, &mut c]);
+            a.engine.remove(c.id()).unwrap();
+            sync(&mut [&mut a, &mut b]);
+            assert_ne!(b.engine.endpoint_secret().unwrap(), known);
+        }
+        b.say("used a key");
+        give(&b, &mut a);
+
+        let dir = std::mem::replace(&mut b.dir, tempfile::tempdir().unwrap());
+        drop(b);
+        copy_to(&copy, &dir);
+        b = Peer {
+            started: Instant::now(),
+            engine: open(&dir),
+            dir,
+        };
+        assert_eq!(b.engine.endpoint_secret().unwrap(), known);
+        assert!(b.engine.is_old_copy());
+        b.engine.take_outbox();
+        for _ in 0..3 {
+            sync(&mut [&mut a, &mut b]);
+            for item in b.engine.rejoin_requests() {
+                a.engine.receive(item).unwrap();
+            }
+            if a.engine.needs_repair().unwrap() {
+                a.engine.repair().unwrap();
+            }
+        }
+        assert!(b.engine.is_current());
+        assert_ne!(b.engine.endpoint_secret().unwrap(), known);
+    }
+}
+
+/// Each time shows them that we are online, so there are only a few.
+#[test]
+fn someone_removed_is_told_a_few_times_at_most() {
+    let [mut a, mut b, _c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    give(&a, &mut b);
+    assert!(a.engine.is_to_be_told(d.id()).unwrap());
+    assert!(!b.engine.is_to_be_told(d.id()).unwrap(), "Alice does it");
+    assert_eq!(a.engine.next_to_tell().unwrap(), None, "not at once");
+    let mut a = a.restart();
+    let mut times = Vec::new();
+    for minute in 0..14 * 24 * 60 {
+        a.engine.clock_offset = minute * 60;
+        if let Some(contact) = a.engine.next_to_tell().unwrap() {
+            assert_eq!((contact.member, contact.endpoint), (d.id(), [4; 32]));
+            times.push(minute);
+        }
+        if minute > 2_000 {
+            break;
+        }
+    }
+    assert_eq!(times.len(), 20);
+    let waits: BTreeSet<_> = times.windows(2).map(|t| t[1] - t[0]).collect();
+    assert!(waits.iter().all(|w| (45..=76).contains(w)), "{waits:?}");
+    assert!(waits.len() > 3, "random: {waits:?}");
+    assert!(!a.engine.is_to_be_told(d.id()).unwrap());
+
+    // Not if they know, are back, or it was two weeks ago.
+    for end in 0..3 {
+        let [mut a, _b, _c, mut d] = four();
+        a.engine.remove(d.id()).unwrap();
+        match end {
+            0 => a.engine.was_told(d.id()).unwrap(),
+            1 => {
+                give(&a, &mut d);
+                admit(&mut a, &mut [&mut d]);
+            }
+            _ => a.engine.clock_offset = 14 * DAY + 60,
+        }
+        a.engine.clock_offset += 3600;
+        assert_eq!(a.engine.next_to_tell().unwrap(), None);
+        assert!(!a.engine.is_to_be_told(d.id()).unwrap());
+    }
+}
+
+/// Alice and Bob were never online together while both changed, so each knows only where the other
+/// was. Without this they would never meet again.
+#[test]
+fn members_who_missed_each_others_change_can_still_meet() {
+    let [mut a, _b, mut c, d] = four();
+    let old = a.engine.endpoint_secret().unwrap();
+    a.engine.remove(d.id()).unwrap();
+    give(&a, &mut c);
+    give_addresses(&mut a, &mut c);
+    give_addresses(&mut a, &mut c);
+    assert!(a.engine.old_endpoint_secret().unwrap().is_none());
+    let back = |a: &mut Peer, minutes: std::ops::Range<u64>| {
+        let mut times = Vec::new();
+        for minute in minutes {
+            a.engine.clock_offset = minute * 60;
+            if let Some(secret) = a.engine.time_to_go_back().unwrap() {
+                assert_eq!(secret, old);
+                times.push(minute);
+            }
+        }
+        times
+    };
+    let times = back(&mut a, 0..24 * 60);
+    assert!((1..=11).contains(&times[0]), "{times:?}");
+    assert!((12..=24).contains(&times.len()), "{times:?}");
+    let late = 30 * 24 * 60 + 5;
+    assert!(back(&mut a, late..late + 300).is_empty(), "not for ever");
+    a.engine.clock_offset = 0;
+
+    let [mut a, b, c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    assert_eq!(a.engine.time_to_go_back().unwrap(), None);
+    for other in [&b, &c] {
+        a.engine.knows_our_address(other.id()).unwrap();
+    }
+    a.engine.clock_offset = 3600;
+    assert_eq!(a.engine.time_to_go_back().unwrap(), None, "all have it");
 }
