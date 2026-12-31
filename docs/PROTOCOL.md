@@ -165,7 +165,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
 - A new item goes to everyone connected who may have it, except back to whoever it came from.
 - People announce their address when it changes and when someone joins. Each new address has a later date than the one before, so an old one that arrives late is ignored.
-- Each address is also signed, with its date and the step its owner was at. Members save the latest one of everyone in the group and pass it on, so whoever was away gets it from anyone. If an app gets a later one of its own than it knows of, because the profile is an old copy, it announces its address again with a later date still. An address is ignored until they have that step, or they could pass it on to someone they do not know was removed.
+- Each address is also signed, with its date and the step its owner was at. Members save the latest one of everyone in the group and pass it on, so whoever was away gets it from anyone. If an app gets a later one of its own than it knows of, because the profile is an old copy, it announces its address again with a later date still. After doing that three times it waits, 5 minutes at first and longer each time, since the other may be a second PC with the same profile. At most 120 new addresses an hour count from one member. An address is ignored until they have that step, or they could pass it on to someone they do not know was removed.
 - If the app cannot save what it needs to before sending, it sends nothing, says so, and keeps trying.
 - Each side answers one list at a time, and sends what is missing in small amounts. If more than 32 MB is waiting to go to one peer, the connection ends, and they catch up when they reconnect.
 
@@ -175,8 +175,10 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - Everything an app starts itself comes from its newest address, and it never calls anyone who is out of the group, since the caller's address is visible.
 - The old address answers until another member has the new one, and 5 seconds longer. That member can then tell the rest.
 - Two members can both have moved while they were apart, and then neither knows where the other is. So for 30 days, or until every member has shown that they have the new address, the app goes back to an old one for 2 minutes, at random times every 1 to 2 hours.
-- Apps keep a few earlier addresses of each member and try those too, since someone who put back an old copy of their profile answers there.
-- The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then about once an hour at random times, until they know, at most 20 times and for at most 14 days.
+- Apps keep a few earlier addresses of each member and try those too, up to four at a time, since someone who put back an old copy of their profile answers there.
+- The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then every 4 to 8 minutes, until they know, for at most 14 days. Someone who is not there sees nothing of that. Once a call is answered, the next is about an hour later, and there are at most 20 of those. Each tries their latest address and an earlier one.
+- Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way.
+- Someone who was never told still thinks that they are a member, and finds nobody. A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
 ## Invites and contacts
 - An invite starts with its version, so an older app can say that it needs an update instead of calling it damaged.

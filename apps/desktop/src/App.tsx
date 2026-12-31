@@ -135,7 +135,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
   /** The chat is behind the page for opening the profile, or for making or joining a group. */
-  const away = !!home?.asks || home?.group === "none" || home?.group === "removed";
+  /** They use an invite to the group that they are in, as far as their app knows. */
+  const [again, setAgain] = useState(false);
+  const away = again || !!home?.asks || home?.group === "none" || home?.group === "removed";
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -535,10 +537,16 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       {home?.asks && <Lock key={home.asks} home={home} failed={failed} opening={opening} done={() => void load(true)} />}
       {away && home && !home.asks && (
         <Start
-          key={home.group}
+          // Hearing that they were removed must not stop what they are doing about it.
+          key={again ? "again" : home.group}
           home={home}
           failed={failed}
-          done={() => void load(true)}
+          again={again}
+          done={(joined) => {
+            if (again && joined) setNotes((notes) => [...notes, "Your friend's app says that you are in the group."]);
+            setAgain(false);
+            void load(true);
+          }}
         />
       )}
       {changing && (
@@ -599,6 +607,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             change={(way) => {
               setChanged("");
               setChanging(way);
+            }}
+            again={() => {
+              setSettings(false);
+              setAgain(true);
             }}
             done={() => setSettings(false)}
           />}

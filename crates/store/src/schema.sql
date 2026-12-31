@@ -169,10 +169,12 @@ CREATE TABLE IF NOT EXISTS not_heard (
     since  INTEGER NOT NULL
 ) STRICT;
 
--- Whom we removed and still have to tell. Nobody else will, and they cannot reach anyone.
+-- Whom we removed, or let in on a version that lost, and still have to tell. Nobody else will, and they cannot reach anyone.
 CREATE TABLE IF NOT EXISTS to_tell (
     member BLOB PRIMARY KEY,
     since  INTEGER NOT NULL,
+    -- How often we called, and how often their app answered.
+    tries  INTEGER NOT NULL DEFAULT 0,
     knocks INTEGER NOT NULL DEFAULT 0,
     next   INTEGER NOT NULL
 ) STRICT;

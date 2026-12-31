@@ -1470,10 +1470,9 @@ fn a_removed_person_can_be_invited_back() {
     d.say("before");
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
     let invite = a.engine.create_invite().unwrap();
-    assert!(
-        matches!(d.engine.start_join(&invite), Err(Error::AlreadyInCommunity)),
-        "still a member"
-    );
+    let package = d.engine.start_join(&invite).unwrap();
+    let asked = a.engine.check_join(d.id(), &invite.secret, &package);
+    assert!(matches!(asked, Err(Error::BadInvite)), "still a member");
     a.engine.remove(d.id()).unwrap();
     a.say("while away");
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
@@ -5966,16 +5965,27 @@ fn someone_removed_is_told_a_few_times_at_most() {
     assert!(a.engine.is_to_be_told(d.id()).unwrap());
     assert!(!b.engine.is_to_be_told(d.id()).unwrap(), "Alice does it");
     assert_eq!(a.engine.next_to_tell().unwrap(), None, "not at once");
+    // His PC is off for five days. He sees nothing of that, so it does not count.
+    let mut tries = Vec::new();
+    for minute in 0..5 * 24 * 60 {
+        a.engine.clock_offset = minute * 60;
+        if a.engine.next_to_tell().unwrap().is_some() {
+            tries.push(minute);
+        }
+    }
+    let waits: BTreeSet<_> = tries.windows(2).map(|t| t[1] - t[0]).collect();
+    assert!(waits.iter().all(|w| (4..=9).contains(w)), "{waits:?}");
+    assert!(a.engine.is_to_be_told(d.id()).unwrap());
+
     let mut a = a.restart();
     let mut times = Vec::new();
-    for minute in 0..14 * 24 * 60 {
+    for minute in 5 * 24 * 60..7 * 24 * 60 {
         a.engine.clock_offset = minute * 60;
-        if let Some(contact) = a.engine.next_to_tell().unwrap() {
-            assert_eq!((contact.member, contact.endpoint), (d.id(), [4; 32]));
+        if let Some(at) = a.engine.next_to_tell().unwrap() {
+            assert_eq!((at[0].member, at[0].endpoint), (d.id(), [4; 32]));
+            assert_eq!(at.len(), 1);
+            a.engine.reached(d.id()).unwrap();
             times.push(minute);
-        }
-        if minute > 2_000 {
-            break;
         }
     }
     assert_eq!(times.len(), 20);
@@ -6039,4 +6049,179 @@ fn members_who_missed_each_others_change_can_still_meet() {
     }
     a.engine.clock_offset = 3600;
     assert_eq!(a.engine.time_to_go_back().unwrap(), None, "all have it");
+}
+
+/// He moved often, and may have gone back to an old copy of his profile since.
+#[test]
+fn someone_removed_is_called_at_their_latest_address_each_time() {
+    let [mut a, _b, _c, mut d] = four();
+    for n in 5..10 {
+        d.engine.clock_offset += 60;
+        d.engine.set_address([n; 32], RELAY.into()).unwrap();
+        give_addresses(&mut d, &mut a);
+    }
+    a.engine.remove(d.id()).unwrap();
+    let mut earlier = BTreeSet::new();
+    for minute in 0..120 {
+        a.engine.clock_offset = minute * 60;
+        if let Some(at) = a.engine.next_to_tell().unwrap() {
+            assert_eq!((at.len(), at[0].endpoint), (2, [9; 32]));
+            earlier.insert(at[1].endpoint);
+        }
+    }
+    assert_eq!(earlier, [4, 5, 6, 7, 8].map(|n| [n; 32]).into());
+}
+
+/// Everyone moved while his app was closed, and whoever removed him never opened theirs again. Any
+/// admin can let him back in.
+#[test]
+fn someone_who_was_never_told_can_use_a_new_invite() {
+    let [mut a, _b, _c, mut d] = four();
+    d.engine.send("before").unwrap();
+    a.engine.remove(d.id()).unwrap();
+    assert!(d.engine.is_current(), "he does not know");
+    admit(&mut a, &mut [&mut d]);
+    assert!(d.engine.is_current() && !d.engine.is_removed());
+    assert_eq!(d.engine.log_tip(), a.engine.log_tip());
+    assert!(
+        d.engine
+            .messages()
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "before")
+    );
+    d.engine.send("back").unwrap();
+    give(&d, &mut a);
+    assert!(
+        a.engine
+            .messages()
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "back")
+    );
+
+    // One for another group still does not work, and a needless one changes nothing.
+    let mut other = Peer::new(9);
+    other.engine.create_community().unwrap();
+    let invite = other.engine.create_invite().unwrap();
+    let refused = d.engine.start_join(&invite);
+    assert!(matches!(refused, Err(Error::AlreadyInCommunity)));
+    let tip = d.engine.log_tip();
+    d.engine
+        .start_join(&a.engine.create_invite().unwrap())
+        .unwrap();
+    let d = d.restart();
+    assert!(d.engine.is_current() && d.engine.log_tip() == tip);
+}
+
+/// Bob lets Nina in while the owner takes away his admin role. She is not in the group then, though
+/// nobody removed her, and she only knows where everyone was before.
+#[test]
+fn someone_let_in_by_a_demoted_admin_is_told() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut n = Peer::new(5);
+    admit(&mut b, &mut [&mut n]);
+    give(&n, &mut b);
+    a.engine.set_admins(vec![c.id()]).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert!(b.engine.is_current() && !b.engine.is_member(n.id()));
+    assert_eq!(calls(&n, &b), Some([2; 32]));
+    assert_ne!(endpoint(&b), [2; 32]);
+    for other in [&a, &c, &d] {
+        assert!(!other.engine.is_to_be_told(n.id()).unwrap());
+    }
+    assert!(b.engine.is_to_be_told(n.id()).unwrap());
+    b.engine.clock_offset = 120;
+    let at = b.engine.next_to_tell().unwrap().unwrap();
+    assert_eq!((at[0].member, at[0].endpoint), (n.id(), [5; 32]));
+    assert!(!n.engine.is_removed());
+    give_steps(&b, &mut n);
+    assert!(n.engine.is_removed());
+}
+
+/// A copy of Bob's profile runs on a second PC. Each picks its own new address after a removal, and
+/// each hears of the other's.
+#[test]
+fn two_copies_of_a_profile_do_not_correct_each_other_for_ever() {
+    let [mut a, mut b, _c, d] = four();
+    b = b.restart();
+    let dir = std::mem::replace(&mut b.dir, tempfile::tempdir().unwrap());
+    drop(b);
+    let other = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), other.path().join(file.file_name())).unwrap();
+        }
+    }
+    let [mut b, mut b2] = [dir, other].map(|dir| Peer {
+        started: Instant::now(),
+        engine: open(&dir),
+        dir,
+    });
+    for p in [&mut b, &mut b2] {
+        p.engine.set_address([2; 32], RELAY.into()).unwrap();
+    }
+    a.engine.remove(d.id()).unwrap();
+    b2.engine.clock_offset = 5;
+    for p in [&mut b, &mut b2] {
+        give_steps(&a, p);
+        assert!(p.engine.is_current());
+    }
+    let rounds = |a: &mut Peer, b: &mut Peer, b2: &mut Peer| {
+        for round in 0..100 {
+            let mut said = b.engine.take_outbox();
+            said.extend(b2.engine.take_outbox());
+            for item in said {
+                let _ = a.engine.receive(item);
+            }
+            let said = a.engine.take_outbox();
+            if said.is_empty() {
+                return round;
+            }
+            for item in said {
+                let _ = b.engine.receive(item.clone());
+                let _ = b2.engine.receive(item);
+            }
+        }
+        panic!("it never ends");
+    };
+    assert!(rounds(&mut a, &mut b, &mut b2) < 12);
+    // Later there may be a good reason again.
+    b.engine.clock_offset = 3600;
+    b2.engine.clock_offset = 3605;
+    give_addresses(&mut a, &mut b);
+    assert!(rounds(&mut a, &mut b, &mut b2) < 12);
+}
+
+/// An altered app says that it moved, over and over. Everyone would keep and pass on each.
+#[test]
+fn one_member_cannot_move_without_end() {
+    let [mut a, mut b, ..] = four();
+    a.engine.take_outbox();
+    let mut passed_on = 0;
+    let mut move_often = |a: &mut Peer, times: u32| {
+        for _ in 0..times {
+            b.engine.clock_offset += 1;
+            let n = b.engine.clock_offset.to_le_bytes();
+            let mut to = [7; 32];
+            to[..8].copy_from_slice(&n);
+            b.engine.set_address(to, RELAY.into()).unwrap();
+            for item in b.engine.take_outbox() {
+                if matches!(item, Item::Address(_)) {
+                    a.engine.receive(item).unwrap();
+                }
+            }
+            passed_on += a.engine.take_outbox().len();
+        }
+        passed_on
+    };
+    assert_eq!(move_often(&mut a, 150), 120);
+    a.engine.clock_offset = 3700;
+    assert_eq!(move_often(&mut a, 10), 130);
 }

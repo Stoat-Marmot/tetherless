@@ -352,6 +352,10 @@ pub struct Engine {
     renewed: u64,
     /// When we next go back to an old address for a moment.
     go_back_at: Option<u64>,
+    /// How many addresses of each member we took, and since when.
+    moves: BTreeMap<MemberId, (u64, u32)>,
+    /// How often we corrected our own, and when we last did.
+    corrected: (u32, u64),
     /// Steps whose encrypted half did not work. Not retried until restart.
     broken: BTreeSet<HeaderId>,
     rejoins: BTreeMap<MemberId, Rejoin>,
@@ -449,16 +453,24 @@ const OLD_ENDPOINT: &str = "old_endpoint";
 const TOLD_AT: &str = "told_at";
 /// How many earlier addresses of each person are kept.
 const EARLIER_ADDRESSES: i64 = 8;
-/// How long and how often we try to tell someone that we removed them. They could tell from each
-/// attempt that we are online, so there are only a few.
+/// How long and how often we tell someone that we removed them. They could tell from each call that
+/// reaches them that we are online, so there are only a few of those. They see nothing of the others.
 const TELL_FOR: u64 = 14 * 24 * 60 * 60;
 const MAX_KNOCKS: i64 = 20;
 const FIRST_KNOCK: u64 = 60;
-/// The time between two, in seconds, is random.
+/// The time until the next try if they are not there, in seconds. Their PC may not be on for long.
+const TRY_AGAIN: Range<u64> = 4 * 60..8 * 60;
+/// The same after a call that reached them.
 const KNOCK_AGAIN: Range<u64> = 45 * 60..75 * 60;
 /// When to go back to an old address for a moment, after starting and after the last time.
 const GO_BACK_FIRST: Range<u64> = 60..10 * 60;
 const GO_BACK_AGAIN: Range<u64> = 60 * 60..2 * 60 * 60;
+/// How many new addresses of one member we take in an hour. Everyone keeps and passes on each.
+const MAX_MOVES: u32 = 120;
+/// How often we correct our address at once if someone has a later one from us, and how long we then
+/// wait, which doubles each time. Two copies of one profile would otherwise go on for ever.
+const CORRECTIONS: u32 = 3;
+const CORRECT_AGAIN: u64 = 5 * 60;
 /// How long we do that for someone who has not been seen since our address changed.
 const GO_BACK_FOR: u64 = 30 * 24 * 60 * 60;
 /// When we last looked for posts to ask for again.
@@ -1034,6 +1046,8 @@ impl Engine {
             address_checked: None,
             renewed: 0,
             go_back_at: None,
+            moves: BTreeMap::new(),
+            corrected: (0, 0),
             old_copy,
             clock_offset: 0,
             reused_keys: BTreeSet::new(),
@@ -1384,10 +1398,25 @@ impl Engine {
             let demoted = |m: &MemberId| then.rank(*m) != Rank::NONE && now.rank(*m) == Rank::NONE;
             then.members().iter().any(|m| is_out(m) || demoted(m))
         };
+        let since = told.map(|told| log.since(told));
         Ok(log.iter().any(|(id, _, then)| {
-            has_changed(then)
-                && told.is_none_or(|told| log.ancestors(id).any(|at| told.contains(&at)))
+            since.as_ref().is_none_or(|since| since.contains(&id)) && has_changed(then)
         }))
+    }
+
+    /// Whom we let in on a version that lost, if they are not coming back. Nobody removed them, and the
+    /// others may never have heard of them.
+    fn left_out(&self, log: &Log, welcome: &BTreeSet<MemberId>) -> BTreeSet<MemberId> {
+        let path: BTreeSet<_> = log.winning_path().iter().collect();
+        let ours = log
+            .iter()
+            .filter(|(id, signed, _)| signed.header.author == self.me.id() && !path.contains(id));
+        let added = ours.flat_map(|(_, signed, _)| &signed.header.changes);
+        let added = added.filter_map(|c| match c {
+            Change::Add(id) => Some(*id),
+            _ => None,
+        });
+        added.filter(|id| !welcome.contains(id)).collect()
     }
 
     /// Takes a new address once someone who may know ours is not a member any more. They could go on
@@ -1435,6 +1464,13 @@ impl Engine {
                 tx.execute(
                     "INSERT OR IGNORE INTO not_heard VALUES (?1, ?2, ?3)",
                     params![member.0, secret, self.now() as i64],
+                )?;
+            }
+            let now = self.now();
+            for member in self.left_out(log, &welcome) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
+                    params![member.0, now as i64, (now + FIRST_KNOCK) as i64],
                 )?;
             }
             tx.execute("DELETE FROM knows_address", [])?;
@@ -1554,6 +1590,16 @@ impl Engine {
         if known.is_some_and(|since| since >= address.since) || !self.check.check_address(&signed) {
             return Ok(());
         }
+        // Whatever we leave out now is offered again when we next connect.
+        let now = self.now();
+        let (since, count) = self.moves.entry(member).or_insert((now, 0));
+        if now.abs_diff(*since) >= 60 * 60 {
+            (*since, *count) = (now, 0);
+        }
+        if *count >= MAX_MOVES {
+            return Ok(());
+        }
+        *count += 1;
         let tx = Nested::begin(&self.db)?;
         save_signed_address(&tx, member, &signed)?;
         let (endpoint, relay) = (&address.endpoint, &address.relay);
@@ -1581,6 +1627,17 @@ impl Engine {
         if !is_newer || i64::try_from(since).is_err() || !self.check.check_address(&signed) {
             return Ok(());
         }
+        // The other may be a second PC with a copy of this profile, which does the same as we do.
+        let (count, last) = self.corrected;
+        let wait = match count.checked_sub(CORRECTIONS) {
+            Some(more) => CORRECT_AGAIN << more.min(8),
+            None => 0,
+        };
+        let now = self.now();
+        if now.abs_diff(last) < wait {
+            return Ok(());
+        }
+        self.corrected = (count.saturating_add(1), now);
         let tx = Nested::begin(&self.db)?;
         let said = pack(&Content::Presence {
             endpoint,
@@ -1673,7 +1730,7 @@ impl Engine {
         Ok([vec![latest], earlier].concat())
     }
 
-    /// Whether we removed this person and they may not know it yet.
+    /// Whether this person is out because of us, and may not know it yet.
     pub fn is_to_be_told(&self, member: MemberId) -> Result<bool, Error> {
         let find = "SELECT EXISTS (SELECT 1 FROM to_tell WHERE member = ?1)";
         Ok(self.db.query_row(find, [member.0], |r| r.get(0))?)
@@ -1686,8 +1743,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Someone we removed whom it is time to try and tell. Counts as an attempt.
-    pub fn next_to_tell(&mut self) -> Result<Option<Contact>, Error> {
+    /// They answered a call, so they know that we are online.
+    pub fn reached(&mut self, member: MemberId) -> Result<(), Error> {
+        let next = self.now() + random_in(KNOCK_AGAIN)?;
+        self.db.execute(
+            "UPDATE to_tell SET knocks = knocks + 1, next = ?2 WHERE member = ?1",
+            params![member.0, next as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Someone to tell now that they are out, with the addresses to try at once: their latest, and one
+    /// from before it in case they went back to an old copy of their profile.
+    pub fn next_to_tell(&mut self) -> Result<Option<Vec<Contact>>, Error> {
         if !self.is_current() {
             return Ok(None);
         }
@@ -1701,25 +1769,29 @@ impl Engine {
                 MAX_KNOCKS
             ],
         )?;
-        let find = "SELECT member, knocks FROM to_tell WHERE next <= ?1 ORDER BY next LIMIT 1";
+        let find = "SELECT member, tries FROM to_tell WHERE next <= ?1 ORDER BY next LIMIT 1";
         let due: Option<([u8; 32], i64)> = self
             .db
             .query_row(find, [now as i64], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((member, knocks)) = due else {
+        let Some((member, tries)) = due else {
             return Ok(None);
         };
-        let next = now + random_in(KNOCK_AGAIN)?;
+        let next = now + random_in(TRY_AGAIN)?;
         self.db.execute(
-            "UPDATE to_tell SET knocks = knocks + 1, next = ?2 WHERE member = ?1",
+            "UPDATE to_tell SET tries = tries + 1, next = ?2 WHERE member = ?1",
             params![member, next as i64],
         )?;
         let mut addresses = self.addresses_of(MemberId(member))?;
         if addresses.is_empty() {
             return Ok(None);
         }
-        let at = knocks as usize % addresses.len();
-        Ok(Some(addresses.swap_remove(at)))
+        if addresses.len() > 2 {
+            let earlier = addresses.len() - 1;
+            addresses.swap(1, 1 + tries as usize % earlier);
+            addresses.truncate(2);
+        }
+        Ok(Some(addresses))
     }
 
     pub fn now(&self) -> u64 {
@@ -2006,13 +2078,11 @@ impl Engine {
 
     /// Prepares to join. Returns the key package to give the inviter.
     ///
-    /// Someone who was removed keeps their profile, and can be invited back to the same community.
+    /// Someone who was removed keeps their profile, and can be invited back to the same community. They
+    /// may not know that they were, if everyone moved while they were away.
     pub fn start_join(&mut self, invite: &Invite) -> Result<Vec<u8>, Error> {
-        let me = self.me();
         if let Some(log) = &self.log
-            && (log.community() != invite.community
-                || self.is_member(me)
-                || self.will_be_added_back())
+            && (log.community() != invite.community || self.will_be_added_back())
         {
             return Err(Error::AlreadyInCommunity);
         }
@@ -3361,6 +3431,8 @@ impl Engine {
         self.timings = Timings::default();
         (self.announced, self.address_checked) = (None, None);
         self.go_back_at = None;
+        self.moves.clear();
+        self.corrected = (0, 0);
         let new = tetherless_net::endpoint_id(&self.endpoint_secret()?);
         if let Some((endpoint, _)) = &mut self.address {
             *endpoint = new;

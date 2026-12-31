@@ -207,7 +207,7 @@
       app.cancelled = 0;
     },
     join: async () => {
-      if (app.joins === "wait") return new Promise((done) => (app.stop = () => done(false)));
+      if (app.joins === "wait") return new Promise((done) => (app.joined = done, app.stop = () => done(false)));
       if (app.joins !== true) throw app.joins;
       const people = [app.person("me", { you: true }), app.person("sam", { role: "owner" })];
       Object.assign(app, { group: "in", can_write: true, people });

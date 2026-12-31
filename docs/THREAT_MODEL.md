@@ -62,11 +62,12 @@ One group of friends, not a public service. No independent audit has been arrang
 - After a removal, everyone else's address changes, so a removed person's altered app cannot go on seeing who is online. Some gaps are left:
   - A member's old address answers until their app has heard of the removal and another member has the new address. A member who is on an older version of the app does not change theirs at all.
   - For up to 30 days, an app answers at its old address for 2 minutes every hour or two while some member has not shown that they have the new one. Otherwise two members who were apart could lose each other for good.
-  - The app that removed them calls them up to 20 times to say so. Each call shows that this person is online, but not where.
+  - The app that removed them calls them until they know. An altered app can answer and act as if it does not, up to 20 times. Each of those calls shows that this person is online, but not where.
   - A member who stays can tell them any new address.
   - Someone with an unused invite knows the inviter's address until it next changes.
   - The relay company sees the old and the new address connect from the same IP address.
-- Only the app that removed someone tells them. If it does not reach them within 14 days, their app goes on looking for the others and never says why.
+- Only the app that removed someone, or let them in on a version of the group that lost, tells them. If it does not reach them within 14 days, their app goes on looking for the others and does not say why. A new invite to the group helps. The same goes for someone who was let in by an admin who was removed at that moment and then deleted the chat.
+- If one profile runs on two PCs, each has its own address after a removal, and the others mostly find only one of them.
 - A member can fill 8 MiB of everyone's profile with contents that claim to be from a newer version. An update does not remove what it cannot read either.
 - A PC clock that is far ahead can delete undelivered messages and old keys early. One that stays far behind for over a day can too, once it is corrected.
 - Old group keys are kept for 7 days after they are replaced, or longer if the app is closed, up to the last 30 epochs, so members can recover from splits. This weakens forward secrecy.

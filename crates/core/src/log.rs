@@ -152,6 +152,20 @@ impl Log {
         self.nodes.iter().map(|(id, n)| (*id, &n.signed, &n.roster))
     }
 
+    /// These headers and everything that follows any of them.
+    pub fn since(&self, from: &[HeaderId]) -> BTreeSet<HeaderId> {
+        let mut found = BTreeSet::new();
+        let mut next: Vec<_> = from.to_vec();
+        while let Some(id) = next.pop() {
+            if let Some(node) = self.nodes.get(&id)
+                && found.insert(id)
+            {
+                next.extend(&node.children);
+            }
+        }
+        found
+    }
+
     /// How many headers are kept.
     pub fn size(&self) -> usize {
         self.nodes.len()

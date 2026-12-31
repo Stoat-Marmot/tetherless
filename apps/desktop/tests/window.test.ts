@@ -454,6 +454,31 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(notice("You are in the group."));
   });
 
+  page("someone who cannot reach anyone can use a new invite", { read: 300 }, async (p) => {
+    await p.until(on(300));
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings")?.innerText.includes("Can't reach anyone?")`);
+    await p.press("Use a new invite");
+    await p.until(shows("If you were removed, this lets you back in."));
+    await p.press("Back");
+    await p.until(on(300));
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings")?.innerText.includes("Can't reach anyone?")`);
+    await p.press("Use a new invite");
+    await p.get(`app.joins = "wait"`);
+    await p.type("tetherless0:x");
+    await p.key("Enter", 13);
+    await p.until(shows("Joining…"));
+    // First they hear that they were removed. That must not stop it.
+    await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
+    await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
+    assert.ok(await p.get(shows("Joining…")));
+    assert.ok(!(await p.get("app.asked")).includes("stop_joining"));
+    await p.get(`(Object.assign(app, { group: "in", can_write: true }), app.stop = undefined, app.joined(true))`);
+    await p.until(notice("says that you are in the group."));
+    await p.until(on(300));
+  });
+
   page("someone who was removed sees no chat, and gets it back if they are let in", { read: 299 }, async (p) => {
     await p.until(on(300));
     await p.get(`document.querySelector("main textarea").focus()`);

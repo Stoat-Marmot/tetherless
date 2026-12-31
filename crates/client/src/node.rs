@@ -58,6 +58,8 @@ const SLEPT: Duration = Duration::from_secs(5);
 const OLD_ADDRESS_WAIT: Duration = Duration::from_secs(5);
 /// How long we go back to an old address for. Longer than the longest pause of `dial_loop`.
 const GO_BACK_FOR: Duration = Duration::from_secs(2 * 60);
+/// How many earlier addresses of someone we try at once.
+const EARLIER_AT_ONCE: usize = 4;
 /// How long to stay connected to someone to tell them that they were removed.
 const TELL_WAIT: Duration = Duration::from_secs(20);
 /// How long someone has to show that they know, before we ask again.
@@ -169,6 +171,8 @@ struct Telling {
     caught_up: bool,
     /// The answer that shows that they know, and when we asked for it.
     waiting_for: Option<(usize, Instant)>,
+    /// How often they had answered by then.
+    before: usize,
 }
 
 /// The sending side of one connection.
@@ -338,7 +342,17 @@ impl Node {
 
     /// Joins with an invite, and waits until we can chat.
     pub async fn join(&self, invite: &Invite) -> Result<(), Error> {
-        let package = self.with(|e| e.start_join(invite))?;
+        let (thought_so, package) = self.with(|e| {
+            let is_in = e.is_in();
+            e.start_join(invite).map(|package| (is_in, package))
+        })?;
+        // They may think that they are in only because nobody could tell them otherwise. After the
+        // inviter has said what happened, it is true.
+        let is_in = || {
+            let mut links = lock(&self.inner.links).clone().into_values();
+            let told = |p: Peer| p.member == invite.inviter && p.told_steps.load(Ordering::Relaxed);
+            (!thought_so || links.any(told)) && self.with(|e| e.is_in())
+        };
         let contact = Contact {
             member: invite.inviter,
             endpoint: invite.relay_only_endpoint,
@@ -363,7 +377,7 @@ impl Node {
             tokio::select! {
                 _ = &mut run => {
                     // The last thing it did may have been to let us in.
-                    if self.with(|e| e.is_in()) {
+                    if is_in() {
                         return Ok(());
                     }
                     if self.with(|e| e.cannot_join_yet()) {
@@ -381,7 +395,7 @@ impl Node {
             if self.with(|e| e.cannot_join_yet()) {
                 return Err(Error::NeedsUpdate);
             }
-            if self.with(|e| e.is_in()) {
+            if is_in() {
                 // The connection ends here. The dial loop makes a normal one straight away.
                 return Ok(());
             }
@@ -574,6 +588,7 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
     let mut retry = Instant::now();
     let first = lock_engine(&inner.engine).endpoint_secret();
     let mut listening: Vec<Listening> = Vec::new();
+    let mut go_back = None;
     // The engine may have moved on already.
     match first {
         Ok(secret) if tetherless_net::endpoint_id(&secret) == net.id() => {
@@ -594,11 +609,13 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
             };
             (current, old, engine.time_to_go_back().ok().flatten())
         };
+        // Kept until it works, since it comes only once in a while.
+        go_back = back.or(go_back);
         let now = Instant::now();
         for (secret, stay) in [
             (old, OLD_ADDRESS_WAIT),
             (Some(current), OLD_ADDRESS_WAIT),
-            (back, GO_BACK_FOR),
+            (go_back, GO_BACK_FOR),
         ] {
             let Some(secret) = secret else { continue };
             if let Some(is) = listening.iter_mut().find(|l| l.secret == secret) {
@@ -616,6 +633,9 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
                 }
                 Err(_) => retry = now + Duration::from_secs(5),
             }
+        }
+        if go_back.is_some_and(|b| listening.iter().any(|l| l.secret == b)) {
+            go_back = None;
         }
         // Until the new one works, the one before it is better than none.
         if !listening.iter().any(|l| l.secret == current) {
@@ -665,10 +685,11 @@ async fn tell_removed(inner: Arc<Inner>) {
             }
             engine.next_to_tell()
         };
-        let Ok(Some(contact)) = next else { continue };
-        let connected = lock(&inner.links)
-            .values()
-            .any(|p| p.member == contact.member);
+        let Ok(Some(addresses)) = next else {
+            continue;
+        };
+        let member = addresses[0].member;
+        let connected = lock(&inner.links).values().any(|p| p.member == member);
         if connected {
             continue;
         }
@@ -676,15 +697,18 @@ async fn tell_removed(inner: Arc<Inner>) {
         let knock = async {
             let net = Net::start(random_secret()?, inner.relays.clone()).await?;
             let work = async {
-                let link = net.connect(&contact.endpoint, &contact.relay).await?;
-                let link = dialled(inner.clone(), link, contact.member, None);
+                let Some(link) = connect_any(&net, &addresses).await else {
+                    return Ok(());
+                };
+                lock_engine(&inner.engine).reached(member)?;
+                let link = dialled(inner.clone(), link, member, None);
                 let told = async {
                     let is_told = || {
                         let mut engine = lock_engine(&inner.engine);
                         for peer in lock(&inner.links).values() {
                             let _ = check_told(&mut engine, peer);
                         }
-                        !engine.is_to_be_told(contact.member).unwrap_or(false)
+                        !engine.is_to_be_told(member).unwrap_or(false)
                     };
                     while !is_told() {
                         sleep(Duration::from_millis(250)).await;
@@ -719,8 +743,14 @@ fn check_told(engine: &mut Engine, peer: &Peer) -> Result<(), Error> {
             engine.was_told(peer.member)
         }
         Some((_, since)) if since.elapsed() < TOLD_WAIT => Ok(()),
+        // They answer only once if two of our lists reach them at about the same time.
+        Some(_) if telling.answers > telling.before => {
+            drop(telling);
+            engine.was_told(peer.member)
+        }
         _ if !telling.caught_up => Ok(()),
         _ => {
+            telling.before = telling.answers;
             telling.waiting_for = Some((telling.lists + 1, Instant::now()));
             drop(telling);
             peer.send_steps(engine.step_ids_for(peer.member)?);
@@ -1076,6 +1106,21 @@ fn stored(
     Ok(())
 }
 
+/// Connects to whichever of someone's addresses answers first.
+async fn connect_any(net: &Net, addresses: &[Contact]) -> Option<Link> {
+    let mut calls = JoinSet::new();
+    for at in addresses {
+        let (net, at) = (net.clone(), at.clone());
+        calls.spawn(async move { net.connect(&at.endpoint, &at.relay).await.ok() });
+    }
+    while let Some(call) = calls.join_next().await {
+        if let Ok(Some(link)) = call {
+            return Some(link);
+        }
+    }
+    None
+}
+
 /// Keeps trying to reach every member we are not connected to.
 async fn dial_loop(inner: Arc<Inner>) {
     let mut retry: HashMap<MemberId, (Instant, Duration, usize)> = HashMap::new();
@@ -1106,28 +1151,16 @@ async fn dial_loop(inner: Arc<Inner>) {
             *next = Instant::now() + *wait;
             *wait = (*wait * 2).min(Duration::from_secs(60));
             // An earlier one works if they went back to an old copy of their profile, or cannot find us
-            // either. We try those in turn.
-            let latest = addresses.remove(0);
-            let earlier = match addresses.len() {
-                0 => None,
-                many => Some(addresses.swap_remove(*tries % many)),
-            };
+            // either. We try those in turn, soon enough for the short time that they answer there.
+            let earlier = addresses.split_off(1);
+            let mut groups = earlier.chunks(EARLIER_AT_ONCE);
+            let turn = *tries % groups.len().max(1);
+            addresses.extend(groups.nth(turn).into_iter().flatten().cloned());
             *tries += 1;
             lock(&dialling).insert(member);
             let (inner, net, dialling) = (inner.clone(), net.clone(), dialling.clone());
             running.spawn(async move {
-                let latest = net.connect(&latest.endpoint, &latest.relay);
-                let link = match &earlier {
-                    None => latest.await.ok(),
-                    Some(e) => {
-                        let earlier = net.connect(&e.endpoint, &e.relay);
-                        tokio::select! {
-                            Ok(link) = latest => Some(link),
-                            Ok(link) = earlier => Some(link),
-                            else => None,
-                        }
-                    }
-                };
+                let link = connect_any(&net, &addresses).await;
                 lock(&dialling).remove(&member);
                 if let Some(link) = link {
                     dialled(inner, link, member, None).await;

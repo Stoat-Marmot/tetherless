@@ -219,6 +219,39 @@ async fn someone_removed_while_away_is_told_from_a_throwaway_address() {
     until("she hangs up", || alice.is_with(&[&bob])).await;
 }
 
+/// Nobody told him: Alice's app gave up. He still has everything, but all his addresses are dead.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_was_never_told_gets_back_with_a_new_invite() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let [alice, bob, mut dave] = group(&relays).await;
+    // While all is well, it changes nothing.
+    let tip = alice.with(|e| e.log_tip());
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    dave.node.as_ref().unwrap().join(&invite).await.unwrap();
+    assert_eq!(alice.with(|e| e.log_tip()), tip);
+
+    dave.close().await;
+    alice.with(|e| e.remove(dave.me)).unwrap();
+    alice.with(|e| e.was_told(dave.me)).unwrap();
+    until("they moved", || {
+        alice.is_with(&[&bob]) && bob.with(|e| e.old_endpoint_secret()).unwrap().is_none()
+    })
+    .await;
+    sleep(OLD_GONE).await;
+    dave.open(&relays).await;
+    sleep(Duration::from_secs(3)).await;
+    assert!(dave.is_with(&[]) && dave.with(|e| e.is_current()));
+
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    dave.node.as_ref().unwrap().join(&invite).await.unwrap();
+    assert_ne!(alice.with(|e| e.log_tip()), tip);
+    assert_eq!(alice.with(|e| e.log_tip()), dave.with(|e| e.log_tip()));
+    until("all of them", || {
+        alice.is_with(&[&bob, &dave]) && bob.is_with(&[&alice, &dave])
+    })
+    .await;
+}
+
 /// Alice and Carol were online without the others, and removed someone. So were Bob and Dave. Then
 /// neither pair knows where the other is.
 #[tokio::test(flavor = "multi_thread")]
