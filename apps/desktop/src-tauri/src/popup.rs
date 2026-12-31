@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tetherless_core::ChannelId;
 use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
@@ -25,7 +26,8 @@ pub struct Windows {
     app: HSTRING,
     /// Another window may have another profile open, and must keep its own.
     group: HSTRING,
-    clicked: Arc<dyn Fn() + Send + Sync>,
+    /// Gets the channel that the pop-up was about.
+    clicked: Arc<dyn Fn(Option<ChannelId>) + Send + Sync>,
     /// Windows can only tell us about a click while this exists.
     shown: Mutex<Option<ToastNotification>>,
 }
@@ -33,7 +35,10 @@ pub struct Windows {
 impl Windows {
     /// Tells Windows our name and picture, which an installer would do otherwise. Then removes what a
     /// crash left.
-    pub fn new(profile: &Path, clicked: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(
+        profile: &Path,
+        clicked: impl Fn(Option<ChannelId>) + Send + Sync + 'static,
+    ) -> Self {
         let mut hash = DefaultHasher::new();
         profile.hash(&mut hash);
         let popups = Self {
@@ -64,9 +69,9 @@ impl Windows {
         toast.SetTag(&HSTRING::from(TAG))?;
         toast.SetGroup(&self.group)?;
         toast.SetExpiresOnReboot(true)?;
-        let clicked = self.clicked.clone();
+        let (clicked, channel) = (self.clicked.clone(), popup.channel);
         toast.Activated(&TypedEventHandler::new(move |_, _| {
-            clicked();
+            clicked(channel);
             Ok(())
         }))?;
         ToastNotificationManager::CreateToastNotifierWithId(&self.app)?.Show(&toast)?;

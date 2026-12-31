@@ -182,7 +182,9 @@ export async function start(place?: string) {
         },
         async key(key: string, code: number) {
           for (const type of ["keyDown", "keyUp"]) {
-            await ask("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code });
+            // Without the text, Enter presses no button and sends no form.
+            const text = key === "Enter" && type === "keyDown" ? "\r" : undefined;
+            await ask("Input.dispatchKeyEvent", { type, key, text, code: key, windowsVirtualKeyCode: code });
           }
         },
         /** Types where the keyboard is. */

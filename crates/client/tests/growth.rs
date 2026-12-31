@@ -13,8 +13,10 @@ use std::{
 
 use common::Profile;
 use tetherless_client::{Engine, Error, Item};
-use tetherless_core::MemberId;
+use tetherless_core::{ChannelId, MemberId};
 use tetherless_store::rusqlite::params;
+
+const GENERAL: ChannelId = ChannelId::GENERAL;
 
 /// The fastest of this many tries counts, since a busy machine can stall any one of them.
 const TRIES: usize = 7;
@@ -141,11 +143,16 @@ fn everyday(a: &mut Peer, b: &mut Peer) -> Times {
     arriving.reverse();
     time(&mut times, "receiving", || take(a, arriving.pop().unwrap()));
     time(&mut times, "showing the last page", || {
-        a.engine.page(None, 100, 0).unwrap()
+        a.engine.page(GENERAL, None, 100, 0).unwrap()
     });
-    let first = a.engine.page(None, usize::MAX, 0).unwrap().messages[0].number;
+    let first = a
+        .engine
+        .page(GENERAL, None, usize::MAX, 0)
+        .unwrap()
+        .messages[0]
+        .number;
     time(&mut times, "showing the first page", || {
-        a.engine.page(Some(first), 100, 100).unwrap()
+        a.engine.page(GENERAL, Some(first), 100, 100).unwrap()
     });
     let mut have = a.engine.post_ids().unwrap();
     for _ in 0..3 {
@@ -185,6 +192,11 @@ fn add_history(peer: &Peer, ids: std::ops::Range<u32>, still_carried: bool) {
                 "An ordinary message.",
                 id
             ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO follows (before, tag) VALUES (?1, ?1)",
+            params![id],
         )
         .unwrap();
         db.execute(
@@ -241,12 +253,21 @@ fn years_of_history_do_not_slow_down_everyday_use() {
             unreachable!()
         };
         let mut times = everyday(a, b);
-        a.engine.read_up_to(i64::MAX).unwrap();
+        a.engine.read_up_to(GENERAL, i64::MAX).unwrap();
         take(a, b.say());
-        assert!(a.engine.news(None).unwrap().is_some());
+        assert!(a.engine.news(GENERAL, None).unwrap().is_some());
         time(&mut times, "finding what is new", || {
-            a.engine.news(None).unwrap()
+            a.engine.news(GENERAL, None).unwrap()
         });
+        let db = tetherless_store::open(&a.profile.path(), None).unwrap();
+        time(&mut times, "forgetting deleted channels", || {
+            for n in 1..=20u8 {
+                db.execute("INSERT INTO channels VALUES (?1, '', 0, x'07')", [[n; 16]])
+                    .unwrap();
+            }
+            a.engine.delete_when_due(true).unwrap();
+        });
+        drop(db);
         time(&mut times, "listing for a peer", || {
             a.engine.post_ids().unwrap()
         });
@@ -274,9 +295,9 @@ fn years_of_history_do_not_slow_down_everyday_use() {
     let mut times = Times::new();
     let engine = &group[0].engine;
     time(&mut times, "finding what is new", || {
-        engine.news_after(0, None).unwrap()
+        engine.news_after(GENERAL, 0, None).unwrap()
     });
-    let new = engine.news_after(0, None).unwrap().unwrap();
+    let new = engine.news_after(GENERAL, 0, None).unwrap().unwrap();
     assert!(new.last > i64::from(years) / 2, "nearly all of it");
     println!("years of unread messages: {times:?}");
 }

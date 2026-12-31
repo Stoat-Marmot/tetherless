@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tetherless_core::MemberId;
+use tetherless_core::{ChannelId, MemberId};
 use tetherless_store::rusqlite;
 
 /// How many of the latest messages each new one names. It goes below the last of them, and so below
@@ -42,11 +42,22 @@ pub struct Text {
 }
 
 impl Text {
+    /// For plain text, which is always in the first channel.
     pub fn tag(&self, author: MemberId) -> Tag {
+        self.hash(Sha256::new_with_prefix(b"tetherless/message/0\0"), author)
+    }
+
+    /// For the text of every other kind of message. The channel is part of it. Otherwise an altered
+    /// app could send one text as two kinds or to two channels, and each person would see only the
+    /// one that reached them first.
+    pub fn tag_in(&self, channel: ChannelId, author: MemberId) -> Tag {
+        let start = Sha256::new_with_prefix(b"tetherless/message/1\0").chain_update(channel.0);
+        self.hash(start, author)
+    }
+
+    fn hash(&self, start: Sha256, author: MemberId) -> Tag {
         let whole = postcard::to_allocvec(self).expect("a message always encodes");
-        let hash = Sha256::new_with_prefix(b"tetherless/message/0\0")
-            .chain_update(author.0)
-            .chain_update(whole);
+        let hash = start.chain_update(author.0).chain_update(whole);
         Tag(hash.finalize().into())
     }
 }
@@ -130,17 +141,17 @@ pub struct Added {
     pub moved: Vec<i64>,
 }
 
-/// The latest messages that no other one names yet. A new message names these.
-pub fn newest(db: &Connection) -> rusqlite::Result<Vec<Tag>> {
+/// The latest messages in a channel that no other one names yet. A new message names these.
+pub fn newest(db: &Connection, channel: ChannelId) -> rusqlite::Result<Vec<Tag>> {
     db.prepare_cached(
-        "SELECT tag FROM messages WHERE newest = 1
+        "SELECT tag FROM messages WHERE newest = 1 AND channel = ?2
          ORDER BY at DESC, turn DESC, sent DESC, tag DESC LIMIT ?1",
     )?
-    .query_map([MAX_AFTER as i64], |r| r.get(0).map(Tag))?
+    .query_map(params![MAX_AFTER as i64, channel.0], |r| r.get(0).map(Tag))?
     .collect()
 }
 
-/// The latest time among messages from anyone but `me`.
+/// The latest time among messages from anyone but `me`, in any channel.
 pub fn seen(db: &Connection, me: MemberId) -> rusqlite::Result<Option<u64>> {
     // Looks up each author in turn, so it does not read the messages of someone who wrote thousands.
     let latest: Option<i64> = db
@@ -157,26 +168,33 @@ pub fn seen(db: &Connection, me: MemberId) -> rusqlite::Result<Option<u64>> {
     Ok(latest.map(|at| at as u64))
 }
 
-/// Saves a message in its place. Returns nothing if we already had it.
+/// Saves a message in its place, under its `tag`. Returns nothing if we already had it.
 ///
 /// An altered app can send two different messages with one ID. Both are kept, or people would see
 /// whichever reached them first.
+///
+/// Only messages in the same channel count for its place.
 pub fn add(
     db: &Connection,
+    channel: ChannelId,
     author: MemberId,
     message: &Text,
+    tag: Tag,
     arrived: u64,
 ) -> rusqlite::Result<Option<Added>> {
-    let tag = message.tag(author);
     let have = "SELECT EXISTS (SELECT 1 FROM messages WHERE tag = ?1)";
     if db.query_row(have, [tag.0], |r| r.get(0))? {
         return Ok(None);
     }
     for before in &message.after {
-        db.prepare_cached("INSERT OR IGNORE INTO follows (before, tag) VALUES (?1, ?2)")?
-            .execute([before.0, tag.0])?;
-        db.prepare_cached("UPDATE messages SET newest = 0 WHERE tag = ?1 AND newest = 1")?
-            .execute([before.0])?;
+        db.prepare_cached(
+            "INSERT OR IGNORE INTO follows (before, tag, channel) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![before.0, tag.0, channel.0])?;
+        db.prepare_cached(
+            "UPDATE messages SET newest = 0 WHERE tag = ?1 AND newest = 1 AND channel = ?2",
+        )?
+        .execute(params![before.0, channel.0])?;
     }
     let time = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
     let mut dates = Dates {
@@ -187,24 +205,25 @@ pub fn add(
     dates.wrong = db
         .prepare_cached(
             "SELECT sent, seen, wrong FROM follows
-             JOIN messages ON messages.tag = follows.tag WHERE before = ?1",
+             JOIN messages ON messages.tag = follows.tag
+             WHERE before = ?1 AND follows.channel = ?2",
         )?
-        .query_map([tag.0], Dates::read)?
+        .query_map(params![tag.0, channel.0], Dates::read)?
         .collect::<Result<Vec<_>, _>>()?
         .iter()
         .any(|follower| follower.disproves(&dates));
     // Before this one has a place, so that all the others are still in order among themselves.
-    let corrected = correct_dates(db, tag, dates)?;
+    let corrected = correct_dates(db, channel, tag, dates)?;
     let mut moved = BTreeMap::new();
-    place_again(db, corrected, &mut moved)?;
+    place_again(db, channel, corrected, &mut moved)?;
 
-    let place = work_out(db, tag, dates)?;
+    let place = work_out(db, channel, tag, dates)?;
     let arrived = time(arrived);
     db.prepare_cached(
         "INSERT INTO messages
-             (author, id, sent, seen, wrong, text, tag, at, turn, arrived, newest)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-             NOT EXISTS (SELECT 1 FROM follows WHERE before = ?7))",
+             (author, id, sent, seen, wrong, text, tag, at, turn, arrived, channel, newest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+             NOT EXISTS (SELECT 1 FROM follows WHERE before = ?7 AND channel = ?11))",
     )?
     .execute(params![
         author.0,
@@ -216,14 +235,15 @@ pub fn add(
         tag.0,
         place.at,
         place.turn,
-        arrived
+        arrived,
+        channel.0
     ])?;
     let number = db.last_insert_rowid();
-    let below = followers(db, tag)?.into_iter().collect();
-    place_again(db, below, &mut moved)?;
+    let below = followers(db, channel, tag)?.into_iter().collect();
+    place_again(db, channel, below, &mut moved)?;
 
     // Only now, since the messages below it may have been above it before they moved.
-    let late = is_late(db, place, arrived)?;
+    let late = is_late(db, channel, place, arrived)?;
     if late {
         db.prepare_cached("UPDATE messages SET late = 1 WHERE seq = ?1")?
             .execute([number])?;
@@ -231,13 +251,17 @@ pub fn add(
     Ok(Some(Added {
         number,
         late,
-        moved: moved_up(db, moved)?,
+        moved: moved_up(db, channel, moved)?,
     }))
 }
 
 /// Which of these are above something now that was here well before them, and were not before.
 /// `moved` says where each was.
-fn moved_up(db: &Connection, moved: BTreeMap<Tag, Place>) -> rusqlite::Result<Vec<i64>> {
+fn moved_up(
+    db: &Connection,
+    channel: ChannelId,
+    moved: BTreeMap<Tag, Place>,
+) -> rusqlite::Result<Vec<i64>> {
     let mut up: Vec<(i64, i64, Place)> = Vec::new();
     for (tag, old) in moved {
         let (now, arrived, number) = db
@@ -263,7 +287,8 @@ fn moved_up(db: &Connection, moved: BTreeMap<Tag, Place>) -> rusqlite::Result<Ve
         let before = db
             .prepare_cached(
                 "SELECT at, turn, sent, tag FROM messages
-                 WHERE (at, turn, sent, tag) <= (?1, ?2, ?3, ?4) AND arrived <= ?5
+                 WHERE channel = ?6 AND (at, turn, sent, tag) <= (?1, ?2, ?3, ?4)
+                 AND arrived <= ?5
                  ORDER BY at DESC, turn DESC, sent DESC, tag DESC LIMIT 1",
             )?
             .query_row(
@@ -272,7 +297,8 @@ fn moved_up(db: &Connection, moved: BTreeMap<Tag, Place>) -> rusqlite::Result<Ve
                     lowest.turn,
                     lowest.sent,
                     lowest.tag.0,
-                    arrived.saturating_sub(LATE_SECONDS)
+                    arrived.saturating_sub(LATE_SECONDS),
+                    channel.0
                 ],
                 Place::read,
             )
@@ -287,10 +313,15 @@ fn moved_up(db: &Connection, moved: BTreeMap<Tag, Place>) -> rusqlite::Result<Ve
 }
 
 /// Whether something below this place was here well before `arrived`.
-fn is_late(db: &Connection, place: Place, arrived: i64) -> rusqlite::Result<bool> {
+fn is_late(
+    db: &Connection,
+    channel: ChannelId,
+    place: Place,
+    arrived: i64,
+) -> rusqlite::Result<bool> {
     db.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM messages
-         WHERE (at, turn, sent, tag) > (?1, ?2, ?3, ?4) AND arrived <= ?5)",
+         WHERE channel = ?6 AND (at, turn, sent, tag) > (?1, ?2, ?3, ?4) AND arrived <= ?5)",
     )?
     .query_row(
         params![
@@ -298,7 +329,8 @@ fn is_late(db: &Connection, place: Place, arrived: i64) -> rusqlite::Result<bool
             place.turn,
             place.sent,
             place.tag.0,
-            arrived.saturating_sub(LATE_SECONDS)
+            arrived.saturating_sub(LATE_SECONDS),
+            channel.0
         ],
         |r| r.get(0),
     )
@@ -306,16 +338,22 @@ fn is_late(db: &Connection, place: Place, arrived: i64) -> rusqlite::Result<bool
 
 /// Marks the messages whose date is shown to be wrong by a new one, or by another of these. Returns
 /// where they are now.
-fn correct_dates(db: &Connection, tag: Tag, dates: Dates) -> rusqlite::Result<BTreeSet<Place>> {
+fn correct_dates(
+    db: &Connection,
+    channel: ChannelId,
+    tag: Tag,
+    dates: Dates,
+) -> rusqlite::Result<BTreeSet<Place>> {
     let mut corrected = BTreeSet::new();
     let mut check = vec![(tag, dates)];
     while let Some((tag, dates)) = check.pop() {
         let named: Vec<(Dates, Place)> = db
             .prepare_cached(
                 "SELECT at, turn, sent, messages.tag, seen FROM follows
-                 JOIN messages ON messages.tag = before WHERE follows.tag = ?1 AND wrong = 0",
+                 CROSS JOIN messages ON messages.tag = before AND messages.channel = follows.channel
+                 WHERE follows.tag = ?1 AND follows.channel = ?2 AND wrong = 0",
             )?
-            .query_map([tag.0], |r| {
+            .query_map(params![tag.0, channel.0], |r| {
                 let place = Place::read(r)?;
                 let dates = Dates {
                     sent: place.sent,
@@ -339,30 +377,38 @@ fn correct_dates(db: &Connection, tag: Tag, dates: Dates) -> rusqlite::Result<BT
 }
 
 /// Its place, below everything it names that we have.
-fn work_out(db: &Connection, tag: Tag, dates: Dates) -> rusqlite::Result<Place> {
+fn work_out(
+    db: &Connection,
+    channel: ChannelId,
+    tag: Tag,
+    dates: Dates,
+) -> rusqlite::Result<Place> {
     let mut place = Place {
         at: dates.at(),
         turn: 0,
         sent: dates.sent,
         tag,
     };
+    // `CROSS` keeps SQLite from reading the whole channel first.
     let mut named = db.prepare_cached(
         "SELECT at, turn, sent, messages.tag FROM follows
-         JOIN messages ON messages.tag = before WHERE follows.tag = ?1",
+         CROSS JOIN messages ON messages.tag = before AND messages.channel = follows.channel
+         WHERE follows.tag = ?1 AND follows.channel = ?2",
     )?;
-    for before in named.query_map([tag.0], Place::read)? {
+    for before in named.query_map(params![tag.0, channel.0], Place::read)? {
         place.go_below(&before?);
     }
     Ok(place)
 }
 
 /// Where the messages that name this one are now.
-fn followers(db: &Connection, tag: Tag) -> rusqlite::Result<Vec<Place>> {
+fn followers(db: &Connection, channel: ChannelId, tag: Tag) -> rusqlite::Result<Vec<Place>> {
     db.prepare_cached(
         "SELECT at, turn, sent, messages.tag FROM follows
-         JOIN messages ON messages.tag = follows.tag WHERE before = ?1",
+         JOIN messages ON messages.tag = follows.tag
+         WHERE before = ?1 AND follows.channel = ?2",
     )?
-    .query_map([tag.0], Place::read)?
+    .query_map(params![tag.0, channel.0], Place::read)?
     .collect()
 }
 
@@ -370,6 +416,7 @@ fn followers(db: &Connection, tag: Tag) -> rusqlite::Result<Vec<Place>> {
 /// `moved` where each was at first.
 fn place_again(
     db: &Connection,
+    channel: ChannelId,
     mut waiting: BTreeSet<Place>,
     moved: &mut BTreeMap<Tag, Place>,
 ) -> rusqlite::Result<()> {
@@ -379,15 +426,43 @@ fn place_again(
         let dates = db
             .prepare_cached("SELECT sent, seen, wrong FROM messages WHERE tag = ?1")?
             .query_row([old.tag.0], Dates::read)?;
-        let new = work_out(db, old.tag, dates)?;
+        let new = work_out(db, channel, old.tag, dates)?;
         if new != old {
             moved.entry(old.tag).or_insert(old);
             db.prepare_cached("UPDATE messages SET at = ?2, turn = ?3 WHERE tag = ?1")?
                 .execute(params![new.tag.0, new.at, new.turn])?;
-            waiting.extend(followers(db, old.tag)?);
+            waiting.extend(followers(db, channel, old.tag)?);
         }
     }
     Ok(())
+}
+
+/// Takes out a message, as if it had never come. Returns when it did.
+pub fn take_out(db: &Connection, tag: Tag) -> rusqlite::Result<Option<u64>> {
+    let found = db
+        .query_row(
+            "DELETE FROM messages WHERE tag = ?1 RETURNING channel, arrived",
+            [tag.0],
+            |r| Ok((ChannelId(r.get(0)?), r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((channel, arrived)) = found else {
+        return Ok(None);
+    };
+    let named: Vec<[u8; 32]> = db
+        .prepare("DELETE FROM follows WHERE tag = ?1 RETURNING before")?
+        .query_map([tag.0], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for before in named {
+        db.execute(
+            "UPDATE messages SET newest = 1 WHERE tag = ?1 AND channel = ?2
+             AND NOT EXISTS (SELECT 1 FROM follows WHERE before = ?1 AND channel = ?2)",
+            params![before, channel.0],
+        )?;
+    }
+    let below = followers(db, channel, tag)?.into_iter().collect();
+    place_again(db, channel, below, &mut BTreeMap::new())?;
+    Ok(Some(arrived as u64))
 }
 
 /// Part of the chat: where it starts and how long it is.
@@ -399,10 +474,11 @@ pub struct Part {
     pub older: bool,
 }
 
-/// Finds up to `before` messages before number `around`, then that one and up to `after` more.
-/// Without `around`, finds the last `before` messages.
+/// Finds up to `before` messages in a channel before number `around`, then that one and up to `after`
+/// more. Without `around`, or if it is not in this channel, finds the last `before` messages.
 pub fn part(
     db: &Connection,
+    channel: ChannelId,
     around: Option<i64>,
     before: usize,
     after: usize,
@@ -410,8 +486,8 @@ pub fn part(
     let around = match around {
         Some(number) => db
             .query_row(
-                "SELECT at, turn, sent, tag FROM messages WHERE seq = ?1",
-                [number],
+                "SELECT at, turn, sent, tag FROM messages WHERE seq = ?1 AND channel = ?2",
+                params![number, channel.0],
                 Place::read,
             )
             .optional()?,
@@ -419,19 +495,22 @@ pub fn part(
     };
     let sql = |which| {
         format!(
-            "SELECT at, turn, sent, tag FROM messages {which}
+            "SELECT at, turn, sent, tag FROM messages WHERE channel = ?2 {which}
              ORDER BY at DESC, turn DESC, sent DESC, tag DESC LIMIT ?1"
         )
     };
     let limit = i64::try_from(before).unwrap_or(i64::MAX).saturating_add(1);
     let mut found: Vec<Place> = match &around {
         Some(p) => db
-            .prepare_cached(&sql("WHERE (at, turn, sent, tag) < (?2, ?3, ?4, ?5)"))?
-            .query_map(params![limit, p.at, p.turn, p.sent, p.tag.0], Place::read)?
+            .prepare_cached(&sql("AND (at, turn, sent, tag) < (?3, ?4, ?5, ?6)"))?
+            .query_map(
+                params![limit, channel.0, p.at, p.turn, p.sent, p.tag.0],
+                Place::read,
+            )?
             .collect::<Result<_, _>>()?,
         None => db
             .prepare_cached(&sql(""))?
-            .query_map([limit], Place::read)?
+            .query_map(params![limit, channel.0], Place::read)?
             .collect::<Result<_, _>>()?,
     };
     let older = found.len() > before;
@@ -453,6 +532,88 @@ mod tests {
 
     const ANN: MemberId = MemberId([1; 32]);
     const BEN: MemberId = MemberId([2; 32]);
+    const OTHER: ChannelId = ChannelId([1; 16]);
+
+    // Most of these need only one channel.
+    fn add(db: &Connection, who: MemberId, m: &Text, at: u64) -> rusqlite::Result<Option<Added>> {
+        super::add(db, ChannelId::GENERAL, who, m, m.tag(who), at)
+    }
+
+    fn newest(db: &Connection) -> rusqlite::Result<Vec<Tag>> {
+        super::newest(db, ChannelId::GENERAL)
+    }
+
+    fn part(
+        db: &Connection,
+        around: Option<i64>,
+        before: usize,
+        after: usize,
+    ) -> rusqlite::Result<Option<Part>> {
+        super::part(db, ChannelId::GENERAL, around, before, after)
+    }
+
+    /// An altered app can name messages from another channel. If that did anything, deleting one
+    /// channel would change the order in the other.
+    #[test]
+    fn channels_have_nothing_to_do_with_each_other() {
+        let first = write(1, 100 * DAY, vec![]);
+        // By its date, it would show that the first one is wrong, and go below it.
+        let other = answer(2, 50 * DAY, 0, &[&first]);
+        let last = write(3, 60 * DAY, vec![other.tag(ANN)]);
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let db = new();
+            for n in order {
+                let (m, channel) = [
+                    (&first, ChannelId::GENERAL),
+                    (&other, OTHER),
+                    (&last, ChannelId::GENERAL),
+                ][n];
+                super::add(&db, channel, ANN, m, m.tag(ANN), 200 * DAY)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(shown(&db), ["2", "3", "1"], "each by its own date");
+            let mut open = newest(&db).unwrap();
+            open.sort();
+            let mut both = vec![first.tag(ANN), last.tag(ANN)];
+            both.sort();
+            assert_eq!(open, both);
+            assert_eq!(super::newest(&db, OTHER).unwrap(), [other.tag(ANN)]);
+            assert_eq!(part(&db, None, 10, 0).unwrap().unwrap().length, 2);
+            // Number 2 is in another channel, or the last one is shown instead.
+            let number = "SELECT seq FROM messages WHERE tag = ?1";
+            let number = db.query_row(number, [other.tag(ANN).0], |r| r.get(0));
+            let around = part(&db, Some(number.unwrap()), 10, 0).unwrap().unwrap();
+            assert_eq!(around, part(&db, None, 10, 0).unwrap().unwrap());
+        }
+    }
+
+    #[test]
+    fn taking_a_message_out_leaves_no_trace_of_it() {
+        let first = write(1, 100, vec![]);
+        let second = write(2, 500, vec![first.tag(ANN)]);
+        let third = write(3, 200, vec![second.tag(ANN)]);
+        let places = |db: &Connection| -> Vec<(i64, i64, i64)> {
+            db.prepare("SELECT at, turn, newest FROM messages ORDER BY at, turn")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let (all, without) = (new(), new());
+        for m in [&first, &second, &third] {
+            add(&all, ANN, m, 7).unwrap();
+        }
+        for m in [&first, &third] {
+            add(&without, ANN, m, 7).unwrap();
+        }
+        assert_eq!(take_out(&all, second.tag(ANN)).unwrap(), Some(7));
+        assert_eq!(places(&all), places(&without));
+        assert_eq!(take_out(&all, second.tag(ANN)).unwrap(), None);
+        add(&all, ANN, &second, 7).unwrap();
+        assert_eq!(shown(&all), ["1", "2", "3"]);
+    }
 
     /// Only the tables, in memory, since the random test makes hundreds.
     fn new() -> Connection {
@@ -961,7 +1122,7 @@ mod tests {
                     .iter()
                     .filter(|(number, (old, arrived))| {
                         let place = now[*number].0;
-                        place < *old && is_late(&db, place, *arrived).unwrap()
+                        place < *old && is_late(&db, ChannelId::GENERAL, place, *arrived).unwrap()
                     })
                     .map(|(number, _)| *number)
                     .collect();

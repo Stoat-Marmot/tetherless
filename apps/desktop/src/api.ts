@@ -49,10 +49,27 @@ export type Home = {
   cancelled: number;
   /** How often the group moved to new keys and addresses since the profile was opened. */
   rolled: number;
-  /** Other people's messages that they have not read. Not counted while they look at the chat. */
-  unread: number;
+  /** The first one is always there. Empty unless they are in a group. */
+  channels: Channel[];
+  can_change_channels: boolean;
+  /** Those that they can bring back. */
+  deleted: Deleted[];
   /** When the chat of a group they were removed from is deleted, in seconds since 1970. */
   deletes_at: number | null;
+};
+
+export type Channel = {
+  id: string;
+  name: string;
+  /** Other people's messages that they have not read. Not counted while they look at this channel. */
+  unread: number;
+};
+
+export type Deleted = {
+  id: string;
+  name: string;
+  /** When its messages may be deleted, in seconds since 1970. */
+  until: number;
 };
 
 export type Line = {
@@ -89,7 +106,7 @@ export type News = {
 };
 
 export type Chat = {
-  /** Part of the chat, in order. */
+  /** Part of a channel, in order. */
   lines: Line[];
   /** Whether there are more before these. */
   older: boolean;
@@ -121,15 +138,22 @@ export const startAgain = (typed: string) => invoke<void>("start_again", { typed
 export const changePassphrase = (current: string | null, now: string | null) =>
   invoke<void>("change_passphrase", { current, new: now });
 /**
- * Reads the messages around one of them. Without `around`, reads the last ones. They have read
+ * Reads the messages in a channel around one of them. Without `around`, reads the last ones. They have read
  * everything up to `read`, even if that is not saved yet.
  */
-export const getMessages = (around: number | null, read: number) => invoke<Chat>("messages", { around, read });
-/** The person has been told about every late message up to `last`. */
-export const sawLate = (last: number) => invoke<void>("saw_late", { last });
-/** The person has read every message up to `last`. Nobody else is told. */
-export const readUpTo = (last: number) => invoke<void>("read_up_to", { last });
-export const send = (text: string) => invoke<void>("send", { text });
+export const getMessages = (channel: string, around: number | null, read: number) =>
+  invoke<Chat>("messages", { channel, around, read });
+/** The person has been told about every late message there up to `last`. */
+export const sawLate = (channel: string, last: number) => invoke<void>("saw_late", { channel, last });
+/** The person has read every message there up to `last`. Nobody else is told. */
+export const readUpTo = (channel: string, last: number) => invoke<void>("read_up_to", { channel, last });
+export const send = (channel: string, text: string) => invoke<void>("send", { channel, text });
+/** Returns the ID of the new one. */
+export const makeChannel = (name: string) => invoke<string>("make_channel", { name });
+export const renameChannel = (id: string, name: string) => invoke<void>("rename_channel", { id, name });
+/** For everyone. Ask first. */
+export const deleteChannel = (id: string) => invoke<void>("delete_channel", { id });
+export const restoreChannel = (id: string) => invoke<void>("restore_channel", { id });
 export const makeGroup = () => invoke<void>("make_group");
 /** Deletes what is left of the group they were removed from. */
 export const deleteGroup = () => invoke<void>("delete_group");
@@ -153,8 +177,9 @@ export const close = () => invoke<void>("close");
 export const onClosing = (work: () => void) => listen("closing", work);
 /** The window was taken away, but the app keeps running. */
 export const onHidden = (work: () => void) => listen("hidden", work);
-/** The window is back, or they clicked a notification. */
-export const onShown = (work: () => void) => listen("shown", work);
+/** The window is back. If they clicked a notification, it says about which channel. */
+export const onShown = (work: (channel: string | null) => void) =>
+  listen<string | null>("shown", ({ payload }) => work(payload));
 /** They clicked the X for the first time, and the app will keep running. */
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
@@ -164,8 +189,8 @@ export const fit = (width: number, height: number) => invoke<void>("fit", { widt
 export const onGrowing = (work: () => void) => listen("growing", work);
 export const blank = (still: boolean) => invoke<void>("blank", { still });
 export const quit = () => invoke<void>("quit");
-/** Says whether the window shows the chat and has the keyboard. Returns whether they are using the window. */
-export const setUsing = (chat: boolean, focus: boolean) => invoke<boolean>("using", { chat, focus });
+/** Says which channel the window shows, if any, and whether it has the keyboard. Returns whether they are using it. */
+export const setUsing = (chat: string | null, focus: boolean) => invoke<boolean>("using", { chat, focus });
 export const getSettings = () => invoke<Settings | null>("saved_settings");
 export const changeSettings = (change: Partial<Settings>) => invoke<void>("change_settings", { change });
 export const onChange = (work: () => void) => listen("changed", work);

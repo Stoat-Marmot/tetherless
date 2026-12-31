@@ -48,6 +48,16 @@ export function writer(
 
   return {
     type: (text: string) => change({ text }),
+    /** Takes out what could not be sent, if there is nowhere to show it here any more. */
+    take() {
+      if (busy || !isUnsent(draft)) return "";
+      const { text } = draft;
+      change({ text: "", error: "" });
+      return text;
+    },
+    /** Puts that in front of what is in the box, and says why. */
+    give: (text: string, error: string) =>
+      change({ text: [text, draft.text].filter((part) => part).join("\n"), error }),
     /** `known` is the last message there was when they pressed Enter. `sent` gets it back. */
     async submit(known: number | null = null) {
       // While it does not answer, what they write stays in the box.

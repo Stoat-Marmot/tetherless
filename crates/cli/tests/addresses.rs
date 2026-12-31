@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -121,7 +122,30 @@ async fn someone_removed_cannot_see_who_is_online() {
         assert!(answers(&net, at).await, "until he is removed");
     }
 
-    alice.with(|e| e.remove(dave.me)).unwrap();
+    // The old address still has its relay while the new one connects.
+    let (alice_node, watching) = (alice.node.as_ref().unwrap(), AtomicBool::new(true));
+    let watch = || {
+        let mut always = true;
+        while watching.load(Relaxed) {
+            always &= alice_node.on_relay();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        always
+    };
+    let had = alice.address();
+    let always = tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(watch);
+            alice.with(|e| e.remove(dave.me)).unwrap();
+            let started = Instant::now();
+            while alice.address() == had || started.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            watching.store(false, Relaxed);
+            watch.join().unwrap()
+        })
+    });
+    assert!(always, "it said that there was no relay");
     until("he is told", || {
         std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == Event::Removed)
     })

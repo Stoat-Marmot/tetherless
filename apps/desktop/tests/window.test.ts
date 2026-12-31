@@ -150,11 +150,11 @@ describe("the window", { concurrency: 4 }, () => {
   // Windows can say that the page has the keyboard there, and nothing when that ends.
   page("a window behind another is not in use, whatever the page thinks", { front: false, focus: true }, async (p) => {
     await p.until(AT_END);
-    await p.until("app.using === false");
+    await p.until("app.using === null");
     await p.get("app.add(1)");
     await p.until(on(301));
     await sleep(SEEN);
-    assert.deepEqual(await p.get("[app.using, app.saved]"), [false, []]);
+    assert.deepEqual(await p.get("[app.using, app.saved]"), [null, []]);
     // Nor does it look as if they could type there.
     const BOX = `document.querySelector("main textarea")`;
     const LOOKS = `[getComputedStyle(${BOX}).caretColor, getComputedStyle(${BOX}).outlineColor]`;
@@ -162,11 +162,11 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`${BOX}.focus()`);
     assert.deepEqual(await p.get(LOOKS), [NONE, NONE]);
     await p.get("app.front = true");
-    await p.until("app.using === true && app.read === 301");
+    await p.until("app.using === FIRST && app.read === 301");
     assert.equal(await p.get(`${LOOKS}.includes("${NONE}")`), false);
     assert.ok(await p.get(`document.activeElement === ${BOX}`), "they can type at once");
     await p.get("app.front = false");
-    await p.until("app.using === false");
+    await p.until("app.using === null");
     await p.get("app.add(1)");
     await sleep(SEEN);
     assert.equal(await p.get("app.read"), 301);
@@ -175,7 +175,7 @@ describe("the window", { concurrency: 4 }, () => {
   page("a window that just opened in front is in use without a click", { focus: false }, async (p) => {
     await p.until(AT_END);
     await p.get("app.add(1)");
-    await p.until("app.using === true && app.read === 301");
+    await p.until("app.using === FIRST && app.read === 301");
   });
 
   page("a smaller window does not mark anything as read", { height: 900 }, async (p) => {
@@ -475,8 +475,29 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(shows("Joining…")));
     assert.ok(!(await p.get("app.asked")).includes("stop_joining"));
     await p.get(`(Object.assign(app, { group: "in", can_write: true }), app.stop = undefined, app.joined(true))`);
-    await p.until(notice("says that you are in the group."));
+    await p.until(notice("You are back in the group."));
     await p.until(on(300));
+    await p.get(`app.fire("changed")`);
+    assert.equal(await p.get(notice("says that you are in the group.")), false, "one note is enough");
+  });
+
+  page("someone whose app never heard that they were removed is told once that they are in", {}, async (p) => {
+    const again = async () => {
+      await p.press("Settings");
+      await p.press("Use a new invite");
+      await p.until(shows("If you were removed, this lets you back in."));
+      await p.type("tetherless0:x");
+      await p.key("Enter", 13);
+    };
+    await p.until(on(300));
+    await again();
+    await p.until(notice("says that you are in the group."));
+    // Their app catches up only now.
+    await p.get(`(app.group = "removed", app.fire("changed"))`);
+    await p.until(shows("You were removed from the group"));
+    await p.get(`(app.group = "in", app.fire("changed"))`);
+    await p.until(notice("You are back in the group."));
+    assert.equal(await p.get(notice("says that you are in the group.")), false);
   });
 
   page("someone who was removed sees no chat, and gets it back if they are let in", { read: 299 }, async (p) => {
@@ -488,7 +509,7 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(shows("will be deleted from this PC between ")));
     await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
     // The app is told just after the page has changed.
-    await p.until("app.using === false");
+    await p.until("app.using === null");
     await p.press("Join a group");
     await p.press("Back");
     await p.press("Join a group");
@@ -781,13 +802,187 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(has), "Invite someone");
   });
 
+  const channel = (name: string) =>
+    `[...document.querySelectorAll(".channels .channel")].find((b) => b.querySelector(".name").innerText === ${JSON.stringify(name)})`;
+  const HEADER = `document.querySelector(".chat header h2").innerText`;
+  const TEXTS = `[...document.querySelectorAll("li[data-number] p")].map((l) => l.innerText)`;
+  /** Opens the menu beside a channel, and picks something. */
+  async function change(p: Page, name: string, what: string) {
+    const row = `${channel(name)}.closest("li")`;
+    await p.until(channel(name));
+    await p.click(`${row}.querySelector(".more")`);
+    const button = `[...${row}.querySelectorAll(".menu button")].find((b) => b.innerText === ${JSON.stringify(what)})`;
+    await p.until(`${button}.getBoundingClientRect().width`);
+    await p.click(button);
+  }
+
+  page("each channel has its own chat, line and draft", {}, async (p) => {
+    await p.until(AT_END);
+    const id = await p.get(`app.channel("a", "games", 60, { read: 340, unread: 20 })`);
+    await p.until(channel("games"));
+    assert.equal(await p.get(`${channel("games")}.querySelector(".count").innerText`), "20");
+    await p.get(`document.querySelector("main textarea").focus()`);
+    await p.type("for general");
+    await p.click(channel("games"));
+    await p.until(`${LINE} === 341`);
+    assert.equal(await p.get(HEADER), "# games");
+    assert.ok(await p.get(on(341)));
+    assert.ok(await p.get(`${TEXTS}.every((text) => text.startsWith("games"))`));
+    await p.until(`app.using === ${JSON.stringify(id)}`);
+    // The keyboard is there already, and the box is empty.
+    assert.equal(await p.get(`document.activeElement === document.querySelector("main textarea")`), true);
+    await p.write("hello games");
+    await p.until(`${TEXTS}.at(-1) === "hello games"`);
+    await p.until(`app.rooms["${id}"].read === 360`);
+    assert.equal(await p.get("app.read"), 300);
+    await p.click(channel("general"));
+    await p.until(on(300));
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "for general");
+    assert.equal(await p.get(`${TEXTS}.includes("hello games")`), false);
+    // What comes in the other one does not show up here, and is not read.
+    await p.get(`app.add(1, { channel: "${id}" })`);
+    await sleep(SEEN);
+    assert.deepEqual(await p.get(`[app.read, app.rooms["${id}"].read, ${LINE}]`), [300, 360, 0]);
+  });
+
+  page("an answer for the channel they left does not show up in another", {}, async (p) => {
+    await p.until(AT_END);
+    await p.get(`app.channel("a", "games", 5)`);
+    await p.until(channel("games"));
+    // It asks for the messages in general, and is answered after they left.
+    await p.get(`(app.hold.add("messages"), app.fire("changed"))`);
+    await p.until("app.held.length === 1");
+    await p.click(channel("games"));
+    await p.until(`${HEADER} === "# games"`);
+    await p.get("app.answer()");
+    await p.until(`${TEXTS}.length === 5`);
+    assert.ok(await p.get(`${TEXTS}.every((text) => text.startsWith("games"))`));
+    assert.equal(await p.get("app.read"), 300);
+  });
+
+  page("a notification opens its channel, also from the settings", {}, async (p) => {
+    await p.until(AT_END);
+    const id = await p.get(`app.channel("a", "games", 5)`);
+    await p.until(channel("games"));
+    await p.press("Settings");
+    await p.until("app.using === null");
+    await p.get(`app.fire("shown", "${id}")`);
+    await p.until(`${HEADER} === "# games" && app.using === "${id}"`);
+    // Just bringing the window back stays where they were.
+    await p.get(`app.fire("shown")`);
+    await sleep(200);
+    assert.equal(await p.get(HEADER), "# games");
+  });
+
+  page("only those who may see the buttons for channels", {}, async (p) => {
+    await p.until(channel("general"));
+    assert.equal(await p.get(`document.querySelector(".side .more, .side .menu, .side .deleted")`), null);
+    await p.get(`(app.can_change_channels = true, app.fire("changed"))`);
+    await p.until(`document.querySelector(".side .top .more")`);
+    assert.equal(await p.get(`document.querySelector(".channels .menu").textContent`), "Rename", "the first one cannot be deleted");
+  });
+
+  page("a channel is made, renamed, deleted and brought back", {}, async (p) => {
+    await p.get(`(app.can_change_channels = true, app.fire("changed"))`);
+    await p.until(`document.querySelector(".side .top .more")`);
+    await p.click(`document.querySelector(".side .top .more")`);
+    await p.until(shows("Make a channel"));
+    assert.ok(await p.get(`document.querySelector("dialog .main").disabled`), "it needs a name");
+    await p.type("general");
+    await p.key("Enter", 13);
+    await p.until(shows("There is already a channel with this name."));
+    await p.get(`document.querySelector("dialog input").select()`);
+    await p.type("films");
+    await p.key("Enter", 13);
+    await p.until(`!document.querySelector("dialog") && ${HEADER} === "# films"`);
+    await p.write("seen it?");
+    await p.until(`${TEXTS}.at(-1) === "seen it?"`);
+
+    await change(p, "films", "Rename");
+    await p.until(shows("Rename # films"));
+    await p.type("movies");
+    await p.key("Enter", 13);
+    await p.until(`!document.querySelector("dialog") && ${HEADER} === "# movies"`);
+
+    await change(p, "movies", "Delete");
+    await p.until(shows("Delete # movies?"));
+    // Enter alone must not delete anything.
+    await p.key("Enter", 13);
+    await p.until(`!document.querySelector("dialog")`);
+    assert.ok(await p.get(`Boolean(${channel("movies")})`));
+    await change(p, "movies", "Delete");
+    await p.press("Delete channel");
+    await p.until(`!document.querySelector("dialog") && ${HEADER} === "# general" && !${channel("movies")}`);
+    assert.equal(await p.get(notice("was deleted")), false, "they know");
+
+    await p.press("Deleted channels (1)");
+    await p.until(shows("# movies"));
+    await p.press("Bring back");
+    await p.until(channel("movies"));
+    await p.until(`!document.querySelector("dialog")`);
+    await p.click(channel("movies"));
+    await p.until(`${TEXTS}.at(-1) === "seen it?"`);
+  });
+
+  page("a channel that someone else deletes says so, and what they wrote comes back with it", {}, async (p) => {
+    const id = await p.get(`app.channel("a", "games", 5)`);
+    await p.until(channel("games"));
+    await p.click(channel("games"));
+    await p.until(`${TEXTS}.length === 5`);
+    await p.type("half");
+    await p.get(`app.drop("${id}")`);
+    await p.until(`${HEADER} === "# general" && ${notice("# games was deleted.")}`);
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "");
+    await p.get(`app.channel("a", "games")`);
+    await p.until(channel("games"));
+    assert.equal(await p.get(HEADER), "# general");
+    await p.click(channel("games"));
+    await p.until(`document.querySelector("main textarea").value === "half"`);
+  });
+
+  page("the question about an unsent message goes to its channel", {}, async (p) => {
+    await p.get(`app.channel("a", "games", 5)`);
+    await p.until(channel("games"));
+    await p.get(`app.fail.add("send")`);
+    await p.write("lost?");
+    await p.until("app.unsent");
+    await p.click(channel("games"));
+    await p.until(`${channel("general")}.innerText.includes("Not sent")`);
+    assert.ok(await p.get("app.unsent"));
+    await p.get(`app.fire("closing")`);
+    await p.until(`${HEADER} === "# general" && ${notice("If you close now, it may be lost.")}`);
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "lost?");
+  });
+
+  page("what could not be sent is not lost with its channel", {}, async (p) => {
+    const id = await p.get(`app.channel("a", "games", 5)`);
+    await p.until(channel("games"));
+    await p.click(channel("games"));
+    await p.until(`${TEXTS}.length === 5`);
+    await p.get(`app.fail.add("send")`);
+    await p.write("long story");
+    await p.until("app.unsent");
+    await p.get(`app.drop("${id}")`);
+    await p.until(`${HEADER} === "# general" && document.querySelector("main textarea").value === "long story"`);
+    await p.until(notice("This was not sent. You wrote it in # games, which was deleted."));
+    assert.ok(await p.get("app.unsent"), "it still asks before closing");
+  });
+
+  page("many channels with long names leave everything in reach", { height: 500 }, async (p) => {
+    await p.get(`(app.can_change_channels = true, [..."abcdefghijklmnopqrstuvwxyz"].forEach((id) => app.channel(id, id.repeat(32), 0, { unread: 7 })))`);
+    await p.until(`document.querySelectorAll(".channels .channel").length === 27`);
+    assert.ok(await p.get(`document.querySelector(".open-settings").getBoundingClientRect().bottom < innerHeight`));
+    assert.ok(await p.get(`document.querySelector(".channels").scrollWidth <= document.querySelector(".channels").clientWidth`));
+    assert.ok(await p.get(`document.querySelector(".channels").clientHeight > 100`));
+  });
+
   page("the channel says how many are unread, and the app knows if they are looking", {}, async (p) => {
     const COUNT = `document.querySelector(".channel .count")?.innerText`;
-    await p.until("app.using === true");
+    await p.until("app.using === FIRST");
     assert.equal(await p.get(COUNT), undefined);
     await p.get("app.use(false)");
-    await p.until("app.using === false");
-    await p.get("(app.unread = 3, app.fire('changed'))");
+    await p.until("app.using === null");
+    await p.get("(app.channels[0].unread = 3, app.fire('changed'))");
     await p.until(`${COUNT} === "3"`);
   });
 
@@ -796,13 +991,13 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`document.querySelector("main textarea").focus()`);
     await p.type("half");
     await p.press("Settings");
-    await p.until("app.using === false");
+    await p.until("app.using === null");
     assert.equal(await p.get(`document.body.classList.contains("behind")`), false);
     await p.get("app.add(1)");
     await sleep(SEEN);
     assert.deepEqual(await p.get("app.saved"), []);
     await p.press("Back to chat");
-    await p.until("app.using === true && app.read === 301");
+    await p.until("app.using === FIRST && app.read === 301");
     assert.equal(await p.get(LINE), 301);
     assert.equal(await p.get(`document.querySelector("main textarea").value`), "half");
     // A click on a notification also leaves the settings.
@@ -850,7 +1045,7 @@ describe("the window", { concurrency: 4 }, () => {
   });
 
   page("an app that does not answer counts nothing as read", {}, async (p) => {
-    await p.until("app.using === true");
+    await p.until("app.using === FIRST");
     await p.get('app.hold.add("using")');
     await p.until("app.held.length === 1");
     await p.get("app.front = false");
@@ -861,7 +1056,7 @@ describe("the window", { concurrency: 4 }, () => {
   });
 
   page("the first X says that the app keeps running", {}, async (p) => {
-    await p.until("app.using === true");
+    await p.until("app.using === FIRST");
     await p.get("app.fire('keeping')");
     await p.press("OK");
     await p.until('app.ended === "hidden" && !document.querySelector("dialog")');
@@ -903,7 +1098,6 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`${TITLE} === "Do you want a passphrase?"`);
     assert.equal(await p.get(`getComputedStyle(document.querySelector("main")).visibility`), "hidden");
     await p.key("Enter", 13);
-    await p.press("Continue");
     await p.until(`${TITLE} === "Welcome to Tetherless"`);
     assert.equal(await p.get("app.secret"), null);
     await p.press("Make a group");

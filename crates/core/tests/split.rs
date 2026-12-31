@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 use tetherless_core::{
-    Change, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank, Request,
-    SignatureCheck, SignedHeader, Step,
+    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MAX_CHANNELS,
+    MemberId, Rank, Request, SignatureCheck, SignedHeader, Step,
 };
 
 /// Stands in for real signatures: the "signature" repeats the key and message.
@@ -51,6 +51,15 @@ fn add_back(n: u8, tip: HeaderId) -> Change {
 }
 
 const OWNER: u8 = 0;
+
+/// Number 0 is the one that every group has.
+fn channel(n: u8) -> ChannelId {
+    ChannelId([n; 16])
+}
+
+fn set(n: u8, name: &str) -> Change {
+    Change::SetChannel(Channel::text(channel(n), name))
+}
 
 struct World {
     log: Log,
@@ -372,7 +381,7 @@ fn steps_from_a_newer_version_or_with_too_many_changes_are_refused() {
 
     let mut encoded = sign(1, Header::child(base, id(1), vec![], [9; 32])).encode();
     assert_eq!(encoded[1], 0, "the version comes after the length");
-    encoded[1] = 2;
+    encoded[1] = 3;
     assert_eq!(SignedHeader::decode(&encoded), None);
     assert!(matches!(Step::read(&encoded), Some(Step::Later(_))));
 }
@@ -614,6 +623,8 @@ fn change() -> impl Strategy<Value = Change> {
         // The step it names is filled in later.
         2 => (1u8..7).prop_map(|n| add_back(n, HeaderId([0; 32]))),
         2 => prop::collection::vec(who, 0..4).prop_map(Change::SetAdmins),
+        2 => (0u8..4, 0u8..3).prop_map(|(n, name)| set(n, &format!("name {name}"))),
+        1 => (0u8..4).prop_map(|n| Change::DeleteChannel(channel(n))),
     ]
 }
 
@@ -655,14 +666,16 @@ proptest! {
             let parent = header.parent.unwrap();
             let before = w.log.roster_at(parent).unwrap();
             // It might have come from a newer version.
-            let adds_back = header.changes.iter().any(|c| matches!(c, Change::AddBack(_)));
+            let newer = header.changes.iter().any(|c| {
+                matches!(c, Change::AddBack(_) | Change::SetChannel(_) | Change::DeleteChannel(_))
+            });
             let unasked = w.log.check_requests(parent, &header.changes, &Fake).is_err();
             // Or it was allowed in an older one.
             let removes_admin = header.changes.iter().any(|c| match c {
                 Change::Remove(m) => before.rank(*m) != Rank::NONE,
                 _ => false,
             });
-            adds_back && (unasked || before.apply(header).is_err())
+            newer && (unasked || before.apply(header).is_err())
                 || removes_admin && before.rank(header.author) != Rank::OWNER
         };
         let mut waiting: Vec<_> = w.all[1..].to_vec();
@@ -694,6 +707,23 @@ proptest! {
         let roster = w.log.roster();
         prop_assert!(roster.members().contains(&roster.owner()));
         prop_assert!(!w.log.carry_over().remove.contains(&roster.owner()));
+        prop_assert_eq!(roster.channels()[0].id, ChannelId::GENERAL);
+
+        // Making the lost changes to channels leaves nothing to do, so admins never go on for ever.
+        let again = w.log.carry_over().channels.clone();
+        if !again.is_empty() {
+            let tip = w.log.tip();
+            for change in &again {
+                let wanted = match change {
+                    Change::SetChannel(new) => Some(new),
+                    _ => None,
+                };
+                let now = w.log.roster().channel(change.channel().unwrap());
+                prop_assert_ne!(now, wanted);
+            }
+            w.by(OWNER, tip, again).unwrap();
+            prop_assert!(w.log.carry_over().channels.is_empty());
+        }
     }
 
     /// Network input never panics, and only one encoding of a header is accepted.
@@ -720,7 +750,7 @@ proptest! {
 
 /// A step with a kind of change that we have never heard of. The rest is as the format promises.
 fn from_a_newer_version(n: u8, parent: HeaderId, salt: u8) -> Later {
-    let mut header = vec![2];
+    let mut header = vec![3];
     header.extend(postcard::to_allocvec(&(Some(parent), id(n))).unwrap());
     header.extend([1, 200, 7, 7, 7]);
     header.extend([salt; 32]);
@@ -926,7 +956,7 @@ fn a_step_from_a_newer_version_on_the_losing_side_may_still_lose() {
 fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     let (mut w, base) = World::new();
     // From here on it is as if we had been updated.
-    let mut header = vec![2];
+    let mut header = vec![3];
     header.extend(postcard::to_allocvec(&(Some(base), id(1))).unwrap());
     header.extend([1, 200, 7, 7, 7]);
     header.extend([5; 32]);
@@ -934,7 +964,7 @@ fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     let sealed = (header, key(1), [key(1), signed].concat());
     let bytes = postcard::to_allocvec(&sealed).unwrap();
     assert!(matches!(Step::read(&bytes), Some(Step::Later(_))));
-    let Some(Step::Wrong(junk)) = Step::read_as(&bytes, 2) else {
+    let Some(Step::Wrong(junk)) = Step::read_as(&bytes, 3) else {
         panic!("not wrong");
     };
     assert_eq!(w.log.refuse(&junk, &Fake), InsertError::Ignored);
@@ -946,7 +976,7 @@ fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     // Readable, but not allowed.
     let theft = Header::child(base, id(1), vec![Change::Remove(id(OWNER))], [6; 32]);
     let theft = sign(1, theft.newer());
-    let known = Step::read_as(&theft.encode(), 2);
+    let known = Step::read_as(&theft.encode(), 3);
     assert_eq!(known, Some(Step::Known(theft.clone())));
     assert_eq!(w.log.insert(theft, &Fake), Err(InsertError::Ignored));
     assert_eq!(w.log.tip(), base);
@@ -1071,4 +1101,196 @@ fn a_removal_by_the_owner_is_redone_even_if_they_named_the_admins_since() {
         }
     }
     assert!(lost > 0);
+}
+
+fn names(log: &Log) -> Vec<&str> {
+    let channels = log.roster().channels().iter();
+    channels.map(|c| c.name.as_str()).collect()
+}
+
+#[test]
+fn admins_make_rename_and_delete_channels_and_members_do_not() {
+    let (mut w, base) = World::new();
+    assert_eq!(names(&w.log), ["general"]);
+    let two = w.by(2, base, vec![set(1, "plans"), set(2, "games")]);
+    let renamed = w.by(1, two.unwrap(), vec![set(1, "ideas"), set(0, "lobby")]);
+    assert_eq!(names(&w.log), ["lobby", "ideas", "games"]);
+    let gone = w.by(
+        OWNER,
+        renamed.unwrap(),
+        vec![Change::DeleteChannel(channel(1))],
+    );
+    let gone = gone.unwrap();
+    assert_eq!(names(&w.log), ["lobby", "games"]);
+    let back = w.by(1, gone, vec![set(1, "ideas")]).unwrap();
+    assert_eq!(names(&w.log), ["lobby", "games", "ideas"]);
+
+    let roster = w.log.roster().clone();
+    let refused = |by, changes| {
+        roster
+            .apply(&Header::child(back, id(by), changes, [0; 32]))
+            .unwrap_err()
+    };
+    let delete = |n| Change::DeleteChannel(channel(n));
+    assert_eq!(refused(3, vec![set(4, "mine")]), Denied::NotAdmin);
+    assert_eq!(refused(3, vec![delete(1)]), Denied::NotAdmin);
+    assert_eq!(refused(OWNER, vec![delete(0)]), Denied::Conflict);
+    assert_eq!(refused(OWNER, vec![delete(9)]), Denied::Conflict);
+    assert_eq!(
+        refused(1, vec![set(1, "ideas")]),
+        Denied::Conflict,
+        "nothing new"
+    );
+    assert_eq!(
+        refused(1, vec![set(5, "a"), delete(5)]),
+        Denied::Conflict,
+        "one change each"
+    );
+    for name in ["", " a", "a\nb", "\u{202e}abc"] {
+        assert_eq!(refused(1, vec![set(5, name)]), Denied::BadChannelName);
+    }
+    let many = |n| {
+        (10..10 + n)
+            .map(|n| set(n as u8, "more"))
+            .collect::<Vec<_>>()
+    };
+    let room = MAX_CHANNELS - 3;
+    assert_eq!(refused(1, many(room + 1)), Denied::TooManyChannels);
+    w.by(1, back, many(room)).unwrap();
+}
+
+/// An app from before there were channels cannot follow such a step, but can follow all others.
+#[test]
+fn only_a_change_to_a_channel_needs_the_newest_version() {
+    for (change, newer) in [
+        (set(1, "plans"), true),
+        (Change::DeleteChannel(channel(1)), true),
+        (add_back(3, HeaderId([0; 32])), false),
+        (Change::Add(id(9)), false),
+    ] {
+        let header = Header::child(HeaderId([0; 32]), id(1), vec![change], [1; 32]);
+        let seen = Step::read_as(&sign(1, header).encode(), 1).unwrap();
+        assert_eq!(matches!(seen, Step::Later(_)), newer);
+    }
+}
+
+/// The owner and an admin change channels at the same moment.
+#[test]
+fn the_owners_change_to_a_channel_stands_and_other_work_on_channels_is_kept() {
+    let (mut w, base) = World::new();
+    let start = vec![set(1, "one"), set(2, "two"), set(3, "three")];
+    let base = w.by(OWNER, base, start).unwrap();
+    let theirs = vec![
+        set(1, "admin"),
+        set(2, "renamed"),
+        Change::DeleteChannel(channel(3)),
+    ];
+    let theirs = w.by(1, base, theirs).unwrap();
+    w.by(1, theirs, vec![set(4, "new")]).unwrap();
+    let mine = w.by(OWNER, base, vec![set(1, "owner")]).unwrap();
+    assert_eq!(names(&w.log), ["general", "owner", "two", "three"]);
+    let again = w.log.carry_over().channels.clone();
+    let wanted = [
+        set(2, "renamed"),
+        Change::DeleteChannel(channel(3)),
+        set(4, "new"),
+    ];
+    assert_eq!(again, wanted);
+    w.assert_order_does_not_matter();
+
+    let done = w.by(1, mine, again).unwrap();
+    assert_eq!(names(&w.log), ["general", "owner", "renamed", "new"]);
+    assert_eq!(w.log.carry_over().channels, []);
+    // What anyone does later is not undone by the old change.
+    w.by(
+        OWNER,
+        done,
+        vec![set(2, "again"), Change::DeleteChannel(channel(4))],
+    )
+    .unwrap();
+    assert_eq!(w.log.carry_over().channels, []);
+    w.assert_order_does_not_matter();
+}
+
+/// The owner deleted it while an admin renamed it, and the other way round.
+#[test]
+fn a_channel_that_the_owner_deleted_or_kept_stays_so() {
+    let delete = || Change::DeleteChannel(channel(1));
+    for (owner, admin, left) in [(delete(), set(1, "b"), 1), (set(1, "b"), delete(), 2)] {
+        let (mut w, base) = World::new();
+        let base = w.by(OWNER, base, vec![set(1, "a")]).unwrap();
+        w.by(1, base, vec![admin]).unwrap();
+        w.by(OWNER, base, vec![owner]).unwrap();
+        assert_eq!(names(&w.log).len(), left);
+        assert_eq!(w.log.carry_over().channels, []);
+    }
+}
+
+#[test]
+fn changes_to_channels_by_a_demoted_admin_are_not_kept() {
+    let (mut w, base) = World::new();
+    w.by(1, base, vec![set(1, "theirs")]).unwrap();
+    w.by(OWNER, base, vec![Change::SetAdmins(vec![id(2)])])
+        .unwrap();
+    assert_eq!(w.log.carry_over().channels, []);
+    w.assert_order_does_not_matter();
+}
+
+/// Two admins each filled the group with channels. There is only room for some of the lost ones, and
+/// asking for the others again and again would be of no use.
+#[test]
+fn lost_channels_are_kept_only_while_there_is_room() {
+    let (mut w, base) = World::new();
+    let make = |from: u8, count: u8| {
+        (from..from + count)
+            .map(|n| set(n, "x"))
+            .collect::<Vec<_>>()
+    };
+    w.by(2, base, make(100, 40)).unwrap();
+    let won = w.by(1, base, make(1, 45)).unwrap();
+    let again = w.log.carry_over().channels.clone();
+    assert_eq!(again.len(), MAX_CHANNELS - 46);
+    w.by(1, won, again).unwrap();
+    assert_eq!(w.log.roster().channels().len(), MAX_CHANNELS);
+    assert_eq!(w.log.carry_over().channels, []);
+}
+
+/// Every step that comes makes us look at the losing version again. Once, that worked out the ID of
+/// each step there for each channel it changed, so 1,000 steps took minutes.
+#[test]
+fn full_steps_on_a_lost_version_are_not_much_slower() {
+    let time = |each: u8| {
+        let (mut w, tip) = World::new();
+        let base = w.by(OWNER, tip, (1..50).map(|n| set(n, "x")).collect());
+        let mut at = base.unwrap();
+        w.by(OWNER, at, vec![Change::Add(id(200))]).unwrap();
+        let start = std::time::Instant::now();
+        for n in 0..150 {
+            // The same amount to sign and check.
+            let changes = (1..=49).map(|c| match c <= each {
+                true => set(c, &format!("name {n}")),
+                false => Change::Add(id(c + 60)),
+            });
+            let changes = changes.filter(|c| n == 0 || !matches!(c, Change::Add(_)));
+            at = w.by(1, at, changes.collect()).unwrap();
+            std::hint::black_box(w.log.carry_over());
+        }
+        start.elapsed()
+    };
+    let (one, many) = (time(1), time(49));
+    assert!(many < one * 40, "{one:?} and {many:?}");
+}
+
+/// The lost version went on after it, with someone more junior, and also split again.
+#[test]
+fn the_last_change_to_a_channel_on_a_lost_version_counts() {
+    let (mut w, base) = World::new();
+    let one = w.by(1, base, vec![set(1, "first")]).unwrap();
+    let two = w.by(2, one, vec![set(1, "second")]).unwrap();
+    w.by(2, two, vec![set(2, "junior")]).unwrap();
+    w.by(1, two, vec![set(2, "senior")]).unwrap();
+    w.by(OWNER, base, vec![Change::Add(id(9))]).unwrap();
+    let again = &w.log.carry_over().channels;
+    assert_eq!(*again, [set(1, "second"), set(2, "senior")]);
+    w.assert_order_does_not_matter();
 }

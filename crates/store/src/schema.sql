@@ -66,20 +66,28 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 1 while no other message names it.
     newest  INTEGER NOT NULL DEFAULT 1,
     -- 1 if this is only its label, because the rest needs a newer version of the app. See `Label`.
-    partly  INTEGER NOT NULL DEFAULT 0
+    partly  INTEGER NOT NULL DEFAULT 0,
+    -- The usual one is the channel that every group has.
+    channel BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
+    -- What else it says that this version cannot show yet: what it answers, and whom it names.
+    more    BLOB
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS messages_by_id ON messages (author, id);
 CREATE INDEX IF NOT EXISTS messages_by_author ON messages (author, at);
 CREATE INDEX IF NOT EXISTS messages_waiting ON messages (author) WHERE held = 0;
-CREATE INDEX IF NOT EXISTS messages_by_place ON messages (at, turn, sent, tag);
-CREATE INDEX IF NOT EXISTS messages_newest ON messages (at, turn, sent, tag) WHERE newest = 1;
-CREATE INDEX IF NOT EXISTS messages_late ON messages (at, turn, sent, tag) WHERE late = 1;
+CREATE INDEX IF NOT EXISTS messages_by_place ON messages (channel, at, turn, sent, tag);
+CREATE INDEX IF NOT EXISTS messages_newest ON messages (channel, at, turn, sent, tag) WHERE newest = 1;
+CREATE INDEX IF NOT EXISTS messages_late ON messages (channel, at, turn, sent, tag) WHERE late = 1;
+-- What came since a number is found and counted here, without reading the messages.
+CREATE INDEX IF NOT EXISTS messages_by_channel ON messages (channel, seq, late, author);
 
--- Which messages each one comes after. `before` may not have arrived yet.
+-- Which messages each one comes after. `before` may not have arrived yet. It only counts if it is in
+-- the same channel, so nothing in one channel depends on another.
 CREATE TABLE IF NOT EXISTS follows (
-    before BLOB NOT NULL,
-    tag    BLOB NOT NULL,
+    before  BLOB NOT NULL,
+    tag     BLOB NOT NULL,
+    channel BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
     PRIMARY KEY (before, tag)
 ) STRICT, WITHOUT ROWID;
 
@@ -177,4 +185,14 @@ CREATE TABLE IF NOT EXISTS to_tell (
     tries  INTEGER NOT NULL DEFAULT 0,
     knocks INTEGER NOT NULL DEFAULT 0,
     next   INTEGER NOT NULL
+) STRICT;
+
+-- The channels we know of. The log says which ones there are now, and this is for the others: what
+-- they were called, and when we learned that they were deleted.
+CREATE TABLE IF NOT EXISTS channels (
+    id      BLOB PRIMARY KEY,
+    name    TEXT NOT NULL,
+    deleted INTEGER,
+    -- Who first wrote in it, if we have never heard that there is such a channel.
+    unknown BLOB
 ) STRICT;

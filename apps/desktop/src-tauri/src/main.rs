@@ -12,11 +12,12 @@ mod tests;
 mod view;
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +33,7 @@ use tauri::{
     webview::NewWindowResponse,
 };
 use tetherless_client::{Engine, Event, Marks, Needs, Node, Profile};
+use tetherless_core::ChannelId;
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
 use tokio::sync::{
@@ -122,10 +124,10 @@ impl Places {
 struct Notices {
     /// Something changed, so look again.
     look: Notify,
-    /// Whether the window shows the chat, and not the settings. The page says so.
-    chat: AtomicBool,
-    /// Whether they were looking at the chat when that was last checked.
-    using: AtomicBool,
+    /// The channel that the window shows, unless it shows the settings. The page says so.
+    chat: Mutex<Option<ChannelId>>,
+    /// The channel they were looking at when that was last checked.
+    using: Mutex<Option<ChannelId>>,
     /// Our window's number in Windows.
     #[cfg(windows)]
     window: OnceLock<isize>,
@@ -137,7 +139,7 @@ struct Notices {
     loaded: AtomicBool,
     /// One change at a time, or two could undo each other.
     changing: async_runtime::Mutex<()>,
-    unread: AtomicU64,
+    unread: Mutex<BTreeMap<ChannelId, u64>>,
     /// The page was asked to say that closing keeps the app running.
     told_x: AtomicBool,
     clock: OnceLock<Clock>,
@@ -152,8 +154,8 @@ impl Default for Notices {
     fn default() -> Self {
         Self {
             look: Notify::new(),
-            chat: AtomicBool::default(),
-            using: AtomicBool::default(),
+            chat: Mutex::default(),
+            using: Mutex::default(),
             #[cfg(windows)]
             window: OnceLock::new(),
             #[cfg(not(windows))]
@@ -161,7 +163,7 @@ impl Default for Notices {
             settings: Mutex::new(Settings::UNKNOWN),
             loaded: AtomicBool::default(),
             changing: async_runtime::Mutex::new(()),
-            unread: AtomicU64::default(),
+            unread: Mutex::default(),
             told_x: AtomicBool::default(),
             clock: OnceLock::new(),
             broken: Mutex::default(),
@@ -199,15 +201,16 @@ impl Notices {
         front
     }
 
-    /// Whether they are looking at the chat, in a window that they are using.
-    fn using(&self) -> bool {
-        self.chat.load(Relaxed) && self.in_front()
+    /// The channel they are looking at, in a window that they are using.
+    fn using(&self) -> Option<ChannelId> {
+        let chat = *lock(&self.chat);
+        chat.filter(|_| self.in_front())
     }
 
     /// The page asks all the time, so only a change is worth looking again.
     fn check_using(&self) {
         let using = self.using();
-        if self.using.swap(using, Relaxed) != using {
+        if std::mem::replace(&mut *lock(&self.using), using) != using {
             self.look.notify_one();
         }
     }
@@ -329,7 +332,13 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
         Stage::Failed(why) => problem(&format!("Tetherless could not start: {why}")),
         Stage::Open(node) => {
             let mut home = view::home(node).map_err(|e| e.to_string())?;
-            home.unread = app.notices.unread.load(Relaxed);
+            for (id, count) in &*lock(&app.notices.unread) {
+                let id = view::channel_id(*id);
+                let channel = home.channels.iter_mut().find(|c| c.id == id);
+                if let Some(channel) = channel {
+                    channel.unread = *count;
+                }
+            }
             home.passphrase = view::Passphrase {
                 on: app.access.as_ref().is_some_and(Access::has_passphrase),
                 always: locked::ALWAYS,
@@ -346,32 +355,37 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
 #[tauri::command]
 async fn messages(
     app: State<'_, App>,
+    channel: String,
     around: Option<i64>,
     read: i64,
 ) -> Result<view::Chat, String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => view::chat(node, around, read).map_err(|e| e.to_string()),
+        Stage::Open(node) => view::channel(&channel)
+            .and_then(|channel| view::chat(node, channel, around, read))
+            .map_err(|e| e.to_string()),
         _ => Ok(view::Chat::default()),
     }
 }
 
-/// The person has been told about the messages that arrived late, up to number `last`.
+/// The person has been told about the messages in a channel that arrived late, up to number `last`.
 #[tauri::command]
-async fn saw_late(app: State<'_, App>, last: i64) -> Result<(), String> {
+async fn saw_late(app: State<'_, App>, channel: String, last: i64) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => node.with(|e| e.saw_late(last)).map_err(|e| e.to_string())?,
+        Stage::Open(node) => view::channel(&channel)
+            .and_then(|channel| node.with(|e| e.saw_late(channel, last)))
+            .map_err(|e| e.to_string())?,
         _ => return Ok(()),
     }
     app.notices.look.notify_one();
     Ok(())
 }
 
-/// The person has read every message up to number `last`. Nobody else is told.
+/// The person has read every message in a channel up to number `last`. Nobody else is told.
 #[tauri::command]
-async fn read_up_to(app: State<'_, App>, last: i64) -> Result<(), String> {
+async fn read_up_to(app: State<'_, App>, channel: String, last: i64) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => node
-            .with(|e| e.read_up_to(last))
+        Stage::Open(node) => view::channel(&channel)
+            .and_then(|channel| node.with(|e| e.read_up_to(channel, last)))
             .map_err(|e| e.to_string())?,
         _ => return Ok(()),
     }
@@ -380,11 +394,48 @@ async fn read_up_to(app: State<'_, App>, last: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn send(app: State<'_, App>, text: String) -> Result<(), String> {
+async fn send(app: State<'_, App>, channel: String, text: String) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => node.send(&text).map_err(|e| e.to_string()),
+        Stage::Open(node) => view::channel(&channel)
+            .and_then(|channel| node.send_to(channel, &text))
+            .map_err(|e| e.to_string()),
         _ => Err("the profile is not open".into()),
     }
+}
+
+/// Returns how the page calls it.
+#[tauri::command]
+async fn make_channel(app: State<'_, App>, name: String) -> Result<String, String> {
+    let made = app.with(|node| node.with(|e| e.make_channel(&name))).await;
+    made.map(view::channel_id)
+}
+
+#[tauri::command]
+async fn rename_channel(app: State<'_, App>, id: String, name: String) -> Result<(), String> {
+    app.with(|node| {
+        let id = view::channel(&id)?;
+        node.with(|e| e.rename_channel(id, &name))
+    })
+    .await
+}
+
+/// Only after they said yes to it.
+#[tauri::command]
+async fn delete_channel(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.with(|node| {
+        let id = view::channel(&id)?;
+        node.with(|e| e.delete_channel(id))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn restore_channel(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.with(|node| {
+        let id = view::channel(&id)?;
+        node.with(|e| e.restore_channel(id))
+    })
+    .await
 }
 
 impl App {
@@ -455,11 +506,11 @@ async fn change_settings(app: State<'_, App>, change: Change) -> Result<(), Stri
     app.change(|settings| change.make(settings)).await
 }
 
-/// Whether they are using our window. `chat` is whether it shows the chat, and `focus` whether the page
-/// thinks that it has the keyboard.
+/// Whether they are using our window. `chat` is the channel it shows, if any, and `focus` whether the
+/// page thinks that it has the keyboard.
 #[tauri::command]
-fn using(app: State<'_, App>, chat: bool, focus: bool) -> bool {
-    app.notices.chat.store(chat, Relaxed);
+fn using(app: State<'_, App>, chat: Option<String>, focus: bool) -> bool {
+    *lock(&app.notices.chat) = chat.and_then(|id| view::channel(&id).ok());
     #[cfg(windows)]
     let _ = focus;
     #[cfg(not(windows))]
@@ -487,7 +538,7 @@ fn hide(app: &AppHandle) {
     let state = app.state::<App>();
     // Or what comes now would count as read, if the page did not notice.
     let _ = app.emit("hidden", ());
-    state.notices.chat.store(false, Relaxed);
+    *lock(&state.notices.chat) = None;
     state.notices.check_using();
     state.closing.forget();
     state.notices.told_x.store(false, Relaxed);
@@ -498,12 +549,17 @@ fn hide(app: &AppHandle) {
 
 /// Brings the window back, at the chat.
 fn show(app: &AppHandle) {
+    show_channel(app, None);
+}
+
+/// Without a channel, it shows the one they were in.
+fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
-    let _ = app.emit("shown", ());
+    let _ = app.emit("shown", channel.map(view::channel_id));
     // The taskbar forgot the count.
     app.state::<App>().notices.look.notify_one();
 }
@@ -630,13 +686,15 @@ async fn tell(app: &App, draw: impl Fn(u64), changed: impl Fn()) {
         if let Some(popup) = &step.popup {
             notices.show(popup);
         }
-        if step.count == 0 {
+        let count = step.counts.values().sum();
+        if count == 0 {
             // There is nothing left that they were not told about.
             *lock(&notices.broken) = None;
         }
         let broken = lock(&notices.broken).is_some();
-        draw(step.count);
-        if notices.unread.swap(step.count, Relaxed) != step.count || broken != was_broken {
+        draw(count);
+        let before = std::mem::replace(&mut *lock(&notices.unread), step.counts.clone());
+        if before != step.counts || broken != was_broken {
             changed();
         }
         if step.popup.is_some() {
@@ -1473,6 +1531,10 @@ fn main() {
             saw_late,
             read_up_to,
             send,
+            make_channel,
+            rename_channel,
+            delete_channel,
+            restore_channel,
             unsent,
             close,
             delete_group,
@@ -1508,7 +1570,7 @@ fn main() {
             #[cfg(windows)]
             if let Some(profile) = &ours {
                 let handle = app.handle().clone();
-                let popups = popup::Windows::new(profile, move || show(&handle));
+                let popups = popup::Windows::new(profile, move |at| show_channel(&handle, at));
                 let _ = notices.popups.set(Box::new(popups));
             }
             if let Some(profile) = ours {

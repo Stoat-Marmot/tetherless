@@ -1,5 +1,9 @@
 import type { Home } from "./api";
 
+export const BACK = "You are back in the group. You will not see messages from while you were out.";
+/** They used an invite, but their own app never heard that they were out. */
+export const ALREADY_IN = "Your friend's app says that you are in the group.";
+
 /**
  * Says what changed about who is in the group while the window was open. Give it each new `Home`, in
  * order. What was already so when the window opened is not news.
@@ -17,7 +21,7 @@ export function arrivals() {
     for (const person of home.people) known.add(person.id);
     if (!last || home.group !== "in") return [];
     if (last.group === "removed") {
-      return ["You are back in the group. You will not see messages from while you were out."];
+      return [BACK];
     }
     if (last.group === "none") {
       const alone = home.people.length === 1;

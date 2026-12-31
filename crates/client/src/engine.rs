@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
-    Change, Header, HeaderId, InsertError, Later, Log, MemberId, Rank, Roster, SignedHeader, Step,
-    takes_power_from,
+    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank,
+    Roster, SignedHeader, Step, is_channel_name, takes_power_from,
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer,
@@ -29,7 +29,7 @@ use tetherless_store::{
 use crate::{
     Error,
     backoff::Backoff,
-    order::{self, Added, MAX_AFTER, Text},
+    order::{self, Added, MAX_AFTER, Tag, Text},
     stats::{Confirmations, Timings},
 };
 
@@ -56,6 +56,8 @@ const MAX_MISSING: usize = 500;
 const MAX_ANSWERED: usize = 400;
 /// Most earlier copies that a message sent again may name.
 const MAX_COPIES: usize = 64;
+/// Most people that one message may name.
+const MAX_MENTIONS: usize = 256;
 /// Most posts that we note as answered by one person, and as many again that they told us about and
 /// we still lack. They may be made up.
 const MAX_CLAIMS: u64 = MAX_SHARE;
@@ -129,9 +131,9 @@ impl Item {
 ///
 /// New kinds go at the end, and `KINDS` counts them. Changing an existing kind needs a new version.
 ///
-/// Every kind and version from now on starts with a `Label`, so apps that do not know it can still
-/// show that something is there. After an update, its message is in the chat already, under the
-/// same tag and with `partly` set. Whoever adds the kind has to complete that one.
+/// Every kind and version from now on starts with a `Label` and then the `ChannelId` it is in, so
+/// apps that do not know it can still show that something is there. After an update, its message is
+/// in the chat already, under the same tag and with `partly` set. `show` completes that one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Content {
     Text(Text),
@@ -162,17 +164,105 @@ enum Content {
         post: PostId,
         all: Vec<PostId>,
     },
+    /// Text in any channel. What is in the first one is still sent as `Text`.
+    Said(Said),
+    /// The same for `Said` as `TextAgain` is for `Text`.
+    SaidAgain {
+        said: Said,
+        replaces: Vec<PostId>,
+    },
 }
+
+/// Text with where it was said, and what else belongs to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Said {
+    /// The text itself, so every app can show it. Its ID is a hash of all that follows. The tag covers
+    /// the ID, so it covers that too.
+    label: Label,
+    channel: ChannelId,
+    /// The message it answers. Nothing sets this or `mentions` yet, but apps with this version keep
+    /// them for when they are updated.
+    replies_to: Option<Tag>,
+    mentions: Vec<MemberId>,
+    /// Makes each ID different.
+    salt: [u8; 16],
+}
+
+impl Said {
+    /// The ID that its text must have.
+    fn id(&self) -> [u8; 16] {
+        let hash = Sha256::new_with_prefix(b"tetherless/said/0\0")
+            .chain_update(self.salt)
+            .chain_update(self.channel.0)
+            .chain_update(encode(&(&self.replies_to, &self.mentions)))
+            .finalize();
+        hash[..16].try_into().expect("a hash is longer than that")
+    }
+
+    /// Nothing if it was not made by the rules.
+    fn check(self) -> Option<Shown> {
+        let id = self.id();
+        let text = self.label.filter(|text| text.id == id && fits(text))?;
+        if self.mentions.len() > MAX_MENTIONS {
+            return None;
+        }
+        let more = self.replies_to.is_some() || !self.mentions.is_empty();
+        Some(Shown {
+            text,
+            plain: false,
+            channel: self.channel,
+            partly: more,
+            more: more.then(|| encode(&(self.replies_to, self.mentions))),
+        })
+    }
+}
+
+impl Content {
+    /// The text that a person wrote, if it carries one.
+    fn text(&self) -> Option<&Text> {
+        match self {
+            Self::Text(text) | Self::TextAgain { text, .. } => Some(text),
+            Self::Said(said) | Self::SaidAgain { said, .. } => said.label.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// A message for the chat.
+struct Shown {
+    text: Text,
+    /// It was sent as nothing but text, so its channel is the first one.
+    plain: bool,
+    channel: ChannelId,
+    /// There is more to it than this version can show.
+    partly: bool,
+    /// That part, if we could read it.
+    more: Option<Vec<u8>>,
+}
+
+impl Shown {
+    fn tag(&self, author: MemberId) -> Tag {
+        match self.plain {
+            true => self.text.tag(author),
+            false => self.text.tag_in(self.channel, author),
+        }
+    }
+}
+
+/// How many channels that we have never heard of one person can write in. Only a split makes an honest
+/// app do that. Anyone can make them up, and each takes work to delete again.
+const MAX_UNKNOWN_CHANNELS: i64 = 50;
 
 /// How much we keep from one person that only a newer version of the app understands. Enough for
 /// tens of thousands of ordinary messages.
 const MAX_NEWER: usize = 8 * 1024 * 1024;
 
 const CONTENT_VERSION: u8 = 1;
-const KINDS: u8 = 6;
+const KINDS: u8 = 8;
 
-/// How a text message starts, before its ID. The queries below look for `x'0100'`.
-const TEXT_START: [u8; 2] = [CONTENT_VERSION, 0];
+/// How each kind of text message starts, before its ID. The queries below look for `x'0100'` and
+/// `x'010601'`.
+const TEXT_STARTS: [&[u8]; 2] = [&[CONTENT_VERSION, 0], &[CONTENT_VERSION, 6, 1]];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unusable {
@@ -186,10 +276,24 @@ enum Unusable {
 /// other text. `None` if there is nothing to show, as with a request between apps.
 type Label = Option<Text>;
 
-/// Reads only the label. Whatever follows is for newer versions.
-fn label(bytes: &[u8]) -> Label {
-    let (label, _) = postcard::take_from_bytes::<Label>(bytes.get(2..)?).ok()?;
-    label.filter(fits)
+/// Reads only the label and the channel. Whatever follows is for newer versions.
+fn label(bytes: &[u8]) -> Option<Shown> {
+    let (label, rest) = postcard::take_from_bytes::<Label>(bytes.get(2..)?).ok()?;
+    let channel = postcard::take_from_bytes(rest).map(|(channel, _)| channel);
+    Some(Shown {
+        text: label.filter(fits)?,
+        plain: false,
+        channel: channel.unwrap_or(ChannelId::GENERAL),
+        partly: true,
+        more: None,
+    })
+}
+
+fn check_name(name: &str) -> Result<(), Error> {
+    match is_channel_name(name) {
+        true => Ok(()),
+        false => Err(Denied::BadChannelName.into()),
+    }
 }
 
 fn fits(text: &Text) -> bool {
@@ -263,6 +367,7 @@ pub struct Message {
     /// Tells it apart from every other message on this device, and never changes. Other devices use
     /// other numbers.
     pub number: i64,
+    pub channel: ChannelId,
     pub author: MemberId,
     /// When it was written, by its author's clock. That can be wrong.
     pub sent: u64,
@@ -277,6 +382,15 @@ pub struct Message {
     pub carried: bool,
     /// There is more to it, which only a newer version of the app can show.
     pub partly: bool,
+}
+
+/// A channel that was deleted, and can still be brought back with its messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deleted {
+    pub id: ChannelId,
+    pub name: String,
+    /// When its messages may be deleted from this device, in seconds since 1970.
+    pub until: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,6 +515,8 @@ pub struct Engine {
     had: i64,
     /// Which steps people who are not members may see, for one version of the log.
     visible: RefCell<Visible>,
+    /// The version of the log whose channels we last noted.
+    channels_noted: Option<HeaderId>,
     /// Tests set this so that undoing a failed change fails too.
     #[doc(hidden)]
     pub undo_fails: bool,
@@ -483,7 +599,8 @@ const LATEST: &str = "latest";
 const INVITED: &str = "invited";
 /// What the version that last read what was kept for later could understand.
 const UNDERSTOOD: &str = "understood";
-/// The person has read every message up to this number. It never leaves this device.
+/// The person has read every message in the first channel up to this number. It never leaves this
+/// device. See `read_mark` for the other channels.
 const READ_TO: &str = "read";
 /// What the person chose in the app's settings, as the app wrote it. Never sent.
 const SETTINGS: &str = "settings";
@@ -500,6 +617,8 @@ const REMOVED: &str = "removed";
 const KEEP_AFTER_REMOVAL: u64 = 7 * 24 * 60 * 60;
 /// How much longer it is kept if we cannot tell whether we were let back in since.
 const KEEP_IF_UNSURE: u64 = 7 * 24 * 60 * 60;
+/// How long the messages of a deleted channel are kept, so it can be brought back.
+const KEEP_DELETED: u64 = 7 * 24 * 60 * 60;
 /// Someone may be coming back with a new invite right now, and needs what we have for that.
 const JOINING: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// The step that let us in, if we had been a member before and deleted what we had from then.
@@ -511,6 +630,17 @@ const NOT_GROUP: [&str; 10] = [
     "identity", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS, PLACE,
     ANNOUNCED,
 ];
+
+/// Where we save how far the person has read in a channel.
+fn read_mark(channel: ChannelId) -> String {
+    match channel {
+        ChannelId::GENERAL => READ_TO.into(),
+        ChannelId(id) => {
+            let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{READ_TO}:{id}")
+        }
+    }
+}
 
 /// Must be in the same transaction as the encryption it counts.
 fn count_encryption(db: &Connection) -> Result<(), Error> {
@@ -803,20 +933,51 @@ fn add_message(
     db: &Connection,
     me: MemberId,
     author: MemberId,
-    message: &Text,
+    message: &Shown,
     now: u64,
 ) -> Result<Option<Added>, Error> {
-    let added = order::add(db, author, message, now)?;
-    let moved = added.iter().flat_map(|a| &a.moved);
-    let read = meta_number(db, READ_TO)?.unwrap_or(0) as i64;
-    for number in moved {
+    let tag = message.tag(author);
+    let Shown {
+        text,
+        channel,
+        partly,
+        more,
+        ..
+    } = message;
+    let known = db
+        .prepare_cached("SELECT 1 FROM channels WHERE id = ?1")?
+        .exists([channel.0])?;
+    if !known {
+        let theirs = "SELECT count(*) FROM channels WHERE unknown = ?1";
+        let theirs: i64 = db
+            .prepare_cached(theirs)?
+            .query_row([author.0], |r| r.get(0))?;
+        if theirs >= MAX_UNKNOWN_CHANNELS {
+            return Ok(None);
+        }
+        // Until we hear that there is such a channel, it is treated like a deleted one, and so are
+        // its messages. See `note_channels`.
+        db.prepare_cached("INSERT INTO channels VALUES (?1, '', ?2, ?3)")?
+            .execute(params![channel.0, now as i64, author.0])?;
+    }
+    let Some(added) = order::add(db, *channel, author, text, tag, now)? else {
+        return Ok(None);
+    };
+    if *partly {
+        db.execute(
+            "UPDATE messages SET partly = 1, more = ?2 WHERE seq = ?1",
+            params![added.number, more],
+        )?;
+    }
+    let read = meta_number(db, &read_mark(*channel))?.unwrap_or(0) as i64;
+    for number in &added.moved {
         db.execute(
             "UPDATE messages SET late = iif(seq > ?2, 1, 2)
              WHERE seq = ?1 AND late = 0 AND author != ?3",
             params![number, read, me.0],
         )?;
     }
-    Ok(added)
+    Ok(Some(added))
 }
 
 /// Adds a message from someone to the chat. Returns it if it is new to us.
@@ -824,30 +985,86 @@ fn show(
     db: &Connection,
     me: MemberId,
     author: MemberId,
-    message: Text,
+    message: Shown,
     now: u64,
-    partly: bool,
 ) -> Result<Option<Message>, Error> {
+    if let Some(arrived) = take_out_old(db, author, &message)? {
+        add_message(db, me, author, &message, arrived)?;
+        return Ok(None);
+    }
     let Some(added) = add_message(db, me, author, &message, now)? else {
+        complete(db, author, &message)?;
         return Ok(None);
     };
-    if partly {
-        db.execute(
-            "UPDATE messages SET partly = 1 WHERE seq = ?1",
-            [added.number],
-        )?;
-    }
     Ok(Some(Message {
         number: added.number,
+        channel: message.channel,
         author,
-        sent: i64::try_from(message.sent).unwrap_or(i64::MAX) as u64,
+        sent: i64::try_from(message.text.sent).unwrap_or(i64::MAX) as u64,
         arrived: now,
         late: added.late,
-        text: message.text,
+        text: message.text.text,
         held: false,
         carried: false,
-        partly,
+        partly: message.partly,
     }))
+}
+
+/// Before an update, only the label of this message could be shown. Now we have read the rest.
+fn complete(db: &Connection, author: MemberId, message: &Shown) -> Result<(), Error> {
+    if message.partly && message.more.is_none() {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE messages SET partly = ?2, more = ?3 WHERE tag = ?1 AND partly = 1 AND more IS NULL",
+        params![message.tag(author).0, message.partly, message.more],
+    )?;
+    Ok(())
+}
+
+/// An app from before there were channels showed the label of this message in the only chat there was,
+/// under another tag. Returns when that came, once it is gone from there.
+fn take_out_old(db: &Connection, author: MemberId, message: &Shown) -> Result<Option<u64>, Error> {
+    if message.plain {
+        return Ok(None);
+    }
+    let tag = message.text.tag(author);
+    let find = "SELECT 1 FROM messages WHERE tag = ?1 AND partly = 1 AND more IS NULL";
+    if !db.prepare_cached(find)?.exists([tag.0])? {
+        return Ok(None);
+    }
+    Ok(order::take_out(db, tag)?)
+}
+
+/// Notes that this person has sent again what was in these posts.
+fn note_answered(
+    db: &Connection,
+    author: MemberId,
+    replaces: &[PostId],
+    now: u64,
+) -> Result<(), Error> {
+    // Even with no room for more. Otherwise we would go on asking for what we have just read.
+    for post in replaces.iter().take(MAX_COPIES) {
+        db.execute(
+            "UPDATE answered SET lacking = 0 WHERE post = ?1 AND author = ?2",
+            params![post.0, author.0],
+        )?;
+    }
+    let noted: i64 = db.query_row(
+        "SELECT count(*) FROM answered WHERE author = ?1 AND lacking = 0",
+        [author.0],
+        |r| r.get(0),
+    )?;
+    let room = MAX_CLAIMS.saturating_sub(noted as u64) as usize;
+    for post in replaces.iter().take(MAX_COPIES.min(room)) {
+        db.execute(
+            "INSERT INTO answered (post, author, received) SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?4)
+             ON CONFLICT DO NOTHING",
+            params![post.0, author.0, now as i64, READ],
+        )?;
+    }
+    Ok(())
 }
 
 /// Does what a post says. Returns the message, if it carried one that is new to us.
@@ -855,34 +1072,18 @@ fn act_on(
     db: &Connection,
     me: MemberId,
     author: MemberId,
-    mut content: Content,
+    content: Content,
     now: u64,
 ) -> Result<Option<Message>, Error> {
-    if let Content::TextAgain { text, replaces } = content {
-        // Even with no room for more. Otherwise we would go on asking for what we have just read.
-        for post in replaces.iter().take(MAX_COPIES) {
-            db.execute(
-                "UPDATE answered SET lacking = 0 WHERE post = ?1 AND author = ?2",
-                params![post.0, author.0],
-            )?;
-        }
-        let noted: i64 = db.query_row(
-            "SELECT count(*) FROM answered WHERE author = ?1 AND lacking = 0",
-            [author.0],
-            |r| r.get(0),
-        )?;
-        let room = MAX_CLAIMS.saturating_sub(noted as u64) as usize;
-        for post in replaces.iter().take(MAX_COPIES.min(room)) {
-            db.execute(
-                "INSERT INTO answered (post, author, received) SELECT ?1, ?2, ?3
-                 WHERE NOT EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND state = ?4)
-                 ON CONFLICT DO NOTHING",
-                params![post.0, author.0, now as i64, READ],
-            )?;
-        }
-        content = Content::Text(text);
-    }
     let content = match content {
+        Content::TextAgain { text, replaces } => {
+            note_answered(db, author, &replaces, now)?;
+            Content::Text(text)
+        }
+        Content::SaidAgain { said, replaces } => {
+            note_answered(db, author, &replaces, now)?;
+            Content::Said(said)
+        }
         Content::Missing(posts) => Content::MissingAgain {
             posts,
             answered: Vec::new(),
@@ -891,8 +1092,19 @@ fn act_on(
         other => other,
     };
     match content {
-        Content::Text(message) if fits(&message) => {
-            return show(db, me, author, message, now, false);
+        Content::Text(text) if fits(&text) => {
+            let message = Shown {
+                text,
+                plain: true,
+                channel: ChannelId::GENERAL,
+                partly: false,
+                more: None,
+            };
+            return show(db, me, author, message, now);
+        }
+        Content::Said(said) => {
+            let message = said.check();
+            return message.map_or(Ok(None), |m| show(db, me, author, m, now));
         }
         Content::Presence {
             endpoint,
@@ -954,14 +1166,21 @@ fn copies_of(db: &Connection, message: &[u8]) -> Result<Vec<PostId>, Error> {
 /// Adds which posts already carried this text, so whoever could not read those can tell that this
 /// answers their request.
 fn naming_copies(db: &Connection, content: &[u8]) -> Result<Vec<u8>, Error> {
-    let Ok(Content::Text(text)) = unpack(content) else {
-        return Ok(content.to_vec());
+    let replaces = |content| -> Result<_, Error> {
+        let replaces = copies_of(db, content)?;
+        Ok(Some(replaces).filter(|r| !r.is_empty()))
     };
-    let replaces = copies_of(db, content)?;
-    if replaces.is_empty() {
-        return Ok(content.to_vec());
-    }
-    Ok(pack(&Content::TextAgain { text, replaces }))
+    Ok(match unpack(content) {
+        Ok(Content::Text(text)) => match replaces(content)? {
+            Some(replaces) => pack(&Content::TextAgain { text, replaces }),
+            None => content.to_vec(),
+        },
+        Ok(Content::Said(said)) => match replaces(content)? {
+            Some(replaces) => pack(&Content::SaidAgain { said, replaces }),
+            None => content.to_vec(),
+        },
+        _ => content.to_vec(),
+    })
 }
 
 /// Encrypts and stores one post of our own.
@@ -1058,6 +1277,7 @@ impl Engine {
             asked_to_join: None,
             had: 0,
             visible: RefCell::default(),
+            channels_noted: None,
             undo_fails: false,
             _held: held,
         };
@@ -1185,6 +1405,7 @@ impl Engine {
         self.out_of_step = true;
         self.group = None;
         self.address_checked = None;
+        self.channels_noted = None;
         *self.visible.borrow_mut() = Default::default();
         if self.undo_fails {
             return Err(rusqlite::Error::InvalidQuery.into());
@@ -1255,7 +1476,7 @@ impl Engine {
         Ok(rows.into_iter().any(|(message, step)| {
             let content = unpack(&message);
             let there = self.log.as_ref().and_then(|l| l.roster_at(HeaderId(step)));
-            matches!(content, Ok(Content::Text(t)) if t.text == wanted)
+            content.is_ok_and(|c| c.text().is_some_and(|t| t.text == wanted))
                 && there.is_some_and(|r| r.members().contains(&member))
         }))
     }
@@ -1287,7 +1508,8 @@ impl Engine {
         };
         let mut found = Vec::new();
         for (message, copies) in copies {
-            let Ok(Content::Text(Text { text, .. })) = unpack(&message) else {
+            let content = unpack(&message);
+            let Some(Text { text, .. }) = content.as_ref().ok().and_then(Content::text) else {
                 continue;
             };
             // Everyone an earlier copy was for. They may have lost it since.
@@ -1943,7 +2165,10 @@ impl Engine {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.events)
+        let mut events = std::mem::take(&mut self.events);
+        // Nobody can see what someone wrote in a channel that was deleted.
+        events.retain(|e| !matches!(e, Event::Message(m) if !self.has_channel(m.channel)));
+        events
     }
 
     // Creating and joining
@@ -2178,6 +2403,191 @@ impl Engine {
         self.commit(vec![Change::SetAdmins(admins)], &[], &BTreeSet::new())
     }
 
+    // Channels
+
+    /// The channels there are now. The first one is always there.
+    pub fn channels(&self) -> &[Channel] {
+        self.roster().map_or(&[], Roster::channels)
+    }
+
+    fn has_channel(&self, id: ChannelId) -> bool {
+        self.roster().is_some_and(|r| r.channel(id).is_some())
+    }
+
+    /// Deleted channels whose messages we still have, the latest first.
+    pub fn deleted_channels(&self) -> Result<Vec<Deleted>, Error> {
+        // Without a name, we never knew more than that someone wrote in it.
+        let mut deleted: Vec<Deleted> = self
+            .db
+            .prepare_cached(
+                "SELECT id, name, deleted FROM channels WHERE deleted IS NOT NULL AND name != ''
+                 ORDER BY deleted DESC, name",
+            )?
+            .query_map([], |r| {
+                Ok(Deleted {
+                    id: ChannelId(r.get(0)?),
+                    name: r.get(1)?,
+                    until: (r.get::<_, i64>(2)? as u64).saturating_add(KEEP_DELETED),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        deleted.retain(|c| !self.has_channel(c.id));
+        Ok(deleted)
+    }
+
+    /// For tests: also those that are deleted or that a split left out.
+    #[doc(hidden)]
+    pub fn every_channel(&self) -> Result<Vec<ChannelId>, Error> {
+        let mut all: BTreeSet<ChannelId> = self
+            .db
+            .prepare_cached("SELECT id FROM channels")?
+            .query_map([], |r| r.get(0).map(ChannelId))?
+            .collect::<Result<_, _>>()?;
+        all.extend(self.channels().iter().map(|c| c.id));
+        Ok(all.into_iter().collect())
+    }
+
+    /// Only this is checked here, since two people can still take the same name at once.
+    fn check_name_is_free(&self, id: ChannelId, name: &str) -> Result<(), Error> {
+        let same = |c: &&Channel| c.id != id && c.name.to_lowercase() == name.to_lowercase();
+        match self.channels().iter().find(same) {
+            Some(_) => Err(Error::NameTaken),
+            None => Ok(()),
+        }
+    }
+
+    fn set_channel(&mut self, id: ChannelId, name: &str) -> Result<(), Error> {
+        self.check_name_is_free(id, name)?;
+        let change = Change::SetChannel(Channel::text(id, name));
+        self.commit(vec![change], &[], &BTreeSet::new())
+    }
+
+    pub fn make_channel(&mut self, name: &str) -> Result<ChannelId, Error> {
+        let name = name.trim();
+        check_name(name)?;
+        let id = ChannelId(random_id()?);
+        self.set_channel(id, name)?;
+        Ok(id)
+    }
+
+    pub fn rename_channel(&mut self, id: ChannelId, name: &str) -> Result<(), Error> {
+        let name = name.trim();
+        let channel = self.roster().and_then(|r| r.channel(id));
+        if channel.ok_or(Error::NoChannel)?.name == name {
+            return Ok(());
+        }
+        check_name(name)?;
+        self.set_channel(id, name)
+    }
+
+    /// Everyone's app keeps its messages for `KEEP_DELETED`, in case it is brought back.
+    pub fn delete_channel(&mut self, id: ChannelId) -> Result<(), Error> {
+        if !self.has_channel(id) {
+            return Err(Error::NoChannel);
+        }
+        self.commit(vec![Change::DeleteChannel(id)], &[], &BTreeSet::new())
+    }
+
+    /// Brings a deleted channel back, with the messages that each device still has.
+    pub fn restore_channel(&mut self, id: ChannelId) -> Result<(), Error> {
+        let deleted = self.deleted_channels()?;
+        let channel = deleted.iter().find(|c| c.id == id);
+        self.set_channel(id, &channel.ok_or(Error::NoChannel)?.name)
+    }
+
+    /// Remembers what each channel is called, and since when one is gone.
+    fn note_channels(&mut self) -> Result<(), Error> {
+        let Some(log) = &self.log else { return Ok(()) };
+        // Someone who joins first hears of all that happened before, such as long deleted channels.
+        if self.channels_noted == Some(log.tip()) || !self.was_let_in() {
+            return Ok(());
+        }
+        let channels = log.roster().channels();
+        let known: Vec<([u8; 16], bool)> = self
+            .db
+            .prepare_cached("SELECT id, deleted IS NOT NULL FROM channels")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let tx = Nested::begin(&self.db)?;
+        for channel in channels {
+            tx.execute(
+                "INSERT INTO channels VALUES (?1, ?2, NULL, NULL)
+                 ON CONFLICT DO UPDATE SET name = excluded.name, deleted = NULL, unknown = NULL",
+                params![channel.id.0, channel.name],
+            )?;
+        }
+        let now = self.date()? as i64;
+        for (id, deleted) in known {
+            if !deleted && !channels.iter().any(|c| c.id.0 == id) {
+                tx.execute(
+                    "UPDATE channels SET deleted = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.channels_noted = Some(log.tip());
+        Ok(())
+    }
+
+    /// Whether `delete_when_due` may have something to do some day.
+    pub fn has_something_to_delete(&self) -> bool {
+        let deleted = "SELECT EXISTS (SELECT 1 FROM channels WHERE deleted IS NOT NULL)";
+        let deleted = self.db.prepare_cached(deleted);
+        let deleted = deleted.and_then(|mut q| q.query_row([], |r| r.get(0)));
+        self.is_removed() || deleted.unwrap_or(false)
+    }
+
+    /// Deletes the messages of channels that were deleted before `limit`, for good.
+    fn forget_channels(&mut self, limit: u64) -> Result<(), Error> {
+        let old: Vec<ChannelId> = self
+            .db
+            .prepare_cached("SELECT id FROM channels WHERE deleted <= ?1")?
+            .query_map([limit as i64], |r| r.get(0).map(ChannelId))?
+            .collect::<Result<_, _>>()?;
+        let old: Vec<_> = old.into_iter().filter(|c| !self.has_channel(*c)).collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        self.together(|engine| {
+            let tx = Nested::begin(&engine.db)?;
+            for channel in &old {
+                // We keep what we sent in case someone asks for it again, but nobody needs this.
+                tx.execute(
+                    "DELETE FROM sent WHERE substr(message, 1, 18) IN (
+                         SELECT substr(CAST(x'010601' || id AS BLOB), 1, 18)
+                         FROM messages INDEXED BY messages_by_channel
+                         WHERE channel = ?1 AND author = ?2)",
+                    params![channel.0, engine.me.id().0],
+                )?;
+                // By tag, since there may be years of these from other channels.
+                tx.execute(
+                    "DELETE FROM follows WHERE tag IN (SELECT tag FROM messages WHERE channel = ?1)",
+                    [channel.0],
+                )?;
+                tx.execute("DELETE FROM messages WHERE channel = ?1", [channel.0])?;
+                tx.execute("DELETE FROM meta WHERE name = ?1", [read_mark(*channel)])?;
+                tx.execute("DELETE FROM channels WHERE id = ?1", [channel.0])?;
+            }
+            // Including what only a newer version could show. One at a time, since it can be a lot.
+            let newer: Vec<i64> = tx
+                .prepare("SELECT seq FROM posts INDEXED BY posts_newer WHERE newer IS NOT NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for seq in newer {
+                let find = "SELECT newer FROM posts WHERE seq = ?1";
+                let plain: Vec<u8> = tx.prepare_cached(find)?.query_row([seq], |r| r.get(0))?;
+                if label(&plain).is_some_and(|m| old.contains(&m.channel)) {
+                    tx.execute("UPDATE posts SET newer = NULL WHERE seq = ?1", [seq])?;
+                }
+            }
+            tx.commit()?;
+            // What the app shows about channels has changed.
+            engine.events.push(Event::MembersChanged);
+            Ok(())
+        })
+    }
+
     fn commit(
         &mut self,
         changes: Vec<Change>,
@@ -2281,12 +2691,18 @@ impl Engine {
 
     // Messages
 
+    /// Sends to the first channel.
     pub fn send(&mut self, text: &str) -> Result<(), Error> {
-        self.send_since(text, Instant::now())
+        self.send_to(ChannelId::GENERAL, text, Instant::now())
     }
 
     /// `started` is when the person sent it, for `/stats`.
-    pub fn send_since(&mut self, text: &str, started: Instant) -> Result<(), Error> {
+    pub fn send_to(
+        &mut self,
+        channel: ChannelId,
+        text: &str,
+        started: Instant,
+    ) -> Result<(), Error> {
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err(Error::BadLength);
         }
@@ -2295,48 +2711,111 @@ impl Engine {
         if !self.is_current() {
             return Err(self.why_not_current());
         }
+        if !self.has_channel(channel) {
+            return Err(Error::NoChannel);
+        }
         let seen = match order::seen(&self.db, self.me())? {
             None => meta_number(&self.db, INVITED)?,
             seen => seen,
         };
-        let id = random_id()?;
-        self.send_text(&Text {
-            id,
-            sent: self.now(),
-            seen,
-            after: order::newest(&self.db)?,
-            text: text.into(),
-        })?;
+        let after = order::newest(&self.db, channel)?;
+        let id = self.send_text(channel, self.now(), seen, after, text)?;
         self.timings.sent(id, started);
         Ok(())
     }
 
-    fn send_text(&mut self, message: &Text) -> Result<(), Error> {
+    /// Returns the message's ID.
+    fn send_text(
+        &mut self,
+        channel: ChannelId,
+        sent: u64,
+        seen: Option<u64>,
+        after: Vec<Tag>,
+        text: &str,
+    ) -> Result<[u8; 16], Error> {
+        let mut said = Said {
+            label: None,
+            channel,
+            replies_to: None,
+            mentions: Vec::new(),
+            salt: random_id()?,
+        };
+        let first = channel == ChannelId::GENERAL;
+        let id = if first { random_id()? } else { said.id() };
+        let text = Text {
+            id,
+            sent,
+            seen,
+            after,
+            text: text.into(),
+        };
+        said.label = Some(text.clone());
+        let content = match first {
+            true => Content::Text(text.clone()),
+            false => Content::Said(said),
+        };
+        let message = Shown {
+            text,
+            plain: first,
+            channel,
+            partly: false,
+            more: None,
+        };
         let (me, arrived) = (self.me(), self.date()?);
-        self.post(&pack(&Content::Text(message.clone())), |tx| {
-            add_message(tx, me, me, message, arrived)?;
+        self.post(&pack(&content), |tx| {
+            add_message(tx, me, me, &message, arrived)?;
             Ok(())
-        })
+        })?;
+        Ok(id)
     }
 
     /// For tests: sends a message with any time at all. An `altered` app also hides what it has seen.
     #[doc(hidden)]
-    pub fn send_strange(&mut self, text: &str, sent: u64, altered: bool) -> Result<(), Error> {
+    pub fn send_strange(
+        &mut self,
+        channel: ChannelId,
+        text: &str,
+        sent: u64,
+        altered: bool,
+    ) -> Result<(), Error> {
         self.check_may_encrypt()?;
         if !self.is_current() {
             return Err(self.why_not_current());
         }
         let (seen, after) = match altered {
             true => (Some(0), Vec::new()),
-            false => (order::seen(&self.db, self.me())?, order::newest(&self.db)?),
+            false => (
+                order::seen(&self.db, self.me())?,
+                order::newest(&self.db, channel)?,
+            ),
         };
-        self.send_text(&Text {
-            id: random_id()?,
-            sent,
-            seen,
-            after,
+        self.send_text(channel, sent, seen, after, text)?;
+        Ok(())
+    }
+
+    /// For tests: sends a message with what only a later version can write or show.
+    #[doc(hidden)]
+    pub fn send_with_more(
+        &mut self,
+        channel: ChannelId,
+        text: &str,
+        mentions: Vec<MemberId>,
+    ) -> Result<(), Error> {
+        let mut said = Said {
+            label: None,
+            channel,
+            replies_to: order::newest(&self.db, channel)?.pop(),
+            mentions,
+            salt: random_id()?,
+        };
+        said.label = Some(Text {
+            id: said.id(),
+            sent: self.now(),
+            seen: None,
+            after: order::newest(&self.db, channel)?,
             text: text.into(),
-        })
+        });
+        self.post(&pack(&Content::Said(said)), |_| Ok(()))
     }
 
     /// For tests: how many of our messages nobody has followed yet.
@@ -2390,15 +2869,25 @@ impl Engine {
         Ok(())
     }
 
-    /// Everything we have saved, in the order to show it.
+    /// Everything in the first channel, in the order to show it.
     pub fn messages(&self) -> Result<Vec<Message>, Error> {
-        Ok(self.page(None, usize::MAX, 0)?.messages)
+        self.messages_in(ChannelId::GENERAL)
     }
 
-    /// Reads up to `before` messages before number `around`, then that one and up to `after` more.
+    pub fn messages_in(&self, channel: ChannelId) -> Result<Vec<Message>, Error> {
+        Ok(self.page(channel, None, usize::MAX, 0)?.messages)
+    }
+
+    /// Reads up to `before` messages in a channel before number `around`, then that one and up to `after` more.
     /// Without `around`, reads the last `before` messages.
-    pub fn page(&self, around: Option<i64>, before: usize, after: usize) -> Result<Page, Error> {
-        let Some(part) = order::part(&self.db, around, before, after)? else {
+    pub fn page(
+        &self,
+        channel: ChannelId,
+        around: Option<i64>,
+        before: usize,
+        after: usize,
+    ) -> Result<Page, Error> {
+        let Some(part) = order::part(&self.db, channel, around, before, after)? else {
             return Ok(Page::default());
         };
         let start = part.first;
@@ -2409,11 +2898,13 @@ impl Engine {
                 "SELECT author, sent, text, held, seq, arrived, late,
                      author = ?5 AND held = 0 AND EXISTS (
                          SELECT 1 FROM sent JOIN posts ON posts.id = sent.post
-                         WHERE substr(message, 1, 18) = CAST(x'0100' || messages.id AS BLOB)
+                         WHERE substr(message, 1, 18) IN (
+                             CAST(x'0100' || messages.id AS BLOB),
+                             substr(CAST(x'010601' || messages.id AS BLOB), 1, 18))
                          AND body IS NOT NULL),
                      partly
                  FROM messages
-                 WHERE (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
+                 WHERE channel = ?7 AND (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
                  ORDER BY at, turn, sent, tag LIMIT ?6",
             )?
             // Looking the place up inside the query would make it read every message with that time.
@@ -2424,11 +2915,13 @@ impl Engine {
                     start.sent,
                     start.tag.0,
                     self.me().0,
-                    limit.saturating_add(1)
+                    limit.saturating_add(1),
+                    channel.0
                 ],
                 |r| {
                     Ok(Message {
                         number: r.get(4)?,
+                        channel,
                         author: MemberId(r.get(0)?),
                         sent: r.get::<_, i64>(1)? as u64,
                         arrived: r.get::<_, i64>(5)? as u64,
@@ -2450,19 +2943,22 @@ impl Engine {
         })
     }
 
-    pub fn unseen_late(&self) -> Result<Option<Late>, Error> {
+    pub fn unseen_late(&self, channel: ChannelId) -> Result<Option<Late>, Error> {
         let first = self
             .db
             .prepare_cached(
-                "SELECT seq FROM messages WHERE late = 1 ORDER BY at, turn, sent, tag LIMIT 1",
+                "SELECT seq FROM messages WHERE late = 1 AND channel = ?1
+                 ORDER BY at, turn, sent, tag LIMIT 1",
             )?
-            .query_row([], |r| r.get(0))
+            .query_row([channel.0], |r| r.get(0))
             .optional()?;
         let Some(first) = first else { return Ok(None) };
         let late = self
             .db
-            .prepare_cached("SELECT count(*), max(seq) FROM messages WHERE late = 1")?
-            .query_row([], |r| {
+            .prepare_cached(
+                "SELECT count(*), max(seq) FROM messages WHERE late = 1 AND channel = ?1",
+            )?
+            .query_row([channel.0], |r| {
                 Ok(Late {
                     count: r.get::<_, i64>(0)? as u64,
                     first,
@@ -2472,12 +2968,13 @@ impl Engine {
         Ok(Some(late))
     }
 
-    /// The person has been told about every late message up to number `last`.
-    pub fn saw_late(&mut self, last: i64) -> Result<(), Error> {
+    /// The person has been told about every late message in a channel up to number `last`.
+    pub fn saw_late(&mut self, channel: ChannelId, last: i64) -> Result<(), Error> {
         self.get_in_step()?;
         self.db.execute(
-            "UPDATE messages SET late = 2 WHERE late = 1 AND seq <= ?1",
-            [last],
+            "UPDATE messages INDEXED BY messages_late SET late = 2
+             WHERE late = 1 AND channel = ?1 AND seq <= ?2",
+            params![channel.0, last],
         )?;
         Ok(())
     }
@@ -2496,33 +2993,39 @@ impl Engine {
         Ok(self.db.prepare_cached(last)?.query_row([], |r| r.get(0))?)
     }
 
-    /// The person has read every message up to this number.
-    pub fn read(&self) -> Result<i64, Error> {
-        match meta_number(&self.db, READ_TO)? {
+    /// The person has read every message in a channel up to this number.
+    pub fn read(&self, channel: ChannelId) -> Result<i64, Error> {
+        match meta_number(&self.db, &read_mark(channel))? {
             Some(number) => Ok(number as i64),
-            None => Ok(self.had),
+            None if channel == ChannelId::GENERAL => Ok(self.had),
+            None => Ok(0),
         }
     }
 
-    /// What the person has not read yet. Counts those further down than message number `than`.
+    /// What the person has not read yet in a channel. Counts those further down than message number `than`.
     ///
     /// It goes by when they arrived here, or a message from someone who was offline could hide others.
-    pub fn news(&self, than: Option<i64>) -> Result<Option<News>, Error> {
-        self.news_after(self.read()?, than)
+    pub fn news(&self, channel: ChannelId, than: Option<i64>) -> Result<Option<News>, Error> {
+        self.news_after(channel, self.read(channel)?, than)
     }
 
     /// The same, for someone who has read every message up to number `read`.
-    pub fn news_after(&self, read: i64, than: Option<i64>) -> Result<Option<News>, Error> {
+    pub fn news_after(
+        &self,
+        channel: ChannelId,
+        read: i64,
+        than: Option<i64>,
+    ) -> Result<Option<News>, Error> {
         let me = self.me().0;
         // Going by number, it looks only at what came since. Another index would read years of them.
         let first = self
             .db
             .prepare_cached(
-                "SELECT seq FROM messages NOT INDEXED
-                 WHERE seq > ?1 AND author != ?2 AND late = 0
+                "SELECT seq FROM messages INDEXED BY messages_by_channel
+                 WHERE channel = ?3 AND seq > ?1 AND author != ?2 AND late = 0
                  ORDER BY at, turn, sent, tag LIMIT 1",
             )?
-            .query_row(params![read, me], |r| r.get(0))
+            .query_row(params![read, me, channel.0], |r| r.get(0))
             .optional()?;
         let Some(first) = first else {
             return Ok(None);
@@ -2531,11 +3034,12 @@ impl Engine {
             .db
             .prepare_cached(
                 "SELECT max(m.seq), count(p.seq), count(*)
-                 FROM messages m NOT INDEXED LEFT JOIN messages p
-                 ON p.seq = ?3 AND (m.at, m.turn, m.sent, m.tag) > (p.at, p.turn, p.sent, p.tag)
-                 WHERE m.seq > ?1 AND m.author != ?2 AND m.late = 0",
+                 FROM messages m INDEXED BY messages_by_channel LEFT JOIN messages p
+                 ON p.seq = ?3 AND p.channel = m.channel
+                 AND (m.at, m.turn, m.sent, m.tag) > (p.at, p.turn, p.sent, p.tag)
+                 WHERE m.channel = ?4 AND m.seq > ?1 AND m.author != ?2 AND m.late = 0",
             )?
-            .query_row(params![read, me, than], |r| {
+            .query_row(params![read, me, than, channel.0], |r| {
                 Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
             })?;
         Ok(Some(News {
@@ -2546,12 +3050,27 @@ impl Engine {
         }))
     }
 
-    /// The person has read every message up to number `last`. This never goes back.
-    pub fn read_up_to(&mut self, last: i64) -> Result<(), Error> {
+    /// The last of the messages in a channel that `news` is about, and how many there are. Quick, so
+    /// it can be asked for every channel each time anything happens.
+    pub fn count_news(&self, channel: ChannelId) -> Result<Option<(i64, u64)>, Error> {
+        let (last, count): (Option<i64>, i64) = self
+            .db
+            .prepare_cached(
+                "SELECT max(seq), count(*) FROM messages INDEXED BY messages_by_channel
+                 WHERE channel = ?1 AND seq > ?2 AND late = 0 AND author != ?3",
+            )?
+            .query_row(params![channel.0, self.read(channel)?, self.me().0], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        Ok(last.map(|last| (last, count as u64)))
+    }
+
+    /// The person has read every message in a channel up to number `last`. This never goes back.
+    pub fn read_up_to(&mut self, channel: ChannelId, last: i64) -> Result<(), Error> {
         self.get_in_step()?;
         let last = last.min(self.last_number()?);
-        if last > self.read()? {
-            set_meta(&self.db, READ_TO, &last.to_le_bytes())?;
+        if self.has_channel(channel) && last > self.read(channel)? {
+            set_meta(&self.db, &read_mark(channel), &last.to_le_bytes())?;
         }
         Ok(())
     }
@@ -2673,7 +3192,8 @@ impl Engine {
         let Some((content, step)) = found else {
             return Ok(None);
         };
-        let Ok(Content::Text(Text { id, .. })) = unpack(&content) else {
+        let content = unpack(&content).ok();
+        let Some(Text { id, .. }) = content.as_ref().and_then(Content::text) else {
             return Ok(None);
         };
         // Every member confirms, but only the first one changes anything.
@@ -2689,7 +3209,7 @@ impl Engine {
                 "UPDATE messages SET held = 1 WHERE author = ?1 AND id = ?2",
                 message,
             )?;
-            return Ok(Some(id));
+            return Ok(Some(*id));
         }
         Ok(None)
     }
@@ -3013,8 +3533,10 @@ impl Engine {
                 "SELECT messages.id, sent.post, sent.step
                  FROM posts CROSS JOIN sent ON sent.post = posts.id
                  CROSS JOIN messages ON messages.author = ?1
-                     AND messages.id = substr(message, 3, 16) AND held = 0
-                 WHERE posts.author = ?1 AND body IS NOT NULL AND substr(message, 1, 2) = x'0100'
+                     AND messages.id = substr(message, iif(substr(message, 2, 1) = x'00', 3, 4), 16)
+                     AND held = 0
+                 WHERE posts.author = ?1 AND body IS NOT NULL
+                 AND (substr(message, 1, 2) = x'0100' OR substr(message, 1, 3) = x'010601')
                  AND received >= (SELECT min(received) FROM posts WHERE body IS NOT NULL)
                  ORDER BY posts.seq",
             )?
@@ -3334,6 +3856,7 @@ impl Engine {
     /// Moves to the latest step we can reach, reads what we can, and asks for what we cannot.
     fn settle(&mut self) -> Result<(), Error> {
         self.advance()?;
+        self.note_channels()?;
         self.read_posts()?;
         self.read_far()?;
         self.ask_for_missing()?;
@@ -3383,12 +3906,17 @@ impl Engine {
         Ok(Some(since.saturating_add(KEEP_AFTER_REMOVAL)))
     }
 
-    /// Deletes everything from the group we were removed from if it is time to. `heard` is whether the
-    /// others have told us lately what happened. If not, or if we cannot understand it, we may have
-    /// been let back in, so it waits for longer. Not for ever, since it has to go some day.
+    /// Deletes everything from the group we were removed from if it is time to, or from channels that
+    /// were deleted. `heard` is whether someone who would know has told us lately what happened. If not, or if we
+    /// cannot understand it, we may have been let back in, or a channel brought back, so it waits for
+    /// longer. Not for ever, since it has to go some day.
     pub fn delete_when_due(&mut self, heard: bool) -> Result<(), Error> {
         let Some(mut at) = self.deletes_at()? else {
-            return Ok(());
+            let mut keep = KEEP_DELETED;
+            if !heard || self.cannot_follow().is_some() {
+                keep += KEEP_IF_UNSURE;
+            }
+            return self.forget_channels(self.now().saturating_sub(keep));
         };
         if !heard || self.cannot_follow().is_some() {
             at = at.saturating_add(KEEP_IF_UNSURE);
@@ -3421,6 +3949,7 @@ impl Engine {
             Ok(tx.commit()?)
         })?;
         (self.log, self.group, self.position) = (None, None, None);
+        self.channels_noted = None;
         *self.visible.borrow_mut() = Default::default();
         self.broken.clear();
         self.rejoins.clear();
@@ -3767,8 +4296,8 @@ impl Engine {
                     "UPDATE posts SET newer = ?2 WHERE seq = ?1",
                     params![seq, keep],
                 )?;
-                if let Some(text) = label(&plain) {
-                    let new = show(&tx, self.me.id(), author, text, now, true)?;
+                if let Some(message) = label(&plain) {
+                    let new = show(&tx, self.me.id(), author, message, now)?;
                     self.events.extend(new.map(Event::Message));
                 }
                 self.events
@@ -3895,7 +4424,9 @@ impl Engine {
         if !entitled || !self.is_member(to) {
             return Ok(());
         }
-        match unpack(&message) {
+        let content = unpack(&message);
+        let id = content.as_ref().ok().and_then(Content::text).map(|t| t.id);
+        match content {
             _ if again => {}
             // An old address would replace the current one.
             Ok(Content::Presence { .. }) => *announce = true,
@@ -3913,19 +4444,20 @@ impl Engine {
             }
             // If so, `resend_from_losing_side` sends it once they are gone.
             _ if self.would_reach_someone_removed(step) => {}
-            Ok(Content::Text(_)) if !lacking && self.someone_new_would_read(&message)? => {
+            _ if id.is_some() && !lacking && self.someone_new_would_read(&message)? => {
                 if !self.told_about_copies(post, to)? {
                     let all = copies_of(&self.db, &message)?;
                     self.post(&pack(&Content::Copies { post, all }), |_| Ok(()))?;
                 }
             }
-            Ok(Content::Text(Text { id, .. })) => {
+            _ => {
                 self.post(&message, |_| Ok(()))?;
-                self.timings.sent_again(id);
-                // We may have said that it is no longer being sent.
-                self.events.push(Event::StatusChanged);
+                if let Some(id) = id {
+                    self.timings.sent_again(id);
+                    // We may have said that it is no longer being sent.
+                    self.events.push(Event::StatusChanged);
+                }
             }
-            _ => self.post(&message, |_| Ok(()))?,
         }
         Ok(())
     }
@@ -4037,7 +4569,8 @@ impl Engine {
                 .query_map([step], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             for message in messages {
-                let Ok(Content::Text(Text { id, .. })) = unpack(&message) else {
+                let content = unpack(&message).ok();
+                let Some(Text { id, .. }) = content.as_ref().and_then(Content::text) else {
                     continue;
                 };
                 let copies: Vec<[u8; 32]> = self
@@ -4055,7 +4588,7 @@ impl Engine {
                     "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
                     params![self.me().0, id],
                 )?;
-                self.timings.waiting_again(id);
+                self.timings.waiting_again(*id);
             }
         }
         if changed > 0 {
@@ -4089,7 +4622,7 @@ impl Engine {
             .collect();
         let mut all = true;
         for (message, step) in rows {
-            let is_text = message.starts_with(&TEXT_START);
+            let is_text = TEXT_STARTS.iter().any(|start| message.starts_with(start));
             if !is_text || !done.insert(message.clone()) {
                 continue;
             }
@@ -4298,6 +4831,12 @@ impl Engine {
         {
             changes.push(Change::Remove(*id));
         }
+        // By now, others may have made too many for all of them.
+        let fits = |change: &&Change| {
+            let again = Header::child(log.tip(), self.me(), vec![(*change).clone()], [0; 32]);
+            roster.apply(&again).is_ok()
+        };
+        changes.extend(lost.channels.iter().filter(fits).cloned());
         for (id, request) in &self.rejoins {
             let wait = self.adding_back.get(id);
             let too_soon = wait.is_some_and(|w| !w.ready(self.now()));
@@ -4409,6 +4948,7 @@ impl Engine {
         let later: bool = self.db.query_row(
             "SELECT EXISTS (SELECT 1 FROM posts WHERE received > ?1)
              OR EXISTS (SELECT 1 FROM epochs WHERE ended > ?1)
+             OR EXISTS (SELECT 1 FROM channels WHERE deleted > ?1)
              OR EXISTS (SELECT 1 FROM invites WHERE expires > ?2)",
             [now as i64, (now + INVITE_SECONDS) as i64],
             |r| r.get(0),
@@ -4445,6 +4985,8 @@ impl Engine {
             "UPDATE answered SET received = ?1 WHERE received > ?1",
             [now],
         )?;
+        self.db
+            .execute("UPDATE channels SET deleted = ?1 WHERE deleted > ?1", [now])?;
         // Late messages are found by comparing these.
         self.db
             .execute("UPDATE messages SET arrived = ?1 WHERE arrived > ?1", [now])?;

@@ -5,7 +5,7 @@ use tetherless_client::{
     Engine, Error, Node, Unused,
     show::{printable, short},
 };
-use tetherless_core::{Denied, MemberId, Rank, Roster};
+use tetherless_core::{ChannelId, Denied, MAX_CHANNEL_NAME, MAX_CHANNELS, MemberId, Rank, Roster};
 use tetherless_net::Error as NetError;
 
 use crate::locked::Asks;
@@ -43,10 +43,30 @@ pub struct Home {
     pub cancelled: u64,
     /// How often the group moved to new keys and addresses since the profile was opened.
     pub rolled: u64,
-    /// Other people's messages that they have not read. Not counted while they look at the chat.
-    pub unread: u64,
+    /// The first one is always there. None unless they are in a group.
+    pub channels: Vec<Channel>,
+    /// For the owner and admins.
+    pub can_change_channels: bool,
+    /// Channels that they can bring back.
+    pub deleted: Vec<Deleted>,
     /// When the chat of the group they were removed from is deleted, in seconds since 1970.
     pub deletes_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    /// Other people's messages that they have not read. Not counted while they look at this channel.
+    pub unread: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Deleted {
+    pub id: String,
+    pub name: String,
+    /// When its messages may be deleted from this PC, in seconds since 1970.
+    pub until: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -185,6 +205,23 @@ pub enum State {
     Reached,
     /// Nobody confirmed it, and it is no longer being sent.
     Stopped,
+}
+
+/// How the page calls a channel. Its name can change, and two can have the same one for a while.
+pub fn channel_id(id: ChannelId) -> String {
+    id.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn channel(id: &str) -> Result<ChannelId, Error> {
+    let byte = |n: usize| {
+        id.get(2 * n..2 * n + 2)
+            .and_then(|b| u8::from_str_radix(b, 16).ok())
+    };
+    let bytes: Option<Vec<u8>> = (0..16).map(byte).collect();
+    let found = bytes.and_then(|b| Some(ChannelId(b.try_into().ok()?)));
+    found
+        .filter(|c| channel_id(*c) == id)
+        .ok_or(Error::NoChannel)
 }
 
 pub fn name(engine: &Engine, id: MemberId) -> Result<String, Error> {
@@ -330,6 +367,14 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             }
         }
         let can_invite = problem.is_none() && e.my_rank() != Rank::NONE;
+        let channels = match group {
+            Group::In => e.channels(),
+            _ => &[],
+        };
+        let deleted = match can_invite {
+            true => e.deleted_channels()?,
+            false => Vec::new(),
+        };
         let invites = match can_invite {
             true => e.unused_invites()?.iter().map(listed).collect(),
             false => Vec::new(),
@@ -350,7 +395,23 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             on_relay,
             people,
             rolled: e.renewed(),
-            unread: 0,
+            channels: channels
+                .iter()
+                .map(|c| Channel {
+                    id: channel_id(c.id),
+                    name: printable(&c.name),
+                    unread: 0,
+                })
+                .collect(),
+            can_change_channels: can_invite,
+            deleted: deleted
+                .iter()
+                .map(|c| Deleted {
+                    id: channel_id(c.id),
+                    name: printable(&c.name),
+                    until: c.until,
+                })
+                .collect(),
             deletes_at: e.deletes_at()?,
         })
     })
@@ -451,6 +512,15 @@ pub fn why_not(error: &Error) -> String {
                 .into()
         }
         Error::Denied(Denied::NotRemovable) => "Only the owner can remove an admin.".into(),
+        Error::Denied(Denied::BadChannelName) => format!(
+            "A channel needs a name with a letter or number in it, and at most {MAX_CHANNEL_NAME} \
+             characters."
+        ),
+        Error::Denied(Denied::TooManyChannels) => {
+            format!("A group can have {MAX_CHANNELS} channels at most. Delete one first.")
+        }
+        Error::NameTaken => "There is already a channel with this name.".into(),
+        Error::NoChannel => "This channel was deleted.".into(),
         Error::Behind => {
             "The group has just changed, and your app is still catching up. Try again \
                           in a moment."
@@ -506,21 +576,27 @@ pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
     why.into()
 }
 
-/// Reads the last page. With `around`, reads that message with a page before it and a page after it,
+/// Reads the last page of a channel. With `around`, reads that message with a page before it and a page after it,
 /// so what the window holds never grows with the chat.
 ///
 /// `read` is the last message that the window knows they have read. It may not be saved yet.
-pub fn chat(node: &Node, around: Option<i64>, read: i64) -> Result<Chat, Error> {
+pub fn chat(
+    node: &Node,
+    channel: ChannelId,
+    around: Option<i64>,
+    read: i64,
+) -> Result<Chat, Error> {
     node.with(|e| {
         let me = e.me();
-        let read = read.max(e.read()?);
-        if e.is_removed() {
+        let read = read.max(e.read(channel)?);
+        // It may have been deleted just now. The page leaves it once it hears that.
+        if e.is_removed() || !e.channels().iter().any(|c| c.id == channel) {
             return Ok(Chat {
                 read,
                 ..Chat::default()
             });
         }
-        let found = e.page(around, PAGE, PAGE)?;
+        let found = e.page(channel, around, PAGE, PAGE)?;
         let lines = found.messages.into_iter().map(|m| {
             Ok(Line {
                 number: m.number,
@@ -541,12 +617,12 @@ pub fn chat(node: &Node, around: Option<i64>, read: i64) -> Result<Chat, Error> 
             })
         });
         let lines = lines.collect::<Result<Vec<Line>, Error>>()?;
-        let news = e.news_after(read, lines.last().map(|l| l.number))?;
+        let news = e.news_after(channel, read, lines.last().map(|l| l.number))?;
         Ok(Chat {
             lines,
             older: found.older,
             newer: found.newer,
-            late: e.unseen_late()?.map(|l| Late {
+            late: e.unseen_late(channel)?.map(|l| Late {
                 count: l.count,
                 first: l.first,
                 last: l.last,

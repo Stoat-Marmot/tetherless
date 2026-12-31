@@ -25,16 +25,41 @@ pub fn from_3(db: &Connection) -> Result<(), Error> {
     Ok(db.pragma_update(None, "user_version", 4)?)
 }
 
+/// Format 5 says which channel each message is in. Everything from before is in the one that every
+/// group has.
+pub fn from_4(db: &mut Connection) -> Result<(), Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    const GENERAL: &str = "channel BLOB NOT NULL DEFAULT x'00000000000000000000000000000000'";
+    if has_table(&tx, "messages")? {
+        tx.execute_batch(&format!(
+            "ALTER TABLE messages ADD COLUMN {GENERAL};
+             ALTER TABLE messages ADD COLUMN more BLOB;"
+        ))?;
+    }
+    if has_table(&tx, "follows")? {
+        tx.execute_batch(&format!("ALTER TABLE follows ADD COLUMN {GENERAL}"))?;
+    }
+    // They are made again with the channel in front.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS messages_by_place;
+         DROP INDEX IF EXISTS messages_newest;
+         DROP INDEX IF EXISTS messages_late;",
+    )?;
+    tx.pragma_update(None, "user_version", 5)?;
+    Ok(tx.commit()?)
+}
+
+/// The older version may have been cut off at its very first start, before it made its tables.
+fn has_table(tx: &Connection, table: &str) -> Result<bool, Error> {
+    let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+    Ok(tx.query_row(count, [table], |r| r.get::<_, i64>(0))? > 0)
+}
+
 fn change_2(tx: &Connection) -> Result<(), Error> {
-    // The older version may have been cut off at its very first start, before it made these.
-    let has = |table: &str| {
-        let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
-        tx.query_row(count, [table], |r| r.get::<_, i64>(0))
-    };
-    if has("messages")? > 0 {
+    if has_table(tx, "messages")? {
         tx.execute_batch("ALTER TABLE messages ADD COLUMN partly INTEGER NOT NULL DEFAULT 0")?;
     }
-    if has("steps")? > 0 {
+    if has_table(tx, "steps")? {
         let numbers: Vec<i64> = tx
             .prepare("SELECT seq FROM steps")?
             .query_map([], |r| r.get(0))?
@@ -71,7 +96,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{DATABASE, KEY as KEY_FILE, NEW_DATABASE, Profile, connect, key, open};
+    use crate::{DATABASE, FORMAT, KEY as KEY_FILE, NEW_DATABASE, Profile, connect, key, open};
 
     const HEADER: [u8; 300] = [5; 300];
 
@@ -91,11 +116,66 @@ mod tests {
             )
             .unwrap();
         }
+        undo_channels(db);
         db.execute_batch(
             "ALTER TABLE messages DROP COLUMN partly; DROP TABLE later_steps;
              PRAGMA user_version = 2;",
         )
         .unwrap();
+    }
+
+    /// Makes a profile what version 4 of the format had.
+    fn undo_channels(db: &Connection) {
+        db.execute_batch(
+            "DROP INDEX messages_by_place; DROP INDEX messages_newest; DROP INDEX messages_late;
+             DROP INDEX messages_by_channel;
+             ALTER TABLE messages DROP COLUMN channel; ALTER TABLE messages DROP COLUMN more;
+             ALTER TABLE follows DROP COLUMN channel; DROP TABLE channels;
+             CREATE INDEX messages_by_place ON messages (at, turn, sent, tag);
+             CREATE INDEX messages_newest ON messages (at, turn, sent, tag) WHERE newest = 1;
+             CREATE INDEX messages_late ON messages (at, turn, sent, tag) WHERE late = 1;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    }
+
+    /// What the tables and indexes look like, without the order of the columns.
+    fn shape(db: &Connection) -> Vec<(String, String)> {
+        db.prepare(
+            "SELECT m.name, c.name || c.type || c.\"notnull\" || coalesce(c.dflt_value, '')
+             FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table'
+             UNION ALL SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql NOT NULL
+             ORDER BY 1, 2",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn messages_from_before_channels_are_in_the_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), Some("p")).unwrap();
+        let new = shape(&db);
+        undo_channels(&db);
+        assert_ne!(shape(&db), new);
+        db.execute_batch(
+            "INSERT INTO messages (author, id, sent, text, tag, at, turn, arrived)
+             VALUES (x'01', x'02', 5, 'kept', x'03', 5, 0, 6);
+             INSERT INTO follows VALUES (x'04', x'03');",
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = open(dir.path(), Some("p")).unwrap();
+            assert_eq!(shape(&db), new);
+            let kept = "SELECT text FROM messages JOIN follows USING (tag, channel)
+                        WHERE channel = zeroblob(16) AND more IS NULL AND before = x'04'";
+            let text: String = db.query_row(kept, [], |r| r.get(0)).unwrap();
+            assert_eq!(text, "kept");
+        }
     }
 
     fn old_profile(step: &[u8]) -> TempDir {
@@ -111,7 +191,7 @@ mod tests {
             let format: i64 = db
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(format, 4);
+            assert_eq!(format, FORMAT);
             let count = "SELECT count(*) FROM steps WHERE signed = ?1";
             let right: i64 = db.query_row(count, [&new], |r| r.get(0)).unwrap();
             assert_eq!(right, 50);
@@ -126,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_of_format_3_only_gets_the_new_number() {
+    fn a_profile_of_format_3_keeps_its_log_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path(), Some("p")).unwrap();
         db.execute(
@@ -134,13 +214,14 @@ mod tests {
             ([1; 32], [2; 9]),
         )
         .unwrap();
+        undo_channels(&db);
         db.pragma_update(None, "user_version", 3).unwrap();
         drop(db);
         for _ in 0..2 {
             let db = open(dir.path(), Some("p")).unwrap();
             let count = "SELECT user_version FROM pragma_user_version, steps WHERE signed = ?1";
             let format: i64 = db.query_row(count, [[2; 9]], |r| r.get(0)).unwrap();
-            assert_eq!(format, 4);
+            assert_eq!(format, FORMAT);
         }
     }
 

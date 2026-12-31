@@ -308,3 +308,15 @@ Fix it, add a test, and add a line here.
 | Two PCs with one profile answered each other's new addresses for ever | Runs twice |
 | Someone who was removed at the wrong moment could be called from the new address | Two things at once |
 | After a new address, an unused invite still looked fine but led nowhere | Fails quietly |
+| Once there were channels, putting a message in its place read every message in the channel first, so a long chat took minutes | Is huge |
+| While everyone moved to new addresses, the window said "Not connected to a relay", although the old address still was | Two things at once |
+| Someone who came back with a new invite was told twice, in different words | Leave and come back |
+| The window's tests pressed Enter in a way that no button or form noticed, so "Enter alone does nothing" was never tested | Watch each new test fail |
+| A member could make up thousands of channels, and deleting them later would have locked everyone's app for minutes | Is hostile |
+| Deleting a channel read everything the person had ever written in any channel | Is huge |
+| An admin's losing steps about channels were hashed again for each channel in them, whenever a step came | Is hostile |
+| One text sent as two kinds of message showed up in different channels for different people | Is hostile |
+| Two people who were away deleted a channel's messages for good, since neither knew that it was back | Arrives late |
+| A message that could not be sent was lost without a word when its channel was deleted | Two things at once |
+| Whether a channel's name was allowed depended on the compiler, so two versions of the app could have split the group | Is from a newer version |
+| Counting unread messages read every one of them each time anything happened | Is huge |

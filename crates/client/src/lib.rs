@@ -10,7 +10,9 @@ pub mod stats;
 use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
-pub use engine::{Contact, Engine, Event, Item, Late, Message, News, Page, PostId, Unused};
+pub use engine::{
+    Contact, Deleted, Engine, Event, Item, Late, Message, News, Page, PostId, Unused,
+};
 pub use node::Node;
 pub use stats::Stats;
 pub use tetherless_store::{Marks, Needs, Profile};
@@ -37,6 +39,10 @@ pub enum Error {
     NoAnswer,
     #[error("the invite has expired")]
     Expired,
+    #[error("there is already a channel with this name")]
+    NameTaken,
+    #[error("this channel was deleted")]
+    NoChannel,
     #[error("no single member matches that")]
     UnknownPerson,
     #[error("the profile is damaged")]

@@ -128,8 +128,22 @@ The window draws a line above the first message you have not read, if you missed
 - If you walk away with the window in front, new messages that fit on the screen still count as read.
 - A profile from before this was saved starts with everything read. In the command-line client, `/history` counts as reading everything.
 
+### Channels
+Everyone in the group can read and write in every text channel. All of them use the group's own keys. Channels that only some members can read [come later](#restricted-channels-m2b-after-voice).
+
+- The owner and admins make, rename and delete channels. Each change is a signed step in the community log, like a change of members ([decision](decisions/0004-community-log.md#channels)).
+- Every group has one channel from the start, called "general" at first. It can be renamed but not deleted. Messages from before there were channels are in it.
+- A message says which channel it is in, by an ID that stays the same when the name changes. This is encrypted, so a relay cannot see it. It is also part of the hash that others name the message by. So nobody can move someone else's message, and an altered app that sends one text to two channels has sent two messages.
+- Each channel has its own order, "New" line, count of unread messages and late messages.
+- The format also has room for which message this one answers and who is mentioned. Nothing sets those yet. An app of this version that gets them shows the text, says that an update shows the rest, and keeps them for then.
+- A name has 1 to 32 characters. Ones that cannot be seen or that turn text around are not allowed, and neither are more than 3 marks on one letter. Every app must agree on that, so it goes by fixed lists. The app also asks for at least one letter or digit. Two channels cannot get the same name from one app, but two people can each make one at the same moment, and then both stay.
+- When a channel is deleted, it disappears for everyone. For 7 days, the owner or an admin can bring it back with its messages. After that, each app deletes them. An app that has not heard from the owner or an admin lately waits 14 days instead, in case the channel is back and it does not know yet. Each app counts from when it heard of the deletion, so one that was away may still have messages that others have deleted.
+- An app that hears of a message before its channel keeps it hidden until the channel comes, and also deletes it after that time. It keeps up to 50 such channels from each person and ignores more, since an altered app can make them up.
+- Every change to a channel changes the group's keys, and apps keep the last 30 old ones. So if more than 30 channels are made in a row, a message that was still on its way comes only once its author's app is online and sends it again.
+- Someone who joins sees every channel, but only messages from then on.
+
 ### Messages from a newer version
-Every new kind of message starts with a label that older apps can read: a short text, and its place in the chat. An older app shows that text where the message belongs, and says that an update shows the rest. A new kind that is not for people, such as a request between apps, says that there is nothing to show.
+Every new kind of message starts with a label that older apps can read: a short text, and its place in the chat. The ID of its channel comes next, for every kind made from now on. An older app shows that text where the message belongs, and says that an update shows the rest. A new kind that is not for people, such as a request between apps, says that there is nothing to show.
 
 What is inside a post starts with a version number and what kind of thing it is. If an app does not know one of them, it keeps the contents in its encrypted profile, tells the person that they need a newer version, and does not confirm it. After an update, it reads what it kept, except requests that are more than a week old. It keeps up to 8 MiB from each person. It asks for anything beyond that again after an update. Other damaged contents are ignored.
 
@@ -145,7 +159,7 @@ A step says which version it is. Every version starts with who made it and what 
 - Someone who cannot join because of this is told to update, and not that their invite is wrong.
 
 ### Limits
-- A message can hold up to 8 KiB of text, and a community up to 256 people.
+- A message can hold up to 8 KiB of text, and a community up to 256 people and 50 text channels.
 - Each person can have 10,000 messages stored on a device in any 7 days. More from them are refused until there is room, and are not used up by that.
 - Messages a device cannot read have no known author, so they share one limit of 10,000. Messages from before someone joined, or while they were out, have a separate limit of the same size.
 - Refused messages are asked for again once a tenth of that limit is free, since peers then send all of them.
@@ -224,6 +238,12 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
 - Someone who was removed no longer sees the chat or the members. They get the page for joining or making a group, which says between which two dates the chat will be deleted, with a button to delete it now. To make or join another group, they have to delete it first.
 
+### Channels in the window
+- The channels are on the left, each with how many messages are unread. The owner and admins also get a button to make one, and a menu beside each to rename or delete it. Deleting asks first.
+- What someone was writing stays in its channel while they are in another. If a message could not be sent, its channel says "Not sent", and closing the window asks first and goes there.
+- If the channel on the screen is deleted, the window goes to the first one and says so.
+- Channels are in the order they were made. They cannot be moved yet.
+
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
@@ -234,6 +254,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
 - A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off.
+- A notification names the channel, and clicking it opens that one. What comes in another channel than the one on the screen also counts as unseen.
 - At first they show who wrote and where, or how many messages there are if several are unread. A person can choose to show less, or the message too. An invite is never shown.
 - The notification is taken away once the chat is read. These settings are saved in the encrypted profile.
 - Windows needs the app's name and icon for them. So the registry holds the path to an icon in the folder of the profile that was opened last, and keeps it after the app quits.

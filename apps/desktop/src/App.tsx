@@ -1,14 +1,10 @@
-import { Fragment, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { flushSync } from "react-dom";
+import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type Chat,
   close,
   forgetInvite,
   getHome,
-  getMessages,
   type Home,
-  type Late,
-  type Line,
   type Made,
   makeInvite,
   onChange,
@@ -18,45 +14,24 @@ import {
   onShown,
   readUpTo,
   sawCancelled,
-  sawLate,
   send,
   setUnsent,
   setUsing,
 } from "./api";
-import { arrivals } from "./arrivals";
+import { ALREADY_IN, arrivals, BACK } from "./arrivals";
+import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
 import { Dunes } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
 import { type Asked, Member, MemberPopup, Picture } from "./Members";
-import { atEnd, below, NEAR, pager, stayed } from "./pages";
-import { reader, SEEN_AFTER, saver } from "./reader";
+import { Messages, type View } from "./Messages";
+import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
 import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
-import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
+import { cancelledNotice, sending } from "./words";
 import { type Draft, isUnsent, writer } from "./write";
-
-function Message({ line, found }: { line: Line; found: boolean }) {
-  return (
-    <li data-number={line.number} className={found ? "found" : undefined}>
-      <Picture name={line.name} />
-      <div className="body">
-        <span className="name">{line.name}</span> <time>{times(line)}</time>
-        <p dir="auto">{line.text}</p>
-        {line.partly && <span className="state">Update Tetherless to see all of this</span>}
-        {line.state && <span className={`state ${line.state}`}>{STATES[line.state]}</span>}
-      </div>
-    </li>
-  );
-}
-
-/** Above the first message they have not read. */
-const NewLine = () => (
-  <li className="new">
-    <span>New</span>
-  </li>
-);
 
 function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => void; submit: () => void }) {
   const busy = draft.waiting > 0 && !draft.error;
@@ -111,6 +86,22 @@ function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => 
   );
 }
 
+const EMPTY: Draft = { text: "", error: "", waiting: 0 };
+
+/** What they write in a channel and what they have read there. It stays while they are in another one. */
+function box(channel: string, tell: (part: Partial<Kept>) => void, sent: (known: number | null) => void) {
+  return {
+    writing: writer((text) => send(channel, text), (draft) => tell({ draft }), sent),
+    saving: saver(
+      (last) => readUpTo(channel, last),
+      (why) =>
+        tell({ unsaved: why && `This could not be saved, so messages you have read may say "New" again later: ${why}` }),
+    ),
+  };
+}
+
+type Kept = { draft: Draft; unsaved: string };
+
 /** Starts afresh once a group is deleted, so that nothing about it is left in the next one. */
 export function App() {
   const [start, setStart] = useState<{ after: number; home?: Home }>({ after: 0 });
@@ -120,23 +111,40 @@ export function App() {
 /** `first` is what is known already. `over` is called when the group they were in is deleted. */
 function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [home, setHome] = useState(first);
-  const [chat, setChat] = useState<Chat>({
-    lines: [],
-    older: false,
-    newer: false,
-    late: null,
-    read: 0,
-    news: null,
-  });
+  /** The channel they went to, even if the app has not listed it yet. */
+  const [picked, setPicked] = useState(FIRST);
+  const channels = home?.channels ?? [];
+  const channel = channels.find((one) => one.id === picked) ?? channels[0];
+  const current = channel?.id ?? FIRST;
+  /** By channel. */
+  const [kept, setKept] = useState<Record<string, Kept>>({});
+  const boxes = useRef(new Map<string, ReturnType<typeof box>>());
+  function boxOf(id: string) {
+    let found = boxes.current.get(id);
+    if (!found) {
+      found = box(
+        id,
+        (part) => setKept((kept) => ({ ...kept, [id]: { draft: EMPTY, unsaved: "", ...kept[id], ...part } })),
+        (known) => view.current?.channel === id && view.current.sent(known),
+      );
+      boxes.current.set(id, found);
+    }
+    return found;
+  }
+  /** The messages on the screen. */
+  const view = useRef<View>(undefined);
+  /** Which channel each answer is for. */
+  const [asked] = useState(() => new WeakMap<Chat, View>());
   const [failed, setFailed] = useState("");
   const [deaf, setDeaf] = useState(false);
-  const [draft, setDraft] = useState<Draft>({ text: "", error: "", waiting: 0 });
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
-  /** The chat is behind the page for opening the profile, or for making or joining a group. */
   /** They use an invite to the group that they are in, as far as their app knows. */
   const [again, setAgain] = useState(false);
+  /** Their app has heard since then that they were removed, so it also says when they are back. */
+  const heard = useRef(false);
+  /** The chat is behind the page for opening the profile, or for making or joining a group. */
   const away = again || !!home?.asks || home?.group === "none" || home?.group === "removed";
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
@@ -163,60 +171,23 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const listed = useRef(false);
   /** What they want to do about someone, until they say yes or no. */
   const [chosen, setChosen] = useState<Asked>();
-  const list = useRef<HTMLOListElement>(null);
-  /** Whether the chat follows new messages. */
-  const atBottom = useRef(true);
-  /** Where the list was scrolled to when it was last at the bottom. */
-  const bottom = useRef(0);
-  /** The top message on the screen and how far down it was, so it can stay there. */
-  const kept = useRef<{ number: number; top: number }>(undefined);
-  /** Whether they were at the end of what was loaded, before the messages now being drawn. */
-  const wasAtEnd = useRef(false);
-  /** Late messages to go to once they are loaded, and the last one we went to. */
-  const goTo = useRef<Late>(undefined);
-  const [found, setFound] = useState<number>();
-  /** Which late messages they have been told about, and whether that could not be saved. */
-  const [told, setTold] = useState(0);
-  const [untold, setUntold] = useState("");
-  const [reading] = useState(() => reader());
-  const [unsaved, setUnsaved] = useState("");
-  const [saving] = useState(() =>
-    saver(readUpTo, (why) =>
-      setUnsaved(why && `This could not be saved, so messages you have read may say "New" again later: ${why}`),
-    ),
-  );
-  /** The message that the line saying "New" is above. */
-  const [newLine, setNewLine] = useState<number | null>(null);
-  /** The first unseen message, if it was asked for since it was not loaded. */
-  const asked = useRef<number>(undefined);
-  /** Where we last scrolled to. Anything else is them. */
-  const put = useRef(0);
-  /** How big the list was then. If that changed, the browser may have moved it, and not them. */
-  const size = useRef("");
-  const sizeOf = (at: HTMLElement) => `${at.clientHeight} ${at.scrollHeight}`;
-  /** How many new messages are below the screen, or null at the end of the chat. */
-  const [unseen, setUnseen] = useState<number | null>(null);
-  const [pages] = useState(() =>
-    pager(
-      (around) => getMessages(around, reading.read()),
-      () => (isFollowing() ? null : (topLine()?.number ?? null)),
-    ),
-  );
-
-  /** The first message on the screen, and how far down it is. */
-  function topLine() {
-    const box = list.current?.getBoundingClientRect();
-    const lines = [...(list.current?.querySelectorAll<HTMLElement>("li[data-number]") ?? [])];
-    const line = box && lines.find((line) => line.getBoundingClientRect().bottom > box.top);
-    return line && { number: Number(line.dataset.number), top: line.getBoundingClientRect().top - box.top };
-  }
-
-  const isFollowing = () => atBottom.current && (!list.current || stayed(list.current, bottom.current));
-
+  /** The same about channels. */
+  const [wanted, setWanted] = useState<Wanted>();
   const [load] = useState(() =>
     refresher({
       getHome,
-      getMessages: pages.get,
+      async getMessages() {
+        const from = view.current!;
+        const chat = await from.get();
+        asked.set(chat, from);
+        return chat;
+      },
+      showChat(chat) {
+        const from = asked.get(chat);
+        // They have gone to another channel since, and these messages must not show up there.
+        if (from && from === view.current) from.show(chat);
+        else void load(true);
+      },
       showHome: (home) => {
         // The chat does not fit in the small window. `done` reads this again.
         if (opening.current && !home.asks) return;
@@ -225,91 +196,15 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         if (before !== undefined && home.group === "in" && home.rolled > before) setRolling(home.rolled);
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
-        if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
+        if (home.group === "removed") heard.current = true;
+        // One note about that is enough.
+        const said = (note: string) => note === ALREADY_IN && more.includes(BACK);
+        if (more.length) setNotes((notes) => [...notes.filter((note) => !said(note)), ...more].slice(-3));
         setHome(home);
-      },
-      showChat: (chat) => {
-        const first = reading.look(chat, isFollowing());
-        if (first !== null && !chat.lines.some((l) => l.number === first) && asked.current !== first) {
-          // It is too far up, so read that part instead of showing this one.
-          asked.current = first;
-          pages.show(first);
-          void load(true);
-          return;
-        }
-        asked.current = undefined;
-        // At once, or whatever they scroll in between would be undone.
-        kept.current = topLine();
-        wasAtEnd.current = !!list.current && below(list.current) < NEAR;
-        pages.shown(chat);
-        reading.shown(chat);
-        flushSync(() => {
-          setChat(chat);
-          setNewLine(reading.line());
-        });
       },
       showProblem: setFailed,
     }),
   );
-  const [writing] = useState(() =>
-    writer(send, setDraft, (known) => {
-      reading.sent(known);
-      toTheEnd();
-    }),
-  );
-
-  /** Only the last thing they asked for counts, so this forgets any other place we were going to. */
-  function toTheEnd() {
-    goTo.current = undefined;
-    asked.current = undefined;
-    pages.forget();
-    atBottom.current = true;
-    bottom.current = 0;
-    put.current = list.current?.scrollTop ?? 0;
-    void load(true);
-  }
-
-  const lineOf = (number: number) => list.current?.querySelector<HTMLElement>(`li[data-number="${number}"]`);
-
-  /**
-   * How far down the list the first unseen message starts, if following new messages would push it
-   * off the top of the screen.
-   */
-  function pushedOff(at: HTMLElement) {
-    const number = reading.first();
-    const line = number !== null && lineOf(number);
-    if (!line) return null;
-    const above = line.previousElementSibling;
-    const start = above?.classList.contains("new") ? above : line;
-    const top = at.scrollTop + start.getBoundingClientRect().top - at.getBoundingClientRect().top;
-    return chat.newer || top < at.scrollHeight - at.clientHeight - 1 ? { number: number as number, top } : null;
-  }
-
-  /** Works out what is below the screen, and what they have read. */
-  function lookBelow() {
-    const at = list.current;
-    if (!at || (atBottom.current && chat.newer)) return;
-    const box = at.getBoundingClientRect();
-    const fresh = chat.lines
-      .filter((l) => reading.isNew(chat, l))
-      .map((l) => ({ number: l.number, is: lineOf(l.number)!.getBoundingClientRect() }));
-    const end = atEnd(at, chat.newer);
-    setUnseen(end ? null : fresh.filter((l) => l.is.bottom > box.bottom + 1).length + reading.below(chat));
-    const whole = fresh.filter(({ is }) => is.top >= box.top - 1 && is.bottom <= box.bottom + 1);
-    const before = saving.wanted();
-    const again = reading.onScreen(end ? whole.map((l) => l.number) : []);
-    if (reading.read() > chat.read) saving.want(reading.read());
-    // What is still new depends on it.
-    if (saving.wanted() > before) void load(true);
-    if (again) timer.current ??= setTimeout(lookAgain, SEEN_AFTER);
-  }
-
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  function lookAgain() {
-    timer.current = undefined;
-    latest.current.lookBelow();
-  }
-
   useEffect(() => {
     const changes = watcher(() => onChange(changed), (everything) => void load(everything), setDeaf);
     function changed() {
@@ -317,51 +212,91 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     }
     const tick = setInterval(() => {
       changes.tick();
-      saving.retry();
+      for (const { saving } of boxes.current.values()) saving.retry();
     }, 2000);
     return () => {
       clearInterval(tick);
-      clearTimeout(timer.current);
       changes.stop();
     };
-  }, [load, saving]);
+  }, [load]);
+
+  /** What they may be looking at, and whether they are using the window. */
+  const showing = useRef<string | null>(null);
+  const using = useRef(false);
+  const watching = useRef<ReturnType<typeof front>>(undefined);
+  const isHere = () => using.current && showing.current !== null;
+  // Before the page is drawn, so that nothing behind the settings can count as read.
+  useLayoutEffect(() => {
+    showing.current = elsewhere ? null : current;
+    const here = isHere();
+    view.current?.here(here);
+    if (here) void load(true);
+    watching.current?.look();
+  }, [elsewhere, current]);
 
   useEffect(() => {
     let away = false;
-    const using = front(
+    const watch = front(
       // Once the window is hidden, only `shown` brings them back, whatever the app says.
-      async () => (await setUsing(!elsewhere && !away, document.hasFocus())) && !away,
+      async () => (await setUsing(away ? null : showing.current, document.hasFocus())) && !away,
       (is) => {
         // It would look as if they could type here.
         document.body.classList.toggle("behind", !is);
-        const here = is && !elsewhere;
-        reading.here(here);
-        if (here) void load(true);
+        using.current = is;
+        view.current?.here(isHere());
+        if (isHere()) void load(true);
       },
     );
+    watching.current = watch;
     // The page may not notice that its window is gone, and then messages would count as read.
     const hidden = onHidden(() => {
       away = true;
-      using.gone();
+      watch.gone();
     }).catch(() => undefined);
-    const shown = onShown(() => {
+    const shown = onShown((channel) => {
       away = false;
       setSettings(false);
-      using.look();
+      if (channel) setPicked(channel);
+      watch.look();
     }).catch(() => undefined);
     return () => {
-      using.stop();
-      reading.here(false);
+      watch.stop();
       void hidden.then((end) => end?.());
       void shown.then((end) => end?.());
     };
-  }, [elsewhere, load, reading]);
+  }, [load]);
+
+  /** What each channel was called when it was last there. */
+  const names = useRef(new Map<string, string>());
+  /** The one that they are deleting themselves. */
+  const deleting = useRef<string>(undefined);
+  useEffect(() => {
+    if (home?.group !== "in") return;
+    for (const { id, name } of home.channels) names.current.set(id, name);
+    const name = names.current.get(picked);
+    // Without a name, it was just made and is not listed yet.
+    if (name === undefined || home.channels.some(({ id }) => id === picked)) return;
+    setPicked(FIRST);
+    if (deleting.current !== picked) setNotes((notes) => [...notes, `# ${name} was deleted.`].slice(-3));
+  }, [home, picked]);
+  // What could not be sent there would be out of sight, and lost once the window closes.
+  useEffect(() => {
+    if (home?.group !== "in") return;
+    for (const [id, { writing }] of boxes.current) {
+      if (home.channels.some((one) => one.id === id)) continue;
+      const text = writing.take();
+      const from = names.current.get(id);
+      const where = from === undefined ? "a channel that was deleted" : `# ${from}, which was deleted`;
+      if (text) boxOf(FIRST).writing.give(text, `This was not sent. You wrote it in ${where}.`);
+    }
+  }, [home, kept]);
 
   useEffect(() => {
     const stop = onKeeping(() => {
       // Only one thing at a time in front of the chat.
       setMade(undefined);
       setChosen(undefined);
+      setWanted(undefined);
       setKeeping(true);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
@@ -380,6 +315,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   useEffect(() => {
     if (chosen && home && !about) setChosen(undefined);
   }, [chosen, home, about]);
+  const change = wanted && home && possible(wanted, home) ? wanted : undefined;
+  useEffect(() => {
+    if (wanted && home && !change) setWanted(undefined);
+  }, [wanted, home, change]);
 
   async function invite() {
     const made = await makeInvite();
@@ -399,7 +338,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   }
 
   // Nothing can be sent to a group they are not in, and the question would be behind that page.
-  const unsent = isUnsent(draft) && !away;
+  const isLost = (id: string) => !!kept[id] && isUnsent(kept[id].draft);
+  /** The channel with something unsent, first of all the one on the screen. */
+  const lost = away ? undefined : [current, ...channels.map(({ id }) => id)].find(isLost);
+  // In a deleted channel, it is still being sent.
+  const unsent = !away && Object.keys(kept).some(isLost);
+  const latest = useRef({ lost });
   const hadGroup = useRef(false);
   useLayoutEffect(() => {
     if (home?.group === "in" || home?.group === "removed") hadGroup.current = true;
@@ -410,6 +354,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const inSettings = useRef(false);
   useLayoutEffect(() => {
     inSettings.current = settings;
+    latest.current = { lost };
     asking.current = closing && unsent;
   });
   useEffect(() => {
@@ -424,6 +369,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setKeeping(false);
       setMade(undefined);
       setChosen(undefined);
+      setWanted(undefined);
+      const lost = latest.current.lost;
+      if (lost) setPicked(lost);
       if (!working.current) setChanging(undefined);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
@@ -432,8 +380,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   // Whatever had the keyboard in front of the chat is gone, and it would be left nowhere.
   useEffect(() => {
     if (elsewhere || document.activeElement !== document.body) return;
-    const next = document.querySelector<HTMLElement>(".notice.problem button") ?? list.current;
-    next?.focus({ preventScroll: true });
+    const next = document.querySelector<HTMLElement>(".notice.problem button");
+    if (next) next.focus({ preventScroll: true });
+    else view.current?.focus();
   }, [elsewhere]);
 
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
@@ -446,89 +395,6 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     document.addEventListener("contextmenu", menu);
     return () => document.removeEventListener("contextmenu", menu);
   }, []);
-
-  /**
-   * Puts the list where it should be. It follows new messages, but not past one they have not seen.
-   * If they scrolled up to read, what they read stays where it is, whatever was added above it.
-   */
-  function settle() {
-    const at = list.current;
-    if (!at) return;
-    const late = goTo.current;
-    const wanted = late && lineOf(late.first);
-    const following = isFollowing();
-    const stop = !wanted && following ? pushedOff(at) : null;
-    if (wanted) {
-      wanted.scrollIntoView({ block: "center" });
-      goTo.current = undefined;
-      setFound(late.first);
-      setTold(late.last);
-      sawLate(late.last).then(
-        () => {
-          setUntold("");
-          void load(true);
-        },
-        (why) => setUntold(`This could not be saved, so the notice may come back later: ${why}`),
-      );
-    } else if (stop) {
-      // With a little of what they have read above it.
-      at.scrollTop = stop.top - 70;
-      reading.stop(stop.number);
-      setNewLine(stop.number);
-    } else if (following && chat.newer) {
-      // They are going to the end, which is still loading. Scrolling to the end of what is here would
-      // look as if they had scrolled there themselves.
-      size.current = sizeOf(at);
-      return;
-    } else if (following) {
-      at.scrollTop = at.scrollHeight;
-    } else {
-      const same = kept.current && lineOf(kept.current.number);
-      if (kept.current && same) {
-        at.scrollTop += same.getBoundingClientRect().top - at.getBoundingClientRect().top - kept.current.top;
-      }
-    }
-    if (!following || wanted || stop) {
-      // Worked out again, since in a short chat nothing scrolls, and the last messages can be added
-      // without anyone scrolling.
-      atBottom.current = atEnd(at, chat.newer, !wanted && wasAtEnd.current) && !pushedOff(at);
-      if (atBottom.current && !wanted) at.scrollTop = at.scrollHeight;
-    }
-    bottom.current = at.scrollTop;
-    kept.current = undefined;
-    wasAtEnd.current = false;
-    put.current = at.scrollTop;
-    size.current = sizeOf(at);
-    lookBelow();
-  }
-
-  const latest = useRef({ settle, lookBelow });
-  useLayoutEffect(() => {
-    latest.current = { settle, lookBelow };
-  });
-  useLayoutEffect(settle, [chat, home, load, newLine]);
-
-  // How much fits on the screen changed. The browser may then move the list, which is not them.
-  useEffect(() => {
-    const change = () => latest.current.settle();
-    const sizes = new ResizeObserver(change);
-    sizes.observe(list.current!);
-    addEventListener("resize", change);
-    return () => {
-      sizes.disconnect();
-      removeEventListener("resize", change);
-    };
-  }, []);
-
-  function showLate() {
-    if (!chat.late) return;
-    reading.moved();
-    asked.current = undefined;
-    atBottom.current = false;
-    goTo.current = chat.late;
-    pages.show(chat.late.first);
-    void load(true);
-  }
 
   const problem = failed || home?.problem;
   return (
@@ -543,7 +409,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           failed={failed}
           again={again}
           done={(joined) => {
-            if (again && joined) setNotes((notes) => [...notes, "Your friend's app says that you are in the group."]);
+            if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
             setAgain(false);
             void load(true);
           }}
@@ -576,19 +442,34 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           }}
         />
       )}
+      {change && home && (
+        <ChannelPopup
+          // Another one starts afresh.
+          key={JSON.stringify(change)}
+          wanted={change}
+          home={home}
+          made={setPicked}
+          went={(id) => (deleting.current = id)}
+          done={() => {
+            setWanted(undefined);
+            void load(true);
+          }}
+        />
+      )}
       {made && <InvitePopup key={made.id} made={made} done={forget} />}
       <main className={`${members ? "" : "no-members"} ${away ? "away" : ""}`}>
         <nav className="panel side">
           <h1>Your group</h1>
-          <h2>Text</h2>
-          <button className="channel" aria-current={settings ? undefined : "page"} onClick={() => setSettings(false)}>
-            <span aria-hidden="true">#</span> general
-            {!!home?.unread && (
-              <span className="count" aria-label={newBelow(home.unread)}>
-                {home.unread}
-              </span>
-            )}
-          </button>
+          <Channels
+            home={home}
+            current={settings ? undefined : current}
+            unsent={(id) => isLost(id) && kept[id]!.draft.error !== ""}
+            open={(id) => {
+              setSettings(false);
+              setPicked(id);
+            }}
+            ask={setWanted}
+          />
           <div className="me">
             <Picture name="You" />
             <span>
@@ -610,13 +491,14 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             }}
             again={() => {
               setSettings(false);
+              heard.current = false;
               setAgain(true);
             }}
             done={() => setSettings(false)}
           />}
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
-            <h2># general</h2>
+            <h2 dir="auto"># {channel?.name ?? "general"}</h2>
             <button className="toggle" aria-pressed={members} onClick={() => setMembers(!members)}>
               Members
             </button>
@@ -640,7 +522,15 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               <button onClick={() => void sawCancelled().then(() => load(false), setFailed)}>OK</button>
             </p>
           )}
-          <div className="messages">
+          <Messages
+            key={current}
+            channel={current}
+            home={home}
+            load={load}
+            saving={boxOf(current).saving}
+            here={isHere}
+            view={view}
+          >
             <div className="rolling" role="status">
               {rolling > 0 && (
                 <p key={rolling} onAnimationEnd={() => setRolling(0)}>
@@ -648,69 +538,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
                 </p>
               )}
             </div>
-            <ol
-              ref={list}
-              tabIndex={0}
-              aria-label="Messages"
-              onScroll={({ currentTarget: at }) => {
-                // It can say so again without having moved, which must not stop us from going to the end.
-                // If it has another size now, the browser moves it only when it would go past its end.
-                if (size.current !== sizeOf(at) && below(at) < 2) {
-                  settle();
-                  put.current = at.scrollTop;
-                } else if (Math.abs(at.scrollTop - put.current) > 1) {
-                  put.current = at.scrollTop;
-                  reading.moved();
-                  if (asked.current !== undefined) {
-                    // They want to be here, not at the line.
-                    asked.current = undefined;
-                    pages.forget();
-                  }
-                  atBottom.current = atEnd(at, chat.newer);
-                  if (atBottom.current) {
-                    bottom.current = at.scrollTop;
-                    reading.reachedEnd();
-                  }
-                }
-                lookBelow();
-                if ((chat.older && at.scrollTop < 300) || (chat.newer && below(at) < 300)) void load(true);
-              }}
-            >
-              {chat.older && <li className="older">Loading older messages…</li>}
-              {chat.lines.map((line) => (
-                <Fragment key={line.number}>
-                  {line.number === newLine && <NewLine />}
-                  <Message line={line} found={line.number === found} />
-                </Fragment>
-              ))}
-              {chat.newer && <li className="older">Loading newer messages…</li>}
-            </ol>
-            {unseen !== null && (
-              <button
-                className={unseen ? "jump" : "jump bare"}
-                aria-label={unseen ? `${newBelow(unseen)}, go to the newest` : "Go to the newest message"}
-                onClick={() => {
-                  reading.goToEnd();
-                  toTheEnd();
-                  // The button is about to go away, and the keyboard would be left nowhere.
-                  list.current?.focus({ preventScroll: true });
-                }}
-              >
-                {unseen > 0 && newBelow(unseen)}
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M12 4v15M5 12l7 7 7-7" />
-                </svg>
-              </button>
-            )}
-          </div>
-          {unsaved && <p className="notice">{unsaved}</p>}
-          {untold && <p className="notice">{untold}</p>}
+          </Messages>
+          {kept[current]?.unsaved && <p className="notice">{kept[current].unsaved}</p>}
           {deaf && <p className="notice">New messages may take a few seconds to show up here.</p>}
-          {chat.late && chat.late.last > told && (
-            <p className="notice late">
-              {lateNotice(chat.late.count)} <button onClick={showLate}>Show</button>
-            </p>
-          )}
           {problem && (
             <p className="notice problem">
               {problem}
@@ -734,7 +564,14 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               <button onClick={() => void close()}>Close anyway</button>
             </p>
           )}
-          {home?.can_write && <Write draft={draft} type={writing.type} submit={() => void writing.submit(reading.last())} />}
+          {home?.can_write && (
+            <Write
+              key={`write ${current}`}
+              draft={kept[current]?.draft ?? EMPTY}
+              type={boxOf(current).writing.type}
+              submit={() => void boxOf(current).writing.submit(view.current?.last() ?? null)}
+            />
+          )}
         </section>
 
         {members && (

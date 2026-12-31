@@ -7,7 +7,7 @@ use tetherless_client::{
     show::{printable, short},
     stats::{MAX_COUNTED, Times},
 };
-use tetherless_core::{MemberId, Rank};
+use tetherless_core::{ChannelId, MemberId, Rank};
 use tetherless_crypto::{Invite, safety_number};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
@@ -27,7 +27,7 @@ const HELP: &str = "\
 /admins [WHO ...]  set the admins, most senior first
 /remove WHO        remove a member
 /quit              stop
-Anything else is sent as a message. WHO is a nickname or the start of an ID.";
+Anything else is sent to the first channel. WHO is a nickname or the start of an ID.";
 
 const ONLINE: &str = "Connected to a relay.";
 const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
@@ -133,7 +133,8 @@ fn cancelled(engine: &mut Engine) -> Option<String> {
 fn describe(engine: &Engine, event: &Event) -> Option<String> {
     match event {
         Event::Message(m) => Some(format!(
-            "<{}> {}{}{}",
+            "{}<{}> {}{}{}",
+            place(engine, m),
             label(engine, m.author),
             one_line(&m.text),
             partly(m),
@@ -194,6 +195,13 @@ fn needs_update(engine: &Engine, who: MemberId) -> String {
     )
 }
 
+/// Where it was said, if that is not the first channel.
+fn place(engine: &Engine, m: &Message) -> String {
+    let channels = engine.channels().iter().skip(1);
+    let channel = channels.into_iter().find(|c| c.id == m.channel);
+    channel.map_or(String::new(), |c| format!("# {} ", c.name))
+}
+
 fn partly(m: &Message) -> &'static str {
     match m.partly {
         true => " (update Tetherless to see all of this)",
@@ -243,7 +251,13 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
         "/members" => members(node)?,
         "/history" => node.with(|e| {
             // So the window does not call them new. If that cannot be saved, they are still shown.
-            let _ = e.read_up_to(i64::MAX);
+            let channels: Vec<_> = match e.channels() {
+                [] => vec![ChannelId::GENERAL],
+                channels => channels.iter().map(|c| c.id).collect(),
+            };
+            for channel in &channels {
+                let _ = e.read_up_to(*channel, i64::MAX);
+            }
             let me = e.me();
             let line = |m: &Message| {
                 let state = match (m.author == me && !m.held, m.carried) {
@@ -252,20 +266,19 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                     _ => "",
                 };
                 format!(
-                    "<{}> {}{}{}{state}",
+                    "{}<{}> {}{}{}{state}",
+                    place(e, m),
                     label(e, m.author),
                     one_line(&m.text),
                     partly(m),
                     late(m)
                 )
             };
-            Ok::<_, Error>(
-                e.messages()?
-                    .iter()
-                    .map(line)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
+            let mut lines = Vec::new();
+            for channel in channels {
+                lines.extend(e.messages_in(channel)?.iter().map(line));
+            }
+            Ok::<_, Error>(lines.join("\n"))
         })?,
         "/stats" => {
             let stats = node.stats();
