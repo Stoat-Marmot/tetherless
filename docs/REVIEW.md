@@ -320,3 +320,6 @@ Fix it, add a test, and add a line here.
 | A message that could not be sent was lost without a word when its channel was deleted | Two things at once |
 | Whether a channel's name was allowed depended on the compiler, so two versions of the app could have split the group | Is from a newer version |
 | Counting unread messages read every one of them each time anything happened | Is huge |
+| With many channels, a new one opened but was out of sight in the list | Is huge |
+| "#games" could be made beside "games", and showed as "# #games" | Runs twice |
+| "# games was deleted" stayed on the screen after the channel was back | Leave and come back |

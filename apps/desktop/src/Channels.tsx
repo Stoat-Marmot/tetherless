@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type Channel, type Deleted, deleteChannel, type Home, makeChannel, renameChannel, restoreChannel } from "./api";
 import { Ask } from "./Ask";
 import { Menu } from "./Menu";
@@ -23,6 +23,12 @@ export function Channels({ home, current, unsent, open, ask }: {
   ask: (wanted: Wanted) => void;
 }) {
   const can = !!home?.can_change_channels;
+  const list = useRef<HTMLUListElement>(null);
+  const there = !!home?.channels.some(({ id }) => id === current);
+  // A new one is at the end, which may be out of sight.
+  useEffect(() => {
+    list.current?.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+  }, [current, there]);
   return (
     <>
       <div className="top">
@@ -33,7 +39,7 @@ export function Channels({ home, current, unsent, open, ask }: {
           </button>
         )}
       </div>
-      <ul className="channels" aria-label="Channels">
+      <ul ref={list} className="channels" aria-label="Channels">
         {(home?.channels ?? []).map((channel) => (
           <li key={channel.id}>
             <button

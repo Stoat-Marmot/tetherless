@@ -5423,6 +5423,9 @@ fn only_the_owner_and_admins_change_channels() {
     }
     let taken = a.engine.rename_channel(GENERAL, "plans");
     assert!(matches!(taken, Err(Error::NameTaken)));
+    // The app draws a # itself.
+    let taken = a.engine.make_channel(" ##general ");
+    assert!(matches!(taken, Err(Error::NameTaken)));
     c.engine.rename_channel(plans, "Plans").unwrap();
     a.engine.rename_channel(GENERAL, "lobby").unwrap();
     heal(&mut [&mut a, &mut b, &mut c, &mut d], 240);

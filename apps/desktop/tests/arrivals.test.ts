@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Home, Person } from "../src/api.ts";
-import { arrivals } from "../src/arrivals.ts";
+import { arrivals, isOver, wasDeleted } from "../src/arrivals.ts";
 import { until } from "../src/words.ts";
 
 const person = (id: string, invited_by: string | null = null) => ({ id, name: id, you: id === "me", invited_by }) as Person;
@@ -45,6 +45,17 @@ test("it says what happened to us, and not that everyone else joined", () => {
   assert.match(told[0]!, /from now on/);
   assert.deepEqual(joined(home("removed", sam, ann)), []);
   assert.match(joined(home("in", me, sam, ann))[0]!, /back in the group/);
+});
+
+test("earlier notes go once they are no longer true", () => {
+  const now = { ...home("in", me), channels: [{ id: "a", name: "games", unread: 0 }] } as Home;
+  const joined = arrivals();
+  joined(home("none"));
+  const first = joined(home("in", me, sam))[0]!;
+  joined(home("removed", sam));
+  const back = joined(home("in", me, sam));
+  assert.ok(isOver(first, back, now) && !isOver(first, [], now));
+  assert.ok(isOver(wasDeleted("games", true), [], now) && !isOver(wasDeleted("plans", true), [], now));
 });
 
 test("an invite says on which day it ends", () => {

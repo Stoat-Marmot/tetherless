@@ -933,9 +933,11 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`app.drop("${id}")`);
     await p.until(`${HEADER} === "# general" && ${notice("# games was deleted.")}`);
     assert.equal(await p.get(`document.querySelector("main textarea").value`), "");
+    assert.ok(await p.get(notice("What you were writing there comes back if the channel does.")));
     await p.get(`app.channel("a", "games")`);
     await p.until(channel("games"));
     assert.equal(await p.get(HEADER), "# general");
+    await p.until(`!${notice("was deleted")}`);
     await p.click(channel("games"));
     await p.until(`document.querySelector("main textarea").value === "half"`);
   });
@@ -974,6 +976,12 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(`document.querySelector(".open-settings").getBoundingClientRect().bottom < innerHeight`));
     assert.ok(await p.get(`document.querySelector(".channels").scrollWidth <= document.querySelector(".channels").clientWidth`));
     assert.ok(await p.get(`document.querySelector(".channels").clientHeight > 100`));
+    // The new one is the last, and has to be in sight.
+    await p.click(`document.querySelector(".side .top .more")`);
+    await p.type("newest");
+    await p.key("Enter", 13);
+    await p.until(`${HEADER} === "# newest" && ${channel("newest")}.getBoundingClientRect().bottom <=
+      document.querySelector(".channels").getBoundingClientRect().bottom + 1`);
   });
 
   page("the channel says how many are unread, and the app knows if they are looking", {}, async (p) => {

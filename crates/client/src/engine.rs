@@ -289,6 +289,12 @@ fn label(bytes: &[u8]) -> Option<Shown> {
     })
 }
 
+/// The app draws a # in front of every channel, so many people will type one too.
+fn tidy_name(name: &str) -> &str {
+    name.trim_start_matches(|c: char| c == '#' || c.is_whitespace())
+        .trim_end()
+}
+
 fn check_name(name: &str) -> Result<(), Error> {
     match is_channel_name(name) {
         true => Ok(()),
@@ -2463,7 +2469,7 @@ impl Engine {
     }
 
     pub fn make_channel(&mut self, name: &str) -> Result<ChannelId, Error> {
-        let name = name.trim();
+        let name = tidy_name(name);
         check_name(name)?;
         let id = ChannelId(random_id()?);
         self.set_channel(id, name)?;
@@ -2471,7 +2477,7 @@ impl Engine {
     }
 
     pub fn rename_channel(&mut self, id: ChannelId, name: &str) -> Result<(), Error> {
-        let name = name.trim();
+        let name = tidy_name(name);
         let channel = self.roster().and_then(|r| r.channel(id));
         if channel.ok_or(Error::NoChannel)?.name == name {
             return Ok(());

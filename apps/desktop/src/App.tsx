@@ -18,7 +18,7 @@ import {
   setUnsent,
   setUsing,
 } from "./api";
-import { ALREADY_IN, arrivals, BACK } from "./arrivals";
+import { ALREADY_IN, arrivals, isOver, wasDeleted } from "./arrivals";
 import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
 import { Dunes } from "./Dunes";
 import { front } from "./front";
@@ -197,9 +197,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
         if (home.group === "removed") heard.current = true;
-        // One note about that is enough.
-        const said = (note: string) => note === ALREADY_IN && more.includes(BACK);
-        if (more.length) setNotes((notes) => [...notes.filter((note) => !said(note)), ...more].slice(-3));
+        setNotes((notes) => {
+          const left = notes.filter((note) => !isOver(note, more, home));
+          return more.length || left.length < notes.length ? [...left, ...more].slice(-3) : notes;
+        });
         setHome(home);
       },
       showProblem: setFailed,
@@ -277,7 +278,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     // Without a name, it was just made and is not listed yet.
     if (name === undefined || home.channels.some(({ id }) => id === picked)) return;
     setPicked(FIRST);
-    if (deleting.current !== picked) setNotes((notes) => [...notes, `# ${name} was deleted.`].slice(-3));
+    if (deleting.current !== picked) {
+      const draft = !!kept[picked]?.draft.text && !isLost(picked);
+      setNotes((notes) => [...notes, wasDeleted(name, draft)].slice(-3));
+    }
   }, [home, picked]);
   // What could not be sent there would be out of sight, and lost once the window closes.
   useEffect(() => {
