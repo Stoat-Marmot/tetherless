@@ -51,6 +51,13 @@ fuzz_target!(|data: &[u8]| {
                 request.key_package = damage(rest, &[request.key_package]);
                 Item::Rejoin(request)
             }
+            Item::Address(signed) => {
+                let bytes = postcard::to_allocvec(&signed).unwrap();
+                match postcard::from_bytes(&damage(rest, &[bytes])) {
+                    Ok(damaged) => Item::Address(damaged),
+                    Err(_) => return,
+                }
+            }
         };
         let member = &mut community.member;
         let (tip, texts) = (member.log_tip(), member.messages().unwrap().len());

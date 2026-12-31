@@ -5,7 +5,9 @@ pub mod identity;
 pub mod invite;
 
 pub use group::{Group, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer, Payload, key_package};
-pub use identity::{ConnectionProof, Identity, Rejoin, Side, Verifier, safety_number};
+pub use identity::{
+    Address, ConnectionProof, Identity, Rejoin, Side, SignedAddress, Verifier, safety_number,
+};
 pub use invite::{Invite, InviteSecret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

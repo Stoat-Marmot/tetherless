@@ -51,6 +51,11 @@ fn post_quantum_only() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+/// The endpoint ID that belongs to a secret.
+pub fn endpoint_id(secret: &[u8; 32]) -> [u8; 32] {
+    *SecretKey::from_bytes(secret).public().as_bytes()
+}
+
 #[derive(Clone, Debug)]
 pub struct Net {
     endpoint: Endpoint,
@@ -82,6 +87,10 @@ impl Net {
             return Err(Error::Bind);
         }
         Ok(Self { endpoint, trusted })
+    }
+
+    pub fn id(&self) -> [u8; 32] {
+        *self.endpoint.id().as_bytes()
     }
 
     /// Our endpoint ID and relay. Safe to give to other members: neither contains an IP address.
@@ -172,6 +181,12 @@ pub struct Link {
 }
 
 impl Link {
+    /// The endpoint ID that the other side shows. An altered app sees it too.
+    #[cfg(feature = "test-relay")]
+    pub fn other_end(&self) -> [u8; 32] {
+        *self.monitor.0.remote_id().as_bytes()
+    }
+
     fn new(
         conn: Connection,
         send: SendStream,

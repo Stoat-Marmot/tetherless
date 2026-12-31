@@ -40,8 +40,11 @@ static OVERRIDDEN: AtomicUsize = AtomicUsize::new(0);
 static USED_AGAIN: AtomicUsize = AtomicUsize::new(0);
 /// How often a step that nobody can use stopped someone.
 static STUCK: AtomicUsize = AtomicUsize::new(0);
+static NEVER_TOLD: AtomicUsize = AtomicUsize::new(0);
 /// How often someone deleted the chat after a removal, and then got back in.
 static STARTED_OVER: AtomicUsize = AtomicUsize::new(0);
+static ADDRESSES_KNOWN: AtomicUsize = AtomicUsize::new(0);
+static ADDRESSES_HIDDEN: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
@@ -363,8 +366,10 @@ impl World {
         self.people[who].engine = Some(engine);
         self.set_clock(who);
         self.at(who).expire().unwrap();
+        let secret = self.at(who).endpoint_secret().unwrap();
+        let endpoint = tetherless_net::endpoint_id(&secret);
         self.at(who)
-            .set_address([who as u8 + 1; 32], "https://relay.example/".into())
+            .set_address(endpoint, "https://relay.example/".into())
             .unwrap();
     }
 
@@ -403,18 +408,19 @@ impl World {
             return;
         }
         let who = gone[who as usize % gone.len()];
-        // They have to connect to use an invite, and find out that they were removed.
-        self.pass(by, who, None);
         let id = self.see(who).me();
         let Ok(invite) = self.at(by).create_invite() else {
             return;
         };
-        let was_removed = !self.see(who).is_member(id);
+        // They may not know that they were removed, or have been let back in by someone else.
+        let thought_so = self.see(who).is_current();
         let package = match self.at(who).start_join(&invite) {
             Ok(package) => package,
             Err(e) => return assert!(matches!(e, Error::AlreadyInCommunity), "{e}"),
         };
-        assert!(was_removed, "someone who was not removed joined again");
+        // They have to connect to use an invite, and find out what happened.
+        self.pass(by, who, None);
+        NEVER_TOLD.fetch_add((thought_so && !self.see(who).is_member(id)).into(), Relaxed);
         // The inviter may not have heard that they were removed.
         let Ok(asked) = self.see(by).check_join(id, &invite.secret, &package) else {
             return;
@@ -472,7 +478,28 @@ impl World {
             new |= !engine.take_outbox().is_empty();
             engine.take_events();
         }
-        new
+        new | self.pass_addresses(from, to, trouble)
+    }
+
+    fn pass_addresses(&mut self, from: usize, to: usize, trouble: Option<&Trouble>) -> bool {
+        let (them, me) = (self.see(from).me(), self.see(to).me());
+        if !self.see(from).is_member(me) || !self.see(to).is_member(them) {
+            return false;
+        }
+        let have = self.see(to).address_dates().unwrap();
+        if have.get(&them).copied() == self.see(from).address_date().unwrap() {
+            self.at(from).knows_our_address(me).unwrap();
+        }
+        let mut items = self.see(from).addresses_missing_from(&have).unwrap();
+        if let Some(t) = trouble.filter(|t| t.lose_one_in > 0) {
+            let mut state = t.seed;
+            items.retain(|_| !next(&mut state).is_multiple_of(t.lose_one_in.into()));
+        }
+        for item in items {
+            assert!(self.see(from).may_send(me, &item));
+            self.at(to).receive(item).unwrap();
+        }
+        !self.at(to).take_outbox().is_empty()
     }
 
     /// Two different steps by one person on top of the same step would use one key twice.
@@ -785,6 +812,7 @@ impl World {
             }
             Item::Step { signed, .. } => signed,
             Item::Rejoin(request) => &mut request.key_package,
+            Item::Address(_) => unreachable!("not in either list"),
         };
         let at = n as usize * 31 % bytes.len();
         bytes[at] ^= x;
@@ -1163,12 +1191,64 @@ impl World {
         headers
     }
 
+    /// Whether someone put back an old profile, or was removed and deleted the chat. If they had just let
+    /// someone in, nobody else may ever have heard of that person. A new invite gets them in.
+    fn anyone_forgot(&self) -> bool {
+        let mut people = self.people.iter();
+        people.any(|p| p.restored || p.deleted[0].is_some())
+    }
+
+    /// Whether anyone is left who can add back those that a split left out.
+    fn can_repair(&self) -> bool {
+        let mut everyone = (0..self.people.len()).map(|p| self.see(p));
+        everyone.any(|e| e.is_current() && e.my_rank() != Rank::NONE)
+    }
+
+    /// Everyone in the group can find everyone else, and nobody who is out of it can.
+    fn check_addresses(&self) {
+        let all: Vec<_> = (0..self.people.len()).map(|p| self.see(p)).collect();
+        let forgotten = self.anyone_forgot();
+        for q in all.iter().filter(|q| q.is_current()) {
+            let (latest, _) = q.address().unwrap();
+            for (i, p) in all.iter().enumerate().filter(|(_, p)| p.me() != q.me()) {
+                if !q.is_member(p.me()) {
+                    let known = p.contacts().unwrap();
+                    let known = known.iter().any(|c| c.endpoint == *latest);
+                    // Nobody has a record of them if whoever added them forgot it.
+                    let unheard = forgotten && !q.was_ever_member(p.me());
+                    // Nobody removed them, so they still count as someone who will be back.
+                    let waits = !self.people[i].may_be_gone && !self.can_repair();
+                    assert!(
+                        !known || unheard || waits,
+                        "someone who is out knows where a member is"
+                    );
+                    ADDRESSES_HIDDEN.fetch_add(1, Relaxed);
+                } else if p.is_current() {
+                    // The same the other way round. `check` looks at whoever this leaves behind.
+                    if forgotten && !p.was_ever_member(q.me()) {
+                        continue;
+                    }
+                    let dials = p.to_dial().unwrap();
+                    let mut dials = dials.iter().filter(|a| a[0].member == q.me());
+                    let found = dials.next().is_some_and(|a| a[0].endpoint == *latest);
+                    assert!(found, "a member does not know where another one is");
+                    ADDRESSES_KNOWN.fetch_add(1, Relaxed);
+                }
+            }
+            let mut dials = q.to_dial().unwrap().into_iter().flatten();
+            assert!(
+                dials.all(|c| q.is_member(c.member)),
+                "calls someone who is out"
+            );
+        }
+    }
+
     fn check(&self) {
         let everyone = || (0..self.people.len()).map(|p| (p, self.see(p)));
         let (_, first) = everyone().next().unwrap();
         let (tip, roster) = (first.log_tip(), first.roster().unwrap());
         let anyone_restored = self.people.iter().any(|p| p.restored);
-        let can_repair = everyone().any(|(_, e)| e.is_current() && e.my_rank() != Rank::NONE);
+        let can_repair = self.can_repair();
         if !can_repair {
             // Fair only if an admin put back an old profile. See "Known weaknesses" in the threat
             // model. Any other admins can then be stuck on the losing side of a split.
@@ -1177,6 +1257,11 @@ impl World {
             assert!(excused && anyone_restored, "every admin is stuck");
         }
         for (p, engine) in everyone() {
+            // They deleted the chat, and the only one who could invite them put back an old profile from
+            // before their removal.
+            if engine.community().is_none() && !can_repair {
+                continue;
+            }
             if roster.members().contains(&engine.me()) {
                 assert_eq!(engine.log_tip(), tip, "{p} disagrees about the group");
                 assert!(
@@ -1184,9 +1269,9 @@ impl World {
                     "{p} is a member but cannot chat"
                 );
             } else {
-                // If the admin who added them put back an old profile, nobody has a record of it.
+                // If the admin who added them forgot it, nobody has a record of it.
                 let unknown = everyone().all(|(q, e)| q == p || !e.was_ever_member(engine.me()));
-                let told = !engine.is_current() || unknown && anyone_restored;
+                let told = !engine.is_current() || unknown && self.anyone_forgot();
                 assert!(told, "{p} still thinks they are a member");
                 // Someone added on the losing side of a split needs an admin to add them again.
                 assert!(
@@ -1202,6 +1287,7 @@ impl World {
                 "{p} sent {needless:?} again for nobody"
             );
         }
+        self.check_addresses();
         let headers = self.headers();
         for said in &self.said {
             let kept = self.see(said.author).messages().unwrap();
@@ -1309,6 +1395,29 @@ fn the_rules_hold_whatever_happens() {
     world.act(Action::Remove(0, 2));
     world.settle();
     world.check();
+    // Nor to be shown an address in a version that loses, and be removed again after it.
+    let calm = Trouble {
+        lose_one_in: 0,
+        shuffle: false,
+        seed: 0,
+    };
+    let mut other = World::new();
+    for action in [
+        Action::SetAdmins(vec![1]),
+        Action::Remove(1, 2),
+        Action::Meet(1, 2, calm),
+    ] {
+        other.act(action);
+    }
+    other.settle();
+    other.check();
+    // Nor to use an invite without knowing that they were removed.
+    let mut other = World::new();
+    other.act(Action::Remove(0, 2));
+    assert!(other.see(2).is_current(), "nobody told them");
+    other.act(Action::InviteBack(0, 0));
+    other.settle();
+    other.check();
     // Nor to come back after deleting the chat.
     world.act(Action::Delete(2));
     world.act(Action::InviteBack(0, 0));
@@ -1339,9 +1448,15 @@ fn the_rules_hold_whatever_happens() {
     let stuck = STUCK.load(Relaxed);
     println!("{stuck} times a step that nobody can use stopped someone");
     assert!(stuck > 0, "none ever did");
+    let untold = NEVER_TOLD.load(Relaxed);
+    println!("{untold} times someone used an invite without knowing that they were out");
+    assert!(untold > 0, "none ever did");
     let over = STARTED_OVER.load(Relaxed);
     println!("{over} times someone came back after deleting the chat");
     assert!(over > 0, "nobody ever did");
+    let [known, hidden] = [&ADDRESSES_KNOWN, &ADDRESSES_HIDDEN].map(|n| n.load(Relaxed));
+    println!("{known} addresses known to members, {hidden} hidden from others");
+    assert!(known > 0 && hidden > 0, "too few addresses were compared");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.

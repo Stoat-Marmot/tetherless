@@ -45,6 +45,7 @@
     changes: [],
     invites: [],
     cancelled: 0,
+    rolled: 0,
     unread: 0,
     asks: setup.asks ?? null,
     /** How much room it asked for. */
@@ -153,6 +154,7 @@
       people: app.people,
       invites: app.invites,
       cancelled: app.cancelled,
+      rolled: app.rolled,
       unread: app.unread,
       deletes_at: app.group === "removed" ? 1893456000 : null,
     }),
@@ -205,7 +207,7 @@
       app.cancelled = 0;
     },
     join: async () => {
-      if (app.joins === "wait") return new Promise((done) => (app.stop = () => done(false)));
+      if (app.joins === "wait") return new Promise((done) => (app.joined = done, app.stop = () => done(false)));
       if (app.joins !== true) throw app.joins;
       const people = [app.person("me", { you: true }), app.person("sam", { role: "owner" })];
       Object.assign(app, { group: "in", can_write: true, people });

@@ -47,6 +47,8 @@ export type Home = {
   invites: Invite[];
   /** How many of our invites were cancelled because the group changed, until `sawCancelled`. */
   cancelled: number;
+  /** How often the group moved to new keys and addresses since the profile was opened. */
+  rolled: number;
   /** Other people's messages that they have not read. Not counted while they look at the chat. */
   unread: number;
   /** When the chat of a group they were removed from is deleted, in seconds since 1970. */

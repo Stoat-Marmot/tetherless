@@ -96,6 +96,7 @@ impl Community {
             .sign_rejoin(member.log_tip().unwrap(), packages[0].clone())
             .unwrap();
         items.push(Item::Rejoin(rejoin));
+        items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
             variant(
@@ -110,6 +111,7 @@ impl Community {
             variant(1, &(&proof, vec![(0u8, vec![1u8, 0, 0, 0])])),
             variant(3, &member.step_ids().unwrap()),
             variant(5, &member.post_ids().unwrap()),
+            variant(8, &owner.address_dates().unwrap()),
             variant(7, &member.post_ids().unwrap().first().unwrap()),
         ]);
         frames.extend(items.iter().map(|item| variant(6, item)));

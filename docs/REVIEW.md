@@ -299,3 +299,12 @@ Fix it, add a test, and add a line here.
 | Deleting a group forgot which address was announced last, so others could take the next one for an old one | Leave and come back |
 | Someone who was removed was still told what others in the group had sent, such as that they need an update | Leave and come back |
 | Two of the window's tests looked before the page had told the app something, and failed at random on a busy machine | Run it many times |
+| A demoted admin may have let someone in whom the others never hear of, and who still knew where they were | Is hostile |
+| Two halves of a group that each removed someone while apart both got new addresses, and could never find each other again | Two things at once |
+| A new address was shown to someone whose removal had just lost, and kept after they were removed once more | Two things at once |
+| After going back to an old copy of a profile whose clock had been ahead, the others ignored every new address | Has the wrong time |
+| Someone removed while their PC was off for a day was never told, and could not use a new invite or leave | Arrives late |
+| Someone let in by an admin who was demoted at that moment was never told that they were out | Two things at once |
+| Two PCs with one profile answered each other's new addresses for ever | Runs twice |
+| Someone who was removed at the wrong moment could be called from the new address | Two things at once |
+| After a new address, an unused invite still looked fine but led nowhere | Fails quietly |

@@ -454,13 +454,38 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(notice("You are in the group."));
   });
 
+  page("someone who cannot reach anyone can use a new invite", { read: 300 }, async (p) => {
+    await p.until(on(300));
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings")?.innerText.includes("Can't reach anyone?")`);
+    await p.press("Use a new invite");
+    await p.until(shows("If you were removed, this lets you back in."));
+    await p.press("Back");
+    await p.until(on(300));
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings")?.innerText.includes("Can't reach anyone?")`);
+    await p.press("Use a new invite");
+    await p.get(`app.joins = "wait"`);
+    await p.type("tetherless0:x");
+    await p.key("Enter", 13);
+    await p.until(shows("Joining…"));
+    // First they hear that they were removed. That must not stop it.
+    await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
+    await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
+    assert.ok(await p.get(shows("Joining…")));
+    assert.ok(!(await p.get("app.asked")).includes("stop_joining"));
+    await p.get(`(Object.assign(app, { group: "in", can_write: true }), app.stop = undefined, app.joined(true))`);
+    await p.until(notice("says that you are in the group."));
+    await p.until(on(300));
+  });
+
   page("someone who was removed sees no chat, and gets it back if they are let in", { read: 299 }, async (p) => {
     await p.until(on(300));
     await p.get(`document.querySelector("main textarea").focus()`);
     await p.type("half");
     await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
     await p.until(shows("You were removed from the group"));
-    assert.ok(await p.get(shows("will be deleted from this PC after")));
+    assert.ok(await p.get(shows("will be deleted from this PC between ")));
     await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
     // The app is told just after the page has changed.
     await p.until("app.using === false");
@@ -684,6 +709,24 @@ describe("the window", { concurrency: 4 }, () => {
       await p.press("Cancel");
       await p.until(`!document.querySelector("dialog")`);
     }
+  });
+
+  page("new keys after a removal are said for a moment", {}, async (p) => {
+    const strip = `document.querySelector(".rolling p")`;
+    await p.until(`document.querySelector("li[data-number]")`);
+    assert.equal(await p.get(strip), null);
+    const place = `document.querySelector(".messages ol").getBoundingClientRect().top`;
+    const top = await p.get(place);
+    await p.get(`(app.rolled = 1, app.fire("changed"))`);
+    await p.until(strip);
+    assert.equal(await p.get(`${strip}.innerText`), "Rolling to new keys");
+    assert.equal(await p.get(place), top, "the chat stays where it is");
+    await p.get(`app.fire("changed")`);
+    await p.until(`!${strip}`);
+    await p.get(`app.fire("changed")`);
+    assert.equal(await p.get(strip), null, "once");
+    await p.get(`(app.rolled = 2, app.fire("changed"))`);
+    await p.until(strip);
   });
 
   page("cancelled invites are told about once", {}, async (p) => {

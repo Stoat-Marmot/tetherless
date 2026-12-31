@@ -119,7 +119,7 @@ function words({ name, undoes }: Person, change: MemberChange) {
     case "demote":
       return {
         title: `Take away ${name}\u2019s admin role?`,
-        facts: [`${name} stays in the group, but can no longer invite or remove anyone.`, ...also],
+        facts: [`${name} stays in the group, but can no longer invite or remove anyone.`, "All unused invites are cancelled.", ...also],
         yes: "Take away",
       };
     case "remove":

@@ -165,8 +165,20 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
 - A new item goes to everyone connected who may have it, except back to whoever it came from.
 - People announce their address when it changes and when someone joins. Each new address has a later date than the one before, so an old one that arrives late is ignored.
+- Each address is also signed, with its date and the step its owner was at. Members save the latest one of everyone in the group and pass it on, so whoever was away gets it from anyone. If an app gets a later one of its own than it knows of, because the profile is an old copy, it announces its address again with a later date still. After doing that three times it waits, 5 minutes at first and longer each time, since the other may be a second PC with the same profile. At most 120 new addresses an hour count from one member. An address is ignored until they have that step, or they could pass it on to someone they do not know was removed.
 - If the app cannot save what it needs to before sending, it sends nothing, says so, and keeps trying.
 - Each side answers one list at a time, and sends what is missing in small amounts. If more than 32 MB is waiting to go to one peer, the connection ends, and they catch up when they reconnect.
+
+### New addresses after a removal
+- When someone is removed, or an admin is demoted, every other member's app moves to a new relay-only endpoint ID and tells only those who stay. So whoever was removed cannot go on seeing who is online. A demotion counts too, since that admin may have let in someone whom the others never hear of. Unused invites lead to the old address, so they are cancelled.
+- The app notes at which steps it told its address. If anyone who was in the group at one of those steps or later is out now, on any version of the group, it moves. A profile that was put back from an old copy, or comes from an older version of the app, counts everyone who ever was in the group.
+- Everything an app starts itself comes from its newest address, and it never calls anyone who is out of the group, since the caller's address is visible.
+- The old address answers until another member has the new one, and 5 seconds longer. That member can then tell the rest.
+- Two members can both have moved while they were apart, and then neither knows where the other is. So for 30 days, or until every member has shown that they have the new address, the app goes back to an old one for 2 minutes, at random times every 1 to 2 hours.
+- Apps keep a few earlier addresses of each member and try those too, up to four at a time, since someone who put back an old copy of their profile answers there.
+- The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then every 4 to 8 minutes, until they know, for at most 14 days. Someone who is not there sees nothing of that. Once a call is answered, the next is about an hour later, and there are at most 20 of those. Each tries their latest address and an earlier one.
+- Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way.
+- Someone who was never told still thinks that they are a member, and finds nobody. A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
 ## Invites and contacts
 - An invite starts with its version, so an older app can say that it needs an update instead of calling it damaged.
@@ -179,7 +191,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - A new person sends the invite secret only after the inviter has proved who they are.
 - Each side of a connection signs a secret exported from that connection's TLS session, which ties the person to the connection.
 - Contacts are verified by comparing a 60-digit safety number.
-- Someone who was removed can be invited back with the same profile. Within 7 days they also get back their history and the safety numbers they checked. They cannot read what was sent while they were out, unless a member missed one of those messages and its author sends it again.
+- Someone who was removed can be invited back with the same profile. Until their app deletes it, they also get back their history and the safety numbers they checked. They cannot read what was sent while they were out, unless a member missed one of those messages and its author sends it again.
 - If the inviter has not heard about a change that outranks theirs, the invite is on the losing side of a split and does not count, so the new person needs another one.
 
 ## Storage
@@ -190,8 +202,8 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
-- 7 days after an app learns that its person was removed, it deletes the messages, members, contacts and keys of that group. It keeps the identity, the settings, and the counts that stop a key from being used twice. If they are let back in before that, or the removal is undone, nothing is deleted. It waits so that a removal by mistake, or by a bad admin, does not cost anyone their history.
-- The app has to be running for that. It first hears from someone still in the group, in case they were let back in while it was closed or the PC was asleep. If it hears from nobody for 10 minutes, or only a newer version can read what happened, it waits until 14 days have passed.
+- 7 to 14 days after an app learns that its person was removed, it deletes the messages, members, contacts and keys of that group. It keeps the identity, the settings, and the counts that stop a key from being used twice. If they are let back in before that, or the removal is undone, nothing is deleted. It waits so that a removal by mistake, or by a bad admin, does not cost anyone their history.
+- The app has to be running for that. It first hears from someone still in the group, in case they were let back in while it was closed or the PC was asleep. If it hears from nobody for 10 minutes, or only a newer version can read what happened, it waits until 14 days have passed. That is usual, since they no longer know where anyone is.
 - If a removal is undone only after that, the others see them as a member, but their app no longer knows the group. Any invite to it, even a used one, lets their app hear that they are a member. It then asks to be added back, which an admin's app does by itself.
 - Someone who comes back after the deletion is like a new member. Their app does not ask for what was sent before that.
 
@@ -210,7 +222,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - An invite is copied for you. Windows is told to keep it out of its clipboard history and not to send it to your other devices. Its text never goes to the page inside the window, and is forgotten once you click Done.
 - Unused invites are listed with when they end and a button to cancel each. If they were cancelled because the group changed, the window says so.
 - Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
-- Someone who was removed no longer sees the chat or the members. They get the page for joining or making a group, which says when the chat will be deleted, with a button to delete it now. To make or join another group, they have to delete it first.
+- Someone who was removed no longer sees the chat or the members. They get the page for joining or making a group, which says between which two dates the chat will be deleted, with a button to delete it now. To make or join another group, they have to delete it first.
 
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.

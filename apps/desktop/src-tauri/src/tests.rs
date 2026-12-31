@@ -338,9 +338,11 @@ async fn inviting_and_joining() {
     let bob = b.with(|e| e.me());
     a.with(|e| e.set_verified(bob, true)).unwrap();
     assert!(home(&a).unwrap().people[1].checked);
+    let before = home(&a).unwrap().rolled;
     a.with(|e| e.remove(bob)).unwrap();
     let after = home(&a).unwrap();
     assert_eq!((after.invites.len(), after.cancelled), (0, 1));
+    assert_eq!(after.rolled, before + 1);
     a.with(|e| e.saw_cancelled()).unwrap();
     assert_eq!(home(&a).unwrap().cancelled, 0);
     a.send("just before").unwrap();

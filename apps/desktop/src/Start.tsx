@@ -6,14 +6,16 @@ import { day } from "./words";
 type Step = "start" | "sure" | "delete" | "join" | "joining";
 
 /** What someone sees while they are in no group, also after they were removed from one. */
-export function Start({ home, failed, done }: {
+export function Start({ home, failed, again, done }: {
   home: Home;
   failed: string;
-  /** They made a group or are in one, or what was left of the old one is gone. */
-  done: () => void;
+  /** They came from the settings to use an invite to the group that they are in. */
+  again: boolean;
+  /** They made a group or are in one, or what was left of the old one is gone. Or they went back. */
+  done: (joined?: boolean) => void;
 }) {
   const removed = home.group === "removed";
-  const [step, setStep] = useState<Step>("start");
+  const [step, setStep] = useState<Step>(again ? "join" : "start");
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -50,7 +52,7 @@ export function Start({ home, failed, done }: {
     joining.current = true;
     go("joining");
     try {
-      if (await join(text)) return done();
+      if (await join(text)) return done(true);
       setStep("join");
     } catch (why) {
       setStep("join");
@@ -73,8 +75,8 @@ export function Start({ home, failed, done }: {
             <h1>You were removed from the group</h1>
             <p className="soft">
               Its messages are hidden, and will be deleted from this PC
-              {home.deletes_at !== null && ` after ${day(home.deletes_at)}`}. If you are let back in before then, you get
-              them back.
+              {home.deletes_at !== null && ` between ${day(home.deletes_at)} and ${day(home.deletes_at + 7 * 86400)}`}. If you
+              are let back in before then, you get them back.
             </p>
           </>
         ) : (
@@ -140,7 +142,8 @@ export function Start({ home, failed, done }: {
     ),
     join: () => (
       <form onSubmit={(event) => void ask(event)}>
-        <h1>Join a group</h1>
+        <h1>{again ? "Use a new invite" : "Join a group"}</h1>
+        {again && <p className="soft">Ask someone in your group for one. If you were removed, this lets you back in.</p>}
         <label htmlFor="invite">Paste the invite your friend sent you.</label>
         <textarea
           id="invite"
@@ -162,7 +165,7 @@ export function Start({ home, failed, done }: {
         {!home.on_relay && <p className="soft">You are not connected to a relay yet, and joining needs one.</p>}
         <div className="row">
           <button className="main">Join</button>
-          <button type="button" className="plain" onClick={() => go("start")}>
+          <button type="button" className="plain" onClick={() => (again ? done() : go("start"))}>
             Back
           </button>
         </div>

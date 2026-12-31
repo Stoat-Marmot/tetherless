@@ -144,7 +144,7 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some(
-            "You were removed from the community. Its messages are deleted from this PC after 7 days."
+            "You were removed from the community. Its messages are deleted from this PC in 7 to 14 days."
                 .into(),
         ),
         Event::Deleted => Some("The messages of the community you were in are deleted.".into()),

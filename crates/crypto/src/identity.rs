@@ -13,6 +13,7 @@ use crate::{Error, group::package_hash};
 
 const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
 const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
+const ADDRESS_DOMAIN: &[u8] = b"tetherless/address/0\0";
 const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
 
 /// A person's or bot's private identity. Never printed or logged.
@@ -87,6 +88,16 @@ impl Identity {
         })
     }
 
+    /// Says where we can be reached, so that others can pass it on.
+    pub fn sign_address(&self, address: Address) -> Result<SignedAddress, Error> {
+        let signature = self.sign(&address.signing_bytes())?;
+        Ok(SignedAddress {
+            address,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
     /// Proves who is at this end of one particular connection.
     ///
     /// `channel` is a secret exported from that connection's TLS session, so the proof is useless
@@ -139,6 +150,39 @@ impl Rejoin {
     }
 }
 
+/// Where someone can be reached: always their relay-only endpoint, never an IP address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    pub endpoint: [u8; 32],
+    pub relay: String,
+    /// When they said so. Only the latest one counts.
+    pub since: u64,
+    /// The step they were at. Someone who does not have that step may not know who was removed in it,
+    /// so they are not to use this yet.
+    pub step: HeaderId,
+}
+
+impl Address {
+    fn signing_bytes(&self) -> Vec<u8> {
+        let address = postcard::to_allocvec(self).expect("addresses always encode");
+        [ADDRESS_DOMAIN, &address].concat()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedAddress {
+    pub address: Address,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl SignedAddress {
+    /// Whose it claims to be. Proven only by `Verifier::check_address`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+}
+
 /// Checks ML-DSA-44 signatures.
 pub struct Verifier(CryptoProvider);
 
@@ -149,6 +193,10 @@ impl Verifier {
 
     pub fn check_rejoin(&self, r: &Rejoin) -> bool {
         r.request.keys == package_hash(&r.key_package) && r.request.is_authentic(self)
+    }
+
+    pub fn check_address(&self, a: &SignedAddress) -> bool {
+        self.verify(&a.public_key, &a.address.signing_bytes(), &a.signature)
     }
 
     /// Returns who is at the other end. `side` is the end the proof should speak for.

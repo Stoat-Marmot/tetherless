@@ -3,11 +3,13 @@ import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, ty
 import { PassphraseSetting, type Way } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, note, change: open, done }: {
+export function SettingsPage({ home, note, change: open, again, done }: {
   home?: Home;
   /** What just happened to the passphrase. */
   note: string;
   change: (way: Way) => void;
+  /** They want to use a new invite to this group. */
+  again: () => void;
   done: () => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -113,7 +115,22 @@ export function SettingsPage({ home, note, change: open, done }: {
         <p>{home.problem}</p>
       ) : (
         // Not before the rest, which would push it away from under the mouse.
-        home && (settings || error) && <PassphraseSetting home={home} note={note} open={open} />
+        home && (settings || error) && (
+          <>
+            <PassphraseSetting home={home} note={note} open={open} />
+            <fieldset>
+              <legend>Can't reach anyone?</legend>
+              <div className="line">
+                <p>You may have been removed while your PC was off. A new invite to this group sorts it out.</p>
+                <div className="row">
+                  <button className="plain" onClick={again}>
+                    Use a new invite
+                  </button>
+                </div>
+              </div>
+            </fieldset>
+          </>
+        )
       )}
     </section>
   );
