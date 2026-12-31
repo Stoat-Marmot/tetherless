@@ -18,11 +18,12 @@ use tempfile::TempDir;
 use tetherless_client::{
     Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
 };
-use tetherless_core::{Change, Denied, Header, HeaderId, MemberId, SignedHeader};
+use tetherless_core::{Change, ChannelId, Denied, Header, HeaderId, MemberId, SignedHeader};
 use tetherless_crypto::{Address, Group, Invite, Mls, Newcomer, Payload, Rejoin, key_package};
 use tetherless_net::endpoint_id;
 use tetherless_store::{Marks, rusqlite::params};
 
+const GENERAL: ChannelId = ChannelId::GENERAL;
 const RELAY: &str = "https://relay.example/";
 const DAY: u64 = 24 * 60 * 60;
 
@@ -4252,12 +4253,12 @@ fn a_late_message_is_marked_until_it_is_seen() {
     let all = a.engine.messages().unwrap();
     assert_eq!([all[0].late, all[1].late], [true, false]);
     assert!(all[0].arrived >= all[0].sent + 2 * 60 * 60);
-    let late = a.engine.unseen_late().unwrap().unwrap();
+    let late = a.engine.unseen_late(GENERAL).unwrap().unwrap();
     let number = all[0].number;
     assert_eq!((late.count, late.first, late.last), (1, number, number));
     let mut a = a.restart();
-    a.engine.saw_late(number).unwrap();
-    assert_eq!(a.engine.unseen_late().unwrap(), None);
+    a.engine.saw_late(GENERAL, number).unwrap();
+    assert_eq!(a.engine.unseen_late(GENERAL).unwrap(), None);
     assert!(
         a.engine.messages().unwrap()[0].late,
         "still explains itself"
@@ -4268,7 +4269,7 @@ fn a_late_message_is_marked_until_it_is_seen() {
 fn news(p: &Peer, than: Option<i64>) -> Option<(String, String, u64)> {
     let all = p.engine.messages().unwrap();
     let text = |n: i64| all.iter().find(|m| m.number == n).unwrap().text.clone();
-    let new = p.engine.news(than).unwrap()?;
+    let new = p.engine.news(GENERAL, than).unwrap()?;
     Some((text(new.first), text(new.last), new.below))
 }
 
@@ -4291,7 +4292,7 @@ fn what_is_new_goes_by_when_it_arrived() {
     };
     let one = number(&a, "one");
     assert_eq!(news(&a, Some(one)).unwrap().2, 1, "mine does not count");
-    assert_eq!(a.engine.news(None).unwrap().unwrap().count, 2);
+    assert_eq!(a.engine.news(GENERAL, None).unwrap().unwrap().count, 2);
 
     // It goes above the rest, has a notice of its own, and must not hide the others.
     a.engine.clock_offset += 60 * 60;
@@ -4299,16 +4300,16 @@ fn what_is_new_goes_by_when_it_arrived() {
     assert_eq!(a.texts()[0], "written early");
     assert_eq!(news(&a, None), Some(("one".into(), "two".into(), 0)));
     let late = number(&a, "written early");
-    a.engine.read_up_to(one).unwrap();
+    a.engine.read_up_to(GENERAL, one).unwrap();
     assert_eq!(news(&a, None), Some(("two".into(), "two".into(), 0)));
-    a.engine.read_up_to(late).unwrap();
+    a.engine.read_up_to(GENERAL, late).unwrap();
     assert_eq!(news(&a, None), None);
-    assert!(a.engine.unseen_late().unwrap().is_some());
+    assert!(a.engine.unseen_late(GENERAL).unwrap().is_some());
 
     // Neither an old answer nor a wrong one changes that.
-    a.engine.read_up_to(one).unwrap();
+    a.engine.read_up_to(GENERAL, one).unwrap();
     assert_eq!(news(&a, None), None);
-    a.engine.read_up_to(i64::MAX).unwrap();
+    a.engine.read_up_to(GENERAL, i64::MAX).unwrap();
     let mut a = a.restart();
     assert_eq!(news(&a, None), None, "it was saved");
     a.engine.clock_offset = 2 * 60 * 60;
@@ -4338,16 +4339,18 @@ fn a_message_that_moves_up_is_late_and_not_new() {
         }
         c.say("read");
         give(&c, &mut a);
-        a.engine.read_up_to(i64::MAX).unwrap();
+        a.engine.read_up_to(GENERAL, i64::MAX).unwrap();
         for p in [&mut a, &mut b, &mut c] {
             p.engine.clock_offset += 60 * 60;
         }
         let ahead = b.engine.now() + 10 * DAY;
-        b.engine.send_strange("wrong", ahead, altered).unwrap();
+        b.engine
+            .send_strange(GENERAL, "wrong", ahead, altered)
+            .unwrap();
         give(&b, &mut a);
         assert_eq!(news(&a, None).unwrap().0, "wrong", "nobody knows yet");
         if read {
-            a.engine.read_up_to(i64::MAX).unwrap();
+            a.engine.read_up_to(GENERAL, i64::MAX).unwrap();
         }
         give(&b, &mut c);
         c.say("honest");
@@ -4356,7 +4359,7 @@ fn a_message_that_moves_up_is_late_and_not_new() {
         let honest = Some(("honest".into(), "honest".into(), 0));
         assert_eq!(news(&a, None), honest);
         // They are told, but not about something they had read.
-        assert_eq!(a.engine.unseen_late().unwrap().is_some(), !read);
+        assert_eq!(a.engine.unseen_late(GENERAL).unwrap().is_some(), !read);
         let all = a.engine.messages().unwrap();
         let late: Vec<_> = all.iter().filter(|m| m.late).map(|m| &m.text).collect();
         assert_eq!(late, ["wrong"], "and it explains itself");
@@ -4492,13 +4495,13 @@ fn many_late_messages_are_dealt_with_at_once() {
     b.engine.clock_offset = 180;
     give(&a, &mut b);
     let all = b.engine.messages().unwrap();
-    let late = b.engine.unseen_late().unwrap().unwrap();
+    let late = b.engine.unseen_late(GENERAL).unwrap().unwrap();
     assert_eq!((late.count, late.first), (5, all[0].number));
     // Another comes just before they press the button, so nobody has been told about it.
     a.say("one more");
     give(&a, &mut b);
-    b.engine.saw_late(late.last).unwrap();
-    let left = b.engine.unseen_late().unwrap().unwrap();
+    b.engine.saw_late(GENERAL, late.last).unwrap();
+    let left = b.engine.unseen_late(GENERAL).unwrap().unwrap();
     assert_eq!(left.count, 1);
     assert_ne!(left.first, late.last);
 }
@@ -4846,7 +4849,7 @@ fn step_from_a_newer_app(by: &Peer, parent: HeaderId, payload: &[u8]) -> (Header
     let known = Header::child(parent, by.id(), vec![], Payload::hash(payload));
     let known = postcard::to_allocvec(&known).unwrap();
     let header = [
-        &[2],
+        &[3],
         &known[1..known.len() - 33],
         &[1, 99, 5],
         &known[known.len() - 32..],
@@ -5151,7 +5154,7 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let mut b = Peer::new(2);
     a.engine.create_community().unwrap();
     let mut invite = a.engine.create_invite().unwrap();
-    let header = [&[2, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
+    let header = [&[3, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
     let signed = [b"tetherless/header/0\0", &header[..]].concat();
     invite.community = HeaderId(sha2::Sha256::digest(&signed).into());
     let signature = a.signer().sign(&signed).unwrap();
@@ -5246,7 +5249,11 @@ fn as_in_format_2(profile: &std::path::Path) {
         .unwrap();
     }
     db.execute_batch(
-        "ALTER TABLE messages DROP COLUMN partly; DROP TABLE later_steps; PRAGMA user_version = 2;",
+        "DROP INDEX messages_by_place; DROP INDEX messages_newest; DROP INDEX messages_late;
+         DROP INDEX messages_by_channel; DROP TABLE channels; DROP TABLE later_steps;
+         ALTER TABLE messages DROP COLUMN channel; ALTER TABLE messages DROP COLUMN more;
+         ALTER TABLE messages DROP COLUMN partly; ALTER TABLE follows DROP COLUMN channel;
+         PRAGMA user_version = 2;",
     )
     .unwrap();
 }
@@ -5275,6 +5282,490 @@ fn a_profile_from_the_version_before_is_brought_up_to_date() {
     sync(&mut [&mut a, &mut b, &mut d, &mut e]);
     assert_together(&[&a, &b, &d, &e]);
     assert_eq!((b.texts(), d.texts()), (a.texts(), a.texts()));
+}
+
+// Channels
+
+/// What each channel is called, with what is in it.
+fn channels(p: &Peer) -> Vec<(String, Vec<String>)> {
+    let channels = p.engine.channels().iter();
+    let texts = |id| p.engine.messages_in(id).unwrap().into_iter();
+    channels
+        .map(|c| (c.name.clone(), texts(c.id).map(|m| m.text).collect()))
+        .collect()
+}
+
+fn names(p: &Peer) -> Vec<String> {
+    channels(p).into_iter().map(|(name, _)| name).collect()
+}
+
+fn say_in(p: &mut Peer, channel: ChannelId, text: &str) {
+    p.engine.send_to(channel, text, Instant::now()).unwrap();
+}
+
+#[test]
+fn each_channel_has_its_own_messages_and_its_own_new_ones() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.say("hello");
+    let plans = b.engine.make_channel(" plans ").unwrap();
+    say_in(&mut b, plans, "one");
+    say_in(&mut b, plans, "two");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    say_in(&mut d, plans, "three");
+    d.say("hi");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let text = |all: &[&str]| all.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    for p in [&a, &b, &c, &d] {
+        assert_eq!(
+            channels(p),
+            [
+                ("general".to_string(), text(&["hello", "hi"])),
+                ("plans".to_string(), text(&["one", "two", "three"])),
+            ]
+        );
+    }
+    let events = c.engine.take_events().into_iter();
+    let told: Vec<_> = events
+        .filter_map(|e| match e {
+            Event::Message(m) => Some((m.channel == plans, m.text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 5);
+    assert!(told.contains(&(true, "three".into())) && told.contains(&(false, "hi".into())));
+
+    let count = |p: &Peer, channel| p.engine.news(channel, None).unwrap().map_or(0, |n| n.count);
+    assert_eq!((count(&c, GENERAL), count(&c, plans)), (2, 3));
+    let second = c.engine.messages_in(plans).unwrap()[1].number;
+    c.engine.read_up_to(plans, second).unwrap();
+    let mut c = c.restart();
+    assert_eq!((count(&c, GENERAL), count(&c, plans)), (2, 1));
+    c.engine.read_up_to(GENERAL, i64::MAX).unwrap();
+    assert_eq!((count(&c, GENERAL), count(&c, plans)), (0, 1));
+    // Someone writes to one channel while offline. The other one has nothing late in it.
+    c.engine.set_address([3; 32], RELAY.into()).unwrap();
+    c.engine.clock_offset = 10;
+    say_in(&mut c, plans, "from the train");
+    d.engine.clock_offset = 600;
+    say_in(&mut d, plans, "later");
+    d.engine.clock_offset = 1200;
+    give(&c, &mut d);
+    assert_eq!(d.engine.unseen_late(plans).unwrap().unwrap().count, 1);
+    assert_eq!(d.engine.unseen_late(GENERAL).unwrap(), None);
+    d.engine.saw_late(GENERAL, i64::MAX).unwrap();
+    assert!(d.engine.unseen_late(plans).unwrap().is_some());
+    d.engine.saw_late(plans, i64::MAX).unwrap();
+    assert_eq!(d.engine.unseen_late(plans).unwrap(), None);
+}
+
+/// The ticks, sending again and `/stats` go by how a saved message starts, which is different here.
+#[test]
+fn messages_in_a_channel_are_confirmed_and_sent_again_like_any_other() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let before = a.engine.post_ids().unwrap();
+    say_in(&mut a, plans, "hello");
+    let post = *a
+        .engine
+        .post_ids()
+        .unwrap()
+        .difference(&before)
+        .next()
+        .unwrap();
+    assert_eq!(a.engine.unconfirmed_posts().unwrap(), [post]);
+    let state = |p: &Peer| {
+        let all = p.engine.messages_in(plans).unwrap();
+        (all[0].held, all[0].carried)
+    };
+    assert_eq!(state(&a), (false, true));
+    a.confirmed(post);
+    assert_eq!((state(&a).0, a.counts().0), (true, 0));
+    assert!(a.engine.unconfirmed_posts().unwrap().is_empty());
+    // So that what he writes goes below it, even in the same second.
+    give(&a, &mut b);
+
+    // Alice removes Dave while Bob, a lower admin, adds Eve and writes. His side loses.
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    say_in(&mut b, plans, "on the losing side");
+    give(&b, &mut e);
+    let post = b.engine.unconfirmed_posts().unwrap()[0];
+    b.confirmed(post);
+    a.engine.remove(d.id()).unwrap();
+    heal(&mut [&mut a, &mut b, &mut c], 240);
+    let last = |p: &Peer| p.engine.messages_in(plans).unwrap().pop().unwrap();
+    assert!(!last(&b).held, "whoever confirmed it was on that side too");
+    assert_eq!(
+        c.engine.messages_in(plans).unwrap().len(),
+        2,
+        "sent again once"
+    );
+    assert_eq!(last(&c).text, "on the losing side");
+}
+
+#[test]
+fn only_the_owner_and_admins_change_channels() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = b.engine.make_channel("plans").unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let denied = |r: Result<(), Error>| assert!(matches!(r, Err(Error::Denied(_))), "{r:?}");
+    denied(d.engine.make_channel("mine").map(|_| ()));
+    denied(d.engine.rename_channel(plans, "mine"));
+    denied(d.engine.delete_channel(plans));
+    for name in ["", "  ", "a\nb", "\u{202e}snalp", &"x".repeat(33)] {
+        denied(a.engine.make_channel(name).map(|_| ()));
+    }
+    denied(a.engine.delete_channel(GENERAL));
+    for name in ["Plans", "general"] {
+        let taken = a.engine.make_channel(name);
+        assert!(matches!(taken, Err(Error::NameTaken)));
+    }
+    let taken = a.engine.rename_channel(GENERAL, "plans");
+    assert!(matches!(taken, Err(Error::NameTaken)));
+    // The app draws a # itself.
+    let taken = a.engine.make_channel(" ##general ");
+    assert!(matches!(taken, Err(Error::NameTaken)));
+    c.engine.rename_channel(plans, "Plans").unwrap();
+    a.engine.rename_channel(GENERAL, "lobby").unwrap();
+    heal(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+    assert_together(&[&a, &b, &c, &d]);
+    // They did it at once, so Carol's is done again after hers.
+    assert_eq!(names(&d), ["lobby", "Plans"]);
+}
+
+/// The owner's change wins, whoever hears of it first. What an admin did elsewhere is not lost.
+#[test]
+fn channels_changed_on_both_sides_of_a_split() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    let games = a.engine.make_channel("games").unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    b.engine.rename_channel(plans, "bobs").unwrap();
+    let films = b.engine.make_channel("films").unwrap();
+    say_in(&mut b, films, "in films");
+    b.engine.delete_channel(games).unwrap();
+    a.engine.rename_channel(plans, "alices").unwrap();
+    give(&a, &mut c);
+    give(&b, &mut c);
+    give(&a, &mut d);
+    assert_eq!(names(&c), ["general", "alices", "games"]);
+    // For now there is no such channel, so nobody is told of what is in it.
+    say_in(&mut d, plans, "still here");
+    let events = d.engine.take_events().into_iter();
+    let shown = events.filter(|e| matches!(e, Event::Message(_)));
+    assert_eq!(shown.count(), 0);
+    heal(&mut [&mut a, &mut b, &mut c, &mut d], 240);
+    assert!(!b.engine.needs_repair().unwrap());
+    assert_together(&[&a, &b, &c, &d]);
+    for p in [&a, &b, &c, &d] {
+        assert_eq!(names(p), ["general", "alices", "films"]);
+        assert_eq!(p.engine.messages_in(films).unwrap().len(), 1);
+        let deleted = p.engine.deleted_channels().unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!((deleted[0].id, &*deleted[0].name), (games, "games"));
+    }
+}
+
+#[test]
+fn a_deleted_channel_can_come_back_for_a_week() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    say_in(&mut d, plans, "secret plan");
+    d.say("in general");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    c.engine.read_up_to(plans, i64::MAX).unwrap();
+    let start = a.engine.now();
+    b.engine.delete_channel(plans).unwrap();
+    d.engine.take_events();
+    // Carol has not heard of it yet.
+    say_in(&mut c, plans, "me too");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let events = d.engine.take_events();
+    let shown = events.iter().any(|e| matches!(e, Event::Message(_)));
+    assert!(!shown, "told about a message in a deleted channel");
+    for p in [&mut a, &mut b, &mut c, &mut d] {
+        assert_eq!(names(p), ["general"]);
+        assert!(p.engine.has_something_to_delete());
+        let deleted = p.engine.deleted_channels().unwrap();
+        assert_eq!((deleted.len(), &*deleted[0].name), (1, "plans"));
+        assert!(deleted[0].until.abs_diff(start + 7 * DAY) < 60);
+        let sent = p.engine.send_to(plans, "hello?", Instant::now());
+        assert!(matches!(sent, Err(Error::NoChannel)));
+    }
+    let denied = d.engine.restore_channel(plans);
+    assert!(matches!(denied, Err(Error::Denied(_))));
+    // Someone took its name.
+    let other = a.engine.make_channel("Plans").unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let taken = a.engine.restore_channel(plans);
+    assert!(matches!(taken, Err(Error::NameTaken)));
+    a.engine.delete_channel(other).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+
+    for p in [&mut a, &mut b, &mut c, &mut d] {
+        p.engine.clock_offset = 7 * DAY - 60;
+        p.engine.expire().unwrap();
+        p.engine.delete_when_due(true).unwrap();
+    }
+    c.engine.restore_channel(plans).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    for p in [&a, &b, &c, &d] {
+        assert_eq!(names(p), ["general", "plans"]);
+        let texts = p.engine.messages_in(plans).unwrap();
+        assert_eq!(texts.len(), 2, "with its messages");
+        assert!(matches!(p.engine.deleted_channels().unwrap().as_slice(), [c] if c.id == other));
+    }
+    assert_eq!(c.engine.news(plans, None).unwrap(), None, "still read");
+    let again = c.engine.restore_channel(plans);
+    assert!(matches!(again, Err(Error::NoChannel)));
+}
+
+#[test]
+fn a_deleted_channels_messages_are_gone_after_a_week() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    let games = a.engine.make_channel("games").unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    say_in(&mut a, plans, "secret plan one");
+    a.say("in general");
+    say_in(&mut a, games, "in games");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    say_in(&mut b, plans, "secret plan two");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    a.engine.read_up_to(plans, i64::MAX).unwrap();
+    // Something that only a newer app can show, with its label.
+    let label = Some((
+        [9u8; 16],
+        5u64,
+        None::<u64>,
+        Vec::<[u8; 32]>::new(),
+        "secret poll",
+    ));
+    let mut poll = vec![1u8, 60];
+    poll.extend(postcard::to_allocvec(&(label, plans.0, 1u8)).unwrap());
+    let poll = b.craft_bytes(&poll);
+    a.engine.receive(poll).unwrap();
+    assert_eq!(a.engine.messages_in(plans).unwrap().len(), 3);
+    a.engine.delete_channel(plans).unwrap();
+
+    a.engine.clock_offset = 7 * DAY + 60;
+    a.engine.delete_when_due(false).unwrap();
+    assert_eq!(a.engine.deleted_channels().unwrap().len(), 1, "not heard");
+    a.engine.take_events();
+    a.engine.delete_when_due(true).unwrap();
+    assert!(a.engine.take_events().contains(&Event::MembersChanged));
+    assert!(a.engine.deleted_channels().unwrap().is_empty());
+    assert!(!a.engine.has_something_to_delete());
+    assert!(a.engine.needs_update_for().unwrap().is_empty());
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let left = "SELECT (SELECT count(*) FROM sent WHERE instr(message, CAST('secret' AS BLOB)))
+                     + (SELECT count(*) FROM messages WHERE instr(text, 'secret'))
+                     + (SELECT count(*) FROM posts WHERE newer NOT NULL)
+                     + (SELECT count(*) FROM meta WHERE name LIKE 'read:%')";
+    assert_eq!(count(left), 0);
+    let kept = "SELECT count(*) FROM sent WHERE instr(message, CAST('in g' AS BLOB))";
+    assert_eq!(count(kept), 2, "the other channels");
+    drop(db);
+    assert_eq!(names(&a), ["general", "games"]);
+    assert_eq!(a.texts(), ["in general"]);
+
+    // Someone who was away for long still has it, and brings it back.
+    let gone = a.engine.restore_channel(plans);
+    assert!(matches!(gone, Err(Error::NoChannel)));
+    let have = b.engine.step_ids().unwrap();
+    for step in a.engine.steps_missing_from(&have).unwrap() {
+        b.engine.receive(step).unwrap();
+    }
+    b.engine.restore_channel(plans).unwrap();
+    give_steps(&b, &mut a);
+    assert_eq!(names(&a), ["general", "games", "plans"]);
+    assert!(a.engine.messages_in(plans).unwrap().is_empty());
+    assert_eq!(b.engine.messages_in(plans).unwrap().len(), 2);
+}
+
+/// Otherwise a wrong clock would keep them for years.
+#[test]
+fn a_clock_that_was_ahead_does_not_keep_a_deleted_channel() {
+    let [mut a, ..] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    say_in(&mut a, plans, "hello");
+    a.engine.clock_offset = 900 * DAY;
+    a.engine.delete_channel(plans).unwrap();
+    a.engine.clock_offset = 0;
+    a.engine.expire().unwrap();
+    a.engine.clock_offset = DAY + 60;
+    a.engine.expire().unwrap();
+    for (days, left) in [(7, 1), (9, 0)] {
+        a.engine.clock_offset = days * DAY;
+        a.engine.expire().unwrap();
+        a.engine.delete_when_due(true).unwrap();
+        assert_eq!(a.engine.messages_in(plans).unwrap().len(), left);
+    }
+}
+
+/// Someone new sees what is there now, not what was deleted long before they came.
+#[test]
+fn someone_new_does_not_see_channels_from_before() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let old = a.engine.make_channel("old").unwrap();
+    say_in(&mut a, old, "before");
+    a.engine.delete_channel(old).unwrap();
+    let plans = a.engine.make_channel("plans").unwrap();
+    say_in(&mut a, plans, "before too");
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    say_in(&mut a, plans, "after");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    assert!(e.engine.deleted_channels().unwrap().is_empty());
+    let text = |t: &str| vec![t.to_string()];
+    let expected = [
+        ("general".to_string(), vec![]),
+        ("plans".into(), text("after")),
+    ];
+    assert_eq!(channels(&e), expected);
+}
+
+/// The next version can answer and name people. What this one gets of that must not be lost.
+#[test]
+fn what_a_message_answers_and_names_is_kept_for_the_next_version() {
+    let [mut a, mut b, ..] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    say_in(&mut a, plans, "who is coming?");
+    give(&a, &mut b);
+    b.engine
+        .send_with_more(plans, "Alice?", vec![a.id()])
+        .unwrap();
+    let sent = b.engine.take_outbox();
+    for item in sent {
+        a.engine.receive(item).unwrap();
+    }
+    let all = a.engine.messages_in(plans).unwrap();
+    assert_eq!((&*all[1].text, all[1].partly), ("Alice?", true));
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let find = "SELECT more FROM messages WHERE text = 'Alice?'";
+    let more: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+    let find = "SELECT tag FROM messages WHERE text = 'who is coming?'";
+    let tag: [u8; 32] = db.query_row(find, [], |r| r.get(0)).unwrap();
+    let (answers, names): (Option<[u8; 32]>, Vec<MemberId>) = postcard::from_bytes(&more).unwrap();
+    assert_eq!((answers, names), (Some(tag), vec![a.id()]));
+}
+
+/// What someone wrote in a channel, as an app that did not know channels saved it.
+#[test]
+fn an_update_puts_messages_in_the_right_channel() {
+    let [mut a, mut b, ..] = four();
+    a.say("one");
+    let plans = a.engine.make_channel("plans").unwrap();
+    give(&a, &mut b);
+    let before = b.engine.post_ids().unwrap();
+    say_in(&mut b, plans, "two");
+    let post = *b
+        .engine
+        .post_ids()
+        .unwrap()
+        .difference(&before)
+        .next()
+        .unwrap();
+    give(&b, &mut a);
+    a.say("three");
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let find = "SELECT message FROM sent WHERE post = ?1";
+    let plain: Vec<u8> = db.query_row(find, [post.0], |r| r.get(0)).unwrap();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    // It shows only the label, in the only place it has.
+    db.execute(
+        "UPDATE posts SET newer = ?2 WHERE id = ?1",
+        params![post.0, plain],
+    )
+    .unwrap();
+    // The channel was not part of its tag.
+    let (_, rest) = postcard::take_from_bytes::<Label>(&plain[3..]).unwrap();
+    let old = sha2::Sha256::new_with_prefix(b"tetherless/message/0\0")
+        .chain_update(b.id().0)
+        .chain_update(&plain[3..plain.len() - rest.len()])
+        .finalize();
+    db.execute(
+        "UPDATE messages SET partly = 1, channel = zeroblob(16), tag = ?1 WHERE text = 'two'",
+        params![&old[..]],
+    )
+    .unwrap();
+    drop(db);
+    let a = a.restart();
+    assert_eq!(a.texts(), ["one", "three"]);
+    let two = a.engine.messages_in(plans).unwrap();
+    assert_eq!((two.len(), &*two[0].text, two[0].partly), (1, "two", false));
+    assert!(a.engine.needs_update_for().unwrap().is_empty());
+}
+
+/// The ID stands for where a message was said. An altered app cannot show one message in different
+/// channels to different people.
+#[test]
+fn a_message_cannot_be_in_two_channels() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    let games = a.engine.make_channel("games").unwrap();
+    for p in [&mut b, &mut c, &mut d] {
+        give(&a, p);
+    }
+    let before = b.engine.post_ids().unwrap();
+    say_in(&mut b, plans, "hello");
+    let post = *b
+        .engine
+        .post_ids()
+        .unwrap()
+        .difference(&before)
+        .next()
+        .unwrap();
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let find = "SELECT message FROM sent WHERE post = ?1";
+    let plain: Vec<u8> = db.query_row(find, [post.0], |r| r.get(0)).unwrap();
+    drop(db);
+    let at = plain.windows(16).position(|w| w == plans.0).unwrap();
+    let mut moved = plain.clone();
+    moved[at..at + 16].copy_from_slice(&games.0);
+    c.engine.receive(b.craft_bytes(&moved)).unwrap();
+    assert!(c.engine.messages_in(games).unwrap().is_empty());
+    c.engine.receive(b.craft_bytes(&plain)).unwrap();
+    assert_eq!(c.engine.messages_in(plans).unwrap().len(), 1, "control");
+
+    // The same text as the old kind of message, which is always in the first channel. They are two
+    // messages for everyone, whichever comes first.
+    let (text, _) = postcard::take_from_bytes::<Label>(&plain[3..]).unwrap();
+    let first = [vec![1u8, 0], postcard::to_allocvec(&text).unwrap()].concat();
+    let (plain, first) = (b.craft_bytes(&plain), b.craft_bytes(&first));
+    c.engine.receive(first.clone()).unwrap();
+    d.engine.receive(first).unwrap();
+    d.engine.receive(plain).unwrap();
+    for p in [&c, &d] {
+        assert_eq!(p.texts(), ["hello"]);
+        assert_eq!(p.engine.messages_in(plans).unwrap().len(), 1);
+    }
+}
+
+/// What each message has for apps that do not know its kind.
+type Label = ([u8; 16], u64, Option<u64>, Vec<[u8; 32]>, String);
+
+/// Each costs one small message, and has to be deleted again later.
+#[test]
+fn one_member_cannot_make_up_channels_without_end() {
+    let [mut a, mut b, mut c, _d] = four();
+    let mut write_in = |by: &mut Peer, n: u8| {
+        let label: Label = ([n; 16], 5, None, Vec::new(), "x".into());
+        // A kind that we do not know, so nothing else about it is checked.
+        let rest = postcard::to_allocvec(&(Some(label), [n; 16])).unwrap();
+        let post = by.craft_bytes(&[vec![1u8, 60], rest].concat());
+        a.engine.receive(post).unwrap();
+        a.engine.every_channel().unwrap().len()
+    };
+    let most = (1..=60).map(|n| write_in(&mut b, n)).max().unwrap();
+    assert_eq!(most, 51, "with the first one");
+    assert_eq!(write_in(&mut c, 100), 52, "the others still can");
+    a.engine.clock_offset = 8 * DAY;
+    a.engine.delete_when_due(true).unwrap();
+    assert_eq!(a.engine.every_channel().unwrap(), [ChannelId::GENERAL]);
 }
 
 /// Signs a step as an altered app would, without following it.

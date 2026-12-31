@@ -1,5 +1,7 @@
 //! Real data for the fuzz targets to damage. Random bytes alone rarely get past the first check.
 
+use std::time::Instant;
+
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Item, Marks};
 use tetherless_crypto::Side;
@@ -73,6 +75,15 @@ impl Community {
         owner.send("before").unwrap();
         owner.remove(gone.me()).unwrap();
         owner.send("after").unwrap();
+        // One channel that is there, and one that was deleted.
+        let [plans, old] = ["plans", "old"].map(|name| owner.make_channel(name).unwrap());
+        owner.rename_channel(plans, "games").unwrap();
+        for channel in [plans, old] {
+            owner
+                .send_to(channel, "in a channel", Instant::now())
+                .unwrap();
+        }
+        owner.delete_channel(old).unwrap();
         // A step that holds a request to be added back.
         let asked = admin.identity();
         let asked = asked.sign_rejoin(owner.log_tip().unwrap(), packages[1].clone());

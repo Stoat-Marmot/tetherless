@@ -87,7 +87,7 @@ fn a_planted_wal_file_is_refused() {
 /// version that made it must still be able to use it.
 #[test]
 fn a_profile_from_another_version_is_left_alone() {
-    for (format, old) in [(0, true), (1, true), (5, false)] {
+    for (format, old) in [(0, true), (1, true), (6, false)] {
         let dir = tempfile::tempdir().unwrap();
         let db = tetherless_store::open(dir.path(), None).unwrap();
         db.pragma_update(None, "user_version", format).unwrap();

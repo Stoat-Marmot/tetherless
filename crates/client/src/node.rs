@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tetherless_core::{HeaderId, MemberId};
+use tetherless_core::{ChannelId, HeaderId, MemberId, Rank};
 use tetherless_crypto::{ConnectionProof, Invite, InviteSecret, Newcomer, Side};
 use tetherless_net::{Link, Monitor, Net, Reader, Refusal, Relays, Writer};
 use tokio::{
@@ -407,7 +407,7 @@ impl Node {
 
     /// Whether a relay is connected to us right now. `Engine::is_online` stays true once it was.
     pub fn on_relay(&self) -> bool {
-        self.inner.net().on_relay()
+        self.inner.on_relay()
     }
 
     /// Whether `Event::CleanupFailed` still holds.
@@ -428,9 +428,14 @@ impl Node {
 
     /// Sends a message. The time it takes to be confirmed counts from now, even if the engine is
     /// busy with something else first.
-    pub fn send(&self, text: &str) -> Result<(), Error> {
+    pub fn send_to(&self, channel: ChannelId, text: &str) -> Result<(), Error> {
         let started = Instant::now();
-        self.with(|e| e.send_since(text, started))
+        self.with(|e| e.send_to(channel, text, started))
+    }
+
+    /// Sends to the first channel.
+    pub fn send(&self, text: &str) -> Result<(), Error> {
+        self.send_to(ChannelId::GENERAL, text)
     }
 
     pub fn stats(&self) -> Stats {
@@ -470,6 +475,12 @@ impl Inner {
     fn net(&self) -> Net {
         let nets = lock(&self.nets);
         nets.last().expect("there is always one").clone()
+    }
+
+    /// Whether a relay is connected to any of our addresses. After a removal, the latest one takes a
+    /// moment to connect, and until then the one before it still works.
+    fn on_relay(&self) -> bool {
+        lock(&self.nets).iter().any(Net::on_relay)
     }
 
     /// Sends new items to every connected peer who may have them. `from` is an item that has just
@@ -1220,14 +1231,23 @@ impl CatchUp {
         told.map(|p| p.member).collect()
     }
 
-    /// Whether someone who was removed has now heard from anyone still in the group, for
-    /// `Engine::delete_when_due`. Nothing while that may still come.
+    /// Whether someone who was removed has now heard from anyone in the group, for
+    /// `Engine::delete_when_due`. Someone with a deleted channel has to hear from the owner or an
+    /// admin, since others may not know either that it was brought back. Nothing while that may
+    /// still come.
     fn heard(&self, done: bool, engine: &Engine, links: &Links) -> Option<bool> {
-        if !engine.is_removed() {
+        if !engine.has_something_to_delete() {
             return None;
         }
         let told = Self::told(links);
-        if done && told.iter().any(|m| engine.is_member(*m)) {
+        let roster = engine.roster();
+        let knows = |m: &MemberId| match engine.is_removed() {
+            true => engine.is_member(*m),
+            false => *m != engine.me() && roster.is_some_and(|r| r.rank(*m) != Rank::NONE),
+        };
+        // If there is no other, only we could have brought it back.
+        let alone = !engine.is_removed() && !roster.is_some_and(|r| r.members().iter().any(knows));
+        if done && (alone || told.iter().any(knows)) {
             return Some(true);
         }
         let awake = self.looked?.duration_since(self.awake_since?);
@@ -1248,7 +1268,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
 
         // Everyone who asked in the last quarter second joins in one step.
         let (ready, heard) = {
-            let on_relay = inner.net().on_relay();
+            let on_relay = inner.on_relay();
             let engine = lock_engine(&inner.engine);
             let links = lock(&inner.links);
             let ready = catch_up.is_done(Instant::now(), on_relay, &engine, &links);
@@ -1649,6 +1669,51 @@ mod tests {
         assert!(!changes(me, PostId([1; 32])), "no such post");
         assert!(changes(me, post), "the first");
         assert!(!changes(me, post), "said already");
+    }
+
+    /// Others who were away may not know either that it was brought back.
+    #[test]
+    fn a_deleted_channel_goes_only_after_hearing_from_someone_who_would_know() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let mut engines = dirs.each_ref().map(|dir| {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+            let relay = "https://relay.example/".into();
+            engine.set_address([1; 32], relay).unwrap();
+            engine
+        });
+        let [a, b, c] = &mut engines;
+        a.create_community().unwrap();
+        for joiner in [&mut *b, &mut *c] {
+            let invite = a.create_invite().unwrap();
+            let package = joiner.start_join(&invite).unwrap();
+            let asked = a.check_join(joiner.me(), &invite.secret, &package);
+            a.admit(vec![asked.unwrap()]).unwrap();
+        }
+        let channel = a.make_channel("plans").unwrap();
+        for joiner in [&mut *b, &mut *c] {
+            for step in a.steps_missing_from(&BTreeSet::new()).unwrap() {
+                joiner.receive(step).unwrap();
+            }
+        }
+        a.delete_channel(channel).unwrap();
+        for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+            b.receive(step).unwrap();
+        }
+        let heard = |engine: &Engine, from: &[MemberId]| {
+            let links = from.iter().enumerate().map(|(n, member)| {
+                let peer = Peer::new(*member, mpsc::unbounded_channel().0);
+                peer.told_steps.store(true, Ordering::Relaxed);
+                (n as u64, peer)
+            });
+            CatchUp::default().heard(true, engine, &links.collect())
+        };
+        assert_eq!(heard(b, &[c.me()]), None, "only an ordinary member");
+        assert_eq!(heard(b, &[c.me(), a.me()]), Some(true));
+        assert_eq!(heard(a, &[]), Some(true), "nobody else could");
+        a.set_admins(vec![c.me()]).unwrap();
+        assert_eq!(heard(a, &[b.me()]), None);
+        assert_eq!(heard(a, &[c.me()]), Some(true));
     }
 
     /// They may have been let back in while the app was closed or the PC asleep.

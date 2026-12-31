@@ -9,7 +9,7 @@ use tetherless_fuzz::{Community, damage};
 
 static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| Community::new().steps);
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: LazyLock::force(&REAL), |data: &[u8]| {
     let bytes = damage(data, &REAL);
     if let Some(header) = SignedHeader::decode(&bytes) {
         // Two encodings of one step would give it two IDs.

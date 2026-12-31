@@ -41,6 +41,8 @@ for target in $targets; do
     (
         # The memory and time limits are part of the test. `engine` has its own time limit, since it
         # also has slow work to do between tries.
+        # The others build their example group before the clock starts, with `init`. That alone can
+        # take over 10 seconds on a busy machine.
         limit=10
         if [ "$target" = engine ]; then limit=60; fi
         if cargo "+$toolchain" fuzz run ${FUZZ_FLAGS:-} "$target" -- -max_total_time="$seconds" \

@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -12,7 +13,7 @@ use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
 use tetherless_client::{Engine, Item, Marks, Needs, Node, Profile, show::short};
-use tetherless_core::Header;
+use tetherless_core::{ChannelId, Header};
 use tetherless_crypto::{Invite, Payload};
 use tetherless_net::Relays;
 use tokio::{
@@ -32,10 +33,11 @@ use crate::view::{
     PAGE, State, home,
 };
 
+const GENERAL: ChannelId = ChannelId::GENERAL;
 const SHORT: Duration = Duration::from_millis(500);
 
 fn chat(node: &Node, around: Option<i64>) -> Result<Chat, tetherless_client::Error> {
-    crate::view::chat(node, around, 0)
+    crate::view::chat(node, GENERAL, around, 0)
 }
 
 async fn open(dir: &TempDir, relays: &RelayMap) -> Node {
@@ -129,7 +131,7 @@ async fn two_windows_chat() {
         (new(&b, None).unwrap().0.as_str(), below),
         ("one\ntwo\t3", 0)
     );
-    b.with(|e| e.read_up_to(last)).unwrap();
+    b.with(|e| e.read_up_to(GENERAL, last)).unwrap();
     assert_eq!(new(&b, None), None);
     assert_eq!(chat(&b, None).unwrap().read, last);
 
@@ -231,12 +233,12 @@ async fn new_messages_beyond_what_is_loaded_are_counted() {
     assert_eq!(shown.news.unwrap().below, 4);
 
     // The window has read some, and that could not be saved.
-    let ahead = crate::view::chat(&a, Some(first), first + 1).unwrap();
+    let ahead = crate::view::chat(&a, ChannelId::GENERAL, Some(first), first + 1).unwrap();
     assert_eq!(
         (ahead.read, ahead.news.unwrap().first),
         (first + 1, first + 2)
     );
-    let older = crate::view::chat(&a, None, 0).unwrap();
+    let older = crate::view::chat(&a, ChannelId::GENERAL, None, 0).unwrap();
     assert_eq!(older.news.unwrap().first, first);
     a.stop().await;
 }
@@ -349,7 +351,7 @@ async fn inviting_and_joining() {
     until("b is told", || home(&b).unwrap().group == Group::Removed).await;
     let old = notify::unread(&b).unwrap();
     assert!(old.last > 0 && old.text.is_empty(), "old if they come back");
-    assert_eq!(old.count, 0);
+    assert_eq!(old.count(), 0);
     let (_, text) = view::invite(&a).unwrap();
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
     let back = home(&b).unwrap();
@@ -550,6 +552,10 @@ fn the_window_may_do_very_little() {
             "allow-saw-late",
             "allow-read-up-to",
             "allow-send",
+            "allow-make-channel",
+            "allow-rename-channel",
+            "allow-delete-channel",
+            "allow-restore-channel",
             "allow-unsent",
             "allow-close",
             "allow-delete-group",
@@ -649,7 +655,7 @@ fn windows_says_if_the_window_is_in_use() {
     // What the page says about the keyboard is only a hint, and on Windows it is not used.
     let page = include_str!("../../src/App.tsx");
     assert_eq!(page.matches("hasFocus").count(), 1);
-    assert!(page.contains("setUsing(!elsewhere && !away, document.hasFocus())"));
+    assert!(page.contains("setUsing(away ? null : showing.current, document.hasFocus())"));
 }
 
 /// A message that waits behind a slow one is only in the window.
@@ -1026,54 +1032,146 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
     }
 }
 
+fn some_in(channel: ChannelId, count: u64) -> BTreeMap<ChannelId, u64> {
+    [(channel, count)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
 fn came(count: u64, last: i64) -> Unread {
     Unread {
-        count,
+        counts: some_in(GENERAL, count),
         last,
+        channel: Some(GENERAL),
+        channel_name: "general".into(),
         who: "Mia".into(),
         text: "Anyone on?".into(),
     }
+}
+
+fn sum(step: &Step) -> u64 {
+    step.counts.values().sum()
 }
 
 #[test]
 fn they_are_told_only_while_they_are_not_looking() {
     let (usual, start) = (Settings::default(), Instant::now());
     let mut watch = Watch::default();
-    let first = watch.step(&came(3, 3), false, usual, start);
-    assert_eq!((first.count, first.popup), (3, None), "from before");
+    let first = watch.step(&came(3, 3), None, usual, start);
+    assert_eq!((sum(&first), first.popup), (3, None), "from before");
 
-    let popup = watch.step(&came(4, 4), false, usual, start).popup.unwrap();
+    let popup = watch.step(&came(4, 4), None, usual, start).popup.unwrap();
     assert!(popup.sound);
     assert_eq!(popup.title, "4 new messages");
-    let same = watch.step(&came(4, 4), false, usual, start);
+    let same = watch.step(&came(4, 4), None, usual, start);
     assert_eq!((same.popup, same.clear), (None, false), "once each");
-    let next = watch.step(&came(5, 5), false, usual, start + SHORT);
+    let next = watch.step(&came(5, 5), None, usual, start + SHORT);
     assert!(!next.popup.unwrap().sound, "one sound for a burst");
-    let later = watch.step(&came(6, 6), false, usual, start + 2 * QUIET);
+    let later = watch.step(&came(6, 6), None, usual, start + 2 * QUIET);
     assert!(later.popup.unwrap().sound);
 
     // They come back. The pop-up goes, and what comes now only counts once they have left again.
-    let back = watch.step(&came(6, 6), true, usual, start);
-    assert_eq!((back.count, back.clear), (6, true));
-    assert_eq!(watch.step(&came(0, 0), true, usual, start).count, 0);
-    let looking = watch.step(&came(1, 7), true, usual, start);
+    let back = watch.step(&came(6, 6), Some(GENERAL), usual, start);
+    assert_eq!((sum(&back), back.clear), (6, true));
+    assert_eq!(
+        sum(&watch.step(&came(0, 0), Some(GENERAL), usual, start)),
+        0
+    );
+    let looking = watch.step(&came(1, 7), Some(GENERAL), usual, start);
     assert_eq!(looking, Step::default());
-    let gone = watch.step(&came(1, 7), false, usual, start);
-    assert_eq!((gone.count, gone.popup), (1, None), "they saw it come");
+    let gone = watch.step(&came(1, 7), None, usual, start);
+    assert_eq!((sum(&gone), gone.popup), (1, None), "they saw it come");
 
     // Reading it elsewhere, or turning them off, also takes the pop-up away.
-    assert!(watch.step(&came(2, 8), false, usual, start).popup.is_some());
+    assert!(watch.step(&came(2, 8), None, usual, start).popup.is_some());
     let off = Settings { on: false, ..usual };
-    let step = watch.step(&came(3, 9), false, off, start);
-    assert_eq!((step.count, step.popup, step.clear), (3, None, true));
-    let on = watch.step(&came(3, 9), false, usual, start);
+    let step = watch.step(&came(3, 9), None, off, start);
+    assert_eq!((sum(&step), step.popup, step.clear), (3, None, true));
+    let on = watch.step(&came(3, 9), None, usual, start);
     assert_eq!(on.popup, None, "nothing old comes back");
     let silent = Settings {
         sound: false,
         ..usual
     };
-    let step = watch.step(&came(4, 10), false, silent, start + 2 * QUIET);
+    let step = watch.step(&came(4, 10), None, silent, start + 2 * QUIET);
     assert!(!step.popup.unwrap().sound);
+}
+
+/// While they look at one channel, the others count at once. They can see that, so nothing pops up.
+#[test]
+fn what_comes_in_another_channel_counts_while_they_look_at_one() {
+    let (usual, start) = (Settings::default(), Instant::now());
+    let plans = ChannelId([1; 16]);
+    let mut watch = Watch::default();
+    watch.step(&Unread::default(), Some(GENERAL), usual, start);
+    let mut both = came(1, 2);
+    both.counts.insert(plans, 2);
+    let step = watch.step(&both, Some(GENERAL), usual, start);
+    assert_eq!((step.counts, step.popup), (some_in(plans, 2), None));
+    // Now they look at the other one. What they had not read in the first counts again.
+    let step = watch.step(&both, Some(plans), usual, start);
+    assert_eq!(sum(&step), 3);
+    // They leave, and something else comes.
+    let mut more = both.clone();
+    more.last = 3;
+    more.channel = Some(plans);
+    let popup = watch.step(&more, None, usual, start).popup.unwrap();
+    assert_eq!(popup.channel, Some(plans), "a click leads there");
+}
+
+/// What the page asks for, as it does it.
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_can_be_changed_from_the_window() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let node = open(&dir, &relays).await;
+    assert!(home(&node).unwrap().channels.is_empty());
+    node.with(|e| e.create_community()).unwrap();
+    let names = |node: &Node| -> Vec<String> {
+        let channels = home(node).unwrap().channels.into_iter();
+        channels.map(|c| c.name).collect()
+    };
+    let plans = node.with(|e| e.make_channel("plans")).unwrap();
+    let id = view::channel_id(plans);
+    assert_eq!(view::channel(&id).unwrap(), plans);
+    for bad in ["", "00", &id.to_uppercase()[1..], &format!("{id}0"), "é"] {
+        assert!(view::channel(bad).is_err());
+    }
+    assert_eq!(names(&node), ["general", "plans"]);
+    assert!(home(&node).unwrap().can_change_channels);
+    node.send_to(plans, "in plans").unwrap();
+    let texts = |channel| view::chat(&node, channel, None, 0).unwrap().lines.len();
+    assert_eq!((texts(GENERAL), texts(plans)), (0, 1));
+
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute("UPDATE messages SET author = zeroblob(32)", [])
+        .unwrap();
+    let found = notify::unread(&node).unwrap();
+    assert_eq!(found.counts, some_in(plans, 1));
+    assert_eq!((&*found.channel_name, &*found.text), ("plans", "in plans"));
+
+    node.with(|e| e.delete_channel(plans)).unwrap();
+    let after = home(&node).unwrap();
+    assert_eq!(names(&node), ["general"]);
+    assert_eq!(
+        (&after.deleted[0].id, &*after.deleted[0].name),
+        (&id, "plans")
+    );
+    assert_eq!(texts(plans), 0);
+    assert_eq!(notify::unread(&node).unwrap(), Unread::default());
+    let said = |e: Result<_, tetherless_client::Error>| view::why_not(&e.unwrap_err());
+    assert_eq!(said(node.send_to(plans, "x")), "This channel was deleted.");
+    let taken = said(node.with(|e| e.make_channel("GENERAL")).map(|_| ()));
+    assert_eq!(taken, "There is already a channel with this name.");
+    let long = said(node.with(|e| e.make_channel(&"x".repeat(33))).map(|_| ()));
+    assert!(long.contains("at most 32 characters"), "{long}");
+    for n in 0..49 {
+        node.with(|e| e.make_channel(&format!("c{n}"))).unwrap();
+    }
+    let many = said(node.with(|e| e.restore_channel(plans)));
+    assert!(many.contains("50 channels at most"), "{many}");
+    node.stop().await;
 }
 
 /// Windows keeps what a pop-up says, so it must be exactly what they chose.
@@ -1085,8 +1183,8 @@ fn a_popup_says_no_more_than_they_chose() {
             shows,
             ..Default::default()
         };
-        watch.step(&came(0, 0), false, settings, Instant::now());
-        let step = watch.step(unread, false, settings, Instant::now());
+        watch.step(&came(0, 0), None, settings, Instant::now());
+        let step = watch.step(unread, None, settings, Instant::now());
         let popup = step.popup.unwrap();
         (popup.title, popup.body)
     };
@@ -1108,6 +1206,22 @@ fn a_popup_says_no_more_than_they_chose() {
         says(Shows::Message, &more),
         two("Mia in # general", "Anyone on? (3 new)")
     );
+    let elsewhere = |others: u8| {
+        let counts = (0..=others).map(|n| (ChannelId([n; 16]), 1)).collect();
+        let name = "plans".into();
+        Unread {
+            counts,
+            channel_name: name,
+            ..one.clone()
+        }
+    };
+    let who = |others| says(Shows::Who, &elsewhere(others));
+    assert_eq!(who(0), two("Mia sent a message", "# plans"));
+    let body = "# plans and another channel";
+    assert_eq!(who(1), two("2 new messages", body));
+    let body = "# plans and 2 other channels";
+    assert_eq!(who(2), two("3 new messages", body));
+    assert_eq!(says(Shows::Nothing, &elsewhere(2)).1, "");
     let long = Unread {
         text: "é".repeat(5000),
         ..one.clone()
@@ -1197,14 +1311,14 @@ async fn unread_messages_and_settings_are_kept() {
     let a = open(&dir, &relays).await;
     assert_eq!(Settings::load(&a).unwrap(), chosen);
     let found = notify::unread(&a).unwrap();
-    assert_eq!((found.count, found.text.as_str()), (3, "three"));
-    a.with(|e| e.read_up_to(found.last)).unwrap();
+    assert_eq!((found.count(), found.text.as_str()), (3, "three"));
+    a.with(|e| e.read_up_to(GENERAL, found.last)).unwrap();
     assert_eq!(
-        notify::unread(&a).unwrap().count,
+        notify::unread(&a).unwrap().count(),
         1,
         "it has its own notice"
     );
-    a.with(|e| e.saw_late(found.last)).unwrap();
+    a.with(|e| e.saw_late(GENERAL, found.last)).unwrap();
     assert_eq!(notify::unread(&a).unwrap(), Unread::default());
 
     // From a newer version, or damaged. What they may have turned off must not come back.
@@ -1340,7 +1454,7 @@ async fn a_message_pops_up_until_it_is_read() {
     // One that Windows could not show does not matter once everything is read.
     *crate::lock(&app.notices.broken) = Some("why".into());
     screen.0.lock().unwrap().clear();
-    app.with(|node| node.with(|e| e.read_up_to(i64::MAX)))
+    app.with(|node| node.with(|e| e.read_up_to(GENERAL, i64::MAX)))
         .await
         .unwrap();
     app.notices.look.notify_one();
@@ -1355,6 +1469,7 @@ async fn a_message_pops_up_until_it_is_read() {
         title: "late".into(),
         body: String::new(),
         sound: false,
+        channel: None,
     };
     app.notices.show(&late);
     assert!(seen(&["cleared", "cleared"]));

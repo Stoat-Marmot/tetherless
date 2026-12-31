@@ -15,7 +15,7 @@ static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     real
 });
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: LazyLock::force(&REAL), |data: &[u8]| {
     if let Ok(payload) = Payload::decode(&damage(data, &REAL)) {
         let _ = payload.parses();
         assert_eq!(Payload::decode(&payload.encode()).unwrap(), payload);

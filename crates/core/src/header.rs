@@ -5,6 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::channel::{Channel, ChannelId};
+
 /// Largest encoded header accepted from the network, including key and signature. The three bytes
 /// are for the length in front, which profiles from before it was there get when they are upgraded.
 pub const MAX_ENCODED: usize = 64 * 1024 + 3;
@@ -18,7 +20,7 @@ pub const MAX_CHANGES: usize = 256;
 ///
 /// Every version starts with the version, parent and author, and ends with the commit. Apps that do
 /// not know the version rely on that. See `Later`.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MEMBER_DOMAIN: &[u8] = b"tetherless/member-id/0\0";
 const HEADER_DOMAIN: &[u8] = b"tetherless/header/0\0";
 const REQUEST_DOMAIN: &[u8] = b"tetherless/rejoin/1\0";
@@ -73,6 +75,11 @@ pub enum Change {
     RemoveBot(MemberId),
     /// Replaces a member's broken group state. Membership and rank stay the same. Needs version 1.
     AddBack(Request),
+    /// Makes a channel, or replaces what is known about it: its name, or that it was deleted. Needs
+    /// version 2.
+    SetChannel(Channel),
+    /// Its messages stay on each device for a while, so `SetChannel` can bring it back. Needs version 2.
+    DeleteChannel(ChannelId),
 }
 
 impl Change {
@@ -101,8 +108,18 @@ impl Change {
         }
     }
 
+    /// Which channel this changes.
+    pub fn channel(&self) -> Option<ChannelId> {
+        match self {
+            Self::SetChannel(channel) => Some(channel.id),
+            Self::DeleteChannel(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     fn version(&self) -> u8 {
         match self {
+            Self::SetChannel(_) | Self::DeleteChannel(_) => 2,
             Self::AddBack(_) => 1,
             _ => 0,
         }

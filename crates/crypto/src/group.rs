@@ -593,7 +593,11 @@ fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
                 adds.extend(change.added_back());
                 removes.extend(change.added_back());
             }
-            Change::SetAdmins(_) | Change::AddBot(_) | Change::RemoveBot(_) => {}
+            Change::SetAdmins(_)
+            | Change::AddBot(_)
+            | Change::RemoveBot(_)
+            | Change::SetChannel(_)
+            | Change::DeleteChannel(_) => {}
         }
     }
     (adds, removes)

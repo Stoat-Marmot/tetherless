@@ -18,7 +18,15 @@
     state: null,
     ...more,
   });
+  /** The channel that every group has. What is in it is in `app` itself. */
+  const FIRST = "0".repeat(32);
   const app = {
+    channels: [{ id: FIRST, name: "general", unread: 0 }],
+    can_change_channels: false,
+    deleted: [],
+    /** What is in the other channels, by ID. */
+    rooms: {},
+    room: (channel) => (channel === FIRST ? app : app.rooms[channel]),
     lines: Array.from({ length: setup.count ?? 300 }, (_, i) => line(i + 1)),
     read: setup.read ?? setup.count ?? 300,
     unseenLate: [],
@@ -46,7 +54,6 @@
     invites: [],
     cancelled: 0,
     rolled: 0,
-    unread: 0,
     asks: setup.asks ?? null,
     /** How much room it asked for. */
     fits: [],
@@ -66,14 +73,33 @@
     stop: null,
 
     /** Someone's messages come. `at` is where the first goes, counted from the end. */
-    add(count, { at = 0, late = false, ...more } = {}) {
-      const place = app.lines.length - at;
-      const next = Math.max(...app.lines.map((l) => l.number)) + 1;
+    add(count, { at = 0, late = false, channel = FIRST, ...more } = {}) {
+      const room = app.room(channel);
+      const place = room.lines.length - at;
+      const next = app.next();
       const added = Array.from({ length: count }, (_, i) => line(next + i, { late, ...more }));
-      app.lines.splice(place, 0, ...added);
-      if (late) app.unseenLate.push(...added.map((l) => l.number));
+      room.lines.splice(place, 0, ...added);
+      if (late) room.unseenLate.push(...added.map((l) => l.number));
       app.fire("changed");
       return next;
+    },
+    /** No two messages have the same number, whatever channel they are in. */
+    next: () => Math.max(0, ...[app, ...Object.values(app.rooms)].flatMap((room) => room.lines.map((l) => l.number))) + 1,
+    /** Someone makes a channel. `id` is one letter or digit. */
+    channel(id, name, count = 0, more) {
+      id = id.repeat(32);
+      const first = app.next();
+      const lines = Array.from({ length: count }, (_, i) => line(first + i, { text: `${name} ${i + 1}` }));
+      app.rooms[id] ??= { lines, read: more?.read ?? first + count - 1, unseenLate: [] };
+      app.channels.push({ id, name, unread: more?.unread ?? 0 });
+      app.fire("changed");
+      return id;
+    },
+    /** Someone deletes it. */
+    drop(id) {
+      app.deleted.push({ ...app.channels.find((one) => one.id === id), until: START });
+      app.channels = app.channels.filter((one) => one.id !== id);
+      app.fire("changed");
     },
     person: (id, more) => ({
       id,
@@ -88,9 +114,9 @@
       undoes: false,
       ...more,
     }),
-    fire(event) {
+    fire(event, payload = null) {
       if (event === "shown") app.front = true;
-      for (const [name, handler] of app.handlers) if (name === event) window[`_${handler}`]({ event, payload: null });
+      for (const [name, handler] of app.handlers) if (name === event) window[`_${handler}`]({ event, payload });
     },
     use(is) {
       app.front = app.focus = is;
@@ -102,24 +128,25 @@
     },
   };
   window.app = app;
+  window.FIRST = FIRST;
   document.hasFocus = () => app.focus;
   // It gives up after 20 seconds, which is long for a test.
   const wait = window.setTimeout;
   window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 2000 : time, ...rest);
 
-  function messages({ around, read }) {
-    app.read = Math.max(app.read, 0);
-    const known = Math.max(app.read, read);
+  function messages({ channel, around, read }) {
+    const room = app.room(channel);
+    const known = Math.max(room.read, read);
     if (app.group === "removed") return { lines: [], older: false, newer: false, late: null, read: known, news: null };
-    const middle = around === null ? -1 : app.lines.findIndex((l) => l.number === around);
-    const from = Math.max(0, (middle < 0 ? app.lines.length : middle) - PAGE);
-    const to = middle < 0 ? app.lines.length : Math.min(app.lines.length, middle + PAGE + 1);
-    const fresh = app.lines.filter((l) => l.number > known && !l.you && !l.late);
-    const late = app.lines.filter((l) => app.unseenLate.includes(l.number));
+    const middle = around === null ? -1 : room.lines.findIndex((l) => l.number === around);
+    const from = Math.max(0, (middle < 0 ? room.lines.length : middle) - PAGE);
+    const to = middle < 0 ? room.lines.length : Math.min(room.lines.length, middle + PAGE + 1);
+    const fresh = room.lines.filter((l) => l.number > known && !l.you && !l.late);
+    const late = room.lines.filter((l) => room.unseenLate.includes(l.number));
     return {
-      lines: app.lines.slice(from, to),
+      lines: room.lines.slice(from, to),
       older: from > 0,
-      newer: to < app.lines.length,
+      newer: to < room.lines.length,
       late: late.length
         ? { count: late.length, first: late[0].number, last: Math.max(...late.map((l) => l.number)) }
         : null,
@@ -128,7 +155,7 @@
         ? {
             first: fresh[0].number,
             last: Math.max(...fresh.map((l) => l.number)),
-            below: fresh.filter((l) => app.lines.indexOf(l) >= to).length,
+            below: fresh.filter((l) => room.lines.indexOf(l) >= to).length,
           }
         : null,
     };
@@ -155,7 +182,9 @@
       invites: app.invites,
       cancelled: app.cancelled,
       rolled: app.rolled,
-      unread: app.unread,
+      channels: app.group === "in" ? app.channels : [],
+      can_change_channels: app.can_change_channels,
+      deleted: app.deleted,
       deletes_at: app.group === "removed" ? 1893456000 : null,
     }),
     make_profile: ({ passphrase }) => {
@@ -215,22 +244,40 @@
     },
     stop_joining: () => app.stop?.(),
     messages,
-    saw_late: ({ last }) => {
-      app.unseenLate = app.unseenLate.filter((number) => number > last);
+    saw_late: ({ channel, last }) => {
+      const room = app.room(channel);
+      room.unseenLate = room.unseenLate.filter((number) => number > last);
     },
-    read_up_to: ({ last }) => {
-      app.read = Math.max(app.read, last);
+    read_up_to: ({ channel, last }) => {
+      const room = app.room(channel);
+      room.read = Math.max(room.read, last);
       app.saved.push(last);
     },
-    send: ({ text }) => {
-      app.lines.push(line(Math.max(...app.lines.map((l) => l.number)) + 1, { text, you: true }));
+    send: ({ channel, text }) => {
+      if (!app.channels.some((one) => one.id === channel)) throw "This channel was deleted";
+      app.room(channel).lines.push(line(app.next(), { text, you: true }));
+      app.fire("changed");
+    },
+    make_channel: ({ name }) => {
+      if (app.channels.some((one) => one.name === name)) throw "There is already a channel with this name.";
+      return app.channel(`${app.channels.length}`, name);
+    },
+    rename_channel: ({ id, name }) => {
+      app.channels.find((one) => one.id === id).name = name;
+      app.fire("changed");
+    },
+    delete_channel: ({ id }) => app.drop(id),
+    restore_channel: ({ id }) => {
+      const { until, ...back } = app.deleted.find((one) => one.id === id);
+      app.deleted = app.deleted.filter((one) => one.id !== id);
+      app.channels.push(back);
       app.fire("changed");
     },
     unsent: ({ any }) => {
       app.unsent = any;
     },
     using: ({ chat }) => {
-      app.using = chat && app.front;
+      app.using = app.front ? chat : null;
       return app.front;
     },
     saved_settings: () => app.settings,

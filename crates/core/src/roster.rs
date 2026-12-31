@@ -1,8 +1,11 @@
 //! Who belongs to a community, and who may change that.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
-use crate::header::{Change, Header, MemberId};
+use crate::{
+    channel::{Channel, ChannelId, MAX_CHANNELS, is_allowed_name},
+    header::{Change, Header, MemberId},
+};
 
 /// Most people allowed in one community.
 pub const MAX_MEMBERS: usize = 256;
@@ -38,6 +41,10 @@ pub enum Denied {
     Conflict,
     #[error("the community is full")]
     Full,
+    #[error("there are too many channels")]
+    TooManyChannels,
+    #[error("a channel cannot have this name")]
+    BadChannelName,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +53,8 @@ pub struct Roster {
     admins: Vec<MemberId>,
     members: BTreeSet<MemberId>,
     bots: BTreeSet<MemberId>,
+    /// The oldest first. Shared, since the log keeps a list for every step.
+    channels: Arc<Vec<Channel>>,
 }
 
 impl Roster {
@@ -55,6 +64,7 @@ impl Roster {
             admins: Vec::new(),
             members: BTreeSet::from([owner]),
             bots: BTreeSet::new(),
+            channels: Arc::new(vec![Channel::general()]),
         }
     }
 
@@ -73,6 +83,15 @@ impl Roster {
 
     pub fn bots(&self) -> &BTreeSet<MemberId> {
         &self.bots
+    }
+
+    /// In the order they were made. The first one is always `ChannelId::GENERAL`.
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.id == id)
     }
 
     pub fn rank(&self, id: MemberId) -> Rank {
@@ -125,8 +144,11 @@ impl Roster {
         let mut next = self.clone();
         // MLS makes all changes at once, in no order. So two about one person could leave them with
         // the group's keys after the last of them removed them here.
-        let mut named = BTreeSet::new();
+        let (mut named, mut channels) = (BTreeSet::new(), BTreeSet::new());
         for change in &header.changes {
+            if change.channel().is_some_and(|id| !channels.insert(id)) {
+                return Err(Denied::Conflict);
+            }
             if change.member().is_some_and(|id| !named.insert(id)) {
                 return Err(Denied::Conflict);
             }
@@ -176,6 +198,26 @@ impl Roster {
                 ensure(self.bots.len() <= MAX_BOTS, Denied::Full)
             }
             Change::RemoveBot(id) => ensure(self.bots.remove(id), Denied::Conflict),
+            Change::SetChannel(channel) => {
+                ensure(is_allowed_name(&channel.name), Denied::BadChannelName)?;
+                let channels = Arc::make_mut(&mut self.channels);
+                if let Some(old) = channels.iter_mut().find(|c| c.id == channel.id) {
+                    // What it is for and who can read it stay as they are.
+                    let fits = (old.kind, old.keys) == (channel.kind, channel.keys);
+                    ensure(fits && old != channel, Denied::Conflict)?;
+                    old.clone_from(channel);
+                    return Ok(());
+                }
+                ensure(channels.len() < MAX_CHANNELS, Denied::TooManyChannels)?;
+                channels.push(channel.clone());
+                Ok(())
+            }
+            Change::DeleteChannel(id) => {
+                let known = *id != ChannelId::GENERAL && self.channel(*id).is_some();
+                ensure(known, Denied::Conflict)?;
+                Arc::make_mut(&mut self.channels).retain(|c| c.id != *id);
+                Ok(())
+            }
         }
     }
 }

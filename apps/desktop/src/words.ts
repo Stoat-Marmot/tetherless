@@ -18,6 +18,10 @@ function when(seconds: number) {
 export const day = (seconds: number) =>
   new Date(seconds * 1000).toLocaleDateString([], { day: "numeric", month: "long" });
 
+/** The same with the time. */
+export const dayAndTime = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleString([], { day: "numeric", month: "long", hour: "numeric", minute: "2-digit" });
+
 /** When an invite stops working, which is never more than a day away. */
 export function until(seconds: number) {
   const date = new Date(seconds * 1000);

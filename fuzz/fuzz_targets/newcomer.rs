@@ -10,7 +10,7 @@ use tetherless_fuzz::{Community, damage};
 static REAL: LazyLock<(Mls<()>, Vec<Vec<u8>>)> =
     LazyLock::new(|| (Mls::new(()).unwrap(), Community::new().packages));
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: LazyLock::force(&REAL), |data: &[u8]| {
     let (mls, real) = &*REAL;
     let _ = Newcomer::parse(mls, &damage(data, real));
 });

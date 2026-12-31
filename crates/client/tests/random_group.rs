@@ -11,12 +11,13 @@ mod common;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Instant,
 };
 
 use common::Profile;
 use proptest::prelude::*;
-use tetherless_client::{Engine, Error, Item};
-use tetherless_core::{Change, Header, HeaderId, MemberId, Rank, SignedHeader, Step};
+use tetherless_client::{Engine, Error, Item, Message};
+use tetherless_core::{Change, ChannelId, Header, HeaderId, MemberId, Rank, SignedHeader, Step};
 use tetherless_crypto::Payload;
 use tetherless_store::Error as StoreError;
 
@@ -45,11 +46,17 @@ static NEVER_TOLD: AtomicUsize = AtomicUsize::new(0);
 static STARTED_OVER: AtomicUsize = AtomicUsize::new(0);
 static ADDRESSES_KNOWN: AtomicUsize = AtomicUsize::new(0);
 static ADDRESSES_HIDDEN: AtomicUsize = AtomicUsize::new(0);
+/// How often a change to a channel worked, and how often a channel had been carried over a split.
+static CHANNELS_CHANGED: AtomicUsize = AtomicUsize::new(0);
+static CHANNELS_KEPT: AtomicUsize = AtomicUsize::new(0);
+/// How often there was something new in a channel other than the first.
+static NEW_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
 #[derive(Clone, Debug)]
 enum Action {
+    /// In any of the channels.
     Say(u8),
     /// Someone's clock is wrong by this many days while they write.
     WrongClock(u8, i16),
@@ -97,6 +104,16 @@ enum Action {
     Unusable(u8, u8, u8),
     /// An altered app adds someone back who did not ask, or whose request was used already.
     AddBackUnasked(u8, u8),
+    /// Someone makes, renames, deletes or brings back a channel.
+    Channel(u8, u8, Make),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Make {
+    New,
+    Rename,
+    Delete,
+    Restore,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +122,12 @@ struct Trouble {
     shuffle: bool,
     seed: u64,
 }
+
+const CALM: Trouble = Trouble {
+    lose_one_in: 0,
+    shuffle: false,
+    seed: 0,
+};
 
 fn trouble() -> impl Strategy<Value = Trouble> {
     (prop_oneof![Just(0u8), 2u8..6], any::<bool>(), any::<u64>()).prop_map(
@@ -150,6 +173,16 @@ fn action() -> impl Strategy<Value = Action> {
         2 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Newer(a, b, n)),
         1 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Unusable(a, b, n)),
         1 => (who(), who()).prop_map(|(a, b)| Action::AddBackUnasked(a, b)),
+        5 => (who(), any::<u8>(), make()).prop_map(|(a, n, make)| Action::Channel(a, n, make)),
+    ]
+}
+
+fn make() -> impl Strategy<Value = Make> {
+    prop_oneof![
+        3 => Just(Make::New),
+        1 => Just(Make::Rename),
+        1 => Just(Make::Delete),
+        1 => Just(Make::Restore),
     ]
 }
 
@@ -221,8 +254,8 @@ struct Person {
     engine: Option<Engine>,
     profile: Profile,
     backed_up: bool,
-    /// The number of the last message they read, now and in the saved profile.
-    read: [i64; 2],
+    /// The number of the last message they read in each channel, now and in the saved profile.
+    read: [BTreeMap<ChannelId, i64>; 2],
     restored: bool,
     /// Whether they deleted the chat, now and in the saved profile.
     deleted: [Option<Deleted>; 2],
@@ -259,6 +292,8 @@ struct Kept {
 struct World {
     people: Vec<Person>,
     said: Vec<Said>,
+    /// Channels that nobody has deleted since, and who made each.
+    made: BTreeMap<ChannelId, usize>,
     kept: Vec<Kept>,
     clock: u64,
     /// Counts actions.
@@ -295,9 +330,17 @@ fn is_refusal(e: &Error) -> bool {
             | Error::NotAdmin
             | Error::NotMember
             | Error::NeedsUpdate
+            | Error::NoChannel
             | Error::Denied(_)
             | Error::Log(_)
     )
+}
+
+/// Every message someone has, also in channels that are deleted or that a split left out.
+fn everything(engine: &Engine) -> Vec<Message> {
+    let channels = engine.every_channel().unwrap();
+    let messages = channels.into_iter().map(|c| engine.messages_in(c).unwrap());
+    messages.flatten().collect()
 }
 
 impl World {
@@ -306,6 +349,7 @@ impl World {
         let mut world = Self {
             people: Vec::new(),
             said: Vec::new(),
+            made: BTreeMap::new(),
             kept: Vec::new(),
             clock: 0,
             when: 0,
@@ -347,7 +391,7 @@ impl World {
             engine: None,
             profile: Profile::new(),
             backed_up: false,
-            read: [0; 2],
+            read: Default::default(),
             restored: false,
             deleted: [None, None],
             stale: false,
@@ -523,9 +567,19 @@ impl World {
         }
     }
 
+    /// One of the channels that someone has, a different one each time.
+    fn channel(&self, who: usize) -> ChannelId {
+        let channels = self.see(who).channels();
+        match channels.len() {
+            0 => ChannelId::GENERAL,
+            n => channels[self.when % n].id,
+        }
+    }
+
     fn say(&mut self, who: usize) {
         let text = format!("{who} at {}", self.when);
-        match self.at(who).send(&text) {
+        let channel = self.channel(who);
+        match self.at(who).send_to(channel, &text, Instant::now()) {
             Ok(()) => self.remember(who, text),
             Err(e) => assert!(is_refusal(&e), "{e}"),
         }
@@ -538,7 +592,11 @@ impl World {
                 .see(who)
                 .now()
                 .saturating_add_signed(i64::from(days) * 24 * 3600);
-            match self.at(who).send_strange(&text, sent, altered.is_some()) {
+            let channel = self.channel(who);
+            match self
+                .at(who)
+                .send_strange(channel, &text, sent, altered.is_some())
+            {
                 Ok(()) => self.remember(who, text),
                 Err(e) => assert!(is_refusal(&e), "{e}"),
             }
@@ -611,11 +669,12 @@ impl World {
                 let gone = gone.collect::<Vec<_>>().into_iter();
                 let mut gone = gone.filter(|p| self.see(*p).is_removed());
                 if let Some(p) = gone.next() {
-                    let texts = self.see(p).messages().unwrap();
+                    let texts = everything(self.see(p));
                     let mut texts: BTreeSet<_> = texts.into_iter().map(|m| m.text).collect();
                     self.at(p).delete_group().unwrap();
                     self.at(p).take_events();
-                    assert!(self.see(p).messages().unwrap().is_empty());
+                    assert!(everything(self.see(p)).is_empty());
+                    self.people[p].read[0].retain(|c, _| *c == ChannelId::GENERAL);
                     let before = self.people[p].deleted[0].take().unwrap_or_default();
                     texts.extend(before.texts);
                     self.people[p].deleted[0] = Some(Deleted { texts, back: None });
@@ -653,13 +712,14 @@ impl World {
             }
             Action::Read(p, n) => {
                 let p = self.person(p);
-                let mut numbers: Vec<_> = self.see(p).messages().unwrap();
+                let channel = self.channel(p);
+                let mut numbers = self.see(p).messages_in(channel).unwrap();
                 numbers.sort_by_key(|m| m.number);
                 if !numbers.is_empty() {
                     let n = n as usize % numbers.len();
                     for last in [numbers[n].number, numbers[n / 2].number] {
-                        self.at(p).read_up_to(last).unwrap();
-                        let read = &mut self.people[p].read[0];
+                        self.at(p).read_up_to(channel, last).unwrap();
+                        let read = self.people[p].read[0].entry(channel).or_default();
                         READ_OLDER.fetch_add((last < *read).into(), Relaxed);
                         *read = last.max(*read);
                     }
@@ -675,7 +735,7 @@ impl World {
                 let p = self.person(p);
                 self.people[p].profile.copy("profile", "saved");
                 self.people[p].backed_up = true;
-                self.people[p].read[1] = self.people[p].read[0];
+                self.people[p].read[1] = self.people[p].read[0].clone();
                 self.people[p].deleted[1] = self.people[p].deleted[0].clone();
             }
             Action::Restore(p) => {
@@ -684,7 +744,7 @@ impl World {
                     self.people[p].engine = None;
                     self.people[p].profile.copy("saved", "profile");
                     self.people[p].restored = true;
-                    self.people[p].read[0] = self.people[p].read[1];
+                    self.people[p].read[0] = self.people[p].read[1].clone();
                     self.people[p].deleted[0] = self.people[p].deleted[1].clone();
                     self.people[p].stale = true;
                     self.open(p);
@@ -726,8 +786,52 @@ impl World {
             Action::Newer(p, q, n) => self.newer(self.person(p), self.person(q), n),
             Action::Unusable(p, q, n) => self.unusable(self.person(p), self.person(q), n),
             Action::AddBackUnasked(p, q) => self.add_back(self.person(p), self.person(q)),
+            Action::Channel(p, n, make) => self.change_channel(self.person(p), n, make),
         }
         self.look();
+    }
+
+    fn change_channel(&mut self, p: usize, n: u8, make: Make) {
+        let name = format!("channel {}", self.when);
+        let live: Vec<_> = self.see(p).channels().iter().map(|c| c.id).collect();
+        let deleted = self.see(p).deleted_channels().unwrap();
+        let pick = |all: &[ChannelId]| all.get(n as usize % all.len().max(1)).copied();
+        let engine = self.at(p);
+        let (id, result) = match make {
+            Make::New => match engine.make_channel(&name) {
+                Ok(id) => (id, Ok(())),
+                Err(e) => (ChannelId::GENERAL, Err(e)),
+            },
+            Make::Rename => {
+                let Some(id) = pick(&live) else { return };
+                (id, engine.rename_channel(id, &name))
+            }
+            Make::Delete => {
+                let Some(id) = pick(live.get(1..).unwrap_or_default()) else {
+                    return;
+                };
+                (id, engine.delete_channel(id))
+            }
+            Make::Restore => {
+                let deleted: Vec<_> = deleted.iter().map(|c| c.id).collect();
+                let Some(id) = pick(&deleted) else { return };
+                (id, engine.restore_channel(id))
+            }
+        };
+        if let Err(e) = result {
+            return assert!(is_refusal(&e), "{e}");
+        }
+        CHANNELS_CHANGED.fetch_add(1, Relaxed);
+        match make {
+            Make::New => {
+                self.made.insert(id, p);
+            }
+            // Which of two changes at once counts depends on who made them.
+            Make::Delete => {
+                self.made.remove(&id);
+            }
+            Make::Rename | Make::Restore => {}
+        }
     }
 
     /// People they add without others knowing do not count from now on.
@@ -1028,30 +1132,41 @@ impl World {
             let engine = self.see(who);
             let used: Vec<_> = engine.reused_keys.difference(&self.fake).collect();
             assert!(used.is_empty(), "a key was used twice");
-            let texts: Vec<_> = engine.messages().unwrap();
-            let read = self.people[who].read[0];
-            let unread = texts
-                .iter()
-                .filter(|m| m.number > read && m.author != engine.me() && !m.late);
-            let unread: Vec<_> = unread.map(|m| m.number).collect();
-            let news = engine.news(None).unwrap();
-            let told = news.map(|n| (n.first, n.last));
-            let expected = unread.iter().max().map(|last| (unread[0], *last));
-            assert_eq!(told, expected, "{who} is told the wrong ones are new");
-            NEW_COMPARED.fetch_add(told.is_some().into(), Relaxed);
-            // Below a message in the middle, as when they have scrolled up.
-            if let Some(m) = texts.get(texts.len() / 2) {
-                let below = texts[texts.len() / 2 + 1..].iter();
-                let below = below.filter(|m| unread.contains(&m.number)).count() as u64;
-                let news = engine.news(Some(m.number)).unwrap();
-                assert_eq!(news.map_or(0, |n| n.below), below, "{who} has more below");
-                SOME_BELOW.fetch_add((below > 0 && below < unread.len() as u64).into(), Relaxed);
+            for channel in engine.every_channel().unwrap() {
+                let texts = engine.messages_in(channel).unwrap();
+                let read = self.people[who].read[0].get(&channel).copied().unwrap_or(0);
+                let unread = texts
+                    .iter()
+                    .filter(|m| m.number > read && m.author != engine.me() && !m.late);
+                let unread: Vec<_> = unread.map(|m| m.number).collect();
+                let news = engine.news(channel, None).unwrap();
+                let told = news.map(|n| (n.first, n.last));
+                let expected = unread.iter().max().map(|last| (unread[0], *last));
+                assert_eq!(told, expected, "{who} is told the wrong ones are new");
+                let count = engine.count_news(channel).unwrap();
+                assert_eq!(count, news.map(|n| (n.last, n.count)), "{who} counts them");
+                NEW_COMPARED.fetch_add(told.is_some().into(), Relaxed);
+                let first = channel == ChannelId::GENERAL;
+                NEW_ELSEWHERE.fetch_add((told.is_some() && !first).into(), Relaxed);
+                // Below a message in the middle, as when they have scrolled up.
+                if let Some(m) = texts.get(texts.len() / 2) {
+                    let below = texts[texts.len() / 2 + 1..].iter();
+                    let below = below.filter(|m| unread.contains(&m.number)).count() as u64;
+                    let news = engine.news(channel, Some(m.number)).unwrap();
+                    assert_eq!(news.map_or(0, |n| n.below), below, "{who} has more below");
+                    SOME_BELOW
+                        .fetch_add((below > 0 && below < unread.len() as u64).into(), Relaxed);
+                }
+                let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
+                let order: Vec<_> = texts.iter().map(|m| m.text.clone()).collect();
+                let same = once.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+                let seen = orders
+                    .entry((channel, same))
+                    .or_insert_with(|| order.clone());
+                assert_eq!(*seen, order, "the same messages in another order");
             }
+            let texts = everything(engine);
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
-            let order: Vec<_> = texts.iter().map(|m| m.text.clone()).collect();
-            let same = once.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-            let seen = orders.entry(same).or_insert_with(|| order.clone());
-            assert_eq!(*seen, order, "the same messages in another order");
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
             let deleted = self.people[who].deleted[0].as_ref();
             for text in once {
@@ -1243,6 +1358,24 @@ impl World {
         }
     }
 
+    /// A split must not lose a channel, or bring back one that was deleted.
+    fn check_channels(&self) {
+        let roster = self.see(0).roster().unwrap();
+        for p in &self.people {
+            let engine = p.engine.as_ref().unwrap();
+            let deleted = engine.deleted_channels().unwrap();
+            let live = |id| engine.channels().iter().any(|c| c.id == id);
+            assert!(deleted.iter().all(|c| !live(c.id)), "both there and gone");
+        }
+        for (id, by) in &self.made {
+            let maker = &self.people[*by];
+            let forgot = maker.lost_authority || self.anyone_forgot() || !self.can_repair();
+            let there = roster.channel(*id).is_some();
+            assert!(there || forgot, "a channel that {by} made is gone");
+            CHANNELS_KEPT.fetch_add(there.into(), Relaxed);
+        }
+    }
+
     fn check(&self) {
         let everyone = || (0..self.people.len()).map(|p| (p, self.see(p)));
         let (_, first) = everyone().next().unwrap();
@@ -1288,9 +1421,10 @@ impl World {
             );
         }
         self.check_addresses();
+        self.check_channels();
         let headers = self.headers();
         for said in &self.said {
-            let kept = self.see(said.author).messages().unwrap();
+            let kept = everything(self.see(said.author));
             let restored = self.people[said.author].restored;
             let has_own = kept.iter().any(|m| m.text == said.text);
             // Someone who put back an old profile may have lost their own messages with it.
@@ -1302,11 +1436,7 @@ impl World {
             let waits = headers.contains_key(&said.step) && self.waits(said, &headers);
             for (p, engine) in everyone() {
                 let me = engine.me();
-                let has = engine
-                    .messages()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.text == said.text);
+                let has = everything(engine).iter().any(|m| m.text == said.text);
                 let entitled = said.audience.contains(&me);
                 if entitled && p != said.author && roster.members().contains(&me) {
                     if has {
@@ -1374,6 +1504,12 @@ fn the_rules_hold_whatever_happens() {
     }
     world.act(Action::Read(0, 2));
     assert_eq!(READ_OLDER.load(Relaxed), 1);
+    // Nor to use another channel.
+    world.act(Action::Channel(0, 0, Make::New));
+    for _ in 0..2 {
+        world.act(Action::Say(0));
+    }
+    world.act(Action::Meet(0, 1, CALM));
     // Nor to have more messages at the end of the chat than one can name.
     world.act(Action::Strange(0, 0, 10));
     // Nor to get a step that nobody understands while it counts.
@@ -1396,16 +1532,11 @@ fn the_rules_hold_whatever_happens() {
     world.settle();
     world.check();
     // Nor to be shown an address in a version that loses, and be removed again after it.
-    let calm = Trouble {
-        lose_one_in: 0,
-        shuffle: false,
-        seed: 0,
-    };
     let mut other = World::new();
     for action in [
         Action::SetAdmins(vec![1]),
         Action::Remove(1, 2),
-        Action::Meet(1, 2, calm),
+        Action::Meet(1, 2, CALM),
     ] {
         other.act(action);
     }
@@ -1457,6 +1588,10 @@ fn the_rules_hold_whatever_happens() {
     let [known, hidden] = [&ADDRESSES_KNOWN, &ADDRESSES_HIDDEN].map(|n| n.load(Relaxed));
     println!("{known} addresses known to members, {hidden} hidden from others");
     assert!(known > 0 && hidden > 0, "too few addresses were compared");
+    let [changed, kept, elsewhere] =
+        [&CHANNELS_CHANGED, &CHANNELS_KEPT, &NEW_ELSEWHERE].map(|n| n.load(Relaxed));
+    println!("{changed} changes to channels, {kept} there at the end, {elsewhere} with news");
+    assert!(changed > 0 && kept > 0 && elsewhere > 0, "too few channels");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.

@@ -11,6 +11,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | Feature | Status |
 |---|---|
 | Encrypted group text chat | Works |
+| Text channels, which the owner and admins make | Works |
 | Making and joining a group, single-use invites | Works |
 | Removing people, choosing admins | Works |
 | Safety numbers | Works in the command line only. Planned for the window |
@@ -18,7 +19,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat, show notifications, ask for an optional passphrase, and open where you left it |
+| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, show notifications, ask for an optional passphrase, and open where you left it |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
@@ -48,7 +49,7 @@ From M3, friends who have verified each other will connect directly where their 
 
 ### When someone is offline
 
-Members keep each other's encrypted messages for up to 7 days and pass them on. If nobody has confirmed your message by then, the app stops sending it. You still see it in your own history. History stays on your PC, and nothing deletes it by itself unless you are removed from the group. Then the chat is hidden at once and deleted after 7 to 14 days, unless you are let back in.
+Members keep each other's encrypted messages for up to 7 days and pass them on. If nobody has confirmed your message by then, the app stops sending it. You still see it in your own history. History stays on your PC, and nothing deletes it by itself, except if you are removed from the group. Then the chat is hidden at once and deleted after 7 to 14 days, unless you are let back in. The same goes for a channel that the owner or an admin deletes, unless one of them brings it back.
 
 ## Try it
 

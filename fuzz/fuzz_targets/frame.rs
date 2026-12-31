@@ -15,7 +15,7 @@ static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     frames
 });
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: LazyLock::force(&REAL), |data: &[u8]| {
     if let Some(frame) = reencode(&damage(data, &REAL)) {
         assert!(reencode(&frame).is_some());
     }

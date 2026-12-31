@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::{
+    channel::{ChannelId, MAX_CHANNELS},
     header::{Change, Header, HeaderId, Later, MemberId, SignatureCheck, SignedHeader},
     roster::{Denied, Rank, Roster},
 };
@@ -101,6 +102,8 @@ pub struct Log {
 pub struct CarryOver {
     pub remove: BTreeSet<MemberId>,
     pub add: BTreeSet<MemberId>,
+    /// At most one for each channel.
+    pub channels: Vec<Change>,
 }
 
 impl Log {
@@ -211,8 +214,8 @@ impl Log {
             .iter()
             .filter(|c| theirs.contains(c))
             .flat_map(|c| self.subtree(*c))
-            .filter(|n| theirs.contains(&n.signed.header.id()))
-            .map(|n| roster.rank(n.signed.header.author))
+            .filter(|(id, _)| theirs.contains(id))
+            .map(|(_, n)| roster.rank(n.signed.header.author))
             .min();
         if let Some(losing) = losing {
             for id in &path[fork + 1..] {
@@ -771,25 +774,40 @@ impl Log {
         // Whom the owner has made or kept an admin since. If they take that away later, an admin's
         // old removal must not come back.
         let mut kept = BTreeSet::new();
-        let note = |id: &HeaderId, settled: &mut BTreeSet<_>, kept: &mut BTreeSet<_>| {
+        let mut lost: BTreeMap<ChannelId, (Rank, &Change)> = BTreeMap::new();
+        let note = |id: &HeaderId,
+                    settled: &mut BTreeSet<_>,
+                    kept: &mut BTreeSet<_>,
+                    decided: &mut BTreeSet<_>| {
             settled.extend(removals(&self.nodes[id]));
+            decided.extend(
+                self.nodes[id]
+                    .signed
+                    .header
+                    .changes
+                    .iter()
+                    .filter_map(Change::channel),
+            );
             for change in &self.nodes[id].signed.header.changes {
                 if let Change::SetAdmins(admins) = change {
                     kept.extend(admins.iter().copied());
                 }
             }
         };
+        // Channels that the winning version has changed since. What it did counts, and that includes
+        // making a change from a losing version again.
+        let mut decided: BTreeSet<ChannelId> = BTreeSet::new();
         // Latest first, so each step sees only the removals after it.
         for id in path.iter().rev() {
             let children = &self.nodes[id].children;
             if children.len() < 2 {
-                note(id, &mut settled, &mut kept);
+                note(id, &mut settled, &mut kept, &mut decided);
                 continue;
             }
             let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
             let mut counts = false;
             for child in children.iter().filter(|c| !winning.contains(c)) {
-                for node in self.subtree(*child) {
+                for (_, node) in self.subtree(*child) {
                     let rank = roster.rank(node.signed.header.author);
                     if rank == Rank::NONE {
                         continue;
@@ -803,10 +821,23 @@ impl Log {
                         _ => None,
                     }));
                 }
+                for (rank, change) in self.channel_changes(*child, roster) {
+                    let channel = change.channel().filter(|c| !decided.contains(c));
+                    let Some(channel) = channel else { continue };
+                    // The most senior person's, and the same one on every device.
+                    let new = (rank, change);
+                    lost.entry(channel)
+                        .and_modify(|old| {
+                            if new.0 < old.0 {
+                                *old = new;
+                            }
+                        })
+                        .or_insert(new);
+                }
             }
             // Some devices lack steps by people without authority, so those must change nothing.
             if !counts {
-                note(id, &mut settled, &mut kept);
+                note(id, &mut settled, &mut kept, &mut decided);
                 continue;
             }
             let absent = |m: &MemberId| !roster.members().contains(m);
@@ -817,18 +848,74 @@ impl Log {
                     .into_iter()
                     .filter(|m| !absent(m) && !settled.contains(m)),
             );
-            note(id, &mut settled, &mut kept);
+            note(id, &mut settled, &mut kept, &mut decided);
         }
         out.add.retain(|m| !gone.contains(m));
+        let mut room = MAX_CHANNELS - roster.channels().len();
+        out.channels = lost
+            .into_values()
+            .map(|(_, change)| change)
+            .filter(|change| match change {
+                Change::SetChannel(new) => match roster.channel(new.id) {
+                    Some(old) => old != new,
+                    None if room == 0 => false,
+                    None => {
+                        room -= 1;
+                        true
+                    }
+                },
+                Change::DeleteChannel(id) => roster.channel(*id).is_some(),
+                _ => false,
+            })
+            .cloned()
+            .collect();
         out
     }
 
-    fn subtree(&self, root: HeaderId) -> impl Iterator<Item = &Node> {
+    /// The last change to each channel on a losing version, by someone who may still make it. If the
+    /// version splits further, the most senior person's counts.
+    fn channel_changes(&self, child: HeaderId, roster: &Roster) -> Vec<(Rank, &Change)> {
+        // With the step, and where on `path` it is.
+        let mut found: BTreeMap<ChannelId, (Rank, &Change, usize, HeaderId)> = BTreeMap::new();
+        // The steps from `child` to the one we are at. Each version is read to its end before the
+        // next, so this never has to be looked up.
+        let mut path: Vec<HeaderId> = Vec::new();
+        for (id, node) in self.subtree(child) {
+            let header = &node.signed.header;
+            let above = path.iter().rposition(|id| Some(*id) == header.parent);
+            path.truncate(above.map_or(0, |at| at + 1));
+            path.push(id);
+            let rank = roster.rank(header.author);
+            if rank == Rank::NONE {
+                continue;
+            }
+            for change in &header.changes {
+                let Some(channel) = change.channel() else {
+                    continue;
+                };
+                let old = found.get(&channel);
+                if old.is_none_or(|(before, _, at, step)| {
+                    // A later step on the same version, or by someone more senior on another.
+                    path.get(*at) == Some(step) || rank < *before
+                }) {
+                    found.insert(channel, (rank, change, path.len() - 1, id));
+                }
+            }
+        }
+        found
+            .into_values()
+            .map(|(rank, change, ..)| (rank, change))
+            .collect()
+    }
+
+    fn subtree(&self, root: HeaderId) -> impl Iterator<Item = (HeaderId, &Node)> {
         let mut queue = vec![root];
         std::iter::from_fn(move || {
-            let node = &self.nodes[&queue.pop()?];
+            // Working out an ID from a step again is slow, and some are read for each step that comes.
+            let id = queue.pop()?;
+            let node = &self.nodes[&id];
             queue.extend(&node.children);
-            Some(node)
+            Some((id, node))
         })
     }
 

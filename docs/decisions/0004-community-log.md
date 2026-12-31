@@ -59,6 +59,20 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - If someone else is added while a member waits to be added back, the member makes new keys and asks again, in case theirs were copied. A request that names a later step replaces an earlier one. Someone hostile who always passes on their copy first can still cause delays until they are removed. The log shows them being added back each time.
 - Someone who was only ever added on a losing version cannot see later steps, so they cannot tell this has happened. They need a new invite.
 
+### Channels
+
+Added on 2026-12-31. The list of text channels is part of the log too, so that everyone has the same one and nobody without the right can change it.
+
+- The owner and admins make, rename and delete channels. A step can change each channel only once.
+- The first channel is there without any step. It has a fixed ID and cannot be deleted.
+- Whether a name is allowed goes by fixed lists of characters, and not by what the compiler knows about letters. That changes over the years, and two apps that disagree about a step split the group.
+- A step says what a channel is for and whose keys protect it. Today that is always text and the community's keys. Neither can change later, so a channel that everyone can read never turns into one that looks private, or the other way round.
+- If two people change the same channel at once, the version with the more senior person wins as usual. The change on the losing version is made again only if the winning version has not touched that channel since, and its author may still make it.
+- Deleting only takes a channel off the list. Bringing it back is the same step as making it, with the same ID. The log says nothing about messages.
+- Every name a channel ever had stays in the log, and everyone who joins later gets the log.
+
+Steps about channels need version 2 of the header. An app from before that keeps them, and says that an update is needed.
+
 ## Attacks considered
 
 | Attack | Result |
@@ -96,6 +110,9 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.
+- A channel made by an admin who is demoted at that same moment is not carried over. What was written in it is hidden, and deleted after 7 days or more. Nobody can bring it back in the app, though a copy of the text may still be in the profile until then.
+- While the owner is away, a bad admin can delete every channel but the first. Another admin or the owner can bring them back for 7 days. After that, the messages are gone.
+- An admin can use up their 2,000 steps by changing channels.
 
 ## Bots
 
