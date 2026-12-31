@@ -73,6 +73,12 @@ impl Community {
         owner.send("before").unwrap();
         owner.remove(gone.me()).unwrap();
         owner.send("after").unwrap();
+        // A step that holds a request to be added back.
+        let asked = admin.identity();
+        let asked = asked.sign_rejoin(owner.log_tip().unwrap(), packages[1].clone());
+        owner.receive(Item::Rejoin(asked.unwrap())).unwrap();
+        assert!(owner.needs_repair().unwrap());
+        owner.repair().unwrap();
         give(&owner, &mut member);
         assert!(member.is_current());
 

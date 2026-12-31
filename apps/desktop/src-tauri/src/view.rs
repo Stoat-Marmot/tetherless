@@ -423,6 +423,11 @@ pub fn why_not(error: &Error) -> String {
                 .into()
         }
         Error::NotAdmin => "Only the owner and admins can invite people.".into(),
+        Error::OldGroup => {
+            "Nobody new can join this group, because an older version of Tetherless changed it in a \
+             way that is no longer allowed. To invite people, someone has to make a new group."
+                .into()
+        }
         Error::Denied(Denied::NotRemovable) => "Only the owner can remove an admin.".into(),
         Error::Behind => {
             "The group has just changed, and your app is still catching up. Try again \

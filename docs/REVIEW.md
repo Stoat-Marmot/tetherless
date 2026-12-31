@@ -283,3 +283,8 @@ Fix it, add a test, and add a line here.
 | A new message closed the menu beside a name | Two things at once |
 | A change that came just before they said yes was undone without the warning | Two things at once |
 | A bad admin could build on an honest one's step, so that the owner was told to remove the honest one and could not remove the bad one | Is hostile |
+| An admin could lock anyone out by adding them back with keys that they no longer had, since nobody checked that they had asked | Is hostile |
+| Once requests to be added back went into the log, adding back more than 16 people at once would have made a step too large for anyone to accept | Is huge |
+| Someone invited to a group that an older version had repaired was listed as a member, but never got in and was not told why | Is from an older version |
+| On Linux, a profile that was just closed could still seem to be open for a moment, if the app was starting another program just then | Two things at once |
+| Two profiles that were the first to open at the same moment could fail, because SQLite said it was ready before its encryption was. No test shows it each time | Run it many times |

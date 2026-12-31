@@ -19,6 +19,12 @@ pub fn from_2(db: &mut Connection) -> Result<(), Error> {
     Ok(tx.commit()?)
 }
 
+/// Format 4 may have steps that add someone back with their request. Nothing else is different, but
+/// the older version would call such a profile damaged.
+pub fn from_3(db: &Connection) -> Result<(), Error> {
+    Ok(db.pragma_update(None, "user_version", 4)?)
+}
+
 fn change_2(tx: &Connection) -> Result<(), Error> {
     // The older version may have been cut off at its very first start, before it made these.
     let has = |table: &str| {
@@ -105,7 +111,7 @@ mod tests {
             let format: i64 = db
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(format, 3);
+            assert_eq!(format, 4);
             let count = "SELECT count(*) FROM steps WHERE signed = ?1";
             let right: i64 = db.query_row(count, [&new], |r| r.get(0)).unwrap();
             assert_eq!(right, 50);
@@ -117,6 +123,25 @@ mod tests {
     #[test]
     fn an_older_profile_is_brought_up_to_date() {
         assert_up_to_date(old_profile(&old_step()).path(), "p");
+    }
+
+    #[test]
+    fn a_profile_of_format_3_only_gets_the_new_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), Some("p")).unwrap();
+        db.execute(
+            "INSERT INTO steps (id, signed) VALUES (?1, ?2)",
+            ([1; 32], [2; 9]),
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = open(dir.path(), Some("p")).unwrap();
+            let count = "SELECT user_version FROM pragma_user_version, steps WHERE signed = ?1";
+            let format: i64 = db.query_row(count, [[2; 9]], |r| r.get(0)).unwrap();
+            assert_eq!(format, 4);
+        }
     }
 
     /// Part of the change is on the disk already, but the end never came.

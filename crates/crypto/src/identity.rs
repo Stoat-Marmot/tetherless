@@ -6,14 +6,13 @@ use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use tetherless_core::{Header, HeaderId, MemberId, SignatureCheck, SignedHeader};
+use tetherless_core::{Header, HeaderId, MemberId, Request, SignatureCheck, SignedHeader};
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, group::package_hash};
 
 const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
 const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
-const REJOIN_DOMAIN: &[u8] = b"tetherless/rejoin/0\0";
 const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
 
 /// A person's or bot's private identity. Never printed or logged.
@@ -75,12 +74,16 @@ impl Identity {
 
     /// Asks to be added back after ending up on a losing version of the group.
     pub fn sign_rejoin(&self, tip: HeaderId, key_package: Vec<u8>) -> Result<Rejoin, Error> {
-        let signature = self.sign(&rejoin_bytes(tip, &key_package))?;
-        Ok(Rejoin {
+        let keys = package_hash(&key_package);
+        let request = Request {
             tip,
-            key_package,
+            keys,
             public_key: self.public_key().to_vec(),
-            signature,
+            signature: self.sign(&Request::signing_bytes(tip, &keys))?,
+        };
+        Ok(Rejoin {
+            request,
+            key_package,
         })
     }
 
@@ -122,24 +125,18 @@ pub struct ConnectionProof {
     signature: Vec<u8>,
 }
 
-/// A signed request for fresh group keys. `tip` stops an old request being used again later.
+/// A signed request for fresh group keys, with the joining keys. The request goes into the log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejoin {
-    pub tip: HeaderId,
+    pub request: Request,
     pub key_package: Vec<u8>,
-    public_key: Vec<u8>,
-    signature: Vec<u8>,
 }
 
 impl Rejoin {
     /// Who the request claims to be from. Proven only by `Verifier::check_rejoin`.
     pub fn member(&self) -> MemberId {
-        MemberId::from_public_key(&self.public_key)
+        self.request.member()
     }
-}
-
-fn rejoin_bytes(tip: HeaderId, key_package: &[u8]) -> Vec<u8> {
-    [REJOIN_DOMAIN, &tip.0, key_package].concat()
 }
 
 /// Checks ML-DSA-44 signatures.
@@ -151,11 +148,7 @@ impl Verifier {
     }
 
     pub fn check_rejoin(&self, r: &Rejoin) -> bool {
-        self.verify(
-            &r.public_key,
-            &rejoin_bytes(r.tip, &r.key_package),
-            &r.signature,
-        )
+        r.request.keys == package_hash(&r.key_package) && r.request.is_authentic(self)
     }
 
     /// Returns who is at the other end. `side` is the end the proof should speak for.

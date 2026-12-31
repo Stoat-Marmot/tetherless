@@ -20,7 +20,9 @@ use rusqlite::{
 use crate::{
     DATABASE, Error, FORMAT, KEY, NEW_DATABASE, NEW_KEY, OLDEST, connect,
     key::{self, DatabaseKey},
-    lock, open, open_with, save_key, sync_folder,
+    lock,
+    mark::Lock,
+    open, open_with, save_key, sync_folder,
 };
 
 /// Its presence means that the profile is being deleted.
@@ -38,13 +40,13 @@ pub enum Needs {
 /// A profile's folder. No other app can use it while this exists.
 pub struct Profile {
     folder: PathBuf,
-    only_one: Arc<File>,
+    only_one: Arc<Lock>,
 }
 
 /// Goes with an open database. Until it is dropped, the profile cannot be changed, deleted or opened
 /// again. Something saved in the meantime would be lost, and message keys could be used twice.
 pub struct Held {
-    _only_one: Arc<File>,
+    _only_one: Arc<Lock>,
 }
 
 impl Profile {

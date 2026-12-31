@@ -15,7 +15,7 @@ use rustls::{
 };
 use tokio::time::timeout;
 
-const ALPN: &[u8] = b"tetherless/2";
+const ALPN: &[u8] = b"tetherless/3";
 const CHANNEL_LABEL: &[u8] = b"tetherless/identity/0";
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 

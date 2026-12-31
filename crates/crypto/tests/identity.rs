@@ -1,8 +1,6 @@
 use proptest::prelude::*;
 use tetherless_core::{Change, Header, HeaderId, InsertError, Log};
-use tetherless_crypto::{
-    Error, Identity, Invite, InviteSecret, Rejoin, Side, Verifier, safety_number,
-};
+use tetherless_crypto::{Error, Identity, Invite, InviteSecret, Side, Verifier, safety_number};
 
 #[test]
 fn real_signatures_drive_the_community_log() {
@@ -61,18 +59,15 @@ fn a_request_to_be_added_back_cannot_be_forged_or_changed() {
     assert_eq!(real.member(), alice.id());
 
     let mut later = real.clone();
-    later.tip = HeaderId([3; 32]);
+    later.request.tip = HeaderId([3; 32]);
     assert!(!check.check_rejoin(&later), "for another step");
     let mut other_keys = real.clone();
     other_keys.key_package[0] ^= 1;
     assert!(!check.check_rejoin(&other_keys), "with other keys");
 
-    // The encoding ends with the public key and the signature, so this swaps only the signature.
     let forged = mallory.sign_rejoin(tip, keys).unwrap();
-    let [real, forged] = [real, forged].map(|r| postcard::to_allocvec(&r).unwrap());
-    let signature = real.len() - 2420;
-    let mixed = [&real[..signature], &forged[signature..]].concat();
-    let mixed: Rejoin = postcard::from_bytes(&mixed).unwrap();
+    let mut mixed = real.clone();
+    mixed.request.signature = forged.request.signature;
     assert_eq!(mixed.member(), alice.id());
     assert!(!check.check_rejoin(&mixed), "signed by someone else");
 }

@@ -47,13 +47,14 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 
 - An admin on the winning version re-adds members who followed another version.
 - Removals and additions from the losing versions are applied again, but only those whose author still has the authority to make them. So if someone was made an admin meanwhile, an admin's removal of them is not.
-- A member stuck on a losing version signs a request to be added back, naming the latest step they know. It stops counting once they are added again, so it cannot be replayed.
+- A member stuck on a losing version signs a request to be added back, naming the latest step they know and the hash of their new joining keys. The step that adds them back carries that request, and every app checks it: the member signed it, it names that step's parent or one before it, they were not added since, and they get those keys. So nobody can be added back without asking, and a request works once in each version of the group. If the version that used it loses to a more senior one, an honest admin's app may use it again. The person's keys no longer work then, so their app asks once more, and they are back a minute or more later.
 - Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
 - Anyone added back after a losing version also sends again what they wrote there, since others may never have stored it.
 - If the group still has someone the author had removed, because that removal lost, the message waits until they are gone. After 7 days it is no longer sent by itself, but still goes to members who ask for it once that person is gone.
 - Someone who was only ever added on a losing version may see the steps up to the one that beat it, so they know they are not in the group.
 - If a winning step's encrypted half is missing or does not match its header, someone who outranks its author can replace it.
 - Admins repair in rank order, a few seconds apart, so they rarely clash. If the repairs do not work together, each is tried alone, so one bad request cannot hold up the others.
+- One step adds back at most 16 people, because each request is almost 4 KB. The rest follow in the next steps. Those still waiting ask again after each step, for the reason below, so a very large split costs extra traffic.
 - Joining keys over 16 KB are refused. So is a second request to be added back that copies someone else's keys. So is any step that leaves the same key in the group twice, even deep inside its key tree.
 - If someone else is added while a member waits to be added back, the member makes new keys and asks again, in case theirs were copied. A request that names a later step replaces an earlier one. Someone hostile who always passes on their copy first can still cause delays until they are removed. The log shows them being added back each time.
 - Someone who was only ever added on a losing version cannot see later steps, so they cannot tell this has happened. They need a new invite.
@@ -67,7 +68,9 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 | Removed or demoted admin hopes honest admins will carry over their old-dated changes | Ignored, because the author no longer has the authority |
 | Removed or demoted admin signs endless old-dated headers | Ignored, and not passed on |
 | Ordinary member signs a header | Rejected as unauthorised |
-| An admin removes the other admins | Impossible. Only the owner can remove an admin. For a way around it with a re-add, see the accepted weaknesses |
+| An admin removes the other admins | Impossible. Only the owner can remove an admin |
+| An admin adds someone back with keys that they no longer have, to lock them out | Ignored, because the person did not sign a request for it |
+| An admin uses someone's request a second time | Ignored, because they were added since |
 
 ## Accepted weaknesses
 
@@ -87,7 +90,9 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - An admin who reaches 2,000 steps can make no more changes. A hostile one could give some members one set of 2,000 and the others a different set, and so split the group. Removing them heals it.
 - While the owner is away, nobody can stop a bad admin. They can remove ordinary members, and stop the group with a step that nobody understands. A named successor would help if the owner is gone for good.
 - A profile where an admin had already removed another before 2026-12-31 still opens, but nobody new can join that group. Members who were away at the time do not follow that removal, and stay on the version before it.
-- A re-add does not carry the member's request, so others cannot check that there was one. An admin with an altered app can re-add another admin with joining keys that were already used. That locks them out until another admin's app adds them back. It can be repeated, and then each return takes longer, up to a day, until the owner removes or demotes that admin. The same works on ordinary members. If it is done to the owner, they can still remove or demote that admin, and are then back in.
+- An admin with an altered app can still keep someone out who really asked to be added back, as after a split, which an admin can cause on purpose. They add that person back with a real request, but spoil the encrypted keys for them, which nobody else can see. Or they use the same request again from an earlier step. Another admin's app may add the person back, but the bad admin can repeat it or always answer first. It ends when the owner removes or demotes that admin. The owner can do that even if it is done to them, but not if they are waiting to be added back after an old copy of their profile was put back, since such an app cannot change the group. Letting people rejoin by themselves could close this ([planned](0006-backup-and-recovery.md)).
+- An admin can remove an ordinary member and then add them with keys that do not work, so that they are listed but not in the group. Adding someone new carries no request, and an admin may remove them anyway.
+- Until 2026-12-31, a step that added someone back did not carry their request. A profile that has such a step still opens, but nobody new can join that group, so the app no longer makes invites for it. Members who were away at the time do not follow that step, and are not told. They stay on the version before it, and what they write can still be read by anyone removed since. Such a group should be made again.
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.

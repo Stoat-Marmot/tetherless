@@ -94,6 +94,8 @@ const ASKING: Backoff = Backoff::new(10, 60 * 60);
 const LOOKING_FAR: Backoff = Backoff::new(30, 60 * 60);
 /// How often one person can be added back. Each time is a permanent step in the log.
 const ADDING_BACK: Backoff = Backoff::new(60, 24 * 60 * 60);
+/// Most repairs in one step. Each may carry a request of almost 4 KB, and a step has a size limit.
+const MAX_REPAIRS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PostId(pub [u8; 32]);
@@ -1448,6 +1450,9 @@ impl Engine {
         if self.my_rank() == Rank::NONE {
             return Err(Error::NotAdmin);
         }
+        if self.shuts_out_newcomers() {
+            return Err(Error::OldGroup);
+        }
         let (endpoint, relay) = self.address.clone().ok_or(Error::Offline)?;
         let secret = InviteSecret::generate()?;
         let expires = self.now() + INVITE_SECONDS;
@@ -1463,6 +1468,10 @@ impl Engine {
             expires,
             secret,
         })
+    }
+
+    fn shuts_out_newcomers(&self) -> bool {
+        self.log.as_ref().is_some_and(Log::shuts_out_newcomers)
     }
 
     pub fn invite_is_valid(&self, fingerprint: &[u8; 32]) -> Result<bool, Error> {
@@ -1572,6 +1581,10 @@ impl Engine {
         let fingerprint = secret.fingerprint();
         let newcomer = Newcomer::parse(&mls(&self.db)?, package)?;
         if !self.invite_is_valid(&fingerprint)? || newcomer.id != peer || self.is_member(peer) {
+            return Err(Error::BadInvite);
+        }
+        // An invite from before the update. They would be listed, but never get in.
+        if self.shuts_out_newcomers() {
             return Err(Error::BadInvite);
         }
         Ok((fingerprint, newcomer))
@@ -1685,6 +1698,7 @@ impl Engine {
         }
         // Check permission before touching any keys.
         roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
+        log.check_requests(at, &changes, &self.check)?;
         if !log.may_add(self.me.id()) {
             return Err(InsertError::Ignored.into());
         }
@@ -2823,7 +2837,7 @@ impl Engine {
                 .header
                 .clone();
             let payload = self.payload(next)?.ok_or(Error::Damaged)?;
-            let joins = adds(&header, me);
+            let joins = header.adds(me);
             let added = header.changes.iter().any(|c| matches!(c, Change::Add(_)));
             // Being added back skips steps, which may have removed someone. It may also follow putting
             // back an old profile, which has invites that were used since.
@@ -2927,14 +2941,14 @@ impl Engine {
         };
         if let Some(next) = at.and_then(|i| path.get(i + 1))
             && self.is_in_group()
-            && log.get(*next).is_some_and(|s| !adds(&s.header, self.me()))
+            && !log.adds(*next, self.me())
             && usable(next)?
         {
             return Ok(Some(*next));
         }
         let after = at.map_or(0, |i| i + 1);
         for id in path[after..].iter().rev() {
-            if log.get(*id).is_some_and(|s| adds(&s.header, self.me())) && usable(id)? {
+            if log.adds(*id, self.me()) && usable(id)? {
                 return Ok(Some(*id));
             }
         }
@@ -3543,13 +3557,11 @@ impl Engine {
     fn rejoin_still_applies(&self, request: &Rejoin) -> bool {
         let Some(log) = &self.log else { return false };
         let path = log.winning_path();
-        let Some(index) = path.iter().position(|p| *p == request.tip) else {
+        let Some(index) = path.iter().position(|p| *p == request.request.tip) else {
             return false;
         };
         let member = request.member();
-        let answered = path[index + 1..]
-            .iter()
-            .any(|id| log.get(*id).is_some_and(|s| adds(&s.header, member)));
+        let answered = path[index + 1..].iter().any(|id| log.adds(*id, member));
         !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
     }
 
@@ -3557,16 +3569,16 @@ impl Engine {
     fn others_were_added_since(&self, request: &Rejoin) -> bool {
         let Some(log) = &self.log else { return false };
         let path = log.winning_path().iter().rev();
-        path.take_while(|id| **id != request.tip)
+        path.take_while(|id| **id != request.request.tip)
             .filter_map(|id| log.get(*id))
             .flat_map(|step| &step.header.changes)
-            .any(|change| matches!(change, Change::Add(_) | Change::Readd(_)))
+            .any(|change| change.added().is_some())
     }
 
     /// Whether `request` was made after `old`, going by the step each names.
     fn is_newer(&self, request: &Rejoin, old: &Rejoin) -> bool {
         let path = self.log.as_ref().map_or(&[][..], Log::winning_path);
-        let place = |r: &Rejoin| path.iter().position(|id| *id == r.tip);
+        let place = |r: &Rejoin| path.iter().position(|id| *id == r.request.tip);
         place(request) > place(old)
     }
 
@@ -3628,7 +3640,7 @@ impl Engine {
                 continue;
             }
             changes.push(if self.is_member(*id) {
-                Change::Readd(*id)
+                Change::AddBack(request.request.clone())
             } else {
                 Change::Add(*id)
             });
@@ -3641,13 +3653,16 @@ impl Engine {
         Ok(!self.repairs()?.0.is_empty())
     }
 
-    /// Makes the repairs in one step. Admins should wait their turn by rank, so they rarely clash.
+    /// Makes the repairs in one step, or a few if there are many. Admins should wait their turn by rank, so they rarely clash.
     pub fn repair(&mut self) -> Result<(), Error> {
         let (changes, newcomers) = self.repairs()?;
         let changes: Vec<_> = changes.into_iter().map(|change| (change, None)).collect();
-        let result = self.commit_what_works(&changes, &newcomers);
-        if matches!(&result, Err(e) if e.is_storage()) {
-            return result;
+        let mut result = Ok(());
+        for part in changes.chunks(MAX_REPAIRS) {
+            match self.commit_what_works(part, &newcomers) {
+                Err(e) if e.is_storage() => return Err(e),
+                part => result = result.and(part),
+            }
         }
         // Whoever could not be added has to wait too, or we would try each second.
         let now = self.now();
@@ -3844,19 +3859,11 @@ fn readable_steps(log: &Log, position: HeaderId, member: MemberId) -> BTreeSet<H
             break;
         }
         steps.insert(at);
-        if log.get(at).is_some_and(|s| adds(&s.header, member)) {
+        if log.adds(at, member) {
             break;
         }
     }
     steps
-}
-
-/// Whether a step gives this member fresh keys through a welcome.
-fn adds(header: &Header, id: MemberId) -> bool {
-    header
-        .changes
-        .iter()
-        .any(|c| *c == Change::Add(id) || *c == Change::Readd(id))
 }
 
 fn random_id() -> Result<[u8; 16], Error> {

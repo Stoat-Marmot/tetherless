@@ -30,6 +30,7 @@ use crate::{Error, Identity};
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 const PAYLOAD_DOMAIN: &[u8] = b"tetherless/payload/0\0";
+const PACKAGE_DOMAIN: &[u8] = b"tetherless/key-package/0\0";
 const GROUP_DOMAIN: &[u8] = b"tetherless/group/0\0";
 /// How long an epoch's keys are kept after the next one replaces it, so late messages can still
 /// be read.
@@ -140,11 +141,7 @@ impl Newcomer {
         if package.ciphersuite() != SUITE {
             return Err(Error::BadGroupData);
         }
-        let leaf = package.leaf_node();
-        let id = owner(
-            leaf.credential().serialized_content(),
-            leaf.signature_key().as_slice(),
-        )?;
+        let (id, _) = named_keys(&package)?;
         Ok(Self { id, package })
     }
 
@@ -290,6 +287,10 @@ impl Group {
                 .ok_or(Error::BadGroupData)?;
             packages.push(found.package.clone());
         }
+        let named = packages.iter().map(named_keys).collect::<Result<_, _>>()?;
+        if !are_requested(changes, &named) {
+            return Err(Error::BadGroupData);
+        }
         let mut leaves = Vec::new();
         for member in self.0.members() {
             if removes.contains(&member_id(&member)?) {
@@ -356,15 +357,13 @@ impl Group {
             return Err(Error::BadGroupData);
         };
 
-        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        let (mut added, mut removed, mut keys) = (Vec::new(), Vec::new(), BTreeSet::new());
         for queued in staged.queued_proposals() {
             match queued.proposal() {
                 Proposal::Add(add) => {
-                    let leaf = add.key_package().leaf_node();
-                    added.push(owner(
-                        leaf.credential().serialized_content(),
-                        leaf.signature_key().as_slice(),
-                    )?);
+                    let named = named_keys(add.key_package())?;
+                    added.push(named.0);
+                    keys.insert(named);
                 }
                 Proposal::Remove(remove) => {
                     let gone = self
@@ -386,7 +385,8 @@ impl Group {
             path.credential().serialized_content(),
             path.signature_key().as_slice(),
         )?;
-        if author != header.author || !same(added, adds) || !same(removed, removes) {
+        let fits = same(added, adds) && same(removed, removes);
+        if author != header.author || !fits || !are_requested(&header.changes, &keys) {
             return Err(Error::BadGroupData);
         }
         self.0
@@ -556,16 +556,42 @@ impl Group {
     }
 }
 
-/// Who a set of changes adds to and removes from the MLS group. Re-adding does both.
+/// Whom joining keys are for, and their hash.
+fn named_keys(package: &KeyPackage) -> Result<(MemberId, [u8; 32]), Error> {
+    let leaf = package.leaf_node();
+    let id = owner(
+        leaf.credential().serialized_content(),
+        leaf.signature_key().as_slice(),
+    )?;
+    let bytes = package.tls_serialize_detached().map_err(|_| Error::Group)?;
+    Ok((id, package_hash(&bytes)))
+}
+
+pub(crate) fn package_hash(encoded: &[u8]) -> [u8; 32] {
+    Sha256::new_with_prefix(PACKAGE_DOMAIN)
+        .chain_update(encoded)
+        .finalize()
+        .into()
+}
+
+/// Whether everyone who is added back gets the joining keys that they asked with.
+fn are_requested(changes: &[Change], keys: &BTreeSet<(MemberId, [u8; 32])>) -> bool {
+    changes.iter().all(|change| match change {
+        Change::AddBack(request) => keys.contains(&(request.member(), request.keys)),
+        _ => true,
+    })
+}
+
+/// Who a set of changes adds to and removes from the MLS group. Adding someone back does both.
 fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
     let (mut adds, mut removes) = (BTreeSet::new(), BTreeSet::new());
     for change in changes {
         match change {
             Change::Add(id) => drop(adds.insert(*id)),
             Change::Remove(id) => drop(removes.insert(*id)),
-            Change::Readd(id) => {
-                adds.insert(*id);
-                removes.insert(*id);
+            Change::Readd(_) | Change::AddBack(_) => {
+                adds.extend(change.added_back());
+                removes.extend(change.added_back());
             }
             Change::SetAdmins(_) | Change::AddBot(_) | Change::RemoveBot(_) => {}
         }

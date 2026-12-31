@@ -36,6 +36,8 @@ static NEW_COMPARED: AtomicUsize = AtomicUsize::new(0);
 static SOME_BELOW: AtomicUsize = AtomicUsize::new(0);
 static READ_OLDER: AtomicUsize = AtomicUsize::new(0);
 static OVERRIDDEN: AtomicUsize = AtomicUsize::new(0);
+/// How often an altered app tried to use a request again.
+static USED_AGAIN: AtomicUsize = AtomicUsize::new(0);
 /// How often a step that nobody can use stopped someone.
 static STUCK: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
@@ -86,6 +88,8 @@ enum Action {
     /// An admin with an altered app gives someone a step that nobody can use, from any time they had
     /// authority. It can win over an honest one that everyone has already followed.
     Unusable(u8, u8, u8),
+    /// An altered app adds someone back who did not ask, or whose request was used already.
+    AddBackUnasked(u8, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +141,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => (who(), any::<u8>()).prop_map(|(a, n)| Action::Forge(a, n)),
         2 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Newer(a, b, n)),
         1 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Unusable(a, b, n)),
+        1 => (who(), who()).prop_map(|(a, b)| Action::AddBackUnasked(a, b)),
     ]
 }
 
@@ -166,6 +171,7 @@ fn careless() -> impl Strategy<Value = Vec<Action>> {
         2 => Just(Action::FullDisk(2, 0)),
         2 => (0u8..12).prop_map(|n| Action::NoSpace(2, 0, n)),
         2 => Just(Action::Panic(2, 0)),
+        2 => (0u8..2).prop_map(|by| Action::AddBackUnasked(by, 2)),
         2 => action(),
     ];
     prop_oneof![1 => Just(becomes_old), 5 => one.prop_map(|a| vec![a])]
@@ -657,6 +663,7 @@ impl World {
             Action::Forge(p, n) => self.forge(self.person(p), n),
             Action::Newer(p, q, n) => self.newer(self.person(p), self.person(q), n),
             Action::Unusable(p, q, n) => self.unusable(self.person(p), self.person(q), n),
+            Action::AddBackUnasked(p, q) => self.add_back(self.person(p), self.person(q)),
         }
         self.look();
     }
@@ -847,25 +854,61 @@ impl World {
         }
     }
 
-    /// The removals in the version of the group that someone's app is on.
-    fn removals(&self, who: usize) -> BTreeSet<HeaderId> {
+    fn add_back(&mut self, p: usize, victim: usize) {
+        let (engine, id) = (self.see(p), self.see(victim).me());
+        let Some(tip) = engine.log_tip().filter(|_| p != victim) else {
+            return;
+        };
+        let history = self.history(p);
+        let mut changes = history.iter().flat_map(|h| &h.changes);
+        let used = changes.find(|c| c.added_back() == Some(id)).cloned();
+        USED_AGAIN.fetch_add(used.is_some().into(), Relaxed);
+        let change = used.unwrap_or_else(|| {
+            let mut forged = engine.identity().sign_rejoin(tip, vec![1]).unwrap();
+            forged.request.public_key = self.see(victim).identity().public_key().to_vec();
+            Change::AddBack(forged.request)
+        });
+        let payload = vec![0, 0];
+        let header = Header::child(tip, engine.me(), vec![change], Payload::hash(&payload));
+        let signed = engine.identity().sign_header(header).unwrap();
+        for q in 0..self.people.len() {
+            let engine = self.at(q);
+            // First finishes undoing a change that it could not save.
+            engine.take_outbox();
+            let current = engine.is_current();
+            let _ = engine.receive(Item::Step {
+                signed: signed.encode(),
+                payload: Some(payload.clone()),
+            });
+            let kept = engine.step_ids().unwrap().contains(&signed.header.id());
+            assert!(!kept, "someone was added back without asking");
+            assert_eq!(engine.is_current(), current);
+        }
+    }
+
+    /// The version of the group that someone's app is on, latest first.
+    fn history(&self, who: usize) -> Vec<Header> {
         let engine = self.see(who);
         let steps = engine.steps_missing_from(&BTreeSet::new()).unwrap();
         let headers = steps.iter().filter_map(|item| match item {
             Item::Step { signed, .. } => SignedHeader::decode(signed).map(|s| s.header),
             _ => None,
         });
-        let headers: BTreeMap<_, _> = headers.map(|h| (h.id(), h)).collect();
-        let mut removals = BTreeSet::new();
+        let mut headers: BTreeMap<_, _> = headers.map(|h| (h.id(), h)).collect();
+        let mut history = Vec::new();
         let mut at = engine.log_tip();
-        while let Some(header) = at.and_then(|id| headers.get(&id)) {
-            let removes = |c: &Change| matches!(c, Change::Remove(_));
-            if header.changes.iter().any(removes) {
-                removals.insert(header.id());
-            }
+        while let Some(header) = at.and_then(|id| headers.remove(&id)) {
             at = header.parent;
+            history.push(header);
         }
-        removals
+        history
+    }
+
+    fn removals(&self, who: usize) -> BTreeSet<HeaderId> {
+        let removes = |c: &Change| matches!(c, Change::Remove(_));
+        let history = self.history(who).into_iter();
+        let removals = history.filter(|h| h.changes.iter().any(removes));
+        removals.map(|h| h.id()).collect()
     }
 
     /// Whoever was removed may have an invite from before it. Only an app that is in step with the
@@ -1177,6 +1220,14 @@ fn the_rules_hold_whatever_happens() {
     // Nor to get one that nobody can use.
     world.act(Action::Unusable(1, 2, 1));
     world.settle();
+    // Nor to use a request to be added back again. An old profile makes that request.
+    for action in [Action::BackUp(2), Action::Say(2), Action::Settle] {
+        world.act(action);
+    }
+    world.act(Action::Restore(2));
+    world.settle();
+    world.act(Action::AddBackUnasked(1, 2));
+    assert_eq!(USED_AGAIN.load(Relaxed), 1);
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));
@@ -1201,6 +1252,9 @@ fn the_rules_hold_whatever_happens() {
     let overridden = OVERRIDDEN.load(Relaxed);
     println!("{overridden} steps that nobody understood were overridden");
     assert!(overridden > 0, "no step from a newer app ever counted");
+    let again = USED_AGAIN.load(Relaxed);
+    println!("{again} times an altered app used a request again");
+    assert!(again > 0, "none ever did");
     let stuck = STUCK.load(Relaxed);
     println!("{stuck} times a step that nobody can use stopped someone");
     assert!(stuck > 0, "none ever did");

@@ -184,7 +184,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 
 ## Storage
 - One SQLCipher database per profile, with a random key. It says which version of the format it uses. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
-- A profile from the version before is brought up to date when it opens. That is one transaction, so if it is cut off or the disk is full, nothing has changed and the older app can still use it. Once it is done, the older app cannot. A profile from a newer version, or from the first test versions, is left unchanged.
+- A profile from one of the two versions before is brought up to date when it opens, one version at a time. Each is one transaction, so if it is cut off or the disk is full, the profile is still a whole one of the version it had reached, and the next start goes on. Once it is done, older apps cannot use it. A profile from a newer version, or from the first test versions, is left unchanged.
 - Turning the passphrase on or off, or changing it, also changes the database key. The app closes the profile, copies the database page by page under the new key, reads the copy back to check it, and saves the new key file. From then on only the new passphrase works. The next time the profile opens, which is at once, the copy takes the place of the old database. If the app is stopped before the key file is saved, nothing has changed. If it is stopped after, the next start finishes the job.
 - A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
@@ -195,7 +195,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 Message keys must never be used twice, which an old copy of a profile could do.
 
 - The profile counts everything it encrypts. The same count is kept outside its folder, in the Windows registry, and is saved before anything is sent.
-- A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split.
+- A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split. That request is signed and goes into the log with the change, so nobody can be added back who did not ask ([decision](decisions/0004-community-log.md)).
 - The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Deleting a profile keeps its count, or an older copy could be put back without anyone noticing. Someone who reads it repeatedly could see how often the profile sends.
 
 ## Desktop app
