@@ -298,3 +298,4 @@ Fix it, add a test, and add a line here.
 | Someone who was let back in got a pop-up about a message from before they were removed | Leave and come back |
 | Deleting a group forgot which address was announced last, so others could take the next one for an old one | Leave and come back |
 | Someone who was removed was still told what others in the group had sent, such as that they need an update | Leave and come back |
+| Two of the window's tests looked before the page had told the app something, and failed at random on a busy machine | Run it many times |

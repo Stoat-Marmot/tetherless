@@ -462,7 +462,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(shows("You were removed from the group"));
     assert.ok(await p.get(shows("will be deleted from this PC after")));
     await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
-    assert.equal(await p.get("app.using"), false);
+    // The app is told just after the page has changed.
+    await p.until("app.using === false");
     await p.press("Join a group");
     await p.press("Back");
     await p.press("Join a group");
@@ -918,6 +919,7 @@ describe("the window", { concurrency: 4 }, () => {
   page("the small window is as large as each question needs", { asks: "passphrase", secret: "correct horse" }, async (p) => {
     /** Everything is in sight, and it does not take more room than it needs. */
     async function fits() {
+      await p.until("app.fits.length");
       await sleep(150);
       const { width, height } = await p.get("app.fits.at(-1)");
       await p.size(height, width);
