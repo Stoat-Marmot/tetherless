@@ -1350,7 +1350,7 @@ impl Engine {
                 && l.beyond_us()
                     .is_some_and(|who| l.roster().may_remove(rank, who))
         };
-        self.is_in() && self.log.as_ref().is_some_and(may)
+        self.is_in() && !self.is_old_copy() && self.log.as_ref().is_some_and(may)
     }
 
     /// Whether we were ever let in. While joining, we have some of the log before that.

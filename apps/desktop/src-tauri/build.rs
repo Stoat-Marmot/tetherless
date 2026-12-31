@@ -19,6 +19,7 @@ fn main() {
         "copy_invite",
         "forget_invite",
         "cancel_invite",
+        "change_member",
         "saw_cancelled",
         "join",
         "stop_joining",

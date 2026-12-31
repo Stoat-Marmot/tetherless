@@ -16,7 +16,6 @@ import {
   onHidden,
   onKeeping,
   onShown,
-  type Person,
   readUpTo,
   sawCancelled,
   sawLate,
@@ -28,6 +27,7 @@ import { arrivals } from "./arrivals";
 import { Dunes } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
+import { type Asked, Member, MemberPopup, Picture } from "./Members";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, saver } from "./reader";
 import { refresher, watcher } from "./refresh";
@@ -36,20 +36,6 @@ import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
 import { cancelledNotice, lateNotice, newBelow, sending, STATES, times } from "./words";
 import { type Draft, isUnsent, writer } from "./write";
-
-const LINKS = {
-  off: "Not connected",
-  relay: "Connected through a relay",
-  direct: "Connected directly",
-};
-
-function Picture({ name, small }: { name: string; small?: boolean }) {
-  return (
-    <span className={small ? "picture small" : "picture"} aria-hidden="true">
-      {[...name][0]?.toUpperCase()}
-    </span>
-  );
-}
 
 function Message({ line, found }: { line: Line; found: boolean }) {
   return (
@@ -71,27 +57,6 @@ const NewLine = () => (
     <span>New</span>
   </li>
 );
-
-function Member({ person }: { person: Person }) {
-  const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
-  const by = person.invited_by;
-  return (
-    <li>
-      <Picture name={person.name} small />
-      <span className="who">
-        <span className="name">{person.name}</span>
-        {about && <span className="role about">{about}</span>}
-        {by && <span className="role">Invited by {by === "You" ? "you" : by}</span>}
-      </span>
-      {!person.you && (
-        <span className={`link ${person.link}`} role="img" title={LINKS[person.link]} aria-label={LINKS[person.link]}>
-          {person.link !== "off" && person.ping !== null && `${person.ping} ms`}
-          <i />
-        </span>
-      )}
-    </li>
-  );
-}
 
 function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => void; submit: () => void }) {
   const busy = draft.waiting > 0 && !draft.error;
@@ -182,6 +147,8 @@ export function App() {
   /** The invite they just made, and whether the list had it yet. */
   const [made, setMade] = useState<Made>();
   const listed = useRef(false);
+  /** What they want to do about someone, until they say yes or no. */
+  const [chosen, setChosen] = useState<Asked>();
   const list = useRef<HTMLOListElement>(null);
   /** Whether the chat follows new messages. */
   const atBottom = useRef(true);
@@ -378,6 +345,7 @@ export function App() {
     const stop = onKeeping(() => {
       // Only one thing at a time in front of the chat.
       setMade(undefined);
+      setChosen(undefined);
       setKeeping(true);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
@@ -389,6 +357,13 @@ export function App() {
     if (made && !gone) listed.current = true;
     if (gone && listed.current) forget();
   }, [made, gone]);
+
+  const people = home?.people ?? [];
+  /** Nobody, once it is done or no longer possible. */
+  const about = chosen && people.find((person) => person.id === chosen.id && person.can.includes(chosen.change));
+  useEffect(() => {
+    if (chosen && home && !about) setChosen(undefined);
+  }, [chosen, home, about]);
 
   async function invite() {
     const made = await makeInvite();
@@ -427,6 +402,7 @@ export function App() {
       setSettings(false);
       setKeeping(false);
       setMade(undefined);
+      setChosen(undefined);
       if (!working.current) setChanging(undefined);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
@@ -533,7 +509,6 @@ export function App() {
     void load(true);
   }
 
-  const people = home?.people ?? [];
   const problem = failed || home?.problem;
   return (
     <>
@@ -564,6 +539,17 @@ export function App() {
         />
       )}
       {keeping && <KeepRunning done={() => setKeeping(false)} />}
+      {about && chosen && (
+        <MemberPopup
+          key={`${chosen.id} ${chosen.change}`}
+          person={about}
+          change={chosen.change}
+          done={() => {
+            setChosen(undefined);
+            void load(false);
+          }}
+        />
+      )}
       {made && <InvitePopup key={made.id} made={made} done={forget} />}
       <main className={`${members ? "" : "no-members"} ${away ? "away" : ""}`}>
         <nav className="panel side">
@@ -722,7 +708,7 @@ export function App() {
             <h2>Members, {people.length}</h2>
             <ul>
               {people.map((person) => (
-                <Member key={person.id} person={person} />
+                <Member key={person.id} person={person} ask={(change) => setChosen({ id: person.id, change })} />
               ))}
             </ul>
             {home?.can_invite && (

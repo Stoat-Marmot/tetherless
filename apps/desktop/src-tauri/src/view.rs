@@ -1,11 +1,11 @@
 //! What the window is told. It gets text and short IDs, and never keys or addresses.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tetherless_client::{
     Error, Node, Unused,
     show::{printable, short},
 };
-use tetherless_core::{MemberId, Rank};
+use tetherless_core::{Denied, MemberId, Rank, Roster};
 use tetherless_net::Error as NetError;
 
 use crate::locked::Asks;
@@ -95,6 +95,19 @@ pub struct Person {
     pub link: Link,
     /// Milliseconds there and back.
     pub ping: Option<u64>,
+    /// What this person may do about them now.
+    pub can: Vec<MemberChange>,
+    /// Doing it also undoes what they changed with a newer version.
+    pub undoes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberChange {
+    /// Makes them an admin, below the others.
+    Promote,
+    Demote,
+    Remove,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -196,9 +209,16 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         } else if let Some(who) = e.cannot_follow()
             && (e.is_member(me) || e.will_be_added_back())
         {
+            let undo = match e.may_undo_newer() {
+                true => {
+                    " If you do not trust them, you can remove them or take away their admin role \
+                     under Members. Then you can go on now."
+                }
+                false => "",
+            };
             changed = format!(
                 "{} changed the group with a newer version of Tetherless. You can read, but not send \
-                 or invite anyone until you have it too.",
+                 or invite anyone until you have it too.{undo}",
                 name(e, who)?
             );
             Some(changed.as_str())
@@ -242,6 +262,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         let mut people = Vec::new();
         let inviters = e.inviters();
+        let undoes = e.cannot_follow().filter(|_| e.may_undo_newer());
         if let Some(roster) = e.roster() {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
@@ -269,6 +290,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                         (Some(_), _) => Link::Relay,
                     },
                     ping: quality.map(|q| q.delay.as_millis() as u64),
+                    can: match problem.is_none() || undoes == Some(id) {
+                        true => changes_to(roster, me, id),
+                        false => Vec::new(),
+                    },
+                    undoes: undoes == Some(id),
                 });
             }
         }
@@ -315,6 +341,44 @@ pub fn invite(node: &Node) -> Result<(Invited, String), Error> {
     })
 }
 
+fn changes_to(roster: &Roster, me: MemberId, id: MemberId) -> Vec<MemberChange> {
+    let (mine, theirs) = (roster.rank(me), roster.rank(id));
+    let mut can = Vec::new();
+    if mine == Rank::OWNER && id != me {
+        can.push(match theirs {
+            Rank::NONE => MemberChange::Promote,
+            _ => MemberChange::Demote,
+        });
+    }
+    if id != me && roster.may_remove(mine, id) {
+        can.push(MemberChange::Remove);
+    }
+    can
+}
+
+/// Does nothing if it is already so, as when someone else was faster.
+pub fn change_member(node: &Node, id: &str, change: MemberChange) -> Result<(), Error> {
+    node.with(|e| {
+        let roster = e.roster().ok_or(Error::NotMember)?;
+        let mut found = roster.members().iter().filter(|m| short(**m) == id);
+        let Some(who) = found.next().copied() else {
+            return Ok(());
+        };
+        // The page only knows the start of an ID. Never guess whom they meant.
+        if found.next().is_some() {
+            return Err(Error::UnknownPerson);
+        }
+        let mut admins = roster.admins().to_vec();
+        match change {
+            MemberChange::Remove => return e.remove(who),
+            MemberChange::Promote if !admins.contains(&who) => admins.push(who),
+            MemberChange::Demote if admins.contains(&who) => admins.retain(|a| *a != who),
+            _ => return Ok(()),
+        }
+        e.set_admins(admins)
+    })
+}
+
 /// Does nothing if it was used or has expired in the meantime.
 pub fn cancel_invite(node: &Node, id: &str) -> Result<(), Error> {
     node.with(|e| {
@@ -335,6 +399,12 @@ pub fn why_not(error: &Error) -> String {
                 .into()
         }
         Error::NotAdmin => "Only the owner and admins can invite people.".into(),
+        Error::Denied(Denied::NotRemovable) => "Only the owner can remove an admin.".into(),
+        Error::Behind => {
+            "The group has just changed, and your app is still catching up. Try again \
+                          in a moment."
+                .into()
+        }
         // Nobody in a group has the button, but joining may have stopped after the first steps came.
         Error::AlreadyInCommunity => "You have already begun to join a group, so you cannot make \
                                       one here. Choose Join a group, and use an invite to that \
