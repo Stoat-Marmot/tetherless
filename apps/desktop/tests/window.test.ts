@@ -454,17 +454,58 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(notice("You are in the group."));
   });
 
-  page("nothing counts as read behind the page for joining", { group: "removed", read: 299 }, async (p) => {
-    await p.press("Use a new invite");
-    await p.until(shows("Join a group"));
-    await sleep(SEEN);
-    assert.equal(await p.get("app.read"), 299);
+  page("someone who was removed sees no chat, and gets it back if they are let in", { read: 299 }, async (p) => {
+    await p.until(on(300));
+    await p.get(`document.querySelector("main textarea").focus()`);
+    await p.type("half");
+    await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
+    await p.until(shows("You were removed from the group"));
+    assert.ok(await p.get(shows("will be deleted from this PC after")));
+    await p.until(`document.querySelectorAll("li[data-number]").length === 0`);
+    // The app is told just after the page has changed.
+    await p.until("app.using === false");
+    await p.press("Join a group");
     await p.press("Back");
-    await p.until("app.read === 300");
-    await p.press("Use a new invite");
+    await p.press("Join a group");
     await p.type("tetherless0:x");
     await p.press("Join");
     await p.until(notice("You are back in the group."));
+    await p.until(on(300));
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "half");
+  });
+
+  page("someone who was removed can delete the chat, after saying so twice", { group: "removed" }, async (p) => {
+    await p.press("Make a group");
+    await p.until(shows("Delete the old messages now?"));
+    assert.equal(await p.get("document.activeElement.innerText"), "Back", "Enter deletes nothing");
+    await p.press("Back");
+    await p.press("Delete now");
+    await p.until(shows("This cannot be undone."));
+    assert.ok(!(await p.get("app.asked")).includes("delete_group"), "not yet");
+    await p.press("Delete now");
+    await p.until(shows("Welcome to Tetherless"));
+    await p.press("Make a group");
+    await p.press("Make the group");
+    await p.until(notice("Your group is ready."));
+  });
+
+  page("nothing about a deleted chat is left, and a draft for it does not keep the window open", { fail: ["send"] }, async (p) => {
+    await p.get(`document.querySelector("main textarea").focus()`);
+    await p.type("secret");
+    await p.key("Enter", 13);
+    await p.until("app.unsent");
+    await p.get(`(app.people = [...app.people, app.person("zed", { invited_by: "sam" })], app.fire("changed"))`);
+    await p.until(notice("zed joined."));
+    await p.get(`(Object.assign(app, { group: "removed", can_write: false }), app.fire("changed"))`);
+    await p.until("!app.unsent");
+    await p.press("Delete now");
+    await p.press("Delete now");
+    await p.press("Make a group");
+    await p.press("Make the group");
+    await p.until(notice("Your group is ready."));
+    assert.equal(await p.get(`document.querySelector("main textarea").value`), "");
+    const left = `[...document.querySelectorAll("main .notice, main .error")].map((e) => e.innerText).join()`;
+    assert.ok(!/zed|secret|Not sent/.test(await p.get(left)), await p.get(left));
   });
 
   page("an invite is copied by the app, and its text never comes here", {}, async (p) => {
@@ -615,7 +656,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`document.querySelector("dialog .main").disabled`);
     for (let i = 0; i < 3; i++) await p.key("Escape", 27);
     await p.click(`document.querySelector("dialog .plain")`);
-    assert.ok(await p.get(`document.querySelector("dialog").open`));
+    // The browser may close it anyway, and then it opens again a moment later.
+    await p.until(`document.querySelector("dialog").open`);
     await p.get("app.answer()");
     await p.until(`document.querySelector("dialog .error").innerText !== ""`);
     await p.key("Escape", 27);
@@ -685,12 +727,9 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get("app.answer()");
   });
 
-  page("the keyboard is not lost when something in front of the chat goes away", { group: "removed" }, async (p) => {
+  page("the keyboard is not lost when something in front of the chat goes away", {}, async (p) => {
     const has = `document.activeElement.innerText`;
-    await p.press("Use a new invite");
-    await p.press("Back");
-    await p.until(`${has} === "Use a new invite"`);
-    await p.get(`(Object.assign(app, { group: "in", can_write: true, can_invite: true }), app.fire("changed"))`);
+    await p.get(`(app.can_invite = true, app.fire("changed"))`);
     await p.press("Invite someone");
     await p.until(shows("Invite copied"));
     await p.until(`document.querySelector(".invites li")`);
@@ -880,6 +919,7 @@ describe("the window", { concurrency: 4 }, () => {
   page("the small window is as large as each question needs", { asks: "passphrase", secret: "correct horse" }, async (p) => {
     /** Everything is in sight, and it does not take more room than it needs. */
     async function fits() {
+      await p.until("app.fits.length");
       await sleep(150);
       const { width, height } = await p.get("app.fits.at(-1)");
       await p.size(height, width);

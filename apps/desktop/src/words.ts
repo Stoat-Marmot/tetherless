@@ -14,6 +14,10 @@ function when(seconds: number) {
   return today ? time : `${date.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}, ${time}`;
 }
 
+/** The day that something happens, like 7 January. */
+export const day = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleDateString([], { day: "numeric", month: "long" });
+
 /** When an invite stops working, which is never more than a day away. */
 export function until(seconds: number) {
   const date = new Date(seconds * 1000);

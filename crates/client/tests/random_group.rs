@@ -40,6 +40,8 @@ static OVERRIDDEN: AtomicUsize = AtomicUsize::new(0);
 static USED_AGAIN: AtomicUsize = AtomicUsize::new(0);
 /// How often a step that nobody can use stopped someone.
 static STUCK: AtomicUsize = AtomicUsize::new(0);
+/// How often someone deleted the chat after a removal, and then got back in.
+static STARTED_OVER: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Numbers pick people, counting round, so every action always means something.
@@ -61,6 +63,8 @@ enum Action {
     /// Someone makes an invite that is not used yet.
     KeepInvite(u8),
     Remove(u8, u8),
+    /// Someone who was removed deletes what they have.
+    Delete(u8),
     SetAdmins(Vec<u8>),
     Repair(u8),
     Restart(u8),
@@ -123,6 +127,7 @@ fn action() -> impl Strategy<Value = Action> {
         10 => (who(), who(), trouble()).prop_map(|(a, b, t)| Action::Meet(a, b, t)),
         2 => Just(Action::Settle),
         2 => who().prop_map(Action::Invite),
+        3 => who().prop_map(Action::Delete),
         2 => (who(), who()).prop_map(|(a, b)| Action::InviteBack(a, b)),
         2 => (who(), who()).prop_map(|(a, b)| Action::Remove(a, b)),
         2 => who().prop_map(Action::KeepInvite),
@@ -182,6 +187,7 @@ fn restless() -> impl Strategy<Value = Vec<Action>> {
     let one = prop_oneof![
         3 => (0u8..2, 1u8..4).prop_map(|(by, who)| Action::Remove(by, who)),
         4 => (0u8..2, any::<u8>()).prop_map(|(by, who)| Action::InviteBack(by, who)),
+        2 => (0u8..4).prop_map(Action::Delete),
         2 => (0u8..2).prop_map(Action::KeepInvite),
         3 => (0u8..4).prop_map(Action::Say),
         2 => Just(Action::SetAdmins(vec![1])),
@@ -199,6 +205,14 @@ fn actions() -> impl Strategy<Value = Vec<Action>> {
     ]
 }
 
+/// What someone deleted.
+#[derive(Clone, Default)]
+struct Deleted {
+    texts: BTreeSet<String>,
+    /// The version of the group that they were back in later. They get nothing from before it.
+    back: Option<HeaderId>,
+}
+
 struct Person {
     /// `None` only while being reopened.
     engine: Option<Engine>,
@@ -207,6 +221,8 @@ struct Person {
     /// The number of the last message they read, now and in the saved profile.
     read: [i64; 2],
     restored: bool,
+    /// Whether they deleted the chat, now and in the saved profile.
+    deleted: [Option<Deleted>; 2],
     /// Put back an old profile, and has not caught up since.
     stale: bool,
     /// Someone removed them, or whoever added them lost the authority to.
@@ -330,6 +346,7 @@ impl World {
             backed_up: false,
             read: [0; 2],
             restored: false,
+            deleted: [None, None],
             stale: false,
             may_be_gone: false,
             added_by: 0,
@@ -392,7 +409,7 @@ impl World {
         let Ok(invite) = self.at(by).create_invite() else {
             return;
         };
-        let was_removed = self.see(who).roster().is_some() && !self.see(who).is_member(id);
+        let was_removed = !self.see(who).is_member(id);
         let package = match self.at(who).start_join(&invite) {
             Ok(package) => package,
             Err(e) => return assert!(matches!(e, Error::AlreadyInCommunity), "{e}"),
@@ -561,6 +578,22 @@ impl World {
                     Err(e) => assert!(is_refusal(&e), "{e}"),
                 }
             }
+            Action::Delete(p) => {
+                // Hardly anyone was removed, so take the next one who was.
+                let gone = (0..self.people.len()).map(|n| self.person(p.wrapping_add(n as u8)));
+                let gone = gone.collect::<Vec<_>>().into_iter();
+                let mut gone = gone.filter(|p| self.see(*p).is_removed());
+                if let Some(p) = gone.next() {
+                    let texts = self.see(p).messages().unwrap();
+                    let mut texts: BTreeSet<_> = texts.into_iter().map(|m| m.text).collect();
+                    self.at(p).delete_group().unwrap();
+                    self.at(p).take_events();
+                    assert!(self.see(p).messages().unwrap().is_empty());
+                    let before = self.people[p].deleted[0].take().unwrap_or_default();
+                    texts.extend(before.texts);
+                    self.people[p].deleted[0] = Some(Deleted { texts, back: None });
+                }
+            }
             Action::SetAdmins(who) => {
                 let mut admins = Vec::new();
                 for p in who {
@@ -616,6 +649,7 @@ impl World {
                 self.people[p].profile.copy("profile", "saved");
                 self.people[p].backed_up = true;
                 self.people[p].read[1] = self.people[p].read[0];
+                self.people[p].deleted[1] = self.people[p].deleted[0].clone();
             }
             Action::Restore(p) => {
                 let p = self.person(p);
@@ -624,6 +658,7 @@ impl World {
                     self.people[p].profile.copy("saved", "profile");
                     self.people[p].restored = true;
                     self.people[p].read[0] = self.people[p].read[1];
+                    self.people[p].deleted[0] = self.people[p].deleted[1].clone();
                     self.people[p].stale = true;
                     self.open(p);
                 }
@@ -738,6 +773,10 @@ impl World {
     fn corrupt(&mut self, p: usize, q: usize, n: u16, x: u8) {
         let mut items = self.see(p).posts_missing_from(&BTreeSet::new()).unwrap();
         items.extend(self.see(p).steps_missing_from(&BTreeSet::new()).unwrap());
+        // They may have deleted everything.
+        if items.is_empty() {
+            return;
+        }
         let mut item = items.swap_remove(n as usize % items.len());
         let bytes = match &mut item {
             Item::Post { body, .. } => body,
@@ -949,7 +988,15 @@ impl World {
                 );
             }
             let caught_up = engine.is_current();
+            let tip = engine.log_tip().filter(|_| caught_up);
             self.people[who].stale &= !caught_up;
+            if let Some(deleted) = &mut self.people[who].deleted[0]
+                && deleted.back.is_none()
+                && tip.is_some()
+            {
+                deleted.back = tip;
+                STARTED_OVER.fetch_add(1, Relaxed);
+            }
             let engine = self.see(who);
             let used: Vec<_> = engine.reused_keys.difference(&self.fake).collect();
             assert!(used.is_empty(), "a key was used twice");
@@ -978,7 +1025,10 @@ impl World {
             let seen = orders.entry(same).or_insert_with(|| order.clone());
             assert_eq!(*seen, order, "the same messages in another order");
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
+            let deleted = self.people[who].deleted[0].as_ref();
             for text in once {
+                let gone = deleted.is_some_and(|d| d.texts.contains(text));
+                assert!(!gone, "{who} got {text:?} back after deleting it");
                 assert!(!text.starts_with("lost"), "{who} has a message that failed");
             }
             let (Some(roster), Some(tip)) = (engine.roster(), engine.log_tip()) else {
@@ -1045,11 +1095,26 @@ impl World {
             admins.sort_by_key(|p| self.see(*p).my_rank());
             match admins.first() {
                 Some(p) => self.at(*p).repair().unwrap(),
-                None if self.owner_overrides() => {}
+                None if self.owner_overrides() || self.hear_again() => {}
                 None => return,
             }
         }
         panic!("the group never settles");
+    }
+
+    /// Someone deleted everything before their removal was undone. Any invite lets them hear of it.
+    fn hear_again(&mut self) -> bool {
+        let listed = |p: &usize| self.see(0).is_member(self.see(*p).me());
+        let mut people = 0..self.people.len();
+        let lost = people.find(|p| self.see(*p).roster().is_none() && listed(p));
+        let (Some(p), Ok(invite)) = (lost, self.at(0).create_invite()) else {
+            return false;
+        };
+        if self.see(p).community().is_some() {
+            return false;
+        }
+        self.at(p).start_join(&invite).unwrap();
+        true
     }
 
     /// Some things are put off for a while. Lets an hour pass if anyone is waiting for that.
@@ -1143,7 +1208,9 @@ impl World {
             let restored = self.people[said.author].restored;
             let has_own = kept.iter().any(|m| m.text == said.text);
             // Someone who put back an old profile may have lost their own messages with it.
-            assert!(has_own || restored, "the author lost {:?}", said.text);
+            let deleted = self.people[said.author].deleted[0].is_some();
+            let lost = restored || deleted;
+            assert!(has_own || lost, "the author lost {:?}", said.text);
             let author_can_help =
                 can_repair && roster.members().contains(&self.see(said.author).me()) && has_own;
             let waits = headers.contains_key(&said.step) && self.waits(said, &headers);
@@ -1160,7 +1227,16 @@ impl World {
                         DELIVERIES_CHECKED.fetch_add(1, Relaxed);
                     } else {
                         DELIVERIES_EXCUSED.fetch_add(1, Relaxed);
-                        assert!(!author_can_help || waits, "{p} never got {:?}", said.text);
+                        // Those who deleted everything are like someone new.
+                        let began = self.people[p].deleted[0].as_ref();
+                        let before = began.is_some_and(|d| {
+                            let mut path = std::iter::successors(Some(said.step), |id| {
+                                headers.get(id).and_then(|h| h.parent)
+                            });
+                            path.all(|id| Some(id) != d.back)
+                        });
+                        let fair = !author_can_help || waits || before;
+                        assert!(fair, "{p} never got {:?}", said.text);
                     }
                 }
                 let counted = self.counted.get(&(said.author, me));
@@ -1169,7 +1245,7 @@ impl World {
                     let sent_again = self.see(said.author).was_sent_to(&said.text, me).unwrap();
                     // An old profile has no record of what was sent again after it was saved.
                     assert!(
-                        later && (sent_again || restored),
+                        later && (sent_again || lost),
                         "{p} read {:?} while not a member",
                         said.text
                     );
@@ -1233,6 +1309,11 @@ fn the_rules_hold_whatever_happens() {
     world.act(Action::Remove(0, 2));
     world.settle();
     world.check();
+    // Nor to come back after deleting the chat.
+    world.act(Action::Delete(2));
+    world.act(Action::InviteBack(0, 0));
+    world.settle();
+    world.check();
     the_rules_hold();
     let [keys, checked, excused] =
         [&KEYS_COMPARED, &DELIVERIES_CHECKED, &DELIVERIES_EXCUSED].map(|n| n.load(Relaxed));
@@ -1258,6 +1339,9 @@ fn the_rules_hold_whatever_happens() {
     let stuck = STUCK.load(Relaxed);
     println!("{stuck} times a step that nobody can use stopped someone");
     assert!(stuck > 0, "none ever did");
+    let over = STARTED_OVER.load(Relaxed);
+    println!("{over} times someone came back after deleting the chat");
+    assert!(over > 0, "nobody ever did");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
     // Only a long run has enough messages for the proportion to mean anything.

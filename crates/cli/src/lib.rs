@@ -143,7 +143,11 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::CannotFollow(who) => Some(cannot_follow(engine, *who)),
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
-        Event::Removed => Some("You were removed from the community.".into()),
+        Event::Removed => Some(
+            "You were removed from the community. Its messages are deleted from this PC after 7 days."
+                .into(),
+        ),
+        Event::Deleted => Some("The messages of the community you were in are deleted.".into()),
         Event::MembersChanged | Event::StatusChanged => None,
         Event::CleanupFailed => {
             Some("Old messages and keys could not be deleted. Is the disk full?".into())

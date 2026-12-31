@@ -14,6 +14,7 @@ fn main() {
         "send",
         "unsent",
         "close",
+        "delete_group",
         "make_group",
         "invite",
         "copy_invite",

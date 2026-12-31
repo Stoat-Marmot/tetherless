@@ -31,7 +31,7 @@ From M3, verified contacts you connect to directly will see your IP address too.
 | **Planned:** mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
 | Unverified member | Read the groups they are in | Everyone is on relay-only connections today, which hide your IP | Can copy anything sent to them |
 | **Planned:** bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |
-| Removed member | Try to keep reading | Keys change on removal | Keeps everything already received |
+| Removed member | Try to keep reading | Keys change on removal. Their app hides the chat at once, and deletes it after 7 days | An altered app, or a copy made earlier, keeps everything already received |
 | Malicious peer | Send malformed or excessive data | Size limits, fuzzing, Rust, quotas | Undiscovered bugs |
 | Stolen device | Read local storage | Encrypted database, optional passphrase | On an unlocked PC, only the passphrase helps, and only while Tetherless is not running. By the clock counts as running. Older copies of a profile still open the way they did when they were made |
 
@@ -57,6 +57,9 @@ One group of friends, not a public service. No independent audit has been arrang
 - If a newer app removes someone in a way that an older app does not understand, the older app goes on passing messages and steps to them until it is updated. They cannot read what was encrypted after their removal, but can see that it was sent. If the owner undoes a change their app does not understand, a removal in it is undone too. The app warns about that first.
 - Only the owner can remove an admin. While the owner is away, a bad admin can go on removing ordinary members. They cannot lock out another admin or the owner who did not ask to be added back. But with an altered app they can cause a split, so that someone has to ask, and then spoil their return again and again. It ends when the owner removes or demotes them. An owner who is waiting to be added back after an old copy of their profile was put back cannot do that, so such an admin can keep them out for good.
 - Members learn which version of the app each other uses when they connect.
+- What a removed person's app deletes is only a courtesy. An altered app can ignore it, and an app that stays offline never hears of the removal. During the 7 days the chat is only hidden, so someone technical can still read it. A PC clock that is far ahead can delete it early.
+- A bad admin who removes ordinary members while the owner is away for more than 7 days can cost them their history. Those members can be invited back, but what their apps deleted is gone.
+- A removed person's app can still connect to members' apps, which is how it learns of the removal. So an altered one can see when members are online, but nothing they write after it.
 - A member can fill 8 MiB of everyone's profile with contents that claim to be from a newer version. An update does not remove what it cannot read either.
 - A PC clock that is far ahead can delete undelivered messages and old keys early. One that stays far behind for over a day can too, once it is corrected.
 - Old group keys are kept for 7 days after they are replaced, or longer if the app is closed, up to the last 30 epochs, so members can recover from splits. This weakens forward secrecy.

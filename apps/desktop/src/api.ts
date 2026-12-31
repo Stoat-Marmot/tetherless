@@ -36,7 +36,7 @@ export type Home = {
   asks: "choice" | "passphrase" | null;
   /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
   passphrase: { on: boolean; always: boolean };
-  /** "removed" means that they can come back with a new invite. */
+  /** "removed" means that the chat is hidden, but comes back if they are let in again in time. */
   group: "unknown" | "none" | "in" | "removed";
   problem: string | null;
   notices: string[];
@@ -49,6 +49,8 @@ export type Home = {
   cancelled: number;
   /** Other people's messages that they have not read. Not counted while they look at the chat. */
   unread: number;
+  /** When the chat of a group they were removed from is deleted, in seconds since 1970. */
+  deletes_at: number | null;
 };
 
 export type Line = {
@@ -127,6 +129,8 @@ export const sawLate = (last: number) => invoke<void>("saw_late", { last });
 export const readUpTo = (last: number) => invoke<void>("read_up_to", { last });
 export const send = (text: string) => invoke<void>("send", { text });
 export const makeGroup = () => invoke<void>("make_group");
+/** Deletes what is left of the group they were removed from. */
+export const deleteGroup = () => invoke<void>("delete_group");
 /** Makes an invite and copies it. */
 export const makeInvite = () => invoke<Made>("invite");
 /** Only until `forgetInvite`. Says whether it was copied. */

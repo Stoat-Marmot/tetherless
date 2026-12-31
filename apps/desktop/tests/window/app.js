@@ -109,6 +109,7 @@
   function messages({ around, read }) {
     app.read = Math.max(app.read, 0);
     const known = Math.max(app.read, read);
+    if (app.group === "removed") return { lines: [], older: false, newer: false, late: null, read: known, news: null };
     const middle = around === null ? -1 : app.lines.findIndex((l) => l.number === around);
     const from = Math.max(0, (middle < 0 ? app.lines.length : middle) - PAGE);
     const to = middle < 0 ? app.lines.length : Math.min(app.lines.length, middle + PAGE + 1);
@@ -153,6 +154,7 @@
       invites: app.invites,
       cancelled: app.cancelled,
       unread: app.unread,
+      deletes_at: app.group === "removed" ? 1893456000 : null,
     }),
     make_profile: ({ passphrase }) => {
       Object.assign(app, { asks: null, secret: passphrase });
@@ -171,6 +173,9 @@
       if (current !== app.secret) throw "That passphrase isn't right. Nothing was changed.";
       app.secret = now;
       app.fire("changed");
+    },
+    delete_group: () => {
+      Object.assign(app, { group: "none", lines: [] });
     },
     make_group: () => {
       Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true })] });

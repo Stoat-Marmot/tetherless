@@ -1501,6 +1501,367 @@ fn a_removed_person_can_be_invited_back() {
     assert!(!a.engine.needs_repair().unwrap());
 }
 
+/// Dave wrote something, and was then removed by the owner.
+fn one_removed() -> [Peer; 4] {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(d.engine.deletes_at().unwrap(), None);
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(d.engine.is_removed());
+    [a, b, c, d]
+}
+
+/// Whether nothing is left of any group. Looks at every table, so one that is added later counts.
+fn is_empty(peer: &Peer) -> bool {
+    let db = tetherless_store::open(peer.dir.path(), None).unwrap();
+    let find = "SELECT name FROM sqlite_schema WHERE type = 'table'";
+    let mut find = db.prepare(find).unwrap();
+    let tables = find.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let kept = [
+        "meta",
+        "sqlite_sequence",
+        "openmls_sqlite_storage_migrations",
+    ];
+    let mut tables = tables
+        .map(Result::unwrap)
+        .filter(|t| !kept.contains(&t.as_str()));
+    let count = |t: String| -> i64 {
+        db.query_row(&format!("SELECT count(*) FROM \"{t}\""), [], |r| r.get(0))
+            .unwrap()
+    };
+    let group = "SELECT count(*) FROM meta WHERE name IN
+                 ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend', 'started_at')";
+    let group: i64 = db.query_row(group, [], |r| r.get(0)).unwrap();
+    tables.all(|t| count(t) == 0) && group == 0
+}
+
+#[test]
+fn a_removed_persons_chat_is_deleted_after_a_week() {
+    let [mut a, _b, _c, mut d] = one_removed();
+    let until = d.engine.deletes_at().unwrap().unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    d.engine.clock_offset += 7 * DAY - 60;
+    // Restarting does not start the week again.
+    let mut d = d.restart();
+    d.engine.clock_offset = 7 * DAY - 60;
+    assert_eq!(d.engine.deletes_at().unwrap(), Some(until));
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+    assert!(!is_empty(&d));
+
+    d.engine.take_events();
+    d.engine.clock_offset += 120;
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.engine.take_events(), [Event::Deleted]);
+    assert!(d.texts().is_empty() && is_empty(&d));
+    assert!(d.engine.roster().is_none() && d.engine.community().is_none());
+    assert!(d.engine.contacts().unwrap().is_empty());
+
+    // Still the same person, who can come back.
+    let me = d.id();
+    let mut d = d.restart();
+    assert_eq!(d.id(), me);
+    d.engine.set_address([4; 32], RELAY.into()).unwrap();
+    admit(&mut a, &mut [&mut d]);
+    a.say("welcome back");
+    d.say("thanks");
+    sync(&mut [&mut a, &mut d]);
+    assert_eq!(sorted(d.texts()), ["thanks", "welcome back"]);
+    assert_eq!(sorted(a.texts()), ["before", "thanks", "welcome back"]);
+    assert!(d.engine.reused_keys.is_empty() && a.engine.reused_keys.is_empty());
+}
+
+#[test]
+fn someone_let_back_in_keeps_their_chat() {
+    let [mut a, mut b, mut c, mut d] = one_removed();
+    (a.engine.clock_offset, d.engine.clock_offset) = (6 * DAY, 6 * DAY);
+    admit(&mut a, &mut [&mut d]);
+    assert_eq!(d.engine.deletes_at().unwrap(), None);
+    assert!(matches!(d.engine.delete_group(), Err(Error::Behind)));
+    d.engine.clock_offset += 2 * DAY;
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+
+    // The next removal gets a week of its own.
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+}
+
+/// The owner takes away Bob's role at the moment that he removes Carol.
+#[test]
+fn an_undone_removal_deletes_nothing() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    c.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut c);
+    assert!(c.engine.is_removed());
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!c.engine.is_removed());
+    assert_eq!(c.engine.deletes_at().unwrap(), None);
+    a.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    c.engine.clock_offset += 8 * DAY;
+    c.engine.delete_when_due(true).unwrap();
+    assert_eq!(c.texts(), ["before"]);
+    assert_together(&[&a, &b, &c, &d]);
+}
+
+#[test]
+fn a_deleted_chat_leaves_room_for_another_group() {
+    let [_a, _b, _c, mut d] = one_removed();
+    assert!(d.engine.create_community().is_err());
+    let [mut other, mut friend] = [8, 9].map(Peer::new);
+    other.engine.create_community().unwrap();
+    let elsewhere = other.engine.create_invite().unwrap();
+    assert!(d.engine.start_join(&elsewhere).is_err());
+    d.engine.delete_group().unwrap();
+    assert!(is_empty(&d));
+    assert!(d.engine.delete_group().is_err(), "nothing is left");
+    admit(&mut other, &mut [&mut d]);
+    d.say("hi");
+    sync(&mut [&mut other, &mut d]);
+    assert_eq!(other.texts(), ["hi"]);
+
+    // Or one of their own.
+    other.engine.remove(d.id()).unwrap();
+    give(&other, &mut d);
+    d.engine.delete_group().unwrap();
+    d.engine.create_community().unwrap();
+    admit(&mut d, &mut [&mut friend]);
+    friend.say("new");
+    sync(&mut [&mut d, &mut friend]);
+    assert_eq!(d.texts(), ["new"]);
+}
+
+/// Someone who is just using a new invite needs what they have.
+#[test]
+fn a_chat_is_not_deleted_while_they_come_back() {
+    let [mut a, _b, _c, mut d] = one_removed();
+    d.engine.clock_offset += 8 * DAY;
+    a.engine.clock_offset += 8 * DAY;
+    let invite = a.engine.create_invite().unwrap();
+    let package = d.engine.start_join(&invite).unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    let asked = a.engine.check_join(d.id(), &invite.secret, &package);
+    a.engine.admit(vec![asked.unwrap()]).unwrap();
+    give(&a, &mut d);
+    assert!(d.engine.is_current());
+    assert_eq!(d.texts(), ["before"]);
+}
+
+/// A clock that was far ahead when they were removed must not keep the chat for years.
+#[test]
+fn a_wrong_clock_does_not_keep_a_removed_persons_chat() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("before");
+    d.engine.clock_offset = 900 * DAY;
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.clock_offset = 0;
+    d.engine.expire().unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    d.engine.clock_offset = DAY + 60;
+    d.engine.expire().unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    d.engine.clock_offset = 7 * DAY;
+    d.engine.expire().unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+    d.engine.clock_offset = 8 * DAY + 120;
+    d.engine.expire().unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    assert!(d.texts().is_empty() && is_empty(&d));
+}
+
+#[test]
+fn a_chat_that_cannot_be_deleted_is_still_there() {
+    let [_a, _b, _c, mut d] = one_removed();
+    let db = tetherless_store::open(d.dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .unwrap();
+    assert!(d.engine.delete_group().is_err());
+    assert!(d.engine.is_removed());
+    assert_eq!(d.texts(), ["before"]);
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    d.engine.delete_group().unwrap();
+    assert!(is_empty(&d));
+}
+
+/// What the app chose, what it has read and where its window was are not about a group.
+#[test]
+fn settings_survive_a_deleted_chat() {
+    let [_a, _b, _c, mut d] = one_removed();
+    d.engine.save_settings(b"quiet").unwrap();
+    d.engine.save_place(b"left").unwrap();
+    let kept = |peer: &Peer| -> Vec<(String, Vec<u8>)> {
+        let db = tetherless_store::open(peer.dir.path(), None).unwrap();
+        let mut find = db
+            .prepare(
+                "SELECT name, value FROM meta WHERE name NOT IN
+                 ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend')
+                 ORDER BY name",
+            )
+            .unwrap();
+        let all = find.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        all.unwrap().map(Result::unwrap).collect()
+    };
+    let before = kept(&d);
+    let names: Vec<_> = before.iter().map(|(name, _)| name.as_str()).collect();
+    for name in ["announced", "encrypted", "identity", "place", "settings"] {
+        assert!(names.contains(&name), "{name} is not in {names:?}");
+    }
+    d.engine.delete_group().unwrap();
+    assert_eq!(kept(&d), before);
+}
+
+/// Everything they missed happened while the app was closed.
+#[test]
+fn a_chat_is_not_deleted_before_hearing_from_the_others() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    c.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut c);
+    let mut c = c.restart();
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut d]);
+    c.engine.clock_offset = 8 * DAY;
+    c.engine.expire().unwrap();
+    c.engine.delete_when_due(false).unwrap();
+    assert!(c.engine.is_removed(), "has not heard");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    c.engine.delete_when_due(true).unwrap();
+    assert_eq!(c.texts(), ["before"]);
+    if a.engine.needs_repair().unwrap() {
+        a.engine.repair().unwrap();
+    }
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c, &d]);
+}
+
+/// Nobody may ever connect again, and it has to go some day.
+#[test]
+fn a_chat_is_deleted_later_if_nobody_is_heard() {
+    let [_a, _b, _c, mut d] = one_removed();
+    d.engine.clock_offset += 14 * DAY - 60;
+    d.engine.delete_when_due(false).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+    d.engine.clock_offset += 120;
+    d.engine.delete_when_due(false).unwrap();
+    assert!(is_empty(&d));
+}
+
+/// They deleted everything, and only then the removal was undone. So they are a member without keys.
+#[test]
+fn someone_who_deleted_too_soon_gets_back_in() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    d.say("old");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let invite = a.engine.create_invite().unwrap();
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut c);
+    c.engine.delete_group().unwrap();
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut d]);
+    assert!(a.engine.is_member(c.id()));
+
+    c.engine.start_join(&invite).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(c.engine.is_stranded().unwrap());
+    a.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c, &d]);
+    c.say("back");
+    d.say("hello");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(sorted(c.texts()), ["back", "hello"]);
+    assert_eq!(sorted(d.texts()), ["back", "hello", "old"]);
+}
+
+/// The same, but they are removed again before an admin's app adds them back.
+#[test]
+fn someone_who_never_got_back_in_can_still_leave() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    let invite = a.engine.create_invite().unwrap();
+    b.engine.remove(c.id()).unwrap();
+    give(&b, &mut c);
+    c.engine.delete_group().unwrap();
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut d]);
+    c.engine.start_join(&invite).unwrap();
+    give_steps(&a, &mut c);
+    a.engine.remove(c.id()).unwrap();
+    give_steps(&a, &mut c);
+    assert!(!c.engine.is_removed(), "may still be joining");
+    let mut c = c.restart();
+    assert!(c.engine.is_removed());
+    c.engine.clock_offset = 8 * DAY;
+    c.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&c));
+    c.engine.create_community().unwrap();
+}
+
+/// A newer app may have let them back in, in a way that this one cannot read.
+#[test]
+fn a_chat_is_kept_for_longer_if_we_cannot_follow() {
+    let [a, _b, _c, mut d] = one_removed();
+    let payload = vec![0, 0, 1];
+    let tip = a.engine.log_tip().unwrap();
+    let header = Header::child(tip, a.id(), vec![], Payload::hash(&payload));
+    let signed = a.engine.identity().sign_header(header.newer()).unwrap();
+    d.engine
+        .receive(Item::Step {
+            signed: signed.encode(),
+            payload: Some(payload),
+        })
+        .unwrap();
+    assert!(d.engine.cannot_follow().is_some());
+    d.engine.clock_offset += 8 * DAY;
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+    d.engine.clock_offset += 7 * DAY;
+    d.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&d));
+}
+
+/// What was deleted must not be sent again by the others, whoever wrote it.
+#[test]
+fn deleted_messages_do_not_come_back() {
+    let [mut a, mut b, mut c, mut d] = four();
+    for p in [&mut a, &mut b, &mut c, &mut d] {
+        p.say("old");
+    }
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    a.engine.remove(d.id()).unwrap();
+    a.say("while away");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.delete_group().unwrap();
+    admit(&mut a, &mut [&mut d]);
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        for p in [&mut a, &mut b, &mut c, &mut d] {
+            p.engine.clock_offset += DAY / 12;
+            p.engine.expire().unwrap();
+            p.engine.catch_up().unwrap();
+        }
+    }
+    let mut d = d.restart();
+    d.engine.set_address([4; 32], RELAY.into()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(d.texts().is_empty(), "{:?}", d.texts());
+    b.say("new");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(d.texts(), ["new"]);
+}
+
 /// Each time an admin's app adds someone back, that is a permanent step, and admins have a limit.
 #[test]
 fn asking_to_be_added_back_repeatedly_does_not_fill_the_log() {

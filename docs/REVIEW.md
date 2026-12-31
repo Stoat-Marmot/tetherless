@@ -288,3 +288,14 @@ Fix it, add a test, and add a line here.
 | Someone invited to a group that an older version had repaired was listed as a member, but never got in and was not told why | Is from an older version |
 | On Linux, a profile that was just closed could still seem to be open for a moment, if the app was starting another program just then | Two things at once |
 | Two profiles that were the first to open at the same moment could fail, because SQLite said it was ready before its encryption was. No test shows it each time | Run it many times |
+| Right after joining, a check that waits for someone who is coming back also kept a removed person's chat from being deleted on time | Two things at once |
+| A test looked at a box in the moment between the browser closing it and the page opening it again, and failed at random | Run it many times |
+| A removed person's chat was deleted when the app started, before it could hear that they had been let back in while it was closed | Is old |
+| Someone who deleted the chat before their removal was undone was listed as a member, but never got in and could not leave either | Leave and come back |
+| Messages that a removed person had deleted were sent to them again once they came back | Leave and come back |
+| A removed person's chat could be deleted although a newer version of the app may have let them back in | Is from a newer version |
+| Notes, errors and unsent messages about a deleted group showed up in the next one | Leave and come back |
+| Someone who was let back in got a pop-up about a message from before they were removed | Leave and come back |
+| Deleting a group forgot which address was announced last, so others could take the next one for an old one | Leave and come back |
+| Someone who was removed was still told what others in the group had sent, such as that they need an update | Leave and come back |
+| Two of the window's tests looked before the page had told the app something, and failed at random on a busy machine | Run it many times |

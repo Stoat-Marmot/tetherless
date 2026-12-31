@@ -161,7 +161,7 @@ async fn two_windows_chat() {
         "it arrived there when it was written"
     );
 
-    // Removed: they can still read, but the box to write in goes away.
+    // Removed: the page gets nothing from the group any more.
     a.with(|e| e.remove(bob)).unwrap();
     until("b is told", || !home(&b).unwrap().can_write).await;
     assert!(
@@ -171,7 +171,9 @@ async fn two_windows_chat() {
             .unwrap()
             .contains("no longer in this group")
     );
-    assert_eq!(texts(&b).len(), 4);
+    assert!(texts(&b).is_empty());
+    let out = home(&b).unwrap();
+    assert!(out.people.is_empty() && out.deletes_at.is_some());
     a.stop().await;
     b.stop().await;
 }
@@ -329,6 +331,8 @@ async fn inviting_and_joining() {
     let refused = view::why_not(&view::invite(&b).unwrap_err());
     assert!(refused.contains("Only the owner and admins"));
 
+    a.send("welcome").unwrap();
+    until("it arrives", || texts(&b) == ["welcome"]).await;
     // A removal cancels what is left, and says so until they have seen it.
     view::invite(&a).unwrap();
     let bob = b.with(|e| e.me());
@@ -339,12 +343,73 @@ async fn inviting_and_joining() {
     assert_eq!((after.invites.len(), after.cancelled), (0, 1));
     a.with(|e| e.saw_cancelled()).unwrap();
     assert_eq!(home(&a).unwrap().cancelled, 0);
+    a.send("just before").unwrap();
     until("b is told", || home(&b).unwrap().group == Group::Removed).await;
+    let old = notify::unread(&b).unwrap();
+    assert!(old.last > 0 && old.text.is_empty(), "old if they come back");
+    assert_eq!(old.count, 0);
     let (_, text) = view::invite(&a).unwrap();
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
-    assert_eq!(home(&b).unwrap().group, Group::In);
+    let back = home(&b).unwrap();
+    assert_eq!((back.group, back.deletes_at), (Group::In, None));
+
+    // The same, after they deleted what they had. What the change did to their own invites is of no
+    // use to them any more.
+    a.with(|e| e.set_admins(vec![bob])).unwrap();
+    until("b is an admin", || home(&b).unwrap().can_invite).await;
+    view::invite(&b).unwrap();
+    a.with(|e| e.remove(bob)).unwrap();
+    until("b is told again", || {
+        home(&b).unwrap().group == Group::Removed
+    })
+    .await;
+    assert_eq!(b.with(|e| e.cancelled_invites()).unwrap(), 1);
+    assert_eq!(home(&b).unwrap().cancelled, 0);
+    b.with(|e| e.delete_group()).unwrap();
+    assert_eq!(home(&b).unwrap().group, Group::None);
+    until("b hangs up", || b.connected().is_empty()).await;
+    let (_, text) = view::invite(&a).unwrap();
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("a sees them again", || home(&a).unwrap().people.len() == 2).await;
+    a.send("hello again").unwrap();
+    until("it arrives", || texts(&b) == ["hello again"]).await;
     a.stop().await;
     b.stop().await;
+}
+
+/// The step from when they were first let in is no reason to close the page for joining either.
+#[test]
+fn someone_who_deleted_the_chat_and_is_joining_is_not_in_yet() {
+    let dirs = [(); 2].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.set_address([1; 32], "https://relay.example/".into())
+            .unwrap();
+        e
+    });
+    a.create_community().unwrap();
+    let mut join = |b: &mut Engine| {
+        let invite = a.create_invite().unwrap();
+        let package = b.start_join(&invite).unwrap();
+        let asked = a.check_join(b.me(), &invite.secret, &package).unwrap();
+        a.admit(vec![asked]).unwrap();
+        let mut seen = Vec::new();
+        for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+            b.receive(step).unwrap();
+            seen.push(view::is_out(b));
+        }
+        if b.was_let_in() && a.is_member(b.me()) {
+            a.remove(b.me()).unwrap();
+            for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+                b.receive(step).unwrap();
+            }
+        }
+        seen
+    };
+    assert_eq!(join(&mut b), [true, false]);
+    b.delete_group().unwrap();
+    assert_eq!(join(&mut b), [true, true, true, false]);
 }
 
 /// Steps come one at a time. The first ones are from before they were let in, and "removed" would
@@ -485,6 +550,7 @@ fn the_window_may_do_very_little() {
             "allow-send",
             "allow-unsent",
             "allow-close",
+            "allow-delete-group",
             "allow-make-group",
             "allow-invite",
             "allow-copy-invite",

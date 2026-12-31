@@ -48,7 +48,7 @@ From M3, friends who have verified each other will connect directly where their 
 
 ### When someone is offline
 
-Members keep each other's encrypted messages for up to 7 days and pass them on. If nobody has confirmed your message by then, the app stops sending it. You still see it in your own history. History stays on your PC for now, and nothing deletes it by itself.
+Members keep each other's encrypted messages for up to 7 days and pass them on. If nobody has confirmed your message by then, the app stops sending it. You still see it in your own history. History stays on your PC, and nothing deletes it by itself unless you are removed from the group. Then the chat is hidden at once and deleted after 7 days, unless you are let back in.
 
 ## Try it
 

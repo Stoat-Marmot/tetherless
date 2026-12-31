@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use tetherless_client::{
-    Error, Node, Unused,
+    Engine, Error, Node, Unused,
     show::{printable, short},
 };
 use tetherless_core::{Denied, MemberId, Rank, Roster};
@@ -43,6 +43,8 @@ pub struct Home {
     pub cancelled: u64,
     /// Other people's messages that they have not read. Not counted while they look at the chat.
     pub unread: u64,
+    /// When the chat of the group they were removed from is deleted, in seconds since 1970.
+    pub deletes_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -62,7 +64,8 @@ pub enum Group {
     Unknown,
     None,
     In,
-    /// They were removed, and can come back with a new invite.
+    /// They were removed. The chat is hidden, and deleted at `Home::deletes_at`. Until then, they get
+    /// it back if they are let in again.
     Removed,
 }
 
@@ -182,7 +185,7 @@ pub enum State {
     Stopped,
 }
 
-pub fn name(engine: &tetherless_client::Engine, id: MemberId) -> Result<String, Error> {
+pub fn name(engine: &Engine, id: MemberId) -> Result<String, Error> {
     let name = engine
         .name(id)?
         .map(|n| printable(&n).replace(['\n', '\t'], " "));
@@ -193,6 +196,13 @@ pub fn name(engine: &tetherless_client::Engine, id: MemberId) -> Result<String, 
     })
 }
 
+/// Whether they are in no group, and were not removed from one either. While they join, what we have so
+/// far is from before they were let in.
+pub fn is_out(e: &Engine) -> bool {
+    let waits = e.is_joining() || !e.is_member(e.me()) && !e.is_removed();
+    e.roster().is_none() || !e.was_let_in() && !e.will_be_added_back() && waits
+}
+
 pub fn home(node: &Node) -> Result<Home, Error> {
     let connections = node.stats().connections;
     let on_relay = node.on_relay();
@@ -201,8 +211,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         let me = e.me();
         let mut group = Group::In;
         let changed;
-        // What we have so far is from before we were let in.
-        let joining = !e.was_let_in() && !e.is_member(me) && !e.will_be_added_back();
+        let belongs = e.is_member(me) || e.will_be_added_back();
         let caught;
         let blocks = e.held_up_by();
         let mut suspects = Vec::new();
@@ -210,11 +219,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             suspects.push(name(e, *who)?);
         }
         let suspects = suspects.join(" or ");
-        let problem = if e.roster().is_none() || joining {
+        let problem = if is_out(e) {
             group = Group::None;
             Some("You are not in a group yet.")
         } else if let Some(who) = e.cannot_follow()
-            && (e.is_member(me) || e.will_be_added_back())
+            && belongs
         {
             let undo = match blocks.is_empty() {
                 true => String::new(),
@@ -235,7 +244,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                  read, but not send until the app of an admin who is online adds you back. That \
                  happens by itself.",
             )
-        } else if !e.is_member(me) {
+        } else if e.is_removed() {
             group = Group::Removed;
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if e.is_old_copy() {
@@ -268,7 +277,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         if cannot_clean {
             notices.push(CLEANUP_FAILED.into());
         }
-        for who in e.needs_update_for()? {
+        // Nothing about a group they were removed from is of use to them, or theirs to see.
+        let removed = group == Group::Removed;
+        let outdated = match removed {
+            true => Vec::new(),
+            false => e.needs_update_for()?,
+        };
+        for who in outdated {
             notices.push(format!(
                 "{} sent something that this version cannot show. It will appear once you have a newer \
                  version of Tetherless.",
@@ -277,7 +292,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         let mut people = Vec::new();
         let inviters = e.inviters();
-        if let Some(roster) = e.roster() {
+        if let Some(roster) = e.roster().filter(|_| !removed) {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
             for id in ids {
@@ -323,13 +338,17 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             group,
             can_invite,
             invites,
-            cancelled: e.cancelled_invites()?,
+            cancelled: match removed {
+                true => 0,
+                false => e.cancelled_invites()?,
+            },
             can_write: problem.is_none(),
             problem: problem.map(Into::into),
             notices,
             on_relay,
             people,
             unread: 0,
+            deletes_at: e.deletes_at()?,
         })
     })
 }
@@ -476,7 +495,8 @@ pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
             "This invite uses a relay that this app does not trust, so it cannot be used."
         }
         Error::AlreadyInCommunity => {
-            "This invite is for a different group. For now, the app can only be in one."
+            "This invite is for a different group. For now, the app can only be in one. If you were \
+             removed from the other one, go back and choose Delete now first."
         }
         other => return why_not(other),
     };
@@ -491,6 +511,12 @@ pub fn chat(node: &Node, around: Option<i64>, read: i64) -> Result<Chat, Error> 
     node.with(|e| {
         let me = e.me();
         let read = read.max(e.read()?);
+        if e.is_removed() {
+            return Ok(Chat {
+                read,
+                ..Chat::default()
+            });
+        }
         let found = e.page(around, PAGE, PAGE)?;
         let lines = found.messages.into_iter().map(|m| {
             Ok(Line {

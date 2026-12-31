@@ -111,8 +111,15 @@ function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => 
   );
 }
 
+/** Starts afresh once a group is deleted, so that nothing about it is left in the next one. */
 export function App() {
-  const [home, setHome] = useState<Home>();
+  const [start, setStart] = useState<{ after: number; home?: Home }>({ after: 0 });
+  return <Group key={start.after} first={start.home} over={(home) => setStart(({ after }) => ({ after: after + 1, home }))} />;
+}
+
+/** `first` is what is known already. `over` is called when the group they were in is deleted. */
+function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
+  const [home, setHome] = useState(first);
   const [chat, setChat] = useState<Chat>({
     lines: [],
     older: false,
@@ -127,10 +134,8 @@ export function App() {
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
-  /** They were removed, and want to use a new invite. */
-  const [again, setAgain] = useState(false);
   /** The chat is behind the page for opening the profile, or for making or joining a group. */
-  const away = !!home?.asks || home?.group === "none" || (home?.group === "removed" && again);
+  const away = !!home?.asks || home?.group === "none" || home?.group === "removed";
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -143,7 +148,11 @@ export function App() {
   const opening = useRef(false);
   const [changed, setChanged] = useState("");
   const [notes, setNotes] = useState<string[]>([]);
-  const [news] = useState(() => arrivals());
+  const [news] = useState(() => {
+    const news = arrivals();
+    if (first) news(first);
+    return news;
+  });
   /** The invite they just made, and whether the list had it yet. */
   const [made, setMade] = useState<Made>();
   const listed = useRef(false);
@@ -209,7 +218,6 @@ export function App() {
         const more = news(home);
         // The member list says it too, so the oldest ones can go.
         if (more.length) setNotes((notes) => [...notes, ...more].slice(-3));
-        if (home.group !== "removed") setAgain(false);
         setHome(home);
       },
       showChat: (chat) => {
@@ -382,7 +390,13 @@ export function App() {
     void load(false);
   }
 
-  const unsent = isUnsent(draft);
+  // Nothing can be sent to a group they are not in, and the question would be behind that page.
+  const unsent = isUnsent(draft) && !away;
+  const hadGroup = useRef(false);
+  useLayoutEffect(() => {
+    if (home?.group === "in" || home?.group === "removed") hadGroup.current = true;
+    if (home?.group === "none" && hadGroup.current) over(home);
+  }, [home]);
   /** The question about closing is on the screen, and a popup would cover it. */
   const asking = useRef(false);
   const inSettings = useRef(false);
@@ -398,7 +412,6 @@ export function App() {
     const stop = onClosing(() => {
       setClosing(true);
       // Nothing may be in front of the question.
-      setAgain(false);
       setSettings(false);
       setKeeping(false);
       setMade(undefined);
@@ -520,7 +533,6 @@ export function App() {
           home={home}
           failed={failed}
           done={() => void load(true)}
-          back={home.group === "removed" ? () => setAgain(false) : undefined}
         />
       )}
       {changing && (
@@ -676,10 +688,7 @@ export function App() {
           )}
           {problem && (
             <p className="notice problem">
-              {problem}{" "}
-              {!failed && home?.group === "removed" && (
-                <button onClick={() => setAgain(true)}>Use a new invite</button>
-              )}
+              {problem}
             </p>
           )}
           {closing && unsent && (
