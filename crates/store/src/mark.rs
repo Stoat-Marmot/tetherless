@@ -57,7 +57,7 @@ impl Marks {
 pub struct Mark {
     marks: Marks,
     name: String,
-    _only_one: File,
+    _only_one: Lock,
 }
 
 #[cfg(windows)]
@@ -124,8 +124,18 @@ impl Mark {
     }
 }
 
-/// Held until the file is dropped or the program ends, however it ends.
-pub fn lock(folder: &Path, name: &str) -> Result<File, Error> {
+/// Held until this is dropped or the program ends, however it ends.
+pub struct Lock(File);
+
+impl Drop for Lock {
+    /// Closing the file is not enough on Linux. A program that was just started may still have it
+    /// open for a moment, and the profile would then seem to be in use.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock(folder: &Path, name: &str) -> Result<Lock, Error> {
     fs::create_dir_all(folder)?;
     let file = File::options()
         .write(true)
@@ -133,8 +143,24 @@ pub fn lock(folder: &Path, name: &str) -> Result<File, Error> {
         .truncate(false)
         .open(folder.join(name))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Lock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::InUse),
         Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_ends_even_if_another_program_still_has_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock(dir.path(), "a.lock").unwrap();
+        // What a program that is being started has for a moment.
+        let _theirs = held.0.try_clone().unwrap();
+        assert!(matches!(lock(dir.path(), "a.lock"), Err(Error::InUse)));
+        drop(held);
+        lock(dir.path(), "a.lock").unwrap();
     }
 }

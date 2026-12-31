@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::Path,
+    sync::Once,
 };
 
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
@@ -142,6 +143,10 @@ fn connect(folder: &Path, name: &str, key: &DatabaseKey, make: bool) -> Result<C
     if folder.join(format!("{name}-wal")).try_exists()? {
         return Err(Error::UnexpectedWal);
     }
+    // The first one to open makes SQLite ready, but others may go on before its encryption is. They
+    // would then fail, so they wait here.
+    static READY: Once = Once::new();
+    READY.call_once(|| drop(Connection::open_in_memory()));
     let mut flags = OpenFlags::default();
     flags.set(OpenFlags::SQLITE_OPEN_CREATE, make);
     let db = Connection::open_with_flags(folder.join(name), flags)?;
