@@ -17,7 +17,7 @@ Headers can be checked and compared without old MLS keys, so settling a split do
 Rank order is the owner, then admins in the order the owner listed them, then everyone else.
 
 - Owner and admins may add people and bots, remove bots, and re-add a member whose group state is broken.
-- They may remove only people ranked below them. The owner cannot be removed.
+- Admins may remove only ordinary members. Only the owner may remove an admin, so that one bad admin cannot remove the others. The owner cannot be removed. Until 2026-12-31, an admin could also remove admins ranked below them.
 - Only the owner sets the admin list.
 
 ### Choosing between versions
@@ -28,7 +28,7 @@ Starting at the first header, wherever a header has several valid children:
 2. Pick the version with the more senior person.
 3. If it is the same person, pick the lower header hash. They can rig this, but only against themselves and people below them.
 
-Removing or demoting someone always takes a person above them. So a removed or demoted admin who signs an old-dated version loses to the version that contains that decision. Once the owner has built on a version, nobody else can replace what came before.
+Removing or demoting an admin always takes the owner. So a removed or demoted admin who signs an old-dated version loses to the version that contains that decision. Once the owner has built on a version, nobody else can replace what came before.
 
 The answer never depends on the order headers arrived in.
 
@@ -41,12 +41,12 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - If someone who outranks the author built on an ignored header, it is accepted the next time it arrives. Otherwise a device could never follow that person's version.
 - When the admin list changes, a device asks its peers again for anything it ignored.
 - A header may add, remove or re-add each person only once. The encryption makes all of a header's changes together, so two about one person could leave them with keys after the log says they are gone.
-- At most 2,000 headers are kept from any one admin. The owner has no limit, so can always remove them.
+- At most 2,000 headers are kept from any one admin. The owner has no limit, so can always remove them. That includes an admin whose last step nobody can use, or who signed two so that everyone followed the losing one. The owner's app then builds on the last step it could use, if the owner's change removes or demotes someone who made one of the steps in the way. It cannot tell which of them is to blame, since an altered app can build on an honest admin's step.
 
 ### After a split
 
 - An admin on the winning version re-adds members who followed another version.
-- Removals and additions from the losing versions are applied again, but only those whose author still has the authority to make them.
+- Removals and additions from the losing versions are applied again, but only those whose author still has the authority to make them. So if someone was made an admin meanwhile, an admin's removal of them is not.
 - A member stuck on a losing version signs a request to be added back, naming the latest step they know. It stops counting once they are added again, so it cannot be replayed.
 - Members list the encrypted messages they were entitled to read but could not. The original senders send those again, with the same message ID so nobody sees duplicates.
 - Anyone added back after a losing version also sends again what they wrote there, since others may never have stored it.
@@ -67,7 +67,7 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 | Removed or demoted admin hopes honest admins will carry over their old-dated changes | Ignored, because the author no longer has the authority |
 | Removed or demoted admin signs endless old-dated headers | Ignored, and not passed on |
 | Ordinary member signs a header | Rejected as unauthorised |
-| Two admins remove each other | Impossible. Only the higher-ranked one can remove the other |
+| An admin removes the other admins | Impossible. Only the owner can remove an admin. For a way around it with a re-add, see the accepted weaknesses |
 
 ## Accepted weaknesses
 
@@ -85,6 +85,9 @@ A former admin keeps their signing key, so they could sign old-dated headers for
 - An admin's app adds the same person back at most about once a day if they keep asking. The first few times are faster.
 - A current admin can add up to 2,000 steps, each with up to 4 MB of data. Two admins working together can exceed that. The answer is to remove them.
 - An admin who reaches 2,000 steps can make no more changes. A hostile one could give some members one set of 2,000 and the others a different set, and so split the group. Removing them heals it.
+- While the owner is away, nobody can stop a bad admin. They can remove ordinary members, and stop the group with a step that nobody understands. A named successor would help if the owner is gone for good.
+- A profile where an admin had already removed another before 2026-12-31 still opens, but nobody new can join that group. Members who were away at the time do not follow that removal, and stay on the version before it.
+- A re-add does not carry the member's request, so others cannot check that there was one. An admin with an altered app can re-add another admin with joining keys that were already used. That locks them out until another admin's app adds them back. It can be repeated, and then each return takes longer, up to a day, until the owner removes or demotes that admin. The same works on ordinary members. If it is done to the owner, they can still remove or demote that admin, and are then back in.
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.

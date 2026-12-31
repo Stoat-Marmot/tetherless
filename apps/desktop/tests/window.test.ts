@@ -512,6 +512,138 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(`document.querySelector(".members").innerText.includes("Invited by you")`));
   });
 
+  /** The button beside someone's name, and the open menu. */
+  const more = (name: string) => `document.querySelector('[aria-label="Change ${name}"]')`;
+  const menu = `document.querySelector(".menu:popover-open")`;
+  const members = `[
+    app.person("me", { you: true, role: "owner" }),
+    app.person("Bob", { role: "admin", can: ["demote", "remove"], link: "relay", ping: 1234 }),
+    app.person("Cara", { can: ["promote", "remove"], invited_by: "Bob" }),
+    app.person("Dan"),
+  ]`;
+  type Page = Awaited<ReturnType<typeof browser.open>>;
+  async function choose(p: Page, name: string, words: string) {
+    await p.until(more(name));
+    await p.click(more(name));
+    await p.until(menu);
+    await p.click(`[...${menu}.querySelectorAll("button")].find((b) => b.innerText === ${JSON.stringify(words)})`);
+    await p.until(`document.querySelector("dialog[open]")`);
+    assert.ok(!(await p.get(menu)), "only one thing in front");
+  }
+
+  page("someone is only changed after saying yes", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await choose(p, "Cara", "Make admin");
+    await p.until(shows("Make Cara an admin?"));
+    await p.press("Cancel");
+    await p.until(`!document.querySelector("dialog")`);
+    assert.deepEqual(await p.get("app.changes"), []);
+    assert.equal(await p.get(`document.activeElement === ${more("Cara")}`), true, "the keyboard goes back");
+
+    await choose(p, "Cara", "Make admin");
+    await p.press("Make admin");
+    await p.until(`!document.querySelector("dialog")`);
+    await choose(p, "Bob", "Take away admin role");
+    await p.until(shows("Take away Bob\u2019s admin role?"));
+    assert.ok(!(await p.get(shows("also undoes"))));
+    await p.press("Take away");
+    await p.until(`!document.querySelector("dialog")`);
+    await choose(p, "Cara", "Remove from group");
+    await p.until(shows("All unused invites are cancelled"));
+    assert.equal(await p.get("document.activeElement.innerText"), "Cancel", "Enter alone removes nobody");
+    await p.press("Remove");
+    await p.until(`!document.querySelector("dialog") && !${more("Cara")}`);
+    assert.deepEqual(await p.get("app.changes"), [["Cara", "promote"], ["Bob", "demote"], ["Cara", "remove"]]);
+  });
+
+  page("only people who can be changed have the button, and the menu fits", { height: 420 }, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await p.until(more("Bob"));
+    assert.equal(await p.get(`document.querySelectorAll(".members .more").length`), 2);
+    for (const width of [1100, 640]) {
+      await p.size(420, width);
+      for (const name of ["Bob", "Cara"]) {
+        await p.click(more(name));
+        await p.until(`${menu} && ${more(name)}.getAttribute("aria-expanded") === "true"`);
+        const inside = `(() => { const r = ${menu}.getBoundingClientRect();
+          return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()`;
+        assert.ok(await p.get(inside), `${name} at ${width}`);
+        const beside = `(() => { const [r, b] = [${menu}, ${more(name)}].map((one) => one.getBoundingClientRect());
+          return Math.abs(r.right - b.right) < 2 && (Math.abs(r.top - b.bottom - 4) < 2 || Math.abs(b.top - r.bottom - 4) < 2); })()`;
+        assert.ok(await p.get(beside), `${name} at ${width}`);
+        await p.key("Escape", 27);
+        await p.until(`!${menu}`);
+        assert.equal(await p.get(`document.activeElement === ${more(name)}`), true);
+      }
+      assert.ok(await p.get(`(() => { const l = document.querySelector(".members"); return l.scrollWidth <= l.clientWidth; })()`));
+      const apart = `[...document.querySelectorAll(".members li")].every((one) => {
+        const boxes = [...one.querySelectorAll(".name, .link, .more, .role")].map((part) => part.getBoundingClientRect());
+        return boxes.every((a, i) => a.width >= 10 && boxes.every((b, j) => i === j || a.right <= b.left + 5 || b.right <= a.left + 5
+          || a.bottom <= b.top + 1 || b.bottom <= a.top + 1));
+      })`;
+      assert.ok(await p.get(apart), `nothing covers anything at ${width}`);
+    }
+  });
+
+  page("the menu is in its place from the start", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await p.until(more("Bob"));
+    const right = await p.get(`(${more("Bob")}.click(), Math.abs(${menu}.getBoundingClientRect().right - ${more("Bob")}.getBoundingClientRect().right))`);
+    assert.ok(right < 2, `${right} px away`);
+  });
+
+  page("the question goes away if it no longer applies, and says why if it fails", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await choose(p, "Cara", "Remove from group");
+    await p.get(`app.fail.add("change_member")`);
+    await p.press("Remove");
+    await p.until(`document.querySelector("dialog .error").innerText !== ""`);
+    assert.equal(await p.get(`document.querySelector("dialog .main").disabled`), false);
+    // Someone else was faster.
+    await p.get(`(app.people = app.people.filter((one) => one.id !== "Cara"), app.fire("changed"))`);
+    await p.until(`!document.querySelector("dialog")`);
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await p.until(more("Cara"));
+    assert.ok(!(await p.get(`document.querySelector("dialog")`)), "it does not come back by itself");
+  });
+
+  page("whoever said yes hears if it fails, even after Escape", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await choose(p, "Cara", "Remove from group");
+    await p.get(`(app.hold.add("change_member"), app.fail.add("change_member"))`);
+    await p.press("Remove");
+    await p.until(`document.querySelector("dialog .main").disabled`);
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
+    await p.click(`document.querySelector("dialog .plain")`);
+    assert.ok(await p.get(`document.querySelector("dialog").open`));
+    await p.get("app.answer()");
+    await p.until(`document.querySelector("dialog .error").innerText !== ""`);
+    await p.key("Escape", 27);
+    await p.until(`!document.querySelector("dialog")`);
+  });
+
+  page("a new message does not close the menu", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await p.until(more("Bob"));
+    await p.click(more("Bob"));
+    await p.until(menu);
+    await p.get(`document.querySelector(".chat ol").addEventListener("scroll", () => (window.scrolled = true))`);
+    await p.get(`app.add(5, { text: "a long one ".repeat(60) })`);
+    await p.until("window.scrolled");
+    await p.get("new Promise((done) => setTimeout(done, 200))");
+    assert.ok(await p.get(`Boolean(${menu})`));
+  });
+
+  page("they are told if it undoes something", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.people[1].undoes = true, app.fire("changed"))`);
+    for (const change of ["Take away admin role", "Remove from group"]) {
+      await choose(p, "Bob", change);
+      await p.until(shows("also undoes recent changes"));
+      await p.press("Cancel");
+      await p.until(`!document.querySelector("dialog")`);
+    }
+  });
+
   page("cancelled invites are told about once", {}, async (p) => {
     await p.get(`(app.cancelled = 2, app.fire("changed"))`);
     await p.until(notice("your 2 unused invites were cancelled. Only the owner"));

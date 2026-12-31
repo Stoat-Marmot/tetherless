@@ -11,9 +11,9 @@ use std::{
 use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
-use tetherless_client::{Engine, Item, Marks, Needs, Node, Profile};
+use tetherless_client::{Engine, Item, Marks, Needs, Node, Profile, show::short};
 use tetherless_core::Header;
-use tetherless_crypto::Invite;
+use tetherless_crypto::{Invite, Payload};
 use tetherless_net::Relays;
 use tokio::{
     sync::Notify,
@@ -26,7 +26,11 @@ use crate::notify::{
     self, Change, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes,
 };
 use crate::place::{self, Area, Monitor, Place, Track};
-use crate::view::{self, Chat, Group, Link, PAGE, State, home};
+use crate::view::{
+    self, Chat, Group, Link,
+    MemberChange::{Demote, Promote, Remove},
+    PAGE, State, home,
+};
 
 const SHORT: Duration = Duration::from_millis(500);
 
@@ -486,6 +490,7 @@ fn the_window_may_do_very_little() {
             "allow-copy-invite",
             "allow-forget-invite",
             "allow-cancel-invite",
+            "allow-change-member",
             "allow-saw-cancelled",
             "allow-join",
             "allow-stop-joining",
@@ -771,6 +776,120 @@ async fn a_change_from_a_newer_version_is_explained() {
     assert!(!seen.can_invite && !seen.can_write && seen.group == Group::In);
     let problem = seen.problem.unwrap();
     assert!(problem.contains("newer version") && !problem.contains("by itself"));
+    node.stop().await;
+}
+
+/// What each person may do about the others, and that it works. The rules are in `Roster`.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_can_be_changed_by_those_who_may() {
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.set_address([1; 32], "https://relay.example/".into())
+            .unwrap();
+        e
+    });
+    a.create_community().unwrap();
+    for joiner in [&mut b, &mut c] {
+        let invite = a.create_invite().unwrap();
+        let package = joiner.start_join(&invite).unwrap();
+        let newcomer = a.check_join(joiner.me(), &invite.secret, &package).unwrap();
+        a.admit(vec![newcomer]).unwrap();
+    }
+    a.set_admins(vec![b.me()]).unwrap();
+    for other in [&mut b, &mut c] {
+        give(&a, other);
+    }
+    let [alice, bob, cara] = [a.me(), b.me(), c.me()].map(short);
+    // Bob's newer app changes something that nobody here understands, once the rest is tried.
+    let unusable = |a: &Engine| {
+        let payload = vec![0, 0];
+        let hash = Payload::hash(&payload);
+        let step = Header::child(a.log_tip().unwrap(), b.me(), Vec::new(), hash);
+        let signed = b.identity().sign_header(step).unwrap().encode();
+        let payload = Some(payload);
+        Item::Step { signed, payload }
+    };
+    let odd = |a: &Engine| {
+        let step = Header::child(a.log_tip().unwrap(), b.me(), Vec::new(), [7; 32]).newer();
+        let signed = b.identity().sign_header(step).unwrap().encode();
+        let payload = None;
+        Item::Step { signed, payload }
+    };
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let can = |node: &Node, id: &str| {
+        let people = home(node).unwrap().people;
+        people.into_iter().find(|p| p.id == id).unwrap().can
+    };
+    let node = Node::start(c, Relays::Test(relays.clone())).await.unwrap();
+    for id in [&alice, &bob, &cara] {
+        assert_eq!(can(&node, id), [], "an ordinary member can do nothing");
+    }
+    node.stop().await;
+
+    let node = Node::start(a, Relays::Test(relays.clone())).await.unwrap();
+    assert_eq!(can(&node, &alice), []);
+    assert_eq!(can(&node, &bob), [Demote, Remove]);
+    assert_eq!(can(&node, &cara), [Promote, Remove]);
+    // Twice, as with two clicks.
+    for _ in 0..2 {
+        view::change_member(&node, &cara, Promote, false).unwrap();
+    }
+    assert_eq!(can(&node, &cara), [Demote, Remove]);
+    let roles = |node: &Node| node.with(|e| e.roster().unwrap().admins().to_vec());
+    assert_eq!(
+        roles(&node).into_iter().map(short).collect::<Vec<_>>(),
+        [bob.clone(), cara.clone()]
+    );
+    for _ in 0..2 {
+        view::change_member(&node, &cara, Demote, false).unwrap();
+    }
+
+    node.with(|e| e.receive(unusable(e))).unwrap();
+    let seen = home(&node).unwrap();
+    assert!(seen.problem.unwrap().contains("may be broken"));
+    assert_eq!(
+        (can(&node, &cara), can(&node, &bob)),
+        (vec![], vec![Demote, Remove])
+    );
+    view::change_member(&node, &bob, Demote, true).unwrap();
+    assert!(home(&node).unwrap().can_write);
+    view::change_member(&node, &bob, Promote, false).unwrap();
+
+    node.with(|e| e.receive(odd(e))).unwrap();
+    let seen = home(&node).unwrap();
+    assert!(seen.problem.unwrap().contains("under Members"));
+    assert_eq!(can(&node, &cara), [], "that would undo it by accident");
+    assert_eq!(can(&node, &bob), [Demote, Remove]);
+    let undoes: Vec<_> = seen
+        .people
+        .iter()
+        .filter(|p| p.undoes)
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(undoes, std::slice::from_ref(&bob));
+    let unasked = view::change_member(&node, &bob, Remove, false);
+    assert!(
+        matches!(unasked, Err(tetherless_client::Error::Behind)),
+        "it arrived after they read the question"
+    );
+    for _ in 0..2 {
+        view::change_member(&node, &bob, Remove, true).unwrap();
+    }
+    let seen = home(&node).unwrap();
+    assert_eq!((seen.people.len(), seen.problem), (2, None));
+    node.stop().await;
+
+    // Bob has not heard of that yet.
+    let node = Node::start(b, Relays::Test(relays)).await.unwrap();
+    assert_eq!(can(&node, &alice), []);
+    assert_eq!(can(&node, &cara), [Remove]);
+    let refused = view::change_member(&node, &alice, Remove, false).unwrap_err();
+    assert_eq!(
+        view::why_not(&refused),
+        "Only the owner can remove an admin."
+    );
     node.stop().await;
 }
 

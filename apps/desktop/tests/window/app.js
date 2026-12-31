@@ -41,6 +41,8 @@
     can_write: setup.group === undefined,
     can_invite: false,
     people: [],
+    /** What was done about members, in order. */
+    changes: [],
     invites: [],
     cancelled: 0,
     unread: 0,
@@ -81,6 +83,8 @@
       invited_by: null,
       link: "off",
       ping: null,
+      can: [],
+      undoes: false,
       ...more,
     }),
     fire(event) {
@@ -185,6 +189,12 @@
     forget_invite: () => {},
     cancel_invite: ({ id }) => {
       app.invites = app.invites.filter((invite) => invite.id !== id);
+    },
+    change_member: ({ id, change }) => {
+      app.changes.push([id, change]);
+      const person = app.people.find((one) => one.id === id);
+      if (change === "remove") app.people = app.people.filter((one) => one !== person);
+      else person.role = change === "promote" ? "admin" : null;
     },
     saw_cancelled: () => {
       app.cancelled = 0;

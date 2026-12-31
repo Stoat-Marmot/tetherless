@@ -12,12 +12,13 @@ What works today is a **desktop app for Windows**, still being built, and an old
 |---|---|
 | Encrypted group text chat | Works |
 | Making and joining a group, single-use invites | Works |
-| Safety numbers, removing people, choosing admins | Works in the command line only. Planned for the window |
+| Removing people, choosing admins | Works |
+| Safety numbers | Works in the command line only. Planned for the window |
 | Friends carrying messages for people who are offline | Works, for up to 7 days |
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). It can make or join a group, invite people, chat, show notifications, ask for an optional passphrase, and open where you left it |
+| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat, show notifications, ask for an optional passphrase, and open where you left it |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |

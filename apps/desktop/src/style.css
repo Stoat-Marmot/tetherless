@@ -731,7 +731,7 @@ textarea::placeholder {
 
 .members li {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 9px;
   padding: 6px 6px;
 }
@@ -741,8 +741,16 @@ textarea::placeholder {
   min-width: 0;
 }
 
+/* Nothing else is beside the name, which may be long. */
+.who .top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .who .name {
-  display: block;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -750,6 +758,54 @@ textarea::placeholder {
 
 .about::first-letter {
   text-transform: uppercase;
+}
+
+.more {
+  flex: none;
+  width: 26px;
+  height: 22px;
+  margin: 0 -4px 0 -3px;
+  border-radius: 8px;
+  font-weight: 700;
+  color: var(--soft);
+}
+
+.more:hover,
+.more[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--hover);
+}
+
+/* In front of everything, so the list cannot cut it off. The browser puts it under the button that
+   opened it, or above if there is no room. In code, it was in the wrong place for a moment. */
+.menu {
+  position: fixed;
+  inset: auto;
+  position-area: bottom span-left;
+  position-try-fallbacks: flip-block;
+  margin: 4px 0;
+  min-width: 180px;
+  padding: 6px;
+  border: 1px solid var(--soft);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--solid);
+}
+
+.menu button {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  text-align: left;
+}
+
+.menu button:hover {
+  background: var(--hover);
+}
+
+.menu .remove {
+  color: var(--danger-text);
 }
 
 .invites {

@@ -156,6 +156,17 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
     }
 }
 
+/// What else a change by the owner did, if the group was stuck before it.
+fn undoes(engine: &Engine) -> &'static str {
+    match engine.held_up_by().is_empty() {
+        true => "",
+        false => {
+            " That also undid recent changes that this app could not use. They may have added or \
+             removed someone."
+        }
+    }
+}
+
 fn cannot_follow(engine: &Engine, who: MemberId) -> String {
     let who = label(engine, who);
     let undo = match engine.may_undo_newer() {
@@ -282,13 +293,15 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                 .split_whitespace()
                 .map(|w| find(e, w))
                 .collect::<Result<Vec<_>, _>>()?;
+            let undoes = undoes(e);
             e.set_admins(admins)?;
-            Ok::<_, Error>("Admins updated.".into())
+            Ok::<_, Error>(format!("Admins updated.{undoes}"))
         })?,
         "/remove" => node.with(|e| {
             let who = find(e, rest)?;
+            let undoes = undoes(e);
             e.remove(who)?;
-            Ok::<_, Error>(format!("Removed {}.", short(who)))
+            Ok::<_, Error>(format!("Removed {}.{undoes}", short(who)))
         })?,
         _ if word.starts_with('/') => "Unknown command. Type /help.".into(),
         _ => {

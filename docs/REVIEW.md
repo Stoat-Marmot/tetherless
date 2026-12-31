@@ -272,3 +272,14 @@ Fix it, add a test, and add a line here.
 | A profile that was cut off at its very first start could not be upgraded | Stops halfway |
 | A step just under the size limit was over it after the upgrade | Is huge |
 | After a restart, the terminal no longer said that an update was needed | Fails quietly |
+| Someone the owner had just made an admin was still removed by another admin's app | Two things at once |
+| In the question about removing someone, Remove had the keyboard, so Enter alone would have removed them | Try it with only the keyboard |
+| The menu beside a name was in the wrong place for a moment, so a quick click missed it | Run it many times |
+| An admin who signed two steps, and showed everyone the losing one first, could stop the group so that not even the owner could remove them | Is hostile |
+| The owner's window had no button for an admin whose last change nobody could use | Is hostile |
+| Taking away someone's admin role removed them, if another admin had once tried to | Arrives late |
+| Whoever passed on an old removal of an admin, which was allowed then, was cut off each time | Is from an older version |
+| Pressing Cancel or Escape while someone was being removed hid it if that failed | Fails quietly |
+| A new message closed the menu beside a name | Two things at once |
+| A change that came just before they said yes was undone without the warning | Two things at once |
+| A bad admin could build on an honest one's step, so that the owner was told to remove the honest one and could not remove the bad one | Is hostile |

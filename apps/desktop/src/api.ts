@@ -13,7 +13,13 @@ export type Person = {
   invited_by: string | null;
   link: "off" | "relay" | "direct";
   ping: number | null;
+  /** What we may do about them now. */
+  can: MemberChange[];
+  /** Doing it also undoes recent changes that our app cannot use, by them or someone else. */
+  undoes: boolean;
 };
+
+export type MemberChange = "promote" | "demote" | "remove";
 
 /** One of our own invites that nobody has used. What is in it stays in the app. */
 export type Invite = {
@@ -127,6 +133,9 @@ export const makeInvite = () => invoke<Made>("invite");
 export const copyInvite = (id: string) => invoke<boolean>("copy_invite", { id });
 export const forgetInvite = (id: string) => invoke<void>("forget_invite", { id });
 export const cancelInvite = (id: string) => invoke<void>("cancel_invite", { id });
+/** Does nothing if it is already so. `undoes` is whether they were told that it undoes something. */
+export const changeMember = (id: string, change: MemberChange, undoes: boolean) =>
+  invoke<void>("change_member", { id, change, undoes });
 export const sawCancelled = () => invoke<void>("saw_cancelled");
 /** Can take a minute. Says whether they are in, which is no after `stopJoining`. */
 export const join = (text: string) => invoke<boolean>("join", { text });

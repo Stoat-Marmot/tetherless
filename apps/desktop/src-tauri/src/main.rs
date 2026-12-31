@@ -721,6 +721,18 @@ async fn cancel_invite(app: State<'_, App>, id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes someone from the group, makes them an admin, or takes that away. The page has asked first.
+#[tauri::command]
+async fn change_member(
+    app: State<'_, App>,
+    id: String,
+    change: view::MemberChange,
+    undoes: bool,
+) -> Result<(), String> {
+    app.with(|node| view::change_member(node, &id, change, undoes))
+        .await
+}
+
 /// They know that their unused invites were cancelled.
 #[tauri::command]
 async fn saw_cancelled(app: State<'_, App>) -> Result<(), String> {
@@ -1462,6 +1474,7 @@ fn main() {
             copy_invite,
             forget_invite,
             cancel_invite,
+            change_member,
             saw_cancelled,
             join,
             stop_joining,
