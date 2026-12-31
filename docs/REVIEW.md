@@ -283,3 +283,5 @@ Fix it, add a test, and add a line here.
 | A new message closed the menu beside a name | Two things at once |
 | A change that came just before they said yes was undone without the warning | Two things at once |
 | A bad admin could build on an honest one's step, so that the owner was told to remove the honest one and could not remove the bad one | Is hostile |
+| An admin could lock anyone out by adding them back with keys that they no longer had, since nobody checked that they had asked | Is hostile |
+| Once requests to be added back went into the log, adding back more than 16 people at once would have made a step too large for anyone to accept | Is huge |

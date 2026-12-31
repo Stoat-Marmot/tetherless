@@ -19,7 +19,7 @@ use tetherless_client::{
     Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
 };
 use tetherless_core::{Change, Denied, Header, HeaderId, MemberId, SignedHeader};
-use tetherless_crypto::{Group, Invite, Mls, Newcomer, Payload, key_package};
+use tetherless_crypto::{Group, Invite, Mls, Newcomer, Payload, Rejoin, key_package};
 use tetherless_store::{Marks, rusqlite::params};
 
 const RELAY: &str = "https://relay.example/";
@@ -3345,13 +3345,16 @@ fn someone_who_joins_with_a_copied_key_does_not_hold_up_others() {
 fn a_step_may_not_change_the_same_person_twice() {
     let [mut a, b, _c, d] = four();
     let tip = b.engine.log_tip().unwrap();
-    let changes = vec![Change::Readd(d.id()), Change::Remove(d.id())];
+    let package = d.package(0, 1, 0);
+    let asked = d.engine.identity().sign_rejoin(tip, package.clone());
+    let back = Change::AddBack(asked.unwrap().request);
+    let changes = vec![back, Change::Remove(d.id())];
     let db = tetherless_store::open(b.dir.path(), None).unwrap();
     let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
     let find = "SELECT value FROM meta WHERE name = 'group'";
     let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
     let mut group = Group::load(&mls, &id).unwrap().unwrap();
-    let newcomer = Newcomer::parse(&mls, &d.package(0, 1, 0)).unwrap();
+    let newcomer = Newcomer::parse(&mls, &package).unwrap();
     let me = b.engine.identity();
     let payload = group.commit(&mls, me, tip, &changes, &[newcomer]).unwrap();
     let hash = Payload::hash(&payload.encode());
@@ -3360,7 +3363,7 @@ fn a_step_may_not_change_the_same_person_twice() {
         signed: me.sign_header(header.clone()).unwrap().encode(),
         payload: Some(payload.encode()),
     };
-    assert!(matches!(a.engine.receive(step), Err(Error::Log(_))));
+    assert!(matches!(a.engine.receive(step), Ok(None)));
     assert!(a.engine.is_current() && a.engine.is_member(d.id()));
 
     // Nor would the keys be accepted, if the log had allowed it.
@@ -4477,7 +4480,7 @@ fn step_from_a_newer_app(by: &Peer, parent: HeaderId, payload: &[u8]) -> (Header
     let known = Header::child(parent, by.id(), vec![], Payload::hash(payload));
     let known = postcard::to_allocvec(&known).unwrap();
     let header = [
-        &[1],
+        &[2],
         &known[1..known.len() - 33],
         &[1, 99, 5],
         &known[known.len() - 32..],
@@ -4781,7 +4784,7 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let mut b = Peer::new(2);
     a.engine.create_community().unwrap();
     let mut invite = a.engine.create_invite().unwrap();
-    let header = [&[1, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
+    let header = [&[2, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
     let signed = [b"tetherless/header/0\0", &header[..]].concat();
     invite.community = HeaderId(sha2::Sha256::digest(&signed).into());
     let signature = a.signer().sign(&signed).unwrap();
@@ -4925,7 +4928,12 @@ fn altered_step(
         .into_iter()
         .collect();
     let me = by.engine.identity();
-    let payload = group.commit(&mls, me, tip, &changes, &newcomers);
+    // It makes the encrypted half without showing it the request, as that would have to fit.
+    let done: Vec<_> = changes
+        .iter()
+        .map(|c| c.added_back().map_or(c.clone(), Change::Readd))
+        .collect();
+    let payload = group.commit(&mls, me, tip, &done, &newcomers);
     let payload = payload.unwrap().encode();
     db.execute_batch("ROLLBACK").unwrap();
     let header = Header::child(tip, by.id(), changes, Payload::hash(&payload));
@@ -4973,25 +4981,117 @@ fn an_admin_who_signs_two_steps_cannot_keep_the_owner_from_removing_them() {
     }
 }
 
-/// Joining keys work once. Bob adds the owner back with the ones they already used.
-#[test]
-fn an_admin_cannot_lock_the_owner_out_with_their_old_keys() {
-    let [mut a, mut b, mut c, mut d] = four();
-    // Alice's own app no longer has the private half.
+/// Keys that work once, and that this person's own app no longer has.
+fn used_keys(of: &Peer) -> Vec<u8> {
     let gone = TempDir::new().unwrap();
     let db = tetherless_store::open(gone.path(), None).unwrap();
     let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
-    let package = key_package(&mls, a.engine.identity()).unwrap();
-    let tip = b.engine.log_tip().unwrap();
-    let (_, item) = altered_step(&b, tip, vec![Change::Readd(a.id())], Some(&package));
-    for p in [&mut a, &mut b, &mut c, &mut d] {
-        p.engine.receive(item.clone()).unwrap();
+    key_package(&mls, of.engine.identity()).unwrap()
+}
+
+/// Bob adds someone back who never asked, with keys that lock them out.
+#[test]
+fn an_admin_cannot_lock_anyone_out_by_adding_them_back() {
+    let mut all = four();
+    let bob = 1;
+    for victim in [0, 2, 3] {
+        let id = all[victim].id();
+        let tip = all[bob].engine.log_tip().unwrap();
+        let used = used_keys(&all[victim]);
+        let by_bob = all[bob].engine.identity().sign_rejoin(tip, used.clone());
+        let mut forged = by_bob.unwrap().request;
+        forged.public_key = all[victim].engine.identity().public_key().to_vec();
+        for change in [Change::Readd(id), Change::AddBack(forged)] {
+            let (step, item) = altered_step(&all[bob], tip, vec![change], Some(&used));
+            for p in &mut all {
+                // Whoever passes it on is not cut off.
+                assert!(matches!(p.engine.receive(item.clone()), Ok(None)));
+                assert!(p.engine.is_current() && p.engine.log_tip() == Some(tip));
+                assert!(!p.engine.step_ids().unwrap().contains(&step));
+            }
+        }
     }
-    assert!(!a.engine.is_current());
+    all[3].say("still here");
+    sync(&mut all.each_mut());
+    assert_together(&all.each_ref());
+    assert_eq!(all[0].texts(), ["still here"]);
+}
+
+/// Carol really asked once. Bob uses that again later, when her keys no longer work.
+#[test]
+fn a_request_to_be_added_back_works_only_once() {
+    let mut all = four();
+    let package = all[2].package(0, 1, 0);
+    let item = all[2].rejoin(package.clone());
+    let Item::Rejoin(asked) = item.clone() else {
+        unreachable!()
+    };
+    all[1].engine.receive(item).unwrap();
+    all[1].engine.repair().unwrap();
+    sync(&mut all.each_mut());
+    assert_together(&all.each_ref());
+    let tip = all[1].engine.log_tip().unwrap();
+    let again = vec![Change::AddBack(asked.request)];
+    let (step, item) = altered_step(&all[1], tip, again, Some(&package));
+    for p in &mut all {
+        assert!(matches!(p.engine.receive(item.clone()), Ok(None)));
+        assert!(p.engine.is_current());
+        assert!(!p.engine.step_ids().unwrap().contains(&step));
+    }
+}
+
+/// Bob shows a real request, but gives Carol keys that lock her out. Nobody follows that, so all he
+/// can do is stop the group, until the owner acts.
+#[test]
+fn whoever_is_added_back_gets_the_keys_they_asked_with() {
+    let [mut a, b, mut c, mut d] = four();
+    let Item::Rejoin(asked) = c.rejoin(c.package(0, 1, 0)) else {
+        unreachable!()
+    };
+    let tip = b.engine.log_tip().unwrap();
+    let back = vec![Change::AddBack(asked.request)];
+    let used = used_keys(&c);
+    // An honest app does not even make such a step.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let find = "SELECT value FROM meta WHERE name = 'group'";
+    let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+    let mut group = Group::load(&mls, &id).unwrap().unwrap();
+    let newcomer = Newcomer::parse(&mls, &used).unwrap();
+    let made = group.commit(&mls, a.engine.identity(), tip, &back, &[newcomer]);
+    assert!(matches!(made, Err(tetherless_crypto::Error::BadGroupData)));
+
+    let (_, item) = altered_step(&b, tip, back, Some(&used));
+    for p in [&mut a, &mut c, &mut d] {
+        p.engine.receive(item.clone()).unwrap();
+        assert!(!p.engine.is_current());
+    }
     assert_eq!(a.engine.held_up_by(), BTreeSet::from([b.id()]));
     a.engine.remove(b.id()).unwrap();
     heal(&mut [&mut a, &mut c, &mut d], 240);
     assert_together(&[&a, &c, &d]);
+}
+
+/// Each brings a signed request, so they do not all fit in one step.
+#[test]
+fn many_people_can_be_added_back_at_once() {
+    let mut a = Peer::new(1);
+    a.engine.create_community().unwrap();
+    let mut others: Vec<_> = (2..20).map(Peer::new).collect();
+    admit(&mut a, &mut others.iter_mut().collect::<Vec<_>>());
+    let steps = a.engine.step_ids().unwrap().len();
+    for p in &others {
+        a.engine.receive(p.rejoin(p.package(0, 1, 0))).unwrap();
+    }
+    a.engine.repair().unwrap();
+    assert!(!a.engine.needs_repair().unwrap());
+    assert_eq!(a.engine.step_ids().unwrap().len(), steps + 2);
+    a.say("hello");
+    for p in &mut others {
+        give(&a, p);
+        assert!(p.engine.is_current());
+        assert_eq!(p.texts(), ["hello"]);
+    }
 }
 
 #[test]
@@ -5020,21 +5120,62 @@ fn an_old_removal_of_an_admin_is_ignored_without_blame() {
     }
 }
 
-/// An accepted weakness: nobody can check that Carol asked. But it only lasts while the owner is
-/// away.
+/// An altered app adds someone back who really asked, but the encrypted keys for them are nonsense.
+fn spoiled_return(by: &Peer, asked: Rejoin) -> Item {
+    let tip = by.engine.log_tip().unwrap();
+    let back = vec![Change::AddBack(asked.request)];
+    let (_, item) = altered_step(by, tip, back.clone(), Some(&asked.key_package));
+    let Item::Step { payload, .. } = item else {
+        unreachable!()
+    };
+    let (commit, _): (Vec<u8>, Option<Vec<u8>>) = postcard::from_bytes(&payload.unwrap()).unwrap();
+    let payload = postcard::to_allocvec(&(commit, Some(vec![0u8; 9]))).unwrap();
+    let header = Header::child(tip, by.id(), back, Payload::hash(&payload));
+    let signed = by.engine.identity().sign_header(header).unwrap().encode();
+    let payload = Some(payload);
+    Item::Step { signed, payload }
+}
+
+/// An accepted weakness. Bob waits until Carol changes something, and makes a change of his own from
+/// the same step, so that she really asks. Then he adds her back, but the encrypted keys for her are
+/// nonsense, which nobody else can see. The owner lets her back in.
 #[test]
-fn an_admin_locked_out_with_old_keys_is_let_back_in_by_the_owner() {
+fn an_admin_who_splits_someone_off_can_only_keep_them_out_until_the_owner_acts() {
     let [mut a, mut b, mut c, mut d] = four();
-    let gone = TempDir::new().unwrap();
-    let db = tetherless_store::open(gone.path(), None).unwrap();
-    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
-    let package = key_package(&mls, c.engine.identity()).unwrap();
-    let tip = b.engine.log_tip().unwrap();
-    let (_, item) = altered_step(&b, tip, vec![Change::Readd(c.id())], Some(&package));
-    for p in [&mut a, &mut b, &mut c, &mut d] {
+    let (mut e, mut f) = (Peer::new(5), Peer::new(6));
+    admit(&mut c, &mut [&mut e]);
+    admit(&mut b, &mut [&mut f]);
+    for p in [&mut a, &mut c, &mut d] {
+        give(&b, p);
+    }
+    assert!(c.engine.is_stranded().unwrap() && a.engine.is_current());
+    let mut asked = c.engine.rejoin_requests();
+    let Some(Item::Rejoin(asked)) = asked.pop() else {
+        panic!("did not ask");
+    };
+    let item = spoiled_return(&b, asked);
+    for p in [&mut a, &mut c, &mut d] {
         p.engine.receive(item.clone()).unwrap();
     }
-    assert!(!c.engine.is_current());
+    assert!(!c.engine.is_current() && a.engine.is_current() && d.engine.is_current());
+    a.engine.remove(b.id()).unwrap();
+    heal(&mut [&mut a, &mut c, &mut d], 240);
+    assert_together(&[&a, &c, &d]);
+}
+
+/// The same, but the owner is the one who asked.
+#[test]
+fn an_admin_who_spoils_the_return_of_the_owner_can_still_be_removed() {
+    let [mut a, b, mut c, mut d] = four();
+    let Item::Rejoin(asked) = a.rejoin(a.package(0, 1, 0)) else {
+        unreachable!()
+    };
+    let item = spoiled_return(&b, asked);
+    for p in [&mut a, &mut c, &mut d] {
+        p.engine.receive(item.clone()).unwrap();
+    }
+    assert!(!a.engine.is_current() && c.engine.is_current());
+    a.engine.remove(b.id()).unwrap();
     heal(&mut [&mut a, &mut c, &mut d], 240);
     assert_together(&[&a, &c, &d]);
 }

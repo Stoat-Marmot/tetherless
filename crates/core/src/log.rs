@@ -249,7 +249,7 @@ impl Log {
                 Err(self.refuse(&signed.into(), check))
             }
             // It was allowed until 2026-12-31, so whoever passes it on may have done nothing wrong.
-            Err(InsertError::Denied(Denied::NotRemovable))
+            Err(InsertError::Denied(Denied::NotRemovable | Denied::NotAsked))
                 if self.examine(&signed, check, Roster::apply_saved).is_ok() =>
             {
                 Err(self.refuse(&signed.into(), check))
@@ -631,7 +631,36 @@ impl Log {
         if !signed.is_authentic(check) {
             return Err(InsertError::BadSignature);
         }
+        self.check_requests(parent, &signed.header.changes, check)?;
         Ok((parent, roster))
+    }
+
+    /// Whether everyone added back after `parent` asked for it, and that request was not used yet.
+    /// Without this, an admin could lock anyone out by adding them back with keys that they no
+    /// longer have.
+    pub fn check_requests(
+        &self,
+        parent: HeaderId,
+        changes: &[Change],
+        check: &impl SignatureCheck,
+    ) -> Result<(), Denied> {
+        for change in changes {
+            let Change::AddBack(request) = change else {
+                continue;
+            };
+            let member = request.member();
+            let mut before = self.ancestors(parent);
+            let reached = before.find(|at| *at == request.tip || self.adds(*at, member));
+            if reached != Some(request.tip) || !request.is_authentic(check) {
+                return Err(Denied::NotAsked);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this step gave a member fresh group keys.
+    pub fn adds(&self, id: HeaderId, member: MemberId) -> bool {
+        self.get(id).is_some_and(|s| s.header.adds(member))
     }
 
     fn add(&mut self, id: HeaderId, parent: HeaderId, signed: SignedHeader, roster: Roster) {

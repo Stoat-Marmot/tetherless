@@ -16,6 +16,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(header.encode(), bytes);
         assert!(matches!(Step::read(&bytes), Some(Step::Known(_))));
     } else if let Some(step) = Step::read(&bytes) {
-        assert!(matches!(step, Step::Later(_)), "one or the other");
+        assert!(!matches!(step, Step::Known(_)), "one or the other");
     }
 });

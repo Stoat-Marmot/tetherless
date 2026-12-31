@@ -18,9 +18,10 @@ pub const MAX_CHANGES: usize = 256;
 ///
 /// Every version starts with the version, parent and author, and ends with the commit. Apps that do
 /// not know the version rely on that. See `Later`.
-const VERSION: u8 = 0;
+const VERSION: u8 = 1;
 const MEMBER_DOMAIN: &[u8] = b"tetherless/member-id/0\0";
 const HEADER_DOMAIN: &[u8] = b"tetherless/header/0\0";
+const REQUEST_DOMAIN: &[u8] = b"tetherless/rejoin/1\0";
 
 macro_rules! id_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -62,13 +63,78 @@ impl MemberId {
 pub enum Change {
     Add(MemberId),
     Remove(MemberId),
-    /// Replaces a member's broken group state. Membership and rank stay the same.
+    /// How a member was added back until 2026-12-31. It does not show that they asked, so an admin
+    /// could lock anyone out with it. Only groups where it already happened may still have it.
     Readd(MemberId),
     /// Admins in rank order, highest first. The owner is not listed.
     SetAdmins(Vec<MemberId>),
     /// Bots never join the MLS group.
     AddBot(MemberId),
     RemoveBot(MemberId),
+    /// Replaces a member's broken group state. Membership and rank stay the same. Needs version 1.
+    AddBack(Request),
+}
+
+impl Change {
+    /// Whose group keys this changes.
+    pub fn member(&self) -> Option<MemberId> {
+        match self {
+            Self::Add(id) | Self::Remove(id) => Some(*id),
+            _ => self.added_back(),
+        }
+    }
+
+    /// Who gets fresh group keys without joining or leaving.
+    pub fn added_back(&self) -> Option<MemberId> {
+        match self {
+            Self::Readd(id) => Some(*id),
+            Self::AddBack(request) => Some(request.member()),
+            _ => None,
+        }
+    }
+
+    /// Who gets fresh group keys, new or not.
+    pub fn added(&self) -> Option<MemberId> {
+        match self {
+            Self::Add(id) => Some(*id),
+            _ => self.added_back(),
+        }
+    }
+
+    fn version(&self) -> u8 {
+        match self {
+            Self::AddBack(_) => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// A member's signed wish to be added back with these joining keys. Everyone checks it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// The latest step they knew. It stops counting once they are added after that.
+    pub tip: HeaderId,
+    /// The hash of the joining keys.
+    pub keys: [u8; 32],
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl Request {
+    /// Who it claims to be from. Proven only by `is_authentic`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+
+    /// The bytes the member signs.
+    pub fn signing_bytes(tip: HeaderId, keys: &[u8; 32]) -> Vec<u8> {
+        [REQUEST_DOMAIN, &tip.0, keys].concat()
+    }
+
+    pub fn is_authentic(&self, check: &impl SignatureCheck) -> bool {
+        let message = Self::signing_bytes(self.tip, &self.keys);
+        check.verify(&self.public_key, &message, &self.signature)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +150,7 @@ pub struct Header {
 impl Header {
     pub fn first(owner: MemberId, commit: [u8; 32]) -> Self {
         Self {
-            version: VERSION,
+            version: 0,
             parent: None,
             author: owner,
             changes: Vec::new(),
@@ -99,7 +165,7 @@ impl Header {
         commit: [u8; 32],
     ) -> Self {
         Self {
-            version: VERSION,
+            version: lowest_version(&changes),
             parent: Some(parent),
             author,
             changes,
@@ -114,7 +180,7 @@ impl Header {
     }
 
     pub(crate) fn supported(&self) -> bool {
-        self.version == VERSION && self.changes.len() <= MAX_CHANGES
+        self.version == lowest_version(&self.changes) && self.changes.len() <= MAX_CHANGES
     }
 
     /// For tests: the same, as if a newer version of the app had written it.
@@ -124,6 +190,11 @@ impl Header {
             version: VERSION + 1,
             ..self
         }
+    }
+
+    /// Whether it gives this member fresh group keys.
+    pub fn adds(&self, id: MemberId) -> bool {
+        self.changes.iter().any(|c| c.added() == Some(id))
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -247,6 +318,10 @@ impl From<SignedHeader> for Later {
             sealed: signed.seal(),
         }
     }
+}
+
+fn lowest_version(changes: &[Change]) -> u8 {
+    changes.iter().map(Change::version).max().unwrap_or(0)
 }
 
 fn signed_bytes(header: &[u8]) -> Vec<u8> {

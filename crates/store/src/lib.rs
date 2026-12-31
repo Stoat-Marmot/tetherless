@@ -20,7 +20,7 @@ pub use profile::{Held, Needs, Profile};
 pub use rusqlite;
 
 /// Goes up when saved data changes in a way that other versions of the app cannot use.
-const FORMAT: i64 = 3;
+const FORMAT: i64 = 4;
 /// The oldest one we can bring up to date. See `upgrade`.
 const OLDEST: i64 = 2;
 const DATABASE: &str = "profile.db";
@@ -176,6 +176,9 @@ fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
     db.pragma_update(None, "foreign_keys", "ON")?;
     if format == OLDEST {
         upgrade::from_2(&mut db)?;
+    }
+    if (OLDEST..FORMAT).contains(&format) {
+        upgrade::from_3(&db)?;
     }
 
     SqliteStorageProvider::<Json, _>::new(&mut db)

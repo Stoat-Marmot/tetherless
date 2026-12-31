@@ -32,6 +32,8 @@ pub enum Denied {
     NotOwner,
     #[error("only the owner may remove an admin, and nobody may remove the owner")]
     NotRemovable,
+    #[error("nobody can be added back without a new request from them")]
+    NotAsked,
     #[error("the change does not fit the current member list")]
     Conflict,
     #[error("the community is full")]
@@ -95,12 +97,18 @@ impl Roster {
     }
 
     /// Applies every change in a header, or none of them.
+    ///
+    /// The log also checks that whoever is added back asked for it.
     pub fn apply(&self, header: &Header) -> Result<Self, Denied> {
+        if header.changes.iter().any(|c| matches!(c, Change::Readd(_))) {
+            return Err(Denied::NotAsked);
+        }
         self.apply_if(header, |roster, by, id| roster.may_remove(by, id))
     }
 
     /// The same for a header saved earlier. Until 2026-12-31, an admin could remove those ranked
-    /// below them, and a group where that happened must still open.
+    /// below them, and add people back without their request. A group where that happened must still
+    /// open.
     pub fn apply_saved(&self, header: &Header) -> Result<Self, Denied> {
         self.apply_if(header, |roster, by, id| by < roster.rank(id))
     }
@@ -119,9 +127,7 @@ impl Roster {
         // the group's keys after the last of them removed them here.
         let mut named = BTreeSet::new();
         for change in &header.changes {
-            if let Change::Add(id) | Change::Remove(id) | Change::Readd(id) = change
-                && !named.insert(*id)
-            {
+            if change.member().is_some_and(|id| !named.insert(id)) {
                 return Err(Denied::Conflict);
             }
             if let Change::Remove(id) = change
@@ -148,9 +154,11 @@ impl Roster {
                 self.admins.retain(|a| a != id);
                 Ok(())
             }
-            Change::Readd(id) => {
+            Change::Readd(_) | Change::AddBack(_) => {
                 // Nobody can replace their own state in a commit they write themselves.
-                ensure(self.members.contains(id) && *id != author, Denied::Conflict)
+                let id = change.added_back().filter(|id| *id != author);
+                let fits = id.is_some_and(|id| self.members.contains(&id));
+                ensure(fits, Denied::Conflict)
             }
             Change::SetAdmins(admins) => {
                 ensure(rank == Rank::OWNER, Denied::NotOwner)?;
