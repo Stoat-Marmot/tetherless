@@ -1757,6 +1757,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.hold.add("send"), 0)`);
     await p.write("slow");
     await p.until("app.unsent");
+    // This moves the buttons below, so a click just as it shows would miss them.
+    await p.until(`document.querySelector("main").innerText.includes("The app is not answering")`);
     await p.click(SMILEY);
     await p.until(PANEL);
     await p.get(`app.fire("closing")`);
