@@ -355,3 +355,5 @@ Fix it, add a test, and add a line here.
 | After choosing a name or saying not now, what someone typed went nowhere | Try it with only the keyboard |
 | Back did not stop someone from joining while their name was being saved | Two things at once |
 | After a refused answer in a pop-up, what someone typed went nowhere | Try it with only the keyboard |
+| A rude name could not be hidden once its owner had left | What happens to what they leave behind |
+| After a wrong clock and an old copy of the profile, an earlier name replaced the latest | Has the wrong time |

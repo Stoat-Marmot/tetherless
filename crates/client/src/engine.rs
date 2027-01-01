@@ -683,6 +683,11 @@ const MAX_MOVES: u32 = 120;
 const MAX_RENAMES: u32 = 30;
 /// What we want to be called, and when we chose that. We stay the same person in the next group.
 const MY_NAME: &str = "my_name";
+/// Only there if this was once an old copy of the profile. How many names from others may still give way
+/// to the one we chose since then. They can have a later date if our clock was ahead before.
+const KEEP_MY_NAME: &str = "keep_my_name";
+/// The step that let us back in after that. A name from then on is one that we really chose later.
+const BACK_AT: &str = "back_at";
 /// How often we correct our address at once if someone has a later one from us, and how long we then
 /// wait, which doubles each time. Two copies of one profile would otherwise go on for ever.
 const CORRECTIONS: u32 = 3;
@@ -730,9 +735,20 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 11] = [
-    "identity", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS, PLACE,
-    ANNOUNCED, MY_NAME,
+const NOT_GROUP: [&str; 13] = [
+    "identity",
+    ENCRYPTED,
+    OLD_COPY,
+    LATEST,
+    CLOCK_BACK,
+    UNDERSTOOD,
+    READ_TO,
+    SETTINGS,
+    PLACE,
+    ANNOUNCED,
+    MY_NAME,
+    KEEP_MY_NAME,
+    BACK_AT,
 ];
 
 /// Where we save that the person has muted a channel. It goes with the group. Never sent.
@@ -769,6 +785,9 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
                 let tx = Nested::begin(db)?;
                 forget_key_packages(&tx)?;
                 set_meta(&tx, OLD_COPY, &marked.to_le_bytes())?;
+                // We may have chosen a later name than the one in here.
+                set_meta(&tx, KEEP_MY_NAME, &0u64.to_le_bytes())?;
+                tx.execute("DELETE FROM meta WHERE name = ?1", [BACK_AT])?;
                 // People may have learned our address since this copy was made.
                 tx.execute("DELETE FROM meta WHERE name = ?1", [TOLD_AT])?;
                 tx.commit()?;
@@ -3607,6 +3626,30 @@ impl Engine {
         Ok(names.collect::<Result<_, _>>()?)
     }
 
+    /// Those who are no longer in the group, but whose messages we still have, or who invited someone
+    /// who is still in it.
+    pub fn people_who_left(&self) -> Result<Vec<MemberId>, Error> {
+        // Goes from one author to the next, without reading all of their messages.
+        let find = "WITH RECURSIVE authors (who) AS (
+                        SELECT min(author) FROM messages
+                        UNION ALL
+                        SELECT (SELECT min(author) FROM messages WHERE author > who)
+                        FROM authors WHERE who IS NOT NULL
+                    )
+                    SELECT who FROM authors WHERE who IS NOT NULL";
+        let mut find = self.db.prepare_cached(find)?;
+        let authors = find.query_map([], |r| Ok(MemberId(r.get(0)?)))?;
+        let authors: Vec<_> = authors.collect::<Result<_, _>>()?;
+        let invited = self.inviters();
+        let invited = invited.iter().filter(|(id, _)| self.is_member(**id));
+        let all: BTreeSet<_> = authors
+            .into_iter()
+            .chain(invited.map(|(_, by)| *by))
+            .collect();
+        let left = |id: &MemberId| *id != self.me() && !self.is_member(*id);
+        Ok(all.into_iter().filter(left).collect())
+    }
+
     /// What we want to be called, if we chose that.
     pub fn my_name(&self) -> Result<Option<String>, Error> {
         Ok(self.chosen_name()?.map(|(name, _)| name))
@@ -3633,6 +3676,10 @@ impl Engine {
         let chosen = (name, self.now().max(after));
         self.together(|engine| {
             set_meta(&engine.db, MY_NAME, &encode(&chosen))?;
+            if meta_number(&engine.db, KEEP_MY_NAME)?.is_some() {
+                let times = u64::from(CORRECTIONS);
+                set_meta(&engine.db, KEEP_MY_NAME, &times.to_le_bytes())?;
+            }
             engine.tell_name()
         })
     }
@@ -3677,6 +3724,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether we were at this step before we were let back in with an old copy of the profile.
+    fn is_from_before_we_were_back(&self, step: HeaderId) -> Result<bool, Error> {
+        let Some(back) = meta(&self.db, BACK_AT)? else {
+            return Ok(true);
+        };
+        let back = HeaderId(back.try_into().map_err(|_| Error::Damaged)?);
+        let log = self.log.as_ref();
+        Ok(log.is_some_and(|log| log.ancestors(back).skip(1).any(|id| id == step)))
+    }
+
     /// What a member wants to be called, from them or someone else.
     fn receive_name(&mut self, signed: SignedName) -> Result<(), Error> {
         let (member, name) = (signed.member(), &signed.name);
@@ -3700,6 +3757,21 @@ impl Engine {
         let now = self.now();
         if !is_within(&mut self.renames, member, now, MAX_RENAMES) {
             return Ok(());
+        }
+        if member == self.me()
+            && let Some((text, _)) = self.chosen_name()?
+            && let Some(times @ 1..) = meta_number(&self.db, KEEP_MY_NAME)?
+            && name.since < i64::MAX as u64
+            && self.is_from_before_we_were_back(name.step)?
+        {
+            // We chose ours later, whatever the dates say. Not for ever, or two copies of one profile
+            // would go on and on.
+            let ours = (text, now.max(name.since.saturating_add(1)));
+            return self.together(|engine| {
+                set_meta(&engine.db, KEEP_MY_NAME, &(times - 1).to_le_bytes())?;
+                set_meta(&engine.db, MY_NAME, &encode(&ours))?;
+                engine.tell_name()
+            });
         }
         let tx = Nested::begin(&self.db)?;
         if member == self.me.id() {
@@ -4465,6 +4537,9 @@ impl Engine {
                 }
                 if joins {
                     save_fresh_keys(&tx, self.old_copy)?;
+                    if self.old_copy.is_some() {
+                        set_meta(&tx, BACK_AT, &next.0)?;
+                    }
                     set_meta(&tx, RESEND, &[])?;
                     // The new group has no past epochs.
                     tx.execute("DELETE FROM epochs", [])?;

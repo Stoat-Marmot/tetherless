@@ -1517,6 +1517,21 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(more("Sam"));
   });
 
+  page("someone who left can still be given a nickname", {}, async (p) => {
+    const LEFT = `document.querySelector(".left")`;
+    await p.get(`(app.people = [app.person("me", { you: true })], app.fire("changed"))`);
+    await p.until(`!document.querySelector(".members button.more")`);
+    assert.equal(await p.get(LEFT), null);
+    const gone = (more: string) => `{ id: "aa11", name: "Rude", chosen: "Rude", unclear: false, nicknamed: false, ${more} }`;
+    await p.get(`(app.left = [${gone("")}], app.fire("changed"))`);
+    await p.until(`${LEFT}?.innerText.toLowerCase().includes("left the group, 1")`);
+    await choose(p, "Rude", "Set nickname");
+    await fillName(p, "Bob");
+    await p.press("Save");
+    await p.until(`!document.querySelector("dialog") && ${LEFT}.innerText.includes("Called themselves: Rude")`);
+    assert.equal(await p.get(`${LEFT}.querySelector(".name").innerText`), "Bob");
+  });
+
   page("names that look alike are marked wherever it matters", {}, async (p) => {
     await p.get(`(app.people = [app.person("me", { you: true }),
       app.person("aa11", { name: "Sam", unclear: true, can: ["remove"] }), app.person("bb22", { name: "S\u0430m", unclear: true })],

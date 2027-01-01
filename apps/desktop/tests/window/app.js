@@ -55,6 +55,7 @@
     can_write: setup.group === undefined,
     can_invite: false,
     people: [],
+    left: [],
     my_name: setup.my_name === undefined ? "Robin" : setup.my_name,
     /** What was done about members, in order. */
     changes: [],
@@ -192,6 +193,7 @@
       can_write: app.can_write,
       can_invite: app.can_invite,
       people: app.people,
+      left: app.left,
       my_name: app.my_name,
       invites: app.invites,
       cancelled: app.cancelled,
@@ -225,7 +227,7 @@
       app.fire("changed");
     },
     set_nickname: ({ id, name }) => {
-      const person = app.people.find((one) => one.id === id);
+      const person = [...app.people, ...app.left].find((one) => one.id === id);
       Object.assign(person, { name: name || (person.chosen ?? id), nicknamed: name !== "" });
       app.fire("changed");
     },
