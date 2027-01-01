@@ -35,6 +35,12 @@ impl Profile {
         )
     }
 
+    /// For tests about anything but the disk.
+    pub fn open_without_waiting(&self) -> Result<Engine, Error> {
+        let marks = Marks::Folder(self.folder("marks"));
+        Engine::open_without_waiting(&self.path(), None, marks)
+    }
+
     pub fn copy(&self, from: &str, to: &str) {
         let (from, to) = (self.folder(from), self.folder(to));
         let _ = fs::remove_dir_all(&to);

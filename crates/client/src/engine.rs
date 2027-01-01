@@ -1343,6 +1343,20 @@ impl Engine {
         Self::open_profile(&Profile::claim(folder)?, passphrase, marks)
     }
 
+    /// The same, but never waits for the disk, not even while making the profile. A power cut could
+    /// then damage it, so the real app is built without this.
+    #[cfg(feature = "test-disk")]
+    pub fn open_without_waiting(
+        folder: &Path,
+        passphrase: Option<&str>,
+        marks: Marks,
+    ) -> Result<Self, Error> {
+        let profile = Profile::claim(folder)?.never_wait_for_the_disk();
+        let engine = Self::open_profile(&profile, passphrase, marks)?;
+        engine.never_wait_for_others()?;
+        Ok(engine)
+    }
+
     /// Opens a profile that is already ours, creating it if there is none.
     pub fn open_profile(
         profile: &Profile,
@@ -1572,12 +1586,20 @@ impl Engine {
         Ok(self.db.query_row(&set, [], |_| Ok(()))?)
     }
 
-    /// Tests use this so saves are quick, and one that cannot happen fails at once. A power cut
-    /// could then damage the profile, so nothing else may call it.
+    /// Tests use this so a save that cannot happen fails at once.
     #[doc(hidden)]
-    pub fn never_wait_for_the_disk(&self) -> Result<(), Error> {
-        self.db.pragma_update(None, "synchronous", "OFF")?;
+    pub fn never_wait_for_others(&self) -> Result<(), Error> {
         Ok(self.db.busy_timeout(std::time::Duration::ZERO)?)
+    }
+
+    /// Whether every save is safely on the disk before we go on.
+    #[doc(hidden)]
+    pub fn waits_for_the_disk(&self) -> Result<bool, Error> {
+        const FULL: i64 = 2;
+        let level: i64 = self
+            .db
+            .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        Ok(level >= FULL)
     }
 
     /// Whether our keys are for exactly the members in the log.

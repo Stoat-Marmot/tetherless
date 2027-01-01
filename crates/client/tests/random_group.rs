@@ -413,8 +413,7 @@ impl World {
     }
 
     fn open(&mut self, who: usize) {
-        let engine = self.people[who].profile.open().unwrap();
-        engine.never_wait_for_the_disk().unwrap();
+        let engine = self.people[who].profile.open_without_waiting().unwrap();
         self.people[who].engine = Some(engine);
         self.set_clock(who);
         self.at(who).expire().unwrap();

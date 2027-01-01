@@ -69,9 +69,7 @@ impl App {
 
 fn engine(dir: &TempDir) -> Engine {
     let marks = Marks::Folder(dir.path().join("marks"));
-    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
-    engine.never_wait_for_the_disk().unwrap();
-    engine
+    Engine::open_without_waiting(dir.path(), None, marks).unwrap()
 }
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {

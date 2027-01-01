@@ -86,3 +86,19 @@ jobs:
         env:
           GROWTH: full
         run: cargo test -p tetherless-client --locked --test growth -- --nocapture --test-threads=1
+
+  # By day these do not wait for the disk, which would take most of their time.
+  real-disk:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+      - name: Whole groups, waiting for the disk as the real app does
+        env:
+          DISK: real
+        run: cargo test -p tetherless-client --locked --test engine

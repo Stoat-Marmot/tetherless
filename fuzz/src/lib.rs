@@ -23,8 +23,7 @@ fn open(folders: &mut Vec<TempDir>) -> Engine {
     let folder = tempfile::tempdir().unwrap();
     let marks = Marks::Folder(folder.path().join("marks"));
     // Only Windows can keep a profile without a passphrase.
-    let mut engine = Engine::open_with(folder.path(), Some("fuzz"), marks).unwrap();
-    engine.never_wait_for_the_disk().unwrap();
+    let mut engine = Engine::open_without_waiting(folder.path(), Some("fuzz"), marks).unwrap();
     let relay = "https://relay.example/".into();
     engine
         .set_address([folders.len() as u8; 32], relay)

@@ -339,3 +339,4 @@ Fix it, add a test, and add a line here.
 | In a chat just longer than the window, going to a message left its top cut off, since that close to the end it went on to the end | Try changes in the real app |
 | The list of people to mention covered what they were replying to | Try changes in the real app |
 | In the smallest window, two letters were left of a muted channel's name | Is huge |
+| Nothing tested that the real app waits until a save is safely on the disk, since most tests do not wait | Break the code and see if a test fails |

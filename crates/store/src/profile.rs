@@ -22,7 +22,7 @@ use crate::{
     key::{self, DatabaseKey},
     lock,
     mark::Lock,
-    open, open_with, save_key, sync_folder,
+    open_or_make, open_with, save_key, sync_folder,
 };
 
 /// Its presence means that the profile is being deleted.
@@ -41,6 +41,7 @@ pub enum Needs {
 pub struct Profile {
     folder: PathBuf,
     only_one: Arc<Lock>,
+    waits: bool,
 }
 
 /// Goes with an open database. Until it is dropped, the profile cannot be changed, deleted or opened
@@ -55,7 +56,16 @@ impl Profile {
         Ok(Self {
             folder: folder.into(),
             only_one: Arc::new(lock(folder, "profile.lock")?),
+            waits: true,
         })
+    }
+
+    /// Makes saves quick, from the making of the profile on. A power cut could then damage it, so the
+    /// real app is built without this.
+    #[cfg(feature = "test-disk")]
+    pub fn never_wait_for_the_disk(mut self) -> Self {
+        self.waits = false;
+        self
     }
 
     pub fn needs(&self) -> Result<Needs, Error> {
@@ -95,7 +105,7 @@ impl Profile {
         let held = Held {
             _only_one: self.only_one.clone(),
         };
-        Ok((open(&self.folder, passphrase)?, held))
+        Ok((open_or_make(&self.folder, passphrase, self.waits)?, held))
     }
 
     /// Sets, changes or takes away the passphrase, and the database key with it. Someone who has an
@@ -106,7 +116,7 @@ impl Profile {
     pub fn change_passphrase(&self, current: Option<&str>, new: Option<&str>) -> Result<(), Error> {
         self.closed()?;
         let key = self.unlock(current)?;
-        let db = open_with(&self.folder, &key)?;
+        let db = open_with(&self.folder, &key, self.waits)?;
         let (key, sealed) = key::create(new)?;
         let changed = copy(&self.folder, &db, &key).and_then(|()| {
             drop(db);
@@ -238,6 +248,7 @@ pub fn patiently(work: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open;
 
     /// The old database is deleted after this, so it must notice.
     #[test]

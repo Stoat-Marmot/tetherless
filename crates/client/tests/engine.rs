@@ -36,10 +36,15 @@ struct Peer {
 
 fn open(dir: &TempDir) -> Engine {
     let marks = Marks::Folder(dir.path().join("marks"));
-    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
-    // Losing power is tested in `crash.rs`. Waiting here only makes these slow.
-    engine.never_wait_for_the_disk().unwrap();
-    engine
+    // The nightly run does wait, as the real app does.
+    if std::env::var("DISK").is_ok_and(|v| v == "real") {
+        let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        assert!(engine.waits_for_the_disk().unwrap());
+        engine.never_wait_for_others().unwrap();
+        return engine;
+    }
+    // None of these are about losing power, and waiting made them take most of the time on GitHub.
+    Engine::open_without_waiting(dir.path(), None, marks).unwrap()
 }
 
 impl Peer {
