@@ -1,6 +1,6 @@
 # 0010: Relays and hiding IP addresses
 
-Date: 2026-12-26. Status: approved by the project owner. Not built. Planned for M3 and M6.
+Date: 2026-12-26. Status: approved by the project owner. Not built. Planned for M3 and M4.
 
 ## Problem
 
@@ -27,8 +27,8 @@ One optional setting, off by default.
 ### Not depending on one company
 - Voice and screen sharing use the public relays as they are. If the relays' limits cause problems in real tests, we look at this again.
 - People can add a relay by hand (M3). A relay named in an invite or by a member is never used by itself, because a relay sees IP addresses.
-- The built-in list can change through a signed notice, without a new version of the app (M6).
-- Keep a tested way to run our own relay (M6). Nothing has to be rented.
+- The built-in list can change through a signed notice, without a new version of the app (M4).
+- Keep a tested way to run our own relay (M4). Nothing has to be rented.
 
 ### Goal: reconnecting without a relay
 Friends who have verified each other should be able to keep using the app if every relay disappeared, as far as their networks allow. It is planned for M3. The details will be written here when it is built. Encryption and identity checks will be the same as on every other route, and it will be off for anyone who always uses a relay. Someone new will still need a relay to join.
