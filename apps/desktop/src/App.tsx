@@ -32,7 +32,7 @@ import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
 import { cancelledNotice } from "./words";
-import { Write } from "./Write";
+import { Write } from "./WriteBox";
 import { type Draft, isUnsent, writer } from "./write";
 
 const EMPTY: Draft = { text: "", error: "", waiting: 0 };

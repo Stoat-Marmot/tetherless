@@ -334,3 +334,4 @@ Fix it, add a test, and add a line here.
 | A name typed by hand mentioned someone who was called that earlier | Is old |
 | A failed message and a reply came back as one text, and all of it became the reply | Stops halfway |
 | The terminal stopped saying that it did not show everything in a message | Fails quietly |
+| Two files of the page had names that differ only in a capital letter, so it was built on Linux but not on Windows | Try changes in the real app |
