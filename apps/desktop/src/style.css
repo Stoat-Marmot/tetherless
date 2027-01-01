@@ -754,6 +754,18 @@ fieldset input {
   padding: 4px 0 0;
 }
 
+/* Both buttons stay beside each other, under the text if there is no room. */
+.unnamed {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.notice.unnamed button {
+  margin-left: 0;
+  padding: 0;
+}
+
 /* Keeps a short chat at the bottom, beside the box you write in. */
 .chat li:first-child {
   margin-top: auto;

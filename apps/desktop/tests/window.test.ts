@@ -1470,6 +1470,20 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`document.activeElement === ${BOX}`);
   });
 
+  page("a name that is refused can be changed at once", { my_name: null, fail: ["set_my_name"] }, async (p) => {
+    await p.size(700, 900);
+    const box = (words: string) =>
+      p.get<{ left: number; top: number }>(
+        `(({ left, top }) => ({ left, top }))([...document.querySelectorAll(".unnamed button")].find((b) => b.innerText === "${words}").getBoundingClientRect())`,
+      );
+    assert.equal((await box("Choose a name")).top, (await box("Not now")).top);
+    await p.press("Choose a name");
+    await fillName(p, "Ann");
+    await p.press("Save");
+    await p.until(`document.querySelector("dialog .error").innerText !== ""`);
+    await p.until(`document.activeElement === ${NAME}`);
+  });
+
   page("nobody can go back while their name is saved just before joining", { group: "none" }, async (p) => {
     await p.press("Join a group");
     await p.get(`(app.hold.add("set_my_name"), 0)`);

@@ -354,3 +354,4 @@ Fix it, add a test, and add a line here.
 | A small L in the place of a capital I made a name that looked the same and was not marked | Is hostile |
 | After choosing a name or saying not now, what someone typed went nowhere | Try it with only the keyboard |
 | Back did not stop someone from joining while their name was being saved | Two things at once |
+| After a refused answer in a pop-up, what someone typed went nowhere | Try it with only the keyboard |
