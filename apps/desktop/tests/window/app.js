@@ -67,6 +67,7 @@
     always: setup.always ?? false,
     /** Whether the window says that they are looking at the chat. */
     using: null,
+    emoji: { tone: 0, recent: [] },
     settings: { on: true, sound: true, shows: "who", on_x: "keep", knows_x: false },
     /** "hidden" or "quit", once the window asked for that. */
     ended: null,
@@ -295,6 +296,11 @@
     using: ({ chat }) => {
       app.using = app.front ? chat : null;
       return app.front;
+    },
+    saved_emoji: ({ used, tone }) => {
+      if (used !== null) app.emoji.recent = [used, ...app.emoji.recent.filter((one) => one !== used)].slice(0, 24);
+      if (tone !== null) app.emoji.tone = tone;
+      return app.emoji;
     },
     saved_settings: () => app.settings,
     change_settings: ({ change }) => {

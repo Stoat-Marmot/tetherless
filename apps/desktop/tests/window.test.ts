@@ -1417,6 +1417,163 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`${PICK}.length === 0`);
   });
 
+  const SMILEY = `document.querySelector(".smiley")`;
+  const PANEL = `document.querySelector(".emoji:popover-open")`;
+  const inPanel = (name: string) => `document.querySelector('.emoji:popover-open button[aria-label="${name}"]')`;
+  const SPOT = `[${BOX}.selectionStart, ${BOX}.selectionEnd, document.activeElement === ${BOX}].join()`;
+
+  page("the smiley button puts an emoji where they were typing", {}, async (p) => {
+    await p.get(`${BOX}.focus()`);
+    await p.type("one three");
+    await p.get(`${BOX}.setSelectionRange(3, 4)`);
+    await p.click(SMILEY);
+    await p.until(inPanel("pizza").replace("pizza", "grinning face"));
+    const inside = `(() => { const r = document.querySelector(".emoji").getBoundingClientRect();
+      return r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= ${SMILEY}.getBoundingClientRect().top + 1; })()`;
+    assert.ok(await p.get(inside), "it is above the button");
+    await p.until(`document.activeElement.ariaLabel === "Find an emoji"`);
+    await p.click(inPanel("Food and drink"));
+    await p.until(inPanel("pizza"));
+    await p.click(inPanel("Smileys"));
+    await p.click(inPanel("grinning face"));
+    await p.until(`!${PANEL} && ${BOX}.value === "one😀three"`);
+    await p.until(`${SPOT} === "5,5,true"`);
+    await p.until(`app.emoji.recent.join() === "😀"`);
+
+    // With only the keyboard. Enter in the search box must not send the message.
+    await p.get(`${SMILEY}.focus()`);
+    await p.key("Enter", 13);
+    await p.until(`document.activeElement.ariaLabel === "Find an emoji"`);
+    await p.key("Enter", 13);
+    await p.type("pizz");
+    await p.until(`document.querySelector(".emoji .grid button").ariaLabel === "pizza"`);
+    await p.key("Enter", 13);
+    await p.until(`!${PANEL} && ${BOX}.value === "one😀🍕three"`);
+    assert.deepEqual(await p.get("app.sent"), []);
+    // Escape goes back to the text.
+    await p.click(SMILEY);
+    await p.until(PANEL);
+    await p.until(`document.querySelector(".emoji h3").innerText === "Used last"`);
+    assert.equal(await p.get(`document.querySelector(".emoji .grid").innerText.replace(/\\s/g, "")`), "🍕😀");
+    await p.key("ArrowDown", 40);
+    await p.key("ArrowRight", 39);
+    await p.until(`document.activeElement.ariaLabel === "grinning face"`);
+    await p.key("ArrowUp", 38);
+    await p.until(`document.activeElement.ariaLabel === "Find an emoji"`);
+    await p.key("Escape", 27);
+    await p.until(`!${PANEL} && ${SPOT} === "7,7,true"`);
+    // The same one again changes nothing, and the next letters go after it.
+    await p.get(`${BOX}.setSelectionRange(3, 5)`);
+    await p.click(SMILEY);
+    await p.until(inPanel("grinning face"));
+    await p.click(inPanel("grinning face"));
+    await p.until(`!${PANEL} && ${SPOT} === "5,5,true"`);
+    await p.get(`${BOX}.setSelectionRange(0, 0)`);
+    await p.type("x");
+    await p.type("y");
+    await p.until(`${BOX}.value === "xyone😀🍕three"`);
+    // The button also closes it.
+    await p.click(SMILEY);
+    await p.until(PANEL);
+    await p.click(SMILEY);
+    await p.until(`!${PANEL}`);
+  });
+
+  page("the skin tone is remembered, and what cannot be saved is said", {}, async (p) => {
+    await p.click(SMILEY);
+    await p.until(inPanel("Medium"));
+    await p.click(inPanel("Medium"));
+    await p.until("app.emoji.tone === 3");
+    await p.click(inPanel("People"));
+    await p.until(`${inPanel("thumbs up")}?.innerText === "👍🏽"`);
+    await p.click(inPanel("thumbs up"));
+    await p.until(`${BOX}.value === "👍🏽"`);
+    // Another channel has a box of its own.
+    await p.get(`app.channel("a", "plans", 3)`);
+    await p.until(`document.querySelectorAll(".channels .channel").length === 2`);
+    await p.click(`document.querySelectorAll(".channels .channel")[1]`);
+    await p.until(`${BOX}.value === ""`);
+    await p.get(`${BOX}.focus()`);
+    await p.type(":thumbs_u");
+    await p.until(`document.querySelector(".people .one")?.innerText === "👍🏽"`);
+    await p.get(`app.fail.add("saved_emoji")`);
+    await p.key("Enter", 13);
+    await p.until(`${BOX}.value === "👍🏽 " && ${notice("Your emoji choices could not be saved: the disk is full")}`);
+    await p.get(`app.fail.clear()`);
+    await p.type(":pizz");
+    await p.until(`${PICK}[0] === "pizza"`);
+    await p.key("Enter", 13);
+    await p.until(`!${notice("could not be saved")}`);
+    // A tone that was not saved does not look as if it was.
+    await p.click(SMILEY);
+    await p.until(inPanel("thumbs up"));
+    await p.get(`app.fail.add("saved_emoji")`);
+    await p.click(inPanel("Dark"));
+    await p.until(notice("could not be saved"));
+    assert.equal(await p.get(`${inPanel("Medium")}.ariaPressed`), "true");
+  });
+
+  page("typing a colon and a name offers emoji", {}, async (p) => {
+    await p.get(`${BOX}.focus()`);
+    await p.type("at 10:30 :p");
+    assert.equal(await p.get(`${PICK}.length`), 0);
+    await p.type("iz");
+    await p.until(`${PICK}[0] === "pizza"`);
+    await p.key("Enter", 13);
+    await p.until(`${BOX}.value === "at 10:30 🍕 "`);
+    await p.type(":cat");
+    await p.until(`${PICK}.length === 8 && ${CHOSEN} === "cat"`);
+    await p.key("Escape", 27);
+    await p.until(`${PICK}.length === 0`);
+    await p.key("Enter", 13);
+    await p.until("app.sent.length === 1");
+    assert.equal(await p.get("app.sent[0][0]"), "at 10:30 🍕 :cat");
+    // A mention before it stays one.
+    await p.get(PEOPLE);
+    await p.type("@sam");
+    await p.until(`${PICK}.join() === "Sam"`);
+    await p.key("Enter", 13);
+    await p.type(":pizz");
+    await p.until(`${PICK}[0] === "pizza"`);
+    await p.click(`document.querySelector(".people li")`);
+    await p.until(`${BOX}.value === "@Sam 🍕 "`);
+    await p.key("Enter", 13);
+    await p.until("app.sent.length === 2");
+    assert.equal((await p.get("app.sent[1][0]")).trim(), "@aa11 🍕");
+  });
+
+  page("a message of a few emoji is larger", {}, async (p) => {
+    const size = `parseFloat(getComputedStyle(${last("p")}).fontSize)`;
+    await p.get(`app.add(1, { text: "🍕 👍🏽" })`);
+    await p.until(`${last("p")}?.innerText === "🍕 👍🏽" && ${size} === 32`);
+    await p.get(`app.add(1, { text: "🍕 yes" })`);
+    await p.until(`${last("p")}?.innerText === "🍕 yes" && ${size} === 14`);
+    assert.ok(await p.get(AT_END));
+  });
+
+  page("the emoji are not in front of the question about closing", {}, async (p) => {
+    await p.get(`(app.hold.add("send"), 0)`);
+    await p.write("slow");
+    await p.until("app.unsent");
+    await p.click(SMILEY);
+    await p.until(PANEL);
+    await p.get(`app.fire("closing")`);
+    await p.until(`document.querySelector(".closing") && !${PANEL}`);
+    await p.click(`document.querySelector(".closing button")`);
+    await p.until(`!document.querySelector(".closing")`);
+    // Also if they clicked beside the buttons in it.
+    await p.size(420, 640);
+    await p.click(SMILEY);
+    await p.until(`document.activeElement.ariaLabel === "Find an emoji"`);
+    await p.click(`document.querySelector(".emoji h3")`);
+    const inside = `(() => { const r = document.querySelector(".emoji").getBoundingClientRect();
+      return r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()`;
+    assert.ok(await p.get(inside), "it fits in the smallest window");
+    await p.get(`app.fire("closing")`);
+    await p.until(`document.querySelector(".closing") && !${PANEL}`);
+    await p.get("app.answer()");
+  });
+
   page("a reply shows what it answers, and a click on that goes there", {}, async (p) => {
     const reply = (number: number) => `document.querySelector('li[data-number="${number}"] .reply')`;
     await p.until(reply(300));

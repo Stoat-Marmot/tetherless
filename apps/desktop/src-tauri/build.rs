@@ -31,6 +31,7 @@ fn main() {
         "stop_joining",
         "saved_settings",
         "change_settings",
+        "saved_emoji",
         "using",
         "keep_running",
         "fit",

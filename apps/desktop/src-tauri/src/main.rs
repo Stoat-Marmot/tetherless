@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod again;
+mod emoji;
 mod locked;
 mod notify;
 mod place;
@@ -509,6 +510,16 @@ async fn saved_settings(app: State<'_, App>) -> Result<Option<Settings>, String>
 #[tauri::command]
 async fn change_settings(app: State<'_, App>, change: Change) -> Result<(), String> {
     app.change(|settings| change.make(settings)).await
+}
+
+/// Saves the emoji they just used or the skin tone they picked, if any, and returns what is saved then.
+#[tauri::command]
+async fn saved_emoji(
+    app: State<'_, App>,
+    used: Option<String>,
+    tone: Option<u8>,
+) -> Result<emoji::Emoji, String> {
+    app.with(|node| emoji::change(node, used, tone)).await
 }
 
 /// Whether they are using our window. `chat` is the channel it shows, if any, and `focus` whether the
@@ -1555,6 +1566,7 @@ fn main() {
             stop_joining,
             saved_settings,
             change_settings,
+            saved_emoji,
             using,
             keep_running,
             fit,
