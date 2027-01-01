@@ -1564,7 +1564,7 @@ describe("the window", { concurrency: 4 }, () => {
     // Also if they clicked beside the buttons in it.
     await p.size(420, 640);
     await p.click(SMILEY);
-    await p.until(PANEL);
+    await p.until(`document.activeElement.ariaLabel === "Find an emoji"`);
     await p.click(`document.querySelector(".emoji h3")`);
     const inside = `(() => { const r = document.querySelector(".emoji").getBoundingClientRect();
       return r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()`;
