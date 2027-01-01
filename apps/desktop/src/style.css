@@ -1134,6 +1134,29 @@ textarea::placeholder {
   text-overflow: ellipsis;
 }
 
+/* A long name must not push the rest away, and the code is never cut off. */
+.me .who .name {
+  display: block;
+}
+
+.unclear {
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.who .unclear {
+  display: block;
+}
+
+.code {
+  font-family: Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.role [dir] {
+  overflow-wrap: anywhere;
+}
+
 .about::first-letter {
   text-transform: uppercase;
 }

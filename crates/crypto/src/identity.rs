@@ -14,6 +14,7 @@ use crate::{Error, group::package_hash};
 const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
 const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
 const ADDRESS_DOMAIN: &[u8] = b"tetherless/address/0\0";
+const NAME_DOMAIN: &[u8] = b"tetherless/name/0\0";
 const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
 
 /// A person's or bot's private identity. Never printed or logged.
@@ -93,6 +94,16 @@ impl Identity {
         let signature = self.sign(&address.signing_bytes())?;
         Ok(SignedAddress {
             address,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
+    /// Says what we want to be called, so that others can pass it on.
+    pub fn sign_name(&self, name: Name) -> Result<SignedName, Error> {
+        let signature = self.sign(&name.signing_bytes())?;
+        Ok(SignedName {
+            name,
             public_key: self.public_key().to_vec(),
             signature,
         })
@@ -183,6 +194,40 @@ impl SignedAddress {
     }
 }
 
+/// What someone wants to be called in one community.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Name {
+    /// So that nobody can bring a name from one community to another.
+    pub community: HeaderId,
+    pub text: String,
+    /// When they chose it. Only the latest one counts.
+    pub since: u64,
+    /// The step they were at. As with an address, someone who does not have it may not know who is out
+    /// of the group, and would pass it on to them.
+    pub step: HeaderId,
+}
+
+impl Name {
+    fn signing_bytes(&self) -> Vec<u8> {
+        let name = postcard::to_allocvec(self).expect("names always encode");
+        [NAME_DOMAIN, &name].concat()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedName {
+    pub name: Name,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl SignedName {
+    /// Whose it claims to be. Proven only by `Verifier::check_name`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+}
+
 /// Checks ML-DSA-44 signatures.
 pub struct Verifier(CryptoProvider);
 
@@ -197,6 +242,10 @@ impl Verifier {
 
     pub fn check_address(&self, a: &SignedAddress) -> bool {
         self.verify(&a.public_key, &a.address.signing_bytes(), &a.signature)
+    }
+
+    pub fn check_name(&self, n: &SignedName) -> bool {
+        self.verify(&n.public_key, &n.name.signing_bytes(), &n.signature)
     }
 
     /// Returns who is at the other end. `side` is the end the proof should speak for.

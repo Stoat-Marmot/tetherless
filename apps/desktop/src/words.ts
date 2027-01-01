@@ -1,4 +1,7 @@
-import type { Line } from "./api";
+import type { Line, Person } from "./api";
+
+/** What to call someone in a sentence, with their code if the name could be someone else's. */
+export const called = ({ id, name, unclear }: Pick<Person, "id" | "name" | "unclear">) => (unclear ? `${name} (${id})` : name);
 
 /** How far one of our own messages has got. We only know who confirmed it, not who has it. */
 export const STATES = {

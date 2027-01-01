@@ -7,6 +7,7 @@ pub mod roster;
 
 pub use channel::{
     Channel, ChannelId, ChannelKeys, ChannelKind, MAX_CHANNEL_NAME, MAX_CHANNELS, is_channel_name,
+    is_person_name,
 };
 pub use header::{
     Change, Header, HeaderId, Later, MemberId, Request, SignatureCheck, SignedHeader, Step,

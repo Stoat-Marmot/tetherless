@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
     Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank,
-    Roster, SignedHeader, Step, is_channel_name, takes_power_from,
+    Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
 };
 use tetherless_crypto::{
-    Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer,
-    Payload, Rejoin, SignedAddress, Verifier, key_package,
+    Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
+    Payload, Rejoin, SignedAddress, SignedName, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -119,6 +119,7 @@ pub enum Item {
     },
     Rejoin(Rejoin),
     Address(SignedAddress),
+    Name(SignedName),
 }
 
 impl Item {
@@ -561,6 +562,8 @@ pub struct Engine {
     go_back_at: Option<u64>,
     /// How many addresses of each member we took, and since when.
     moves: BTreeMap<MemberId, (u64, u32)>,
+    /// The same for names.
+    renames: BTreeMap<MemberId, (u64, u32)>,
     /// How often we corrected our own, and when we last did.
     corrected: (u32, u64),
     /// Steps whose encrypted half did not work. Not retried until restart.
@@ -676,6 +679,10 @@ const GO_BACK_FIRST: Range<u64> = 60..10 * 60;
 const GO_BACK_AGAIN: Range<u64> = 60 * 60..2 * 60 * 60;
 /// How many new addresses of one member we take in an hour. Everyone keeps and passes on each.
 const MAX_MOVES: u32 = 120;
+/// The same for names.
+const MAX_RENAMES: u32 = 30;
+/// What we want to be called, and when we chose that. We stay the same person in the next group.
+const MY_NAME: &str = "my_name";
 /// How often we correct our address at once if someone has a later one from us, and how long we then
 /// wait, which doubles each time. Two copies of one profile would otherwise go on for ever.
 const CORRECTIONS: u32 = 3;
@@ -723,9 +730,9 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 10] = [
+const NOT_GROUP: [&str; 11] = [
     "identity", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS, PLACE,
-    ANNOUNCED,
+    ANNOUNCED, MY_NAME,
 ];
 
 /// Where we save that the person has muted a channel. It goes with the group. Never sent.
@@ -1409,6 +1416,7 @@ impl Engine {
             renewed: 0,
             go_back_at: None,
             moves: BTreeMap::new(),
+            renames: BTreeMap::new(),
             corrected: (0, 0),
             old_copy,
             clock_offset: 0,
@@ -1868,6 +1876,8 @@ impl Engine {
                 *endpoint = new;
             }
         }
+        // If the group changed so that nobody can use the one we signed.
+        self.tell_name()?;
         if self.address.is_some() && (renew || self.signed_address()?.is_none()) {
             self.announce()?;
         }
@@ -1965,14 +1975,9 @@ impl Engine {
         }
         // Whatever we leave out now is offered again when we next connect.
         let now = self.now();
-        let (since, count) = self.moves.entry(member).or_insert((now, 0));
-        if now.abs_diff(*since) >= 60 * 60 {
-            (*since, *count) = (now, 0);
-        }
-        if *count >= MAX_MOVES {
+        if !is_within(&mut self.moves, member, now, MAX_MOVES) {
             return Ok(());
         }
-        *count += 1;
         let tx = Nested::begin(&self.db)?;
         save_signed_address(&tx, member, &signed)?;
         let (endpoint, relay) = (&address.endpoint, &address.relay);
@@ -3525,7 +3530,7 @@ impl Engine {
         })?;
         self.announced = self.outbox.last().and_then(Item::post_id);
         self.outbox.push(Item::Address(signed));
-        Ok(())
+        self.tell_name()
     }
 
     /// The latest address we have of everyone who is or was a member, for tests.
@@ -3598,6 +3603,151 @@ impl Engine {
     pub fn names(&self) -> Result<BTreeMap<MemberId, String>, Error> {
         let find = "SELECT member, name FROM contacts WHERE name IS NOT NULL";
         let mut find = self.db.prepare_cached(find)?;
+        let names = find.query_map([], |r| Ok((MemberId(r.get(0)?), r.get(1)?)))?;
+        Ok(names.collect::<Result<_, _>>()?)
+    }
+
+    /// What we want to be called, if we chose that.
+    pub fn my_name(&self) -> Result<Option<String>, Error> {
+        Ok(self.chosen_name()?.map(|(name, _)| name))
+    }
+
+    fn chosen_name(&self) -> Result<Option<(String, u64)>, Error> {
+        let saved = meta(&self.db, MY_NAME)?;
+        let read = saved.map(|bytes| postcard::from_bytes(&bytes).map_err(|_| Error::Damaged));
+        read.transpose()
+    }
+
+    /// What everyone in our group should call us, in this one and the next.
+    pub fn set_my_name(&mut self, name: &str) -> Result<(), Error> {
+        let name = name.trim();
+        if !is_person_name(name) {
+            return Err(Error::BadName);
+        }
+        let last = self.chosen_name()?;
+        if last.as_ref().is_some_and(|(last, _)| last == name) {
+            return Ok(());
+        }
+        // Even if our clock was ahead then.
+        let after = last.map_or(0, |(_, since)| since.saturating_add(1));
+        let chosen = (name, self.now().max(after));
+        self.together(|engine| {
+            set_meta(&engine.db, MY_NAME, &encode(&chosen))?;
+            engine.tell_name()
+        })
+    }
+
+    /// Signs our name for this group and passes it on, unless we did already and others can use that.
+    fn tell_name(&mut self) -> Result<(), Error> {
+        let (Some((text, mut since)), Some(community), Some(step)) = (
+            self.chosen_name()?,
+            self.log.as_ref().map(Log::community),
+            self.position,
+        ) else {
+            return Ok(());
+        };
+        let me = self.me();
+        if !self.is_member(me) {
+            return Ok(());
+        }
+        let find = "SELECT record FROM signed_names WHERE member = ?1";
+        let saved: Option<Vec<u8>> = self.db.query_row(find, [me.0], |r| r.get(0)).optional()?;
+        if let Some(saved) = saved {
+            let saved: SignedName = postcard::from_bytes(&saved).map_err(|_| Error::Damaged)?;
+            if saved.name.since == since {
+                if self.reach().contains(&saved.name.step) {
+                    return Ok(());
+                }
+                // Some may have it already, and would ignore another one with the same date.
+                since = self.now().max(since.saturating_add(1));
+            }
+        }
+        let chosen = encode(&(&text, since));
+        let signed = self.me.sign_name(Name {
+            community,
+            text,
+            since,
+            step,
+        })?;
+        let tx = Nested::begin(&self.db)?;
+        set_meta(&tx, MY_NAME, &chosen)?;
+        save_signed_name(&tx, me, &signed)?;
+        tx.commit()?;
+        self.outbox.push(Item::Name(signed));
+        Ok(())
+    }
+
+    /// What a member wants to be called, from them or someone else.
+    fn receive_name(&mut self, signed: SignedName) -> Result<(), Error> {
+        let (member, name) = (signed.member(), &signed.name);
+        if self.log.as_ref().map(Log::community) != Some(name.community)
+            || !self.is_member(member)
+            || i64::try_from(name.since).is_err()
+            || !is_person_name(&name.text)
+            || !self.reach().contains(&name.step)
+        {
+            return Ok(());
+        }
+        let known = self.name_dates()?.get(&member).copied();
+        let known = match member == self.me() {
+            true => known.max(self.chosen_name()?.map(|(_, since)| since)),
+            false => known,
+        };
+        if known.is_some_and(|since| since >= name.since) || !self.check.check_name(&signed) {
+            return Ok(());
+        }
+        // Whatever we leave out now is offered again when we next connect.
+        let now = self.now();
+        if !is_within(&mut self.renames, member, now, MAX_RENAMES) {
+            return Ok(());
+        }
+        let tx = Nested::begin(&self.db)?;
+        if member == self.me.id() {
+            // We chose it after this copy of the profile was made.
+            set_meta(&tx, MY_NAME, &encode(&(&name.text, name.since)))?;
+        }
+        save_signed_name(&tx, member, &signed)?;
+        tx.commit()?;
+        self.outbox.push(Item::Name(signed));
+        self.events.push(Event::MembersChanged);
+        Ok(())
+    }
+
+    /// How new the name is that we have of each member.
+    pub fn name_dates(&self) -> Result<BTreeMap<MemberId, u64>, Error> {
+        let mut find = self
+            .db
+            .prepare_cached("SELECT member, since FROM signed_names")?;
+        let all = find.query_map([], |r| {
+            Ok((MemberId(r.get(0)?), r.get::<_, i64>(1)? as u64))
+        })?;
+        let all: Vec<_> = all.collect::<Result<_, _>>()?;
+        Ok(all
+            .into_iter()
+            .filter(|(m, _)| self.is_member(*m))
+            .collect())
+    }
+
+    /// The names of members that a peer lacks, or has older ones of.
+    pub fn names_missing_from(&self, have: &BTreeMap<MemberId, u64>) -> Result<Vec<Item>, Error> {
+        let mut items = Vec::new();
+        for (member, since) in self.name_dates()? {
+            if have.get(&member).is_some_and(|theirs| *theirs >= since) {
+                continue;
+            }
+            let find = "SELECT record FROM signed_names WHERE member = ?1";
+            let record: Vec<u8> = self.db.query_row(find, [member.0], |r| r.get(0))?;
+            let record = postcard::from_bytes(&record).map_err(|_| Error::Damaged)?;
+            items.push(Item::Name(record));
+        }
+        Ok(items)
+    }
+
+    /// What everyone who is or was in the group wants to be called, as far as we know.
+    pub fn chosen_names(&self) -> Result<BTreeMap<MemberId, String>, Error> {
+        let mut find = self
+            .db
+            .prepare_cached("SELECT member, name FROM signed_names")?;
         let names = find.query_map([], |r| Ok((MemberId(r.get(0)?), r.get(1)?)))?;
         Ok(names.collect::<Result<_, _>>()?)
     }
@@ -3871,6 +4021,7 @@ impl Engine {
                 Ok(None)
             }
             Item::Address(signed) => self.receive_address(signed).map(|()| None),
+            Item::Name(signed) => self.receive_name(signed).map(|()| None),
         }
     }
 
@@ -4213,6 +4364,7 @@ impl Engine {
         (self.announced, self.address_checked) = (None, None);
         self.go_back_at = None;
         self.moves.clear();
+        self.renames.clear();
         self.corrected = (0, 0);
         let new = tetherless_net::endpoint_id(&self.endpoint_secret()?);
         if let Some((endpoint, _)) = &mut self.address {
@@ -5339,6 +5491,21 @@ fn is_relay(relay: &str) -> bool {
     relay.len() <= 256 && relay.starts_with("https://")
 }
 
+/// Counts what one person sent in an hour. False once that is more than `most`.
+fn is_within(
+    counts: &mut BTreeMap<MemberId, (u64, u32)>,
+    member: MemberId,
+    now: u64,
+    most: u32,
+) -> bool {
+    let (since, count) = counts.entry(member).or_insert((now, 0));
+    if now.abs_diff(*since) >= 60 * 60 {
+        (*since, *count) = (now, 0);
+    }
+    *count = count.saturating_add(1);
+    *count <= most
+}
+
 fn add_to_known(db: &Connection, members: &BTreeSet<MemberId>) -> Result<(), Error> {
     for member in members {
         db.execute(
@@ -5386,6 +5553,19 @@ fn save_signed_address(
     db.execute(
         "INSERT OR REPLACE INTO signed_addresses VALUES (?1, ?2, ?3)",
         params![member.0, signed.address.since as i64, record],
+    )?;
+    Ok(())
+}
+
+fn save_signed_name(db: &Connection, member: MemberId, signed: &SignedName) -> Result<(), Error> {
+    db.execute(
+        "INSERT OR REPLACE INTO signed_names VALUES (?1, ?2, ?3, ?4)",
+        params![
+            member.0,
+            signed.name.text,
+            signed.name.since as i64,
+            encode(signed)
+        ],
     )?;
     Ok(())
 }

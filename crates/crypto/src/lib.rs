@@ -6,7 +6,8 @@ pub mod invite;
 
 pub use group::{Group, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Newcomer, Payload, key_package};
 pub use identity::{
-    Address, ConnectionProof, Identity, Rejoin, Side, SignedAddress, Verifier, safety_number,
+    Address, ConnectionProof, Identity, Name, Rejoin, Side, SignedAddress, SignedName, Verifier,
+    safety_number,
 };
 pub use invite::{Invite, InviteSecret};
 

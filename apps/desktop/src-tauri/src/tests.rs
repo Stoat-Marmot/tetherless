@@ -566,6 +566,8 @@ fn the_window_may_do_very_little() {
             "allow-mute-channel",
             "allow-unsent",
             "allow-close",
+            "allow-set-my-name",
+            "allow-set-nickname",
             "allow-delete-group",
             "allow-make-group",
             "allow-invite",
@@ -2582,4 +2584,66 @@ fn the_window_starts_in_the_colours_of_the_page() {
             assert!(code.contains(&line), "{line}");
         }
     }
+}
+
+/// Names go to whoever is there, and to those who come later. Nicknames go nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_reach_everyone_and_look_alikes_are_marked() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let a = open(&dirs[0], &relays).await;
+    let b = open(&dirs[1], &relays).await;
+    let c = open(&dirs[2], &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    view::set_my_name(&a, "Ann").unwrap();
+    view::set_my_name(&b, "Sam").unwrap();
+    a.with(|e| e.create_community()).unwrap();
+    assert_eq!(home(&a).unwrap().my_name.as_deref(), Some("Ann"));
+    let invite = || a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite()).await.unwrap();
+    let [me_a, me_b, me_c] = [&a, &b, &c].map(|n| n.with(|e| e.me()));
+    let seen = |n: &Node, who| {
+        let people = home(n).unwrap().people;
+        let found = people.into_iter().find(|p| p.id == short(who));
+        found.map(|p| (p.name, p.unclear))
+    };
+    let is = |name: &str, unclear| Some((name.to_string(), unclear));
+    until("both names", || {
+        seen(&a, me_b) == is("Sam", false) && seen(&b, me_a) == is("Ann", false)
+    })
+    .await;
+    // Later, while they are connected.
+    view::set_my_name(&a, "Anna").unwrap();
+    until("the new one", || seen(&b, me_a) == is("Anna", false)).await;
+    b.send("hello").unwrap();
+    until("it arrives", || texts(&a) == ["hello"]).await;
+    let who = || notify::unread(&a).unwrap().last.unwrap().who;
+    assert_eq!(who(), "Sam");
+    b.stop().await;
+
+    // He is away when someone comes who calls themselves the same in other letters.
+    view::set_my_name(&c, "S\u{430}m").unwrap();
+    c.join(&invite()).await.unwrap();
+    until("the names", || {
+        seen(&c, me_b) == is("Sam", true) && seen(&a, me_c) == is("S\u{430}m", true)
+    })
+    .await;
+    assert_eq!(seen(&a, me_b), is("Sam", true));
+    assert_eq!(who(), format!("Sam ({})", short(me_b)));
+    assert!(chat(&a, None).unwrap().lines[0].unclear);
+    for (id, name) in [(me_b, " Real Sam "), (me_c, "Other")] {
+        view::set_nickname(&a, &short(id), name).unwrap();
+    }
+    assert_eq!(seen(&a, me_b), is("Real Sam", false));
+    let person = home(&a).unwrap().people.into_iter().find(|p| p.nicknamed);
+    assert!(person.unwrap().chosen.is_some());
+    assert!(view::set_nickname(&a, &short(me_b), "a\u{202e}b").is_err());
+    assert!(view::set_nickname(&a, "nobody", "x").is_err());
+    view::set_nickname(&a, &short(me_b), "").unwrap();
+    assert_eq!(
+        seen(&a, me_b),
+        is("Sam", false).map(|(name, _)| (name, true))
+    );
+    a.stop().await;
+    c.stop().await;
 }

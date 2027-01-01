@@ -1,6 +1,7 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { deleteGroup, type Home, join, makeGroup, stopJoining } from "./api";
+import { deleteGroup, type Home, join, makeGroup, setMyName, stopJoining } from "./api";
 import { OwnerWarning } from "./Lock";
+import { NameField } from "./Names";
 import { day } from "./words";
 
 type Step = "start" | "sure" | "delete" | "join" | "joining";
@@ -17,12 +18,16 @@ export function Start({ home, failed, again, done }: {
   const removed = home.group === "removed";
   const [step, setStep] = useState<Step>(again ? "join" : "start");
   const [text, setText] = useState("");
+  const [name, setName] = useState(home.my_name ?? "");
+  /** Someone who comes back to their group has a name there already. */
+  const named = again && home.my_name !== null;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const joining = useRef(false);
   useEffect(
     () => () => {
       if (joining.current) void stopJoining().catch(() => {});
+      joining.current = false;
     },
     [],
   );
@@ -48,16 +53,24 @@ export function Start({ home, failed, again, done }: {
   async function ask(event: FormEvent) {
     event.preventDefault();
     if (joining.current) return;
+    if (!named && !name.trim()) return setError("Choose a name first.");
     if (!text.trim()) return setError("Paste an invite first.");
     joining.current = true;
-    go("joining");
+    setError("");
     try {
+      // Before the page with the button to stop it, which only stops the joining itself.
+      setBusy(true);
+      if (!named) await setMyName(name);
+      // The page is gone.
+      if (!joining.current) return;
+      go("joining");
       if (await join(text)) return done(true);
       setStep("join");
     } catch (why) {
       setStep("join");
       setError(`${why}`);
     } finally {
+      setBusy(false);
       joining.current = false;
     }
   }
@@ -66,6 +79,17 @@ export function Start({ home, failed, again, done }: {
     <p className="error" id="why" role="alert">
       {error || failed}
     </p>
+  );
+  const nameField = (focus: boolean) => (
+    <NameField
+      label="What should friends call you?"
+      value={name}
+      focus={focus}
+      change={(name) => {
+        setName(name);
+        setError("");
+      }}
+    />
   );
   const steps: Record<Step, () => ReactNode> = {
     start: () => (
@@ -124,30 +148,39 @@ export function Start({ home, failed, again, done }: {
       </>
     ),
     sure: () => (
-      <>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!name.trim()) return setError("Choose a name first.");
+          void run(async () => {
+            await setMyName(name);
+            await makeGroup();
+          });
+        }}
+      >
         <h1>Make a new group?</h1>
         {home.passphrase.on && <OwnerWarning who="becomes" />}
+        {nameField(true)}
         <p>You will be its owner, and the only person in it until you invite someone.</p>
         <p className="soft">If a friend already has a group, go back and choose Join a group instead.</p>
         {problem}
         <div className="row">
-          <button className="main" autoFocus onClick={() => void run(makeGroup)}>
-            Make the group
-          </button>
-          <button className="plain" onClick={() => go("start")}>
+          <button className="main">Make the group</button>
+          <button type="button" className="plain" disabled={busy} onClick={() => go("start")}>
             Back
           </button>
         </div>
-      </>
+      </form>
     ),
     join: () => (
       <form onSubmit={(event) => void ask(event)}>
         <h1>{again ? "Use a new invite" : "Join a group"}</h1>
         {again && <p className="soft">Ask someone in your group for one. If you were removed, this lets you back in.</p>}
+        {!named && nameField(!home.my_name)}
         <label htmlFor="invite">Paste the invite your friend sent you.</label>
         <textarea
           id="invite"
-          autoFocus
+          autoFocus={named || !!home.my_name}
           autoComplete="off"
           spellCheck={false}
           aria-describedby="why"
@@ -165,7 +198,7 @@ export function Start({ home, failed, again, done }: {
         {!home.on_relay && <p className="soft">You are not connected to a relay yet, and joining needs one.</p>}
         <div className="row">
           <button className="main">Join</button>
-          <button type="button" className="plain" onClick={() => (again ? done() : go("start"))}>
+          <button type="button" className="plain" disabled={busy} onClick={() => (again ? done() : go("start"))}>
             Back
           </button>
         </div>

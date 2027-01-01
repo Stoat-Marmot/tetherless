@@ -2,6 +2,7 @@
 
 mod backoff;
 pub mod engine;
+pub mod names;
 pub mod node;
 mod order;
 pub mod show;
@@ -42,6 +43,8 @@ pub enum Error {
     Expired,
     #[error("there is already a channel with this name")]
     NameTaken,
+    #[error("a person cannot have this name")]
+    BadName,
     #[error("this channel was deleted")]
     NoChannel,
     #[error("the message you are answering is not here any more")]

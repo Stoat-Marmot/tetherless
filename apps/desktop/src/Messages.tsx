@@ -7,9 +7,10 @@ import { type Asked, LinkMenu, LinkText } from "./LinkText";
 import { links, MOST } from "./links";
 import { pieces } from "./mentions";
 import { Picture } from "./Members";
+import { Unclear } from "./Names";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, type saver } from "./reader";
-import { lateNotice, newBelow, STATES, times } from "./words";
+import { called, lateNotice, newBelow, STATES, times } from "./words";
 import type { Answers } from "./write";
 
 /** What the rest of the window can ask of the messages it shows. */
@@ -40,6 +41,7 @@ function Message({ line, found, stop, answer, go, open, ask }: {
   ask: (asked: Asked) => void;
 }) {
   const { number, answers } = line;
+  const name = called({ id: line.author, name: line.name, unclear: line.unclear });
   const text = pieces(line.text, line.mentions);
   const left = { links: MOST };
   const plain = () => text.map((part) => (typeof part === "string" ? part : `@${part.name}`)).join("");
@@ -49,13 +51,13 @@ function Message({ line, found, stop, answer, go, open, ask }: {
       <div className="body">
         {answers && answers.number !== null && (
           <button className="quote" tabIndex={stop ? 0 : -1} onClick={() => go(answers.number!)}>
-            <span className="name">{answers.name}</span> <span dir="auto">{answers.text}</span>
+            <span className="name" dir="auto">{answers.name}</span> <span dir="auto">{answers.text}</span>
           </button>
         )}
         {answers && answers.number === null && (
           <span className="quote">This answers a message that is not on this PC</span>
         )}
-        <span className="name">{line.name}</span> <time>{times(line)}</time>
+        <span className="name" dir="auto">{line.name}</span> {line.unclear && <Unclear code={line.author} />} <time>{times(line)}</time>
         <p dir="auto" className={isFew(line.text) ? "few" : undefined}>
           {text.map((part, i) =>
             typeof part === "string" ? (
@@ -74,8 +76,8 @@ function Message({ line, found, stop, answer, go, open, ask }: {
         <button
           className="reply"
           tabIndex={stop ? 0 : -1}
-          aria-label={`Reply to ${line.name}`}
-          onClick={() => answer({ number, name: line.name, text: plain().slice(0, 300) })}
+          aria-label={`Reply to ${name}`}
+          onClick={() => answer({ number, name, text: plain().slice(0, 300) })}
         >
           Reply
         </button>

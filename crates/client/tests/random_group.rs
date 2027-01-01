@@ -411,6 +411,7 @@ impl World {
             skew: [0, HOUR, 5 * HOUR][who % 3],
         });
         self.open(who);
+        self.at(who).set_my_name(&format!("Person {who}")).unwrap();
         who
     }
 
@@ -545,6 +546,8 @@ impl World {
             self.at(from).knows_our_address(me).unwrap();
         }
         let mut items = self.see(from).addresses_missing_from(&have).unwrap();
+        let names = self.see(to).name_dates().unwrap();
+        items.extend(self.see(from).names_missing_from(&names).unwrap());
         if let Some(t) = trouble.filter(|t| t.lose_one_in > 0) {
             let mut state = t.seed;
             items.retain(|_| !next(&mut state).is_multiple_of(t.lose_one_in.into()));
@@ -971,7 +974,7 @@ impl World {
             }
             Item::Step { signed, .. } => signed,
             Item::Rejoin(request) => &mut request.key_package,
-            Item::Address(_) => unreachable!("not in either list"),
+            Item::Address(_) | Item::Name(_) => unreachable!("not in either list"),
         };
         let at = n as usize * 31 % bytes.len();
         bytes[at] ^= x;
@@ -1439,6 +1442,8 @@ impl World {
                     let found = dials.next().is_some_and(|a| a[0].endpoint == *latest);
                     assert!(found, "a member does not know where another one is");
                     ADDRESSES_KNOWN.fetch_add(1, Relaxed);
+                    let names = p.chosen_names().unwrap();
+                    assert_eq!(names.get(&q.me()), Some(&format!("Person {j}")));
                 }
             }
             let mut dials = q.to_dial().unwrap().into_iter().flatten();

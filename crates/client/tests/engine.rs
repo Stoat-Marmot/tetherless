@@ -2,7 +2,7 @@
 //! wherever they like.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,7 +20,9 @@ use tetherless_client::{
     stats::Times,
 };
 use tetherless_core::{Change, ChannelId, Denied, Header, HeaderId, MemberId, SignedHeader};
-use tetherless_crypto::{Address, Group, Invite, Mls, Newcomer, Payload, Rejoin, key_package};
+use tetherless_crypto::{
+    Address, Group, Invite, Mls, Name, Newcomer, Payload, Rejoin, key_package,
+};
 use tetherless_net::endpoint_id;
 use tetherless_store::{Marks, rusqlite::params};
 
@@ -5014,7 +5016,7 @@ fn what_came_before_an_update_is_read_after_it() {
                 db.execute(insert, params![id.unwrap().0, step.0, body, now])
                     .unwrap();
             }
-            Item::Rejoin(_) | Item::Address(_) => unreachable!(),
+            Item::Rejoin(_) | Item::Address(_) | Item::Name(_) => unreachable!(),
         }
     }
     drop(db);
@@ -6880,4 +6882,201 @@ fn one_member_cannot_move_without_end() {
     assert_eq!(move_often(&mut a, 150), 120);
     a.engine.clock_offset = 3700;
     assert_eq!(move_often(&mut a, 10), 130);
+}
+
+/// Passes on what they know of everyone's names, as a connection does.
+fn give_names(from: &Peer, to: &mut Peer) {
+    let have = to.engine.name_dates().unwrap();
+    for item in from.engine.names_missing_from(&have).unwrap() {
+        if from.engine.may_send(to.id(), &item) {
+            to.engine.receive(item).unwrap();
+        }
+    }
+}
+
+fn chosen(p: &Peer, who: &Peer) -> Option<String> {
+    p.engine.chosen_names().unwrap().remove(&who.id())
+}
+
+/// Dave hears of Bob's name from Alice, and nobody who is out hears of it.
+#[test]
+fn names_are_passed_on_by_others() {
+    let [mut a, mut b, mut c] = [1, 2, 3].map(Peer::new);
+    a.engine.create_community().unwrap();
+    // Before he is in a group.
+    b.engine.set_my_name(" Ben ").unwrap();
+    admit(&mut a, &mut [&mut b]);
+    give_names(&b, &mut a);
+    assert_eq!(chosen(&a, &b).as_deref(), Some("Ben"));
+    assert!(a.engine.take_events().contains(&Event::MembersChanged));
+    admit(&mut a, &mut [&mut c]);
+    give_names(&a, &mut c);
+    assert_eq!(chosen(&c, &b).as_deref(), Some("Ben"), "he was away");
+
+    b.engine.take_outbox();
+    b.engine.set_my_name("Bob").unwrap();
+    b.engine.set_my_name("Bob").unwrap();
+    let sent = b.engine.take_outbox();
+    let [item @ Item::Name(_)] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    a.engine.take_outbox();
+    a.engine.receive(item.clone()).unwrap();
+    assert_eq!(a.engine.take_outbox(), sent, "passed on once");
+    a.engine.receive(item.clone()).unwrap();
+    assert!(a.engine.take_outbox().is_empty());
+    give_names(&c, &mut a);
+    assert_eq!(
+        chosen(&a, &b).as_deref(),
+        Some("Bob"),
+        "the older one is ignored"
+    );
+
+    // His old messages keep his name, and he hears of no new ones.
+    a.engine.remove(b.id()).unwrap();
+    a.engine.set_my_name("Ann").unwrap();
+    let have = BTreeMap::new();
+    for item in a.engine.names_missing_from(&have).unwrap() {
+        assert!(!a.engine.may_send(b.id(), &item));
+    }
+    assert_eq!(a.engine.name_dates().unwrap().len(), 1);
+    assert_eq!(chosen(&a, &b).as_deref(), Some("Bob"));
+    for bad in ["", " ", "...", "a\u{202e}b", &"x".repeat(33)] {
+        assert!(matches!(a.engine.set_my_name(bad), Err(Error::BadName)));
+    }
+    assert_eq!(a.engine.my_name().unwrap().as_deref(), Some("Ann"));
+}
+
+#[test]
+fn nobody_can_make_up_a_name_for_someone_else() {
+    let [mut a, b, mut c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    give_steps(&a, &mut c);
+    let community = a.engine.community().unwrap();
+    let real = Name {
+        community,
+        text: "Bob".into(),
+        since: 5,
+        step: a.engine.log_tip().unwrap(),
+    };
+    let sign = |by: &Peer, change: &dyn Fn(&mut Name)| {
+        let mut name = real.clone();
+        change(&mut name);
+        by.engine.identity().sign_name(name).unwrap()
+    };
+    let mut altered = sign(&b, &|_| {});
+    altered.name.text = "Eve".into();
+    let mut later = sign(&b, &|_| {});
+    later.name.since += 1;
+    for (what, bad) in [
+        ("another name", altered),
+        ("another date", later),
+        ("someone who is out", sign(&d, &|_| {})),
+        (
+            "another group",
+            sign(&b, &|n| n.community = HeaderId([9; 32])),
+        ),
+        ("turned text", sign(&b, &|n| n.text = "a\u{202e}b".into())),
+        ("a long one", sign(&b, &|n| n.text = "x".repeat(33))),
+        ("no such step", sign(&b, &|n| n.step = HeaderId([9; 32]))),
+        ("no such date", sign(&b, &|n| n.since = u64::MAX)),
+    ] {
+        c.engine.take_outbox();
+        c.engine.receive(Item::Name(bad)).unwrap();
+        assert!(c.engine.chosen_names().unwrap().is_empty(), "{what}");
+        assert!(c.engine.take_outbox().is_empty(), "{what}");
+    }
+    c.engine.receive(Item::Name(sign(&b, &|_| {}))).unwrap();
+    assert_eq!(chosen(&c, &b).as_deref(), Some("Bob"));
+}
+
+/// Bob put back an old copy of his profile, which forgot the name he chose since. Later he leaves for
+/// another group, and is still called that.
+#[test]
+fn a_name_outlives_an_old_copy_and_the_group() {
+    let [mut a, mut b, ..] = four();
+    b.engine.set_my_name("Old").unwrap();
+    let old = b.engine.names_missing_from(&BTreeMap::new()).unwrap();
+    b.engine.clock_offset = 400 * DAY;
+    b.engine.set_my_name("New").unwrap();
+    give_names(&b, &mut a);
+    let before = (b.engine.my_name().unwrap(), b.engine.name_dates().unwrap());
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    db.execute_batch("DELETE FROM meta WHERE name = 'my_name'; DELETE FROM signed_names;")
+        .unwrap();
+    drop(db);
+    b.engine.receive(old[0].clone()).unwrap();
+    assert_eq!(b.engine.my_name().unwrap().as_deref(), Some("Old"));
+    give_names(&a, &mut b);
+    assert_eq!(
+        (b.engine.my_name().unwrap(), b.engine.name_dates().unwrap()),
+        before
+    );
+    // Although his clock is right again.
+    b.engine.clock_offset = 0;
+    b.engine.set_my_name("Newer").unwrap();
+    give_names(&b, &mut a);
+    assert_eq!(chosen(&a, &b).as_deref(), Some("Newer"));
+
+    a.engine.remove(b.id()).unwrap();
+    give_steps(&a, &mut b);
+    b.engine.delete_group().unwrap();
+    assert!(b.engine.chosen_names().unwrap().is_empty());
+    let mut other = Peer::new(9);
+    other.engine.create_community().unwrap();
+    admit(&mut other, &mut [&mut b]);
+    give_names(&b, &mut other);
+    assert_eq!(chosen(&other, &b).as_deref(), Some("Newer"));
+}
+
+/// Everyone keeps and passes on each.
+#[test]
+fn one_member_cannot_change_their_name_without_end() {
+    let [mut a, mut b, ..] = four();
+    let mut rename = |a: &mut Peer, times: u32| {
+        for n in 0..times {
+            b.engine.set_my_name(&format!("Bob {n}")).unwrap();
+            give_names(&b, a);
+        }
+        chosen(a, &b).unwrap()
+    };
+    assert_eq!(rename(&mut a, 40), "Bob 29");
+    a.engine.clock_offset = 3700;
+    assert_eq!(rename(&mut a, 1), "Bob 0");
+}
+
+/// Carol does not know yet that Dave is out, and would pass it on to him.
+#[test]
+fn a_name_waits_until_it_is_known_who_was_removed() {
+    let [mut a, mut b, mut c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    give_steps(&a, &mut b);
+    b.engine.set_my_name("Secret").unwrap();
+    c.engine.take_outbox();
+    give_names(&b, &mut c);
+    assert_eq!(chosen(&c, &b), None);
+    assert!(c.engine.take_outbox().is_empty());
+    give_steps(&b, &mut c);
+    give_names(&b, &mut c);
+    assert_eq!(chosen(&c, &b).as_deref(), Some("Secret"));
+}
+
+/// Bob chose it on a version of the group that lost, which the others never use.
+#[test]
+fn a_name_from_a_version_that_lost_is_signed_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.engine.remove(d.id()).unwrap();
+    b.engine.set_my_name("Ben").unwrap();
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    give_names(&b, &mut a);
+    assert_eq!(chosen(&a, &b), None);
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert!(b.engine.is_current());
+    give_names(&b, &mut a);
+    assert_eq!(chosen(&a, &b).as_deref(), Some("Ben"));
 }

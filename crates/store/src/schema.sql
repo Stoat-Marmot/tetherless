@@ -167,6 +167,14 @@ CREATE TABLE IF NOT EXISTS signed_addresses (
     record BLOB NOT NULL
 ) STRICT;
 
+-- What each member wants to be called, as they signed it, to pass on. Our own is among them.
+CREATE TABLE IF NOT EXISTS signed_names (
+    member BLOB PRIMARY KEY,
+    name   TEXT NOT NULL,
+    since  INTEGER NOT NULL,
+    record BLOB NOT NULL
+) STRICT;
+
 -- Others who may know our own address, besides everyone in the group since we told it. Once one of
 -- them is not a member, we need another.
 CREATE TABLE IF NOT EXISTS knows_address (

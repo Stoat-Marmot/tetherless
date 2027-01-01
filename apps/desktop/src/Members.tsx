@@ -1,6 +1,8 @@
 import { changeMember, type MemberChange, type Person } from "./api";
 import { Ask } from "./Ask";
 import { Menu } from "./Menu";
+import { Unclear } from "./Names";
+import { called } from "./words";
 
 const LINKS = {
   off: "Not connected",
@@ -24,7 +26,12 @@ export function Picture({ name, small }: { name: string; small?: boolean }) {
 
 export type Asked = { id: string; change: MemberChange };
 
-export function Member({ person, ask }: { person: Person; ask: (change: MemberChange) => void }) {
+export function Member({ person, ask, name }: {
+  person: Person;
+  ask: (change: MemberChange) => void;
+  /** They want to give them a nickname. */
+  name: () => void;
+}) {
   const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
   const by = person.invited_by;
   return (
@@ -32,15 +39,27 @@ export function Member({ person, ask }: { person: Person; ask: (change: MemberCh
       <Picture name={person.name} small />
       <div className="who">
         <div className="top">
-          <span className="name">{person.name}</span>
-          {person.can.length > 0 && (
+          <span className="name" dir="auto" title={person.name}>
+            {person.name}
+          </span>
+          {!person.you && (
             <Menu
-              label={`Change ${person.name}`}
-              choices={person.can.map((key) => ({ key, words: MENU[key] }))}
-              pick={ask}
+              label={`Change ${called(person)}`}
+              choices={[
+                { key: "nickname" as const, words: person.nicknamed ? "Change nickname" : "Set nickname" },
+                ...person.can.map((key) => ({ key, words: MENU[key] })),
+              ]}
+              pick={(key) => (key === "nickname" ? name() : ask(key))}
             />
           )}
         </div>
+        {person.unclear && <Unclear code={person.id} />}
+        {(person.you || person.nicknamed) && person.chosen !== null && (
+          <span className="role">
+            {person.you ? "Friends see: " : "Calls themselves: "}
+            <span dir="auto">{person.chosen}</span>
+          </span>
+        )}
         {!person.you && (
           <span className={`link ${person.link}`} role="img" title={LINKS[person.link]} aria-label={LINKS[person.link]}>
             <i />
@@ -54,7 +73,9 @@ export function Member({ person, ask }: { person: Person; ask: (change: MemberCh
   );
 }
 
-function words({ name, undoes }: Person, change: MemberChange) {
+function words(person: Person, change: MemberChange) {
+  const name = called(person);
+  const { undoes } = person;
   const undone = `This also undoes recent changes to the group that your app cannot use. They may have added or removed someone.`;
   const also = undoes ? [undone] : [];
   switch (change) {

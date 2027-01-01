@@ -5,9 +5,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tetherless_client::{
     Answered, Engine, Error, Message, Node, Unused,
+    names::Names,
     show::{mention, printable, short, with_names},
 };
-use tetherless_core::{ChannelId, Denied, MAX_CHANNEL_NAME, MAX_CHANNELS, MemberId, Rank, Roster};
+use tetherless_core::{
+    ChannelId, Denied, MAX_CHANNEL_NAME, MAX_CHANNELS, MemberId, Rank, Roster, is_person_name,
+};
 use tetherless_net::Error as NetError;
 
 use crate::{locked::Asks, notify::Count};
@@ -37,6 +40,8 @@ pub struct Home {
     pub on_relay: bool,
     /// Us first, then by rank.
     pub people: Vec<Person>,
+    /// What they want to be called, if they chose that.
+    pub my_name: Option<String>,
     /// For the owner and admins.
     pub can_invite: bool,
     /// Our own invites that nobody has used.
@@ -117,6 +122,12 @@ pub struct Made {
 pub struct Person {
     pub id: String,
     pub name: String,
+    /// The name could be mistaken for someone else's, so the page shows the ID beside it.
+    pub unclear: bool,
+    /// `name` is a private nickname.
+    pub nicknamed: bool,
+    /// What they call themselves.
+    pub chosen: Option<String>,
     pub role: Option<&'static str>,
     pub you: bool,
     /// They compared codes.
@@ -188,6 +199,8 @@ pub struct Line {
     pub number: i64,
     pub author: String,
     pub name: String,
+    /// See `Person::unclear`.
+    pub unclear: bool,
     pub you: bool,
     /// Seconds since 1970, by the author's clock.
     pub sent: u64,
@@ -252,40 +265,48 @@ pub fn channel(id: &str) -> Result<ChannelId, Error> {
         .ok_or(Error::NoChannel)
 }
 
+/// What to call someone in a sentence, with their code if the name could be someone else's.
 pub fn name(engine: &Engine, id: MemberId) -> Result<String, Error> {
-    Ok(shown(engine, id, engine.name(id)?.as_deref()))
+    Ok(Names::load(engine)?.of(id).whole())
 }
 
-fn shown(engine: &Engine, id: MemberId, name: Option<&str>) -> String {
-    let name = name.map(|n| printable(n).replace(['\n', '\t'], " "));
-    match name {
-        _ if id == engine.me() => "You".into(),
-        Some(name) if !name.trim().is_empty() => name,
-        _ => short(id),
-    }
-}
-
-/// What to call people, read once for everything on the page. One message can name hundreds.
-struct Names<'a>(&'a Engine, BTreeMap<MemberId, String>);
-
-impl<'a> Names<'a> {
-    fn load(engine: &'a Engine) -> Result<Self, Error> {
-        Ok(Self(engine, engine.names()?))
-    }
-
-    fn of(&self, id: MemberId) -> String {
-        shown(self.0, id, self.1.get(&id).map(|n| &**n))
-    }
-
-    fn all(&self, people: &[MemberId]) -> Vec<(MemberId, String)> {
-        people.iter().map(|id| (*id, self.of(*id))).collect()
-    }
+fn all(names: &Names, people: &[MemberId]) -> Vec<(MemberId, String)> {
+    let people = people.iter();
+    people.map(|id| (*id, names.of(*id).whole())).collect()
 }
 
 /// What a message says, with names instead of codes.
 pub fn text(e: &Engine, m: &Message) -> Result<String, Error> {
     let names = Names::load(e)?;
-    Ok(with_names(&printable(&m.text), &names.all(&m.mentions)))
+    Ok(with_names(&printable(&m.text), &all(&names, &m.mentions)))
+}
+
+/// What we want to be called. Everyone in the group is told.
+pub fn set_my_name(node: &Node, name: &str) -> Result<(), Error> {
+    node.with(|e| e.set_my_name(name))
+}
+
+/// A private nickname for someone, or none if it is empty. Nobody else is told.
+pub fn set_nickname(node: &Node, id: &str, name: &str) -> Result<(), Error> {
+    let name = name.trim();
+    if !name.is_empty() && !is_person_name(name) {
+        return Err(Error::BadName);
+    }
+    node.with(|e| match member(e, id)? {
+        Some(who) => e.set_name(who, name),
+        None => Err(Error::UnknownPerson),
+    })
+}
+
+/// The page only knows the start of an ID. Never guess whom they meant.
+fn member(e: &Engine, id: &str) -> Result<Option<MemberId>, Error> {
+    let roster = e.roster().ok_or(Error::NotMember)?;
+    let mut found = roster.members().iter().filter(|m| short(**m) == id);
+    let who = found.next().copied();
+    match found.next() {
+        Some(_) => Err(Error::UnknownPerson),
+        None => Ok(who),
+    }
 }
 
 fn quote(names: &Names, answers: &Answered) -> Quote {
@@ -302,8 +323,8 @@ fn quote(names: &Names, answers: &Answered) -> Quote {
             mentions,
         } => Quote {
             number: Some(*number),
-            name: names.of(*author),
-            text: with_names(&printable(text), &names.all(mentions)),
+            name: names.of(*author).whole(),
+            text: with_names(&printable(text), &all(names, mentions)),
         },
     }
 }
@@ -321,6 +342,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     let cannot_clean = node.cannot_clean();
     node.with(|e| {
         let me = e.me();
+        let names = Names::load(e)?;
+        let name = |id| names.of(id).whole();
         let mut group = Group::In;
         let changed;
         let belongs = e.is_member(me) || e.will_be_added_back();
@@ -328,7 +351,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         let blocks = e.held_up_by();
         let mut suspects = Vec::new();
         for who in &blocks {
-            suspects.push(name(e, *who)?);
+            suspects.push(name(*who));
         }
         let suspects = suspects.join(" or ");
         let problem = if is_out(e) {
@@ -347,7 +370,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             changed = format!(
                 "{} changed the group with a newer version of Tetherless. You can read, but not send \
                  or invite anyone until you have it too.{undo}",
-                name(e, who)?
+                name(who)
             );
             Some(changed.as_str())
         } else if e.will_be_added_back() {
@@ -399,7 +422,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             notices.push(format!(
                 "{} sent something that this version cannot show. It will appear once you have a newer \
                  version of Tetherless.",
-                name(e, who)?
+                name(who)
             ));
         }
         let mut people = Vec::new();
@@ -410,9 +433,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             for id in ids {
                 let link = connections.iter().find(|(who, _)| **who == id);
                 let quality = link.and_then(|(_, q)| q.as_ref());
+                let called = names.of(id);
                 people.push(Person {
                     id: short(id),
-                    name: name(e, id)?,
+                    name: called.name,
+                    unclear: called.code.is_some(),
+                    nicknamed: names.nickname(id).is_some(),
+                    chosen: names.chosen(id).map(Into::into),
                     role: match roster.rank(id) {
                         Rank::OWNER => Some("owner"),
                         Rank::NONE => None,
@@ -420,10 +447,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                     },
                     you: id == me,
                     checked: e.is_verified(id)?,
-                    invited_by: match inviters.get(&id) {
-                        Some(by) => Some(name(e, *by)?),
-                        None => None,
-                    },
+                    invited_by: inviters.get(&id).map(|by| name(*by)),
                     link: match (link, quality) {
                         (None, _) => Link::Off,
                         (Some(_), Some(q)) if !q.relay => Link::Direct,
@@ -467,6 +491,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             notices,
             on_relay,
             people,
+            my_name: names.chosen(me).map(Into::into),
             rolled: e.renewed(),
             channels: channels
                 .iter()
@@ -539,15 +564,10 @@ pub fn change_member(
     undoes: bool,
 ) -> Result<(), Error> {
     node.with(|e| {
-        let roster = e.roster().ok_or(Error::NotMember)?;
-        let mut found = roster.members().iter().filter(|m| short(**m) == id);
-        let Some(who) = found.next().copied() else {
+        let Some(who) = member(e, id)? else {
             return Ok(());
         };
-        // The page only knows the start of an ID. Never guess whom they meant.
-        if found.next().is_some() {
-            return Err(Error::UnknownPerson);
-        }
+        let roster = e.roster().ok_or(Error::NotMember)?;
         // It came after they were asked. The page asks again, with the warning.
         if !e.held_up_by().is_empty() && !undoes {
             return Err(Error::Behind);
@@ -596,6 +616,10 @@ pub fn why_not(error: &Error) -> String {
         Error::Denied(Denied::TooManyChannels) => {
             format!("A group can have {MAX_CHANNELS} channels at most. Delete one first.")
         }
+        Error::BadName => format!(
+            "A name needs a letter or number in it, and at most {MAX_CHANNEL_NAME} characters. Some \
+             signs that cannot be seen are not allowed, and a few emoji have those in them."
+        ),
         Error::NameTaken => "There is already a channel with this name.".into(),
         Error::NoChannel => "This channel was deleted.".into(),
         Error::NoMessage => "The message you are answering is not here any more.".into(),
@@ -701,7 +725,8 @@ pub fn chat(
         let lines = found.messages.into_iter().map(|m| Line {
             number: m.number,
             author: short(m.author),
-            name: names.of(m.author),
+            unclear: names.of(m.author).code.is_some(),
+            name: names.of(m.author).name,
             you: m.author == me,
             sent: m.sent,
             arrived: m.arrived,
@@ -709,8 +734,7 @@ pub fn chat(
             clocks_differ: m.sent > m.arrived.saturating_add(CLOCKS_DIFFER),
             text: printable(&m.text),
             partly: m.partly,
-            mentions: names
-                .all(&m.mentions)
+            mentions: all(&names, &m.mentions)
                 .into_iter()
                 .map(|(id, name)| Mention {
                     code: mention(id),
