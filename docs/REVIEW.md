@@ -324,3 +324,4 @@ Fix it, add a test, and add a line here.
 | "#games" could be made beside "games", and showed as "# #games" | Runs twice |
 | "# games was deleted" stayed on the screen after the channel was back | Leave and come back |
 | The check with damaged data could fail on a busy machine, because building its example group counted as part of the first try | Run it many times |
+| The random group test took someone who was let back in for someone whom the others had heard of, and failed on a known weakness | Two things at once |

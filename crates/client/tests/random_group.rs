@@ -1313,6 +1313,17 @@ impl World {
         people.any(|p| p.restored || p.deleted[0].is_some())
     }
 
+    /// Whether someone's app has the step that last let another person in. It may still know that person
+    /// from before it.
+    fn has_heard_of(&self, who: usize, other: usize) -> bool {
+        let (engine, id) = (self.see(who), self.see(other).me());
+        let history = self.history(other);
+        match history.iter().find(|h| h.adds(id)) {
+            Some(let_in) => engine.step_ids().unwrap().contains(&let_in.id()),
+            None => engine.was_ever_member(id),
+        }
+    }
+
     /// Whether anyone is left who can add back those that a split left out.
     fn can_repair(&self) -> bool {
         let mut everyone = (0..self.people.len()).map(|p| self.see(p));
@@ -1323,14 +1334,14 @@ impl World {
     fn check_addresses(&self) {
         let all: Vec<_> = (0..self.people.len()).map(|p| self.see(p)).collect();
         let forgotten = self.anyone_forgot();
-        for q in all.iter().filter(|q| q.is_current()) {
+        for (j, q) in all.iter().enumerate().filter(|(_, q)| q.is_current()) {
             let (latest, _) = q.address().unwrap();
             for (i, p) in all.iter().enumerate().filter(|(_, p)| p.me() != q.me()) {
                 if !q.is_member(p.me()) {
                     let known = p.contacts().unwrap();
                     let known = known.iter().any(|c| c.endpoint == *latest);
                     // Nobody has a record of them if whoever added them forgot it.
-                    let unheard = forgotten && !q.was_ever_member(p.me());
+                    let unheard = forgotten && !self.has_heard_of(j, i);
                     // Nobody removed them, so they still count as someone who will be back.
                     let waits = !self.people[i].may_be_gone && !self.can_repair();
                     assert!(
@@ -1340,7 +1351,7 @@ impl World {
                     ADDRESSES_HIDDEN.fetch_add(1, Relaxed);
                 } else if p.is_current() {
                     // The same the other way round. `check` looks at whoever this leaves behind.
-                    if forgotten && !p.was_ever_member(q.me()) {
+                    if forgotten && !self.has_heard_of(i, j) {
                         continue;
                     }
                     let dials = p.to_dial().unwrap();
@@ -1403,7 +1414,7 @@ impl World {
                 );
             } else {
                 // If the admin who added them forgot it, nobody has a record of it.
-                let unknown = everyone().all(|(q, e)| q == p || !e.was_ever_member(engine.me()));
+                let unknown = everyone().all(|(q, _)| q == p || !self.has_heard_of(q, p));
                 let told = !engine.is_current() || unknown && self.anyone_forgot();
                 assert!(told, "{p} still thinks they are a member");
                 // Someone added on the losing side of a split needs an admin to add them again.
@@ -1733,4 +1744,30 @@ fn a_change_that_could_not_be_saved_does_not_count() {
     world.act(Action::Forge(1, 0));
     world.settle();
     world.check();
+}
+
+/// An admin invites someone back who the owner had removed, is removed at that moment, and deletes the
+/// chat. Then nobody can tell that person, as "Known weaknesses" in the threat model says.
+#[test]
+fn someone_let_in_by_an_admin_who_forgot_it_needs_a_new_invite() {
+    for deletes in [false, true] {
+        let mut world = World::new();
+        world.act(Action::Remove(0, 2));
+        world.settle();
+        world.act(Action::InviteBack(1, 0));
+        world.act(Action::Remove(0, 1));
+        world.act(Action::Meet(1, 0, CALM));
+        if deletes {
+            world.act(Action::Delete(1));
+        }
+        world.settle();
+        assert_eq!(world.see(2).is_current(), deletes, "only the admin knew");
+        assert_eq!(world.has_heard_of(0, 2), !deletes);
+        world.check();
+        world.act(Action::InviteBack(0, 1));
+        world.settle();
+        world.check();
+        let id = world.see(2).me();
+        assert!(world.see(0).is_member(id) && world.see(2).is_current());
+    }
 }
