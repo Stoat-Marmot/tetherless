@@ -341,3 +341,6 @@ Fix it, add a test, and add a line here.
 | In the smallest window, two letters were left of a muted channel's name | Is huge |
 | Nothing tested that the real app waits until a save is safely on the disk, since most tests do not wait | Break the code and see if a test fails |
 | The random group test did not expect a deleted message to come back when its author has to send it again after a split | Two things at once |
+| After a click beside the buttons in the emoji panel, it stayed in front of the question about an unsent message | Two things at once |
+| After an emoji took the place of the same one, the next letters went to the wrong place in the text | Runs twice |
+| A skin tone that could not be saved looked as if it was | Fails quietly |

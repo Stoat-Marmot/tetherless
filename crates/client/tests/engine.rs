@@ -1708,13 +1708,14 @@ fn settings_survive_a_deleted_chat() {
     let [_a, _b, _c, mut d] = one_removed();
     d.engine.save_settings(b"quiet").unwrap();
     d.engine.save_place(b"left").unwrap();
+    d.engine.save_emoji(b"pizza").unwrap();
     let kept = |peer: &Peer| -> Vec<(String, Vec<u8>)> {
         let db = tetherless_store::open(peer.dir.path(), None).unwrap();
         let mut find = db
             .prepare(
                 "SELECT name, value FROM meta WHERE name NOT IN
                  ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend',
-                  'endpoint', 'told_at')
+                  'endpoint', 'told_at', 'emoji')
                  ORDER BY name",
             )
             .unwrap();
@@ -1727,8 +1728,11 @@ fn settings_survive_a_deleted_chat() {
     for name in ["announced", "encrypted", "identity", "place", "settings"] {
         assert!(names.contains(&name), "{name} is not in {names:?}");
     }
+    assert_eq!(d.engine.emoji().unwrap().as_deref(), Some(&b"pizza"[..]));
     d.engine.delete_group().unwrap();
     assert_eq!(kept(&d), before);
+    // Which emoji they used says a little about what they wrote.
+    assert_eq!(d.engine.emoji().unwrap(), None);
     let new = d.engine.endpoint_secret().unwrap();
     assert_ne!(new, secret, "the old group knows where that was");
     assert_eq!(d.engine.address().unwrap().0, endpoint_id(&new));

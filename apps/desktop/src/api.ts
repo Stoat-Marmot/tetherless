@@ -143,6 +143,9 @@ export type Settings = {
   knows_x: boolean;
 };
 
+/** The skin tone they picked, and the emoji they used last. Nobody else is told. */
+export type SavedEmoji = { tone: number; recent: string[] };
+
 export const getHome = () => invoke<Home>("home");
 /** Makes the profile, with or without a passphrase. */
 export const makeProfile = (passphrase: string | null) => invoke<void>("make_profile", { passphrase });
@@ -212,4 +215,7 @@ export const quit = () => invoke<void>("quit");
 export const setUsing = (chat: string | null, focus: boolean) => invoke<boolean>("using", { chat, focus });
 export const getSettings = () => invoke<Settings | null>("saved_settings");
 export const changeSettings = (change: Partial<Settings>) => invoke<void>("change_settings", { change });
+/** Saves what they changed, if anything, and says what is saved then. `used` is an emoji they just used. */
+export const savedEmoji = (used: string | null = null, tone: number | null = null) =>
+  invoke<SavedEmoji>("saved_emoji", { used, tone });
 export const onChange = (work: () => void) => listen("changed", work);

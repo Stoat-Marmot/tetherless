@@ -25,6 +25,7 @@ use tokio::{
 };
 
 use crate::again;
+use crate::emoji::{self, Emoji, RECENT};
 use crate::locked::{ALWAYS, Access, Asks};
 use crate::notify::{
     self, Change, Closes, Count, OnX, QUIET, Said, Settings, Shows, Step, Unread, Watch, closes,
@@ -577,6 +578,7 @@ fn the_window_may_do_very_little() {
             "allow-stop-joining",
             "allow-saved-settings",
             "allow-change-settings",
+            "allow-saved-emoji",
             "allow-using",
             "allow-keep-running",
             "allow-fit",
@@ -1489,6 +1491,43 @@ fn counts_can_be_drawn() {
     let dotted = notify::with_dot(&plain, 64);
     assert_eq!(dotted.len(), plain.len());
     assert!(dotted != plain);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_emoji_and_the_skin_tone_are_kept() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = open(&dir, &relays).await;
+    let used = |node: &Node, one: &str| emoji::change(node, Some(one.into()), None).unwrap();
+    let look = |node: &Node| emoji::change(node, None, None).unwrap();
+    assert_eq!(look(&a), Emoji::default());
+    used(&a, "🍕");
+    used(&a, "👍🏽");
+    used(&a, "🍕");
+    let now = emoji::change(&a, None, Some(3)).unwrap();
+    assert_eq!((now.tone, now.recent.join(" ")), (3, "🍕 👍🏽".into()));
+    a.stop().await;
+
+    let a = open(&dir, &relays).await;
+    assert_eq!(look(&a), now);
+    for i in 0..30 {
+        used(&a, &format!("{i}"));
+    }
+    let now = look(&a);
+    assert_eq!((now.recent.len(), now.recent[0].as_str()), (RECENT, "29"));
+    // None of these is an emoji.
+    assert_eq!(used(&a, ""), now);
+    assert_eq!(used(&a, &"x".repeat(65)).recent[0], "29");
+    assert_eq!(emoji::change(&a, None, Some(6)).unwrap().tone, 0);
+
+    // From a newer version, or damaged.
+    let read = |saved: &[u8]| {
+        a.with(|e| e.save_emoji(saved)).unwrap();
+        look(&a)
+    };
+    assert_eq!(read(br#"{"tone":2,"more":1}"#).tone, 2);
+    assert_eq!(read(b"?"), Emoji::default());
+    a.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

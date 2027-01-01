@@ -883,6 +883,12 @@ li:hover > .reply,
   user-select: text;
 }
 
+/* Nothing but one to three emoji. */
+.body p.few {
+  font-size: 32px;
+  line-height: 1.3;
+}
+
 time,
 .state,
 .older {
@@ -961,6 +967,128 @@ textarea::placeholder {
 .send svg {
   width: 20px;
   fill: currentColor;
+}
+
+.smiley {
+  flex: none;
+  width: 32px;
+  height: 40px;
+  margin: 0 -4px;
+  padding: 0;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: var(--soft);
+}
+
+.smiley:hover,
+.smiley[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.smiley svg {
+  width: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+/* The browser keeps it above the button, as with the menus. */
+.emoji {
+  position: fixed;
+  inset: auto;
+  position-area: top span-left;
+  position-try-fallbacks: flip-inline;
+  width: 340px;
+  height: min(400px, 100% - 8px);
+  margin: 4px 0;
+  padding: 10px;
+  border: 1px solid var(--soft);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--solid);
+}
+
+/* Or it would show while it is closed. */
+.emoji:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emoji input {
+  flex: none;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--field);
+}
+
+.emoji h3 {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--soft);
+}
+
+.emoji button {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0;
+  border-radius: 7px;
+  font: 20px/32px "Segoe UI Emoji", sans-serif;
+}
+
+.emoji button:hover {
+  background: var(--hover);
+}
+
+.emoji button[aria-pressed="true"] {
+  background: var(--field);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.emoji .groups,
+.emoji .tones {
+  display: flex;
+  flex: none;
+}
+
+.emoji .groups button {
+  font-size: 16px;
+}
+
+/* As many beside each other as `ROW` in EmojiPanel.tsx. */
+.emoji .grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  grid-auto-rows: 36px;
+  /* The ring around the one with the keyboard needs room. */
+  padding: 3px;
+  overflow-y: auto;
+}
+
+.emoji .grid button {
+  height: 36px;
+  font-size: 24px;
+  line-height: 36px;
+}
+
+.emoji .grid p {
+  grid-column: 1 / -1;
+  padding: 8px;
+  color: var(--soft);
+}
+
+.people .one {
+  flex: none;
+  width: 26px;
+  font-size: 20px;
+  text-align: center;
 }
 
 .members {

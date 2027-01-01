@@ -698,6 +698,10 @@ const READ_TO: &str = "read";
 /// What the person chose in the app's settings, as the app wrote it. Never sent.
 const SETTINGS: &str = "settings";
 
+/// Which emoji they used last and their skin tone, as the app wrote it. It goes with the group, since
+/// it says a little about what they wrote there. Never sent.
+const EMOJI: &str = "emoji";
+
 /// Where the app's window was left. Only the app knows what is in it.
 const PLACE: &str = "place";
 
@@ -3313,6 +3317,16 @@ impl Engine {
     pub fn save_settings(&mut self, settings: &[u8]) -> Result<(), Error> {
         self.get_in_step()?;
         set_meta(&self.db, SETTINGS, settings)
+    }
+
+    /// What the app saved with `save_emoji`.
+    pub fn emoji(&self) -> Result<Option<Vec<u8>>, Error> {
+        meta(&self.db, EMOJI)
+    }
+
+    pub fn save_emoji(&mut self, emoji: &[u8]) -> Result<(), Error> {
+        self.get_in_step()?;
+        set_meta(&self.db, EMOJI, emoji)
     }
 
     /// What the app saved with `save_place`.

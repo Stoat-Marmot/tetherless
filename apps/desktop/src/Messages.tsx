@@ -2,6 +2,7 @@
 import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { type Chat, getMessages, type Home, type Line, sawLate } from "./api";
+import { isFew } from "./emoji";
 import { pieces } from "./mentions";
 import { Picture } from "./Members";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
@@ -48,7 +49,7 @@ function Message({ line, found, stop, answer, go }: {
           <span className="quote">This answers a message that is not on this PC</span>
         )}
         <span className="name">{line.name}</span> <time>{times(line)}</time>
-        <p dir="auto">
+        <p dir="auto" className={isFew(line.text) ? "few" : undefined}>
           {text.map((part, i) =>
             typeof part === "string" ? (
               part
