@@ -692,7 +692,9 @@ pub fn why_not(error: &Error) -> String {
 /// What to do about it is different for each, so they must not be mixed up.
 pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
     let why = match error {
-        Error::NeedsUpdate | Error::Crypto(tetherless_crypto::Error::NewerInvite) => {
+        Error::NeedsUpdate
+        | Error::OtherVersion
+        | Error::Crypto(tetherless_crypto::Error::NewerInvite) => {
             "This group uses a newer version of Tetherless than yours or your friend's. Once you both \
              have the newest version, click Join again. The invite still works until it expires."
         }

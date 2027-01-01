@@ -364,3 +364,13 @@ Fix it, add a test, and add a line here.
 | What was written in a channel was hidden and then deleted if the admin who made it was demoted at that moment | Two things at once |
 | The first fix for that looked at the demoted admin's steps, but whoever hears of the demotion first never keeps those | Arrives late |
 | Turning notifications on or off by the clock said nothing if it could not be saved | Fails quietly |
+| A wrong clock that jumped once more was believed at once, since the wait was measured with that same clock | Has the wrong time |
+| A wrong clock was believed right at the start, before anyone could connect and disagree | Has the wrong time |
+| After a holiday, the app said that someone may have been removed, though it had not been open to hear anyone | Is old |
+| Messages of a channel that was deleted on purpose came up in the first one once whoever deleted it was demoted | Two things at once |
+| A reply in a lost channel did not count as one, and what was read there was new again after it moved | Two things at once |
+| What a newer app wrote in a lost channel could not be read after the update | Is from a newer version |
+| Moving a crafted channel shifted every message left in it for each one that moved | Is hostile |
+| Moving messages to another channel and back left dates marked as wrong | Runs twice |
+| Someone removed while the clock was far behind was never told | Has the wrong time |
+| The terminal blamed the group when an inviter's app could not be connected to | Fails quietly |

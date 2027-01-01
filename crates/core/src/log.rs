@@ -774,6 +774,16 @@ impl Log {
         &self.outcome().real_channels
     }
 
+    /// Those of them that are deleted, and not about to be made again.
+    pub fn deleted_channels(&self) -> BTreeSet<ChannelId> {
+        let again = self.carry_over().channels.iter();
+        let again = again.filter(|c| matches!(c, Change::SetChannel(_)));
+        let again: BTreeSet<_> = again.filter_map(Change::channel).collect();
+        let mut deleted = self.real_channels().clone();
+        deleted.retain(|id| self.roster().channel(*id).is_none() && !again.contains(id));
+        deleted
+    }
+
     fn find_real_channels(&self, path: &[HeaderId], again: &CarryOver) -> BTreeSet<ChannelId> {
         let winning: BTreeSet<_> = path.iter().copied().collect();
         let roster = &self.nodes[path.last().unwrap_or(&self.first)].roster;

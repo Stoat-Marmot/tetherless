@@ -404,7 +404,7 @@ impl Node {
             .await
             .map_err(|e| match e {
                 tetherless_net::Error::Closed => Error::NoAnswer,
-                tetherless_net::Error::OtherVersion => Error::NeedsUpdate,
+                tetherless_net::Error::OtherVersion => Error::OtherVersion,
                 other => other.into(),
             })?;
         self.with(|e| e.save_contact(&contact))?;
@@ -1365,7 +1365,11 @@ fn note_heard(engine: &mut Engine, links: &Links, catch_up: &CatchUp) -> bool {
         let _ = engine.heard_someone();
         return false;
     }
-    catch_up.would_have_heard() && engine.heard_nobody().unwrap_or(false)
+    if !catch_up.would_have_heard() {
+        return false;
+    }
+    let _ = engine.heard_nothing();
+    engine.heard_nobody().unwrap_or(false)
 }
 
 /// What the clocks of the members we are connected to say now, one for each.
@@ -1479,10 +1483,15 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                 let _ = engine.catch_up();
                 let links = lock(&inner.links);
                 let clocks = clocks(&engine, &links);
+                engine.listening = catch_up.would_have_heard();
                 if engine.compare_clocks(&clocks).unwrap_or(false) {
                     cleaning.soon();
                 }
-                let nobody = note_heard(&mut engine, &links, &catch_up);
+                let others = lock(&inner.other_version);
+                // They are there, so that is why we hear nobody.
+                let nobody = note_heard(&mut engine, &links, &catch_up)
+                    && !others.iter().any(|id| engine.is_member(*id));
+                drop(others);
                 if nobody && !inner.heard_nobody.swap(nobody, Ordering::Relaxed) {
                     let _ = inner.events.send(Event::HeardNobody);
                 }
@@ -1906,14 +1915,21 @@ mod tests {
             looked: Some(start + Duration::from_secs(seconds)),
             ..Default::default()
         };
+        a.listening = true;
         a.clock_offset = 8 * 24 * 60 * 60;
         assert!(!note_heard(&mut a, &links, &online(700)));
         // That was saved, so the week starts again.
         links.remove(&3);
         links.remove(&4);
         assert!(!note_heard(&mut a, &links, &online(700)));
-        a.clock_offset *= 2;
-        assert!(!note_heard(&mut a, &links, &online(500)), "just started");
+        for _ in 0..8 {
+            a.clock_offset += 24 * 60 * 60;
+            a.expire().unwrap();
+            assert!(!note_heard(&mut a, &links, &online(500)), "just started");
+        }
+        assert!(!note_heard(&mut a, &links, &online(700)), "the second day");
+        a.clock_offset += 24 * 60 * 60;
+        a.expire().unwrap();
         assert!(note_heard(&mut a, &links, &online(700)));
         assert!(!note_heard(&mut a, &links, &CatchUp::default()), "offline");
     }

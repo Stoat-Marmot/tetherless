@@ -546,7 +546,7 @@ async fn a_friend_with_another_version_does_not_just_look_offline() {
     let (_new_dir, new) = start(&relays).await;
     let mut invite = alice.with(|e| e.create_invite()).unwrap();
     invite.relay_only_endpoint = newer.id();
-    assert!(matches!(new.join(&invite).await, Err(Error::NeedsUpdate)));
+    assert!(matches!(new.join(&invite).await, Err(Error::OtherVersion)));
 
     // Once both have the same version, it is over.
     answering.abort();

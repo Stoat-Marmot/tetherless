@@ -419,6 +419,7 @@ impl World {
         let engine = self.people[who].profile.open_without_waiting().unwrap();
         self.people[who].engine = Some(engine);
         self.set_clock(who);
+        self.at(who).listening = true;
         self.at(who).expire().unwrap();
         let secret = self.at(who).endpoint_secret().unwrap();
         let endpoint = tetherless_net::endpoint_id(&secret);

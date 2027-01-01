@@ -1725,6 +1725,9 @@ async fn the_window_says_who_needs_an_update_to_connect() {
     assert!(home(&a).unwrap().notices.is_empty());
     let (id, secret) = b.with(|e| (e.me(), e.endpoint_secret().unwrap()));
     a.with(|e| e.set_name(id, "Bob")).unwrap();
+    // It comes a moment later, and nobody can be called without it.
+    let has_address = || !a.with(|e| e.to_dial()).unwrap().is_empty();
+    until("has his address", has_address).await;
     b.stop().await;
     let other = Net::start_other_version(secret, Relays::Test(relays));
     let other = other.await.unwrap();
