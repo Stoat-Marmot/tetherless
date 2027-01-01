@@ -1378,6 +1378,8 @@ describe("the window", { concurrency: 4 }, () => {
   page("an @ offers the members, and the app is told whom they picked", {}, async (p) => {
     await p.get(PEOPLE);
     await p.until(`document.querySelectorAll(".members .name").length === 4`);
+    // The style of something else once had the same name as the dot before this.
+    assert.ok(await p.get(`[...document.querySelectorAll(".members li")].every((li) => li.getBoundingClientRect().height < 75)`));
     await p.get(`${BOX}.focus()`);
     await p.type("hi @");
     await p.until(`${PICK}.join() === "Sam,Sally,Ben"`);
@@ -1436,10 +1438,37 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(`document.querySelector('li[data-number="20"]').classList.contains("found")`));
     assert.ok(await p.get(`document.activeElement.dataset.number === "20"`), "the keyboard is there too");
     await p.click(reply(20));
+    // The list leaves what they are replying to in sight.
+    await p.get(PEOPLE);
+    await p.type("@");
+    await p.until(`${PICK}.length === 3`);
+    assert.ok(await p.get(`document.querySelector(".people").getBoundingClientRect().bottom <= ${bar}.getBoundingClientRect().top`));
+    await p.key("Backspace", 8);
+    await p.until(`${BOX}.value === ""`);
     await p.write("an answer");
     await p.until(`app.sent[1]?.[1] === 20 && ${AT_END}`);
     await p.until(`${last(".quote")}?.innerText === "Sam message 20"`);
     assert.equal(await p.get(bar), null);
+  });
+
+  page("in a chat that is only just too long, a quote goes to the whole message", { count: 8, height: 700 }, async (p) => {
+    await p.get(`app.add(1, { text: "see", answers: { number: 1, name: "Sam", text: "message 1" } })`);
+    await p.until(last(".quote"));
+    // Made to be 20 pixels too long.
+    await p.get(`(() => { const list = ${LIST}, first = list.querySelector("li");
+      for (let n = 0; list.scrollHeight - list.clientHeight < 20; n++) first.style.paddingTop = n + "px"; })()`);
+    const long = `(${LIST}.scrollHeight - ${LIST}.clientHeight)`;
+    assert.equal(await p.get(long), 20);
+    await p.until(AT_END);
+    await p.click(last(".quote"));
+    await p.until(`document.querySelector('li[data-number="1"]').classList.contains("found")`);
+    await p.get(`app.fire("changed")`);
+    await sleep(300);
+    assert.equal(await p.get(`${LIST}.scrollTop`), 0);
+    // Once they scroll down, it follows again.
+    await p.wheel(500);
+    await p.get(`app.add(1, { text: "new" })`);
+    await p.until(`${last("p")}.innerText === "new" && ${AT_END}`);
   });
 
   page("the keyboard gets past the messages with one Tab, and between them with the arrows", {}, async (p) => {
@@ -1479,11 +1508,17 @@ describe("the window", { concurrency: 4 }, () => {
     await p.click(`${row}.querySelector(".more")`);
     await p.until(`document.querySelector(".menu:popover-open")`);
     await p.click(`${row}.querySelector(".menu button")`);
-    await p.until(`${row}.querySelector(".channel.muted .off") && ${choices} === "Unmute"`);
+    await p.until(`${row}.querySelector(".channel.muted .bell") && ${choices} === "Unmute"`);
     assert.equal(await p.get(`[...${row}.querySelectorAll(".count")].map((c) => c.innerText).join()`), "@,2");
+    // In the smallest window, there is still room for a part of the name.
+    await p.size(420, 640);
+    await p.get(`(app.channels[1].name = "weekend plans and more", app.channels[1].unread = 14, app.fire("changed"))`);
+    await p.until(`${row}.innerText.includes("weekend") && ${row}.innerText.includes("14")`);
+    const wide = await p.get(`${row}.querySelector(".name").getBoundingClientRect().width`);
+    assert.ok(wide >= 40, `${wide}`);
     await p.get(`(app.fail.add("mute_channel"), ${row}.querySelector(".menu button").click())`);
     await p.until(notice("This could not be saved: the disk is full"));
-    assert.ok(await p.get(`Boolean(${row}.querySelector(".off"))`));
+    assert.ok(await p.get(`Boolean(${row}.querySelector(".bell"))`));
   });
 
   page("the page for the passphrase says what is wrong with the app", { asks: "passphrase", secret: "correct horse" }, async (p) => {

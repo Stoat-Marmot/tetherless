@@ -116,6 +116,8 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
   /** A message to go to once it is loaded, and the last one we went to. `late` is for the first of some
    * late ones, and the last of those to come. */
   const goTo = useRef<{ number: number; late?: number }>(undefined);
+  /** Whether we stay at that message, although it is close to the end, until they scroll. */
+  const stays = useRef(false);
   const [found, setFound] = useState<number>();
   /** The message that has the keyboard, or had it last. */
   const [stop, setStop] = useState<number>();
@@ -174,6 +176,7 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
 
   /** Only the last thing they asked for counts, so this forgets any other place we were going to. */
   function toTheEnd() {
+    stays.current = false;
     goTo.current = undefined;
     asked.current = undefined;
     pages.forget();
@@ -297,6 +300,12 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
       // Worked out again, since in a short chat nothing scrolls, and the last messages can be added
       // without anyone scrolling.
       atBottom.current = atEnd(at, chat.newer, !wanted && wasAtEnd.current) && !pushedOff(at);
+      // Going to the end from here would push what they asked for off the top.
+      if (wanted) {
+        const top = at.scrollTop + wanted.getBoundingClientRect().top - at.getBoundingClientRect().top;
+        stays.current = top < at.scrollHeight - at.clientHeight;
+      }
+      if (stays.current) atBottom.current = false;
       if (atBottom.current && !wanted) at.scrollTop = at.scrollHeight;
     }
     bottom.current = at.scrollTop;
@@ -369,6 +378,7 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
               put.current = at.scrollTop;
             } else if (Math.abs(at.scrollTop - put.current) > 1) {
               put.current = at.scrollTop;
+              stays.current = false;
               reading.moved();
               if (asked.current !== undefined) {
                 // They want to be here, not at the line.

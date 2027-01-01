@@ -53,7 +53,7 @@ export function Channels({ home, current, unsent, open, ask, mute }: {
                 {channel.name}
               </span>
               {channel.muted && (
-                <svg className="off" viewBox="0 0 24 24" role="img" aria-label="Muted">
+                <svg className="bell" viewBox="0 0 24 24" role="img" aria-label="Muted">
                   <path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4ZM10 22h4M3 3l18 18" />
                 </svg>
               )}

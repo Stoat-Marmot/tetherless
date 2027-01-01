@@ -86,11 +86,34 @@ export function Write({ draft, people, type, forget, submit }: {
 
   return (
     <form
+      className="writing"
       onSubmit={(event) => {
         event.preventDefault();
         submit();
       }}
     >
+      {found.length > 0 && (
+        <ul ref={list} id="people" className="people" role="listbox" aria-label="Whom to mention">
+          {found.map((person, i) => (
+            <li
+              key={person.id}
+              id={`person-${person.id}`}
+              role="option"
+              aria-selected={i === chosen}
+              // Or the box would lose the keyboard first.
+              onMouseDown={(event) => event.preventDefault()}
+              // Only one is ever marked, and that is the one Enter takes.
+              onMouseMove={() => setAt(i)}
+              onClick={() => choose(person)}
+            >
+              <Picture name={person.name} small />
+              <span className="name" dir="auto">
+                {person.name}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
       <p className="error" role="alert">
         {draft.error}
       </p>
@@ -117,26 +140,6 @@ export function Write({ draft, people, type, forget, submit }: {
         </p>
       )}
       <div className="write">
-        {found.length > 0 && (
-          <ul ref={list} id="people" className="people" role="listbox" aria-label="Whom to mention">
-            {found.map((person, i) => (
-              <li
-                key={person.id}
-                id={`person-${person.id}`}
-                role="option"
-                aria-selected={i === chosen}
-                // Or the box would lose the keyboard first.
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => choose(person)}
-              >
-                <Picture name={person.name} small />
-                <span className="name" dir="auto">
-                  {person.name}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
         <textarea
           ref={box}
           aria-label="Message"

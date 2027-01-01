@@ -335,3 +335,7 @@ Fix it, add a test, and add a line here.
 | A failed message and a reply came back as one text, and all of it became the reply | Stops halfway |
 | The terminal stopped saying that it did not show everything in a message | Fails quietly |
 | Two files of the page had names that differ only in a capital letter, so it was built on Linux but not on Windows | Try changes in the real app |
+| The crossed-out bell had the same style name as the dot for "Not connected", and squashed it | Try changes in the real app |
+| In a chat just longer than the window, going to a message left its top cut off, since that close to the end it went on to the end | Try changes in the real app |
+| The list of people to mention covered what they were replying to | Try changes in the real app |
+| In the smallest window, two letters were left of a muted channel's name | Is huge |

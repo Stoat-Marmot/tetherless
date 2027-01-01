@@ -447,6 +447,24 @@ dialog::backdrop {
   color: var(--warn);
 }
 
+/* In a small window, the name needs the room more. */
+@media (max-width: 800px) {
+  .channels .channel {
+    padding: 0 6px;
+  }
+
+  .channels .count {
+    min-width: 18px;
+    padding: 0 4px;
+  }
+
+  /* Still read out. The colour says it too. */
+  .channel.muted:has(.you) .bell {
+    position: absolute;
+    opacity: 0;
+  }
+}
+
 .unsent ~ .count,
 .count ~ .count {
   margin-left: 0;
@@ -463,7 +481,7 @@ dialog::backdrop {
   background: none;
 }
 
-.off {
+.bell {
   flex: none;
   width: 14px;
   fill: none;
@@ -827,7 +845,7 @@ li:hover > .reply,
   white-space: nowrap;
 }
 
-/* Over the chat, so that the messages stay where they are. */
+/* Over the chat, so that the messages stay where they are, and above what they are replying to. */
 .people {
   position: absolute;
   z-index: 1;
@@ -848,7 +866,6 @@ li:hover > .reply,
   cursor: pointer;
 }
 
-.people li:hover,
 .people li[aria-selected="true"] {
   background: var(--hover);
 }
@@ -901,8 +918,11 @@ time,
   color: var(--soft);
 }
 
-.write {
+.writing {
   position: relative;
+}
+
+.write {
   display: flex;
   gap: 10px;
   align-items: end;
