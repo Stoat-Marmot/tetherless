@@ -25,9 +25,9 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
 | Direct messages between two people | Planned (M2b, after voice) |
 | Channels only some members can read | Planned (M2b, after voice) |
-| Files and GIFs | Planned (M4) |
-| Screen sharing | Planned (M5) |
-| Installer and signed updates | Planned (M6) |
+| Installer and signed updates, when friends get the app | Planned (M4) |
+| Files and GIFs | Planned (M5) |
+| Screen sharing | Planned (M6) |
 
 Plans can change.
 
@@ -106,7 +106,7 @@ Anything else you type is sent as a message.
 
 ### Before you rely on it
 
-**Saved formats can still change.** The app brings a profile from the version before up to date when it opens it. It leaves one from an earlier test version unchanged, and you start a new group.
+**Saved formats can still change.** The app brings an older profile up to date when it opens it. Only one from the first test versions, before 28 December 2026, is left unchanged, and you start a new group.
 
 **There are no backups yet.** If you lose the profile folder or your Windows account, you lose that identity and its messages.
 

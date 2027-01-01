@@ -12,6 +12,8 @@ Decentralised voice and chat app in Rust. Read `docs/THREAT_MODEL.md` and `docs/
 ## Review
 - Go through `docs/REVIEW.md` before opening a pull request.
 - Every bug found adds a test and a line in that file.
+- Correct the documents in the same pull request as the change. That file says which.
+- Do not leave a bug unfixed without telling the project owner and getting their yes, even if it is small or rare.
 - `PROPTEST_CASES=200 cargo test --workspace --locked --test random_group` tries more random groups than usual.
 
 ## Invariants

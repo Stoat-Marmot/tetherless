@@ -1,6 +1,6 @@
 # 0005: Required updates from this repository's GitHub releases
 
-Date: 2026-12-25, changed 2026-12-26. Status: approved by the project owner, to be built in M6. Not built.
+Date: 2026-12-25, changed 2026-12-26. Status: approved by the project owner, to be built in M4, before friends get the app. Not built, apart from what is under "Needed earlier".
 
 The first version of this decision made updates optional. The project owner changed that, because old versions may have known security problems.
 
@@ -36,3 +36,5 @@ The signing key needs a safe offline backup. If it is lost, everyone must reinst
 ## Needed earlier
 
 Before friends use the desktop app (M2a), apps must tell each other their version, leave room for the signed notice, and give an old version a clear answer.
+
+Since 2026-12-31, apps tell each other their version when they connect, and there is room to say more there, such as the notice. Someone who cannot join because one of the apps is too old is told so. Still missing: when the way apps connect changes, an old and a new app simply do not connect, and neither says why.

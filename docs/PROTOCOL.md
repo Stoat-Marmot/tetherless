@@ -215,7 +215,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 
 ## Storage
 - One SQLCipher database per profile, with a random key. It says which version of the format it uses. Windows locks the key to the user's account, and an optional passphrase adds a second lock (Argon2id, 64 MiB).
-- A profile from one of the two versions before is brought up to date when it opens, one version at a time. Each is one transaction, so if it is cut off or the disk is full, the profile is still a whole one of the version it had reached, and the next start goes on. Once it is done, older apps cannot use it. A profile from a newer version, or from the first test versions, is left unchanged.
+- A profile from any version of the format since messages have the same order for everyone (28 December 2026) is brought up to date when it opens, one version at a time. Each is one transaction, so if it is cut off or the disk is full, the profile is still a whole one of the version it had reached, and the next start goes on. Once it is done, older apps cannot use it. A profile from a newer version, or from before that, is left unchanged.
 - Turning the passphrase on or off, or changing it, also changes the database key. The app closes the profile, copies the database page by page under the new key, reads the copy back to check it, and saves the new key file. From then on only the new passphrase works. The next time the profile opens, which is at once, the copy takes the place of the old database. If the app is stopped before the key file is saved, nothing has changed. If it is stopped after, the next start finishes the job.
 - A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
@@ -294,7 +294,7 @@ There are no accounts: a person is their identity key. Each person chooses what 
 ### How long messages are kept
 - Messages wait 7 days for someone who is away, as they do today.
 - Each PC will delete readable text history after 60 days. This comes once direct connections and voice work. Until then it is kept for good.
-- Files and GIFs will be deleted after 7 days (M4). Only the app's own copies: whatever someone saved to a folder of their own is never touched.
+- Files and GIFs will be deleted after 7 days (M5). Only the app's own copies: whatever someone saved to a folder of their own is never touched.
 - Only the owner will be able to change these times, for the whole group. They may change after testing.
 - A modified app could keep everything for longer.
 
@@ -344,7 +344,7 @@ Each has its own MLS group, so other members cannot decrypt it ([decision](decis
 ## Carried direct messages
 Optional. A mutual friend can carry a sealed direct message. They are padded to fixed sizes, limited in number and size, and deleted after 7 days.
 
-## Files (M4)
+## Files (M5)
 - Up to 100 MB per file, any type. Community admins can change the limit. Up to 25 MB through a relay.
 - Each file has its own random key, sent inside an encrypted message. Chunks are checked for tampering, and transfers can resume.
 - Members who have chunks share them with others. Voice always gets bandwidth first.
@@ -352,7 +352,7 @@ Optional. A mutual friend can carry a sealed direct message. They are padded to 
 - Only images up to 10 MB from verified contacts download automatically.
 - Files never open or unpack automatically. Downloads are marked as coming from the internet so Windows can check them.
 
-## Screen sharing (M5)
+## Screen sharing (M6)
 - Quality: 1080p, 1440p or 4K at 30 or 60 fps, or 720p at 60 fps. The default is 1080p60. Quality is never raised above the source.
 - Hardware encoding only at 1440p and above. The app picks the first of AV1, H.265 and H.264 that the sharer can encode and every viewer can decode in hardware. H.264 is always available as the last choice.
 - H.265 uses only the support in Windows and the graphics card. The app never bundles its own H.265 software.
@@ -363,7 +363,7 @@ Optional. A mutual friend can carry a sealed direct message. They are padded to 
 - Viewers reached through a relay get at most 1080p30.
 - Sharing always needs a deliberate choice of window or screen, and shows a visible indicator while active.
 
-Estimated H.264 upload per viewer, to be replaced by measurements in M5:
+Estimated H.264 upload per viewer, to be replaced by measurements in M6:
 
 | | 30 fps | 60 fps |
 |---|---|---|

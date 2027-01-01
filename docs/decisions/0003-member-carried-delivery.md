@@ -1,6 +1,6 @@
 # 0003: Members carry messages; mailbox nodes are optional
 
-Date: 2026-12-25. Status: accepted by the project owner. Carrying community messages is built. Files, carried direct messages, tray mode and the mailbox node are planned.
+Date: 2026-12-25. Status: accepted by the project owner. Carrying community messages is built, and so is running by the clock. Files, carried direct messages and the mailbox node are planned.
 
 ## Context
 
@@ -11,7 +11,7 @@ The app is for one group of friends and will not be distributed more widely. Nob
 - Members store and pass on each other's encrypted community messages and files. A sender can leave once another member's app has confirmed a copy.
 - Direct messages may be carried, still sealed, by a mutual friend. This is optional.
 - The app shows whether a message is still waiting or is safely held by someone else.
-- The app can keep running in the Windows tray, so members overlap more often.
+- The app keeps running by the clock after its window is closed, unless someone turns that off, so members overlap more often.
 - Mailbox nodes are an optional extra after M6. No feature may depend on one.
 
 ### Planned mailbox node
