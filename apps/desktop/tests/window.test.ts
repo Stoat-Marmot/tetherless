@@ -386,11 +386,15 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!${notice("a few seconds")}`);
   });
 
+  /** This moves the buttons above it, so a click just as it shows would miss them. */
+  const SLOW = `document.querySelector("main").innerText.includes("The app is not answering")`;
+
   page("closing asks first if a message is unsent", {}, async (p) => {
     await p.get(`app.hold.add("send")`);
     await p.write("one");
     await p.write("two");
     await p.until(`app.unsent && ${notice("Sending 2 messages")}`);
+    await p.until(SLOW);
     await p.get(`app.fire("closing")`);
     await p.until(notice("If you close now"));
     await p.click(`document.querySelector(".closing button")`);
@@ -764,6 +768,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.can_invite = true, app.hold.add("send"), app.fire("changed"))`);
     await p.write("hello");
     await p.until("app.unsent");
+    await p.until(SLOW);
     await p.press("Invite someone");
     await p.until(shows("Invite copied"));
     await p.get(`app.fire("closing")`);
@@ -1757,8 +1762,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.hold.add("send"), 0)`);
     await p.write("slow");
     await p.until("app.unsent");
-    // This moves the buttons below, so a click just as it shows would miss them.
-    await p.until(`document.querySelector("main").innerText.includes("The app is not answering")`);
+    await p.until(SLOW);
     await p.click(SMILEY);
     await p.until(PANEL);
     await p.get(`app.fire("closing")`);
