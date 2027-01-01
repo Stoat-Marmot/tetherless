@@ -876,10 +876,11 @@ describe("the window", { concurrency: 4 }, () => {
 
   page("only those who may see the buttons for channels", {}, async (p) => {
     await p.until(channel("general"));
-    assert.equal(await p.get(`document.querySelector(".side .more, .side .menu, .side .deleted")`), null);
+    assert.equal(await p.get(`document.querySelectorAll(".side .top .more, .side .deleted").length`), 0);
+    assert.equal(await p.get(`document.querySelector(".channels .menu").textContent`), "Mute");
     await p.get(`(app.can_change_channels = true, app.fire("changed"))`);
     await p.until(`document.querySelector(".side .top .more")`);
-    assert.equal(await p.get(`document.querySelector(".channels .menu").textContent`), "Rename", "the first one cannot be deleted");
+    assert.equal(await p.get(`document.querySelector(".channels .menu").textContent`), "MuteRename", "the first one cannot be deleted");
   });
 
   page("a channel is made, renamed, deleted and brought back", {}, async (p) => {
@@ -1365,6 +1366,124 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(set("Turn on")), false);
     await p.get("app.answer()");
     await p.until(set("Turn on"));
+  });
+
+  const PEOPLE = `(app.people = [app.person("me", { you: true }), app.person("aa11", { name: "Sam" }),
+    app.person("bb22", { name: "Sally" }), app.person("cc33", { name: "Ben" })], app.fire("changed"))`;
+  const BOX = `document.querySelector("main textarea")`;
+  const PICK = `[...document.querySelectorAll(".people li")].map((li) => li.innerText.trim().split("\\n").pop())`;
+  const CHOSEN = `document.getElementById(${BOX}.getAttribute("aria-activedescendant"))?.innerText.trim().split("\\n").pop()`;
+  const last = (part: string) => `document.querySelector("li[data-number]:last-of-type ${part}")`;
+
+  page("an @ offers the members, and the app is told whom they picked", {}, async (p) => {
+    await p.get(PEOPLE);
+    await p.until(`document.querySelectorAll(".members .name").length === 4`);
+    await p.get(`${BOX}.focus()`);
+    await p.type("hi @");
+    await p.until(`${PICK}.join() === "Sam,Sally,Ben"`);
+    const box = `(() => { const [r, list] = [document.querySelector(".people"), ${LIST}].map((one) => one.getBoundingClientRect());
+      return r.top > list.top && r.bottom <= ${BOX}.getBoundingClientRect().top && r.right <= list.right; })()`;
+    assert.ok(await p.get(box), "it is above the box");
+    await p.key("ArrowUp", 38);
+    await p.until(`${CHOSEN} === "Ben"`);
+    await p.key("ArrowDown", 40);
+    await p.type("sa");
+    await p.until(`${PICK}.join() === "Sam,Sally"`);
+    await p.key("ArrowDown", 40);
+    await p.until(`${CHOSEN} === "Sally"`);
+    await p.key("Enter", 13);
+    await p.until(`${BOX}.value === "hi @Sally "`);
+    assert.deepEqual(await p.get("app.sent"), [], "Enter only picked");
+    await p.type("and @be");
+    await p.until(`${PICK}.join() === "Ben"`);
+    await p.click(`document.querySelector(".people li")`);
+    await p.until(`${BOX}.value === "hi @Sally and @Ben "`);
+    // Once they close the list, Enter sends.
+    await p.type("not @s");
+    await p.until(`${PICK}.length === 2`);
+    await p.key("Escape", 27);
+    await p.until(`${PICK}.length === 0`);
+    await p.key("Enter", 13);
+    await p.until("app.sent.length === 1");
+    assert.deepEqual(await p.get("app.sent[0]"), ["hi @bb22 and @cc33 not @s", null]);
+    await p.until(`${last("p")}?.innerText === "hi @Sally and @Ben not @s"`);
+    assert.equal(await p.get(`document.querySelectorAll("li[data-number]:last-of-type .mention").length`), 2);
+    // It goes away with the keyboard.
+    await p.type("@");
+    await p.until(`${PICK}.length === 3`);
+    await p.click(`document.querySelector(".chat h2")`);
+    await p.until(`${PICK}.length === 0`);
+  });
+
+  page("a reply shows what it answers, and a click on that goes there", {}, async (p) => {
+    const reply = (number: number) => `document.querySelector('li[data-number="${number}"] .reply')`;
+    await p.until(reply(300));
+    await p.get(`${reply(299)}.focus()`);
+    await p.key("Enter", 13);
+    const bar = `document.querySelector(".answering")`;
+    await p.until(`${bar}?.innerText.includes("Replying to Sam: message 299")`);
+    assert.ok(await p.get(`document.activeElement === ${BOX} && ${AT_END}`));
+    await p.key("Escape", 27);
+    await p.until(`!${bar}`);
+    await p.write("no answer");
+    await p.until("app.sent.length === 1");
+
+    // One that is no longer loaded.
+    await p.get(`(app.lines[301] = { ...app.lines[300], number: 302, answers: { number: 20, name: "Sam", text: "message 20" } }, app.fire("changed"))`);
+    await p.until(last(".quote"));
+    await p.click(last(".quote"));
+    await p.until(on(20));
+    assert.ok(await p.get(`document.querySelector('li[data-number="20"]').classList.contains("found")`));
+    assert.ok(await p.get(`document.activeElement.dataset.number === "20"`), "the keyboard is there too");
+    await p.click(reply(20));
+    await p.write("an answer");
+    await p.until(`app.sent[1]?.[1] === 20 && ${AT_END}`);
+    await p.until(`${last(".quote")}?.innerText === "Sam message 20"`);
+    assert.equal(await p.get(bar), null);
+  });
+
+  page("the keyboard gets past the messages with one Tab, and between them with the arrows", {}, async (p) => {
+    const at = `document.activeElement.closest("li")?.dataset.number`;
+    await p.until(AT_END);
+    await p.get(`${LIST}.focus()`);
+    await p.key("Tab", 9);
+    await p.until(`${at} === "300"`);
+    await p.key("ArrowUp", 38);
+    await p.key("ArrowUp", 38);
+    await p.until(`${at} === "298"`);
+    await p.key("ArrowDown", 40);
+    await p.until(`${at} === "299"`);
+    for (let i = 0; i < 3 && !(await p.get(`document.activeElement === ${BOX}`)); i++) await p.key("Tab", 9);
+    assert.ok(await p.get(`document.activeElement === ${BOX}`));
+  });
+
+  page("what is for them stands out, and a missing message is not made up", {}, async (p) => {
+    await p.get(`app.add(1, { text: "@aa11 on?", for_you: true, answers: { number: null, name: "", text: "" },
+      mentions: [{ code: "@aa11", name: "You", you: true }] })`);
+    await p.until(last(".mention.you"));
+    assert.equal(await p.get(`${last("p")}.innerText`), "@You on?");
+    assert.equal(await p.get(`${last("span.quote")}.innerText`), "This answers a message that is not on this PC");
+    assert.equal(await p.get(`document.querySelectorAll("li.for-you").length`), 1);
+    // Someone who cannot write cannot answer either.
+    await p.get(`(app.can_write = false, app.fire("changed"))`);
+    await p.until(`!document.querySelector(".reply")`);
+  });
+
+  page("anyone can mute a channel, and still sees what is for them there", {}, async (p) => {
+    await p.get(`app.channel("a", "plans", 3, { unread: 2, for_you: 1 })`);
+    const row = `document.querySelectorAll(".channels li")[1]`;
+    await p.until(row);
+    const choices = `[...${row}.querySelectorAll(".menu button")].map((b) => b.textContent).join()`;
+    assert.equal(await p.get(choices), "Mute", "only admins can change it");
+    assert.equal(await p.get(`${row}.querySelector(".count.you").innerText`), "@");
+    await p.click(`${row}.querySelector(".more")`);
+    await p.until(`document.querySelector(".menu:popover-open")`);
+    await p.click(`${row}.querySelector(".menu button")`);
+    await p.until(`${row}.querySelector(".channel.muted .off") && ${choices} === "Unmute"`);
+    assert.equal(await p.get(`[...${row}.querySelectorAll(".count")].map((c) => c.innerText).join()`), "@,2");
+    await p.get(`(app.fail.add("mute_channel"), ${row}.querySelector(".menu button").click())`);
+    await p.until(notice("This could not be saved: the disk is full"));
+    assert.ok(await p.get(`Boolean(${row}.querySelector(".off"))`));
   });
 
   page("the page for the passphrase says what is wrong with the app", { asks: "passphrase", secret: "correct horse" }, async (p) => {

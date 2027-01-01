@@ -429,8 +429,13 @@ impl Node {
     /// Sends a message. The time it takes to be confirmed counts from now, even if the engine is
     /// busy with something else first.
     pub fn send_to(&self, channel: ChannelId, text: &str) -> Result<(), Error> {
+        self.answer(channel, text, None)
+    }
+
+    /// Answers a message in the same channel, by its number.
+    pub fn answer(&self, channel: ChannelId, text: &str, to: Option<i64>) -> Result<(), Error> {
         let started = Instant::now();
-        self.with(|e| e.send_to(channel, text, started))
+        self.with(|e| e.answer(channel, text, to, started))
     }
 
     /// Sends to the first channel.

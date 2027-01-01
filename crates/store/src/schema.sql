@@ -69,8 +69,10 @@ CREATE TABLE IF NOT EXISTS messages (
     partly  INTEGER NOT NULL DEFAULT 0,
     -- The usual one is the channel that every group has.
     channel BLOB NOT NULL DEFAULT x'00000000000000000000000000000000',
-    -- What else it says that this version cannot show yet: what it answers, and whom it names.
-    more    BLOB
+    -- What it answers, and whom it names.
+    more    BLOB,
+    -- 1 if it names the person whose profile this is, and 2 if it answers them.
+    for_me  INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS messages_by_id ON messages (author, id);
@@ -81,6 +83,8 @@ CREATE INDEX IF NOT EXISTS messages_newest ON messages (channel, at, turn, sent,
 CREATE INDEX IF NOT EXISTS messages_late ON messages (channel, at, turn, sent, tag) WHERE late = 1;
 -- What came since a number is found and counted here, without reading the messages.
 CREATE INDEX IF NOT EXISTS messages_by_channel ON messages (channel, seq, late, author);
+
+CREATE INDEX IF NOT EXISTS messages_for_me ON messages (channel, seq) WHERE for_me > 0;
 
 -- Which messages each one comes after. `before` may not have arrived yet. It only counts if it is in
 -- the same channel, so nothing in one channel depends on another.

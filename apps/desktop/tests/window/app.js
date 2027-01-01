@@ -15,13 +15,16 @@
     clocks_differ: false,
     text: `message ${number}`,
     partly: false,
+    mentions: [],
+    answers: null,
+    for_you: false,
     state: null,
     ...more,
   });
   /** The channel that every group has. What is in it is in `app` itself. */
   const FIRST = "0".repeat(32);
   const app = {
-    channels: [{ id: FIRST, name: "general", unread: 0 }],
+    channels: [{ id: FIRST, name: "general", unread: 0, for_you: 0, muted: false }],
     can_change_channels: false,
     deleted: [],
     /** What is in the other channels, by ID. */
@@ -41,6 +44,8 @@
     saved: [],
     tries: 0,
     unsent: false,
+    /** Each text that was sent, with the number of what it answers. */
+    sent: [],
     closed: false,
     handlers: [],
     /** Everything the window asked for, by name. */
@@ -91,7 +96,7 @@
       const first = app.next();
       const lines = Array.from({ length: count }, (_, i) => line(first + i, { text: `${name} ${i + 1}` }));
       app.rooms[id] ??= { lines, read: more?.read ?? first + count - 1, unseenLate: [] };
-      app.channels.push({ id, name, unread: more?.unread ?? 0 });
+      app.channels.push({ id, name, unread: more?.unread ?? 0, for_you: more?.for_you ?? 0, muted: false });
       app.fire("changed");
       return id;
     },
@@ -253,9 +258,17 @@
       room.read = Math.max(room.read, last);
       app.saved.push(last);
     },
-    send: ({ channel, text }) => {
+    send: ({ channel, text, answers }) => {
       if (!app.channels.some((one) => one.id === channel)) throw "This channel was deleted";
-      app.room(channel).lines.push(line(app.next(), { text, you: true }));
+      const room = app.room(channel);
+      const to = room.lines.find((l) => l.number === answers);
+      const mentions = app.people
+        .filter((one) => text.includes(`@${one.id}`))
+        .map((one) => ({ code: `@${one.id}`, name: one.name, you: one.you }));
+      app.sent.push([text, answers]);
+      room.lines.push(
+        line(app.next(), { text, mentions, you: true, answers: to ? { number: to.number, name: to.name, text: to.text } : null }),
+      );
       app.fire("changed");
     },
     make_channel: ({ name }) => {
@@ -265,6 +278,9 @@
     rename_channel: ({ id, name }) => {
       app.channels.find((one) => one.id === id).name = name;
       app.fire("changed");
+    },
+    mute_channel: ({ id, muted }) => {
+      app.channels.find((one) => one.id === id).muted = muted;
     },
     delete_channel: ({ id }) => app.drop(id),
     restore_channel: ({ id }) => {

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Item, Marks};
+use tetherless_client::{Engine, Error, Item, Marks, show::mention};
 use tetherless_crypto::Side;
 
 /// Everything a small community has sent, and the engine of one member who has it all.
@@ -83,6 +83,12 @@ impl Community {
                 .send_to(channel, "in a channel", Instant::now())
                 .unwrap();
         }
+        // One that answers another and names someone.
+        let answered = owner.messages_in(plans).unwrap()[0].number;
+        let text = format!("yes {}", mention(member.me()));
+        owner
+            .answer(plans, &text, Some(answered), Instant::now())
+            .unwrap();
         owner.delete_channel(old).unwrap();
         // A step that holds a request to be added back.
         let asked = admin.identity();

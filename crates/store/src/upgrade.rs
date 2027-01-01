@@ -49,6 +49,20 @@ pub fn from_4(db: &mut Connection) -> Result<(), Error> {
     Ok(tx.commit()?)
 }
 
+/// Format 6 says which messages are for the person whose profile this is, and shows what the older
+/// version could only keep. What that one has read does not count as being for them.
+pub fn from_5(db: &mut Connection) -> Result<(), Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has_table(&tx, "messages")? {
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN for_me INTEGER NOT NULL DEFAULT 0;
+             UPDATE messages SET partly = 0 WHERE partly = 1 AND more IS NOT NULL;",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 6)?;
+    Ok(tx.commit()?)
+}
+
 /// The older version may have been cut off at its very first start, before it made its tables.
 fn has_table(tx: &Connection, table: &str) -> Result<bool, Error> {
     let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
@@ -124,8 +138,18 @@ mod tests {
         .unwrap();
     }
 
+    /// Makes a profile what version 5 of the format had.
+    fn undo_for_me(db: &Connection) {
+        db.execute_batch(
+            "DROP INDEX messages_for_me; ALTER TABLE messages DROP COLUMN for_me;
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+    }
+
     /// Makes a profile what version 4 of the format had.
     fn undo_channels(db: &Connection) {
+        undo_for_me(db);
         db.execute_batch(
             "DROP INDEX messages_by_place; DROP INDEX messages_newest; DROP INDEX messages_late;
              DROP INDEX messages_by_channel;
@@ -175,6 +199,29 @@ mod tests {
                         WHERE channel = zeroblob(16) AND more IS NULL AND before = x'04'";
             let text: String = db.query_row(kept, [], |r| r.get(0)).unwrap();
             assert_eq!(text, "kept");
+        }
+    }
+
+    #[test]
+    fn answers_and_mentions_that_were_only_kept_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), Some("p")).unwrap();
+        let new = shape(&db);
+        undo_for_me(&db);
+        assert_ne!(shape(&db), new);
+        db.execute_batch(
+            "INSERT INTO messages (author, id, sent, text, tag, at, turn, arrived, partly, more)
+             VALUES (x'01', x'02', 5, 'read', x'03', 5, 0, 6, 1, x'00'),
+                    (x'01', x'03', 5, 'label', x'04', 5, 0, 6, 1, NULL);",
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = open(dir.path(), Some("p")).unwrap();
+            assert_eq!(shape(&db), new);
+            let partly = "SELECT group_concat(text || partly || for_me) FROM messages";
+            let found: String = db.query_row(partly, [], |r| r.get(0)).unwrap();
+            assert_eq!(found, "read00,label10");
         }
     }
 

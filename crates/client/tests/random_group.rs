@@ -16,7 +16,7 @@ use std::{
 
 use common::Profile;
 use proptest::prelude::*;
-use tetherless_client::{Engine, Error, Item, Message};
+use tetherless_client::{Answered, Engine, Error, ForMe, Item, Message, show::mention};
 use tetherless_core::{Change, ChannelId, Header, HeaderId, MemberId, Rank, SignedHeader, Step};
 use tetherless_crypto::Payload;
 use tetherless_store::Error as StoreError;
@@ -52,6 +52,11 @@ static CHANNELS_KEPT: AtomicUsize = AtomicUsize::new(0);
 /// How often there was something new in a channel other than the first.
 static NEW_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
+/// How often someone saw an answer with the message it answers.
+static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+
+/// What a message answers, by whom, and whom it names.
+type More = (Option<(MemberId, String)>, Option<MemberId>);
 
 /// Numbers pick people, counting round, so every action always means something.
 #[derive(Clone, Debug)]
@@ -292,6 +297,8 @@ struct Kept {
 struct World {
     people: Vec<Person>,
     said: Vec<Said>,
+    /// By text.
+    more: BTreeMap<String, More>,
     /// Channels that nobody has deleted since, and who made each.
     made: BTreeMap<ChannelId, usize>,
     kept: Vec<Kept>,
@@ -349,6 +356,7 @@ impl World {
         let mut world = Self {
             people: Vec::new(),
             said: Vec::new(),
+            more: BTreeMap::new(),
             made: BTreeMap::new(),
             kept: Vec::new(),
             clock: 0,
@@ -475,9 +483,10 @@ impl World {
                 self.people[who].may_be_gone |= self.people[by].lost_authority;
                 self.pass(by, who, None);
                 // If the inviter has not heard about a change that outranks theirs, the invite is on
-                // the losing side of a split, and does not count.
+                // the losing side of a split, and does not count. They may also know of a change by a
+                // newer version that the inviter does not. Then they are in, but need an update.
                 let same = self.see(who).log_tip() == self.see(by).log_tip();
-                assert!(self.see(who).is_current() || !same, "back in the group");
+                assert!(self.see(who).is_in() || !same, "back in the group");
                 INVITED_BACK.fetch_add(self.see(who).is_current().into(), Relaxed);
             }
             Err(e) => assert!(is_refusal(&e), "{e}"),
@@ -579,9 +588,54 @@ impl World {
     fn say(&mut self, who: usize) {
         let text = format!("{who} at {}", self.when);
         let channel = self.channel(who);
-        match self.at(who).send_to(channel, &text, Instant::now()) {
-            Ok(()) => self.remember(who, text),
+        // Some answer the last message there, and some name someone.
+        let engine = self.see(who);
+        let last = match self.when % 3 {
+            0 => engine.messages_in(channel).unwrap().pop(),
+            _ => None,
+        };
+        let members = engine.roster().map(|r| r.members().iter().copied());
+        let members: Vec<_> = members.into_iter().flatten().collect();
+        let named = match self.when % 2 {
+            0 => members.get(self.when / 2 % members.len().max(1)).copied(),
+            _ => None,
+        };
+        let text = named.map_or(text.clone(), |id| format!("{text} {}", mention(id)));
+        let to = last.as_ref().map(|m| m.number);
+        match self.at(who).answer(channel, &text, to, Instant::now()) {
+            Ok(()) => {
+                let more = (last.map(|m| (m.author, m.text)), named);
+                self.more.insert(text.clone(), more);
+                self.remember(who, text);
+            }
             Err(e) => assert!(is_refusal(&e), "{e}"),
+        }
+    }
+
+    /// Everyone sees what a message answers as they have it themselves, and whom it names.
+    fn check_more(&self, engine: &Engine, all: &[Message]) {
+        let me = engine.me();
+        for m in all {
+            let (answers, named) = self.more.get(&m.text).cloned().unwrap_or_default();
+            assert_eq!(m.mentions, Vec::from_iter(named));
+            let have = |text: &str| all.iter().any(|other| other.text == text);
+            match (&m.answers, &answers) {
+                (None, None) => {}
+                (Some(Answered::Missing), Some((_, text))) => assert!(!have(text)),
+                (Some(Answered::Here { author, text, .. }), Some(said)) => {
+                    assert_eq!((*author, text), (said.0, &said.1));
+                    ANSWERS.fetch_add(1, Relaxed);
+                }
+                other => panic!("{other:?}"),
+            }
+            // Ours may have come only after the answer, if we put back an old profile.
+            let to_us = answers.is_some_and(|(author, text)| author == me && have(&text));
+            match m.for_me {
+                _ if m.author == me => assert_eq!(m.for_me, None),
+                Some(ForMe::Answers) => assert!(to_us),
+                Some(ForMe::Names) => assert_eq!(named, Some(me)),
+                None => assert!(named != Some(me)),
+            }
         }
     }
 
@@ -1166,6 +1220,7 @@ impl World {
                 assert_eq!(*seen, order, "the same messages in another order");
             }
             let texts = everything(engine);
+            self.check_more(engine, &texts);
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
             let deleted = self.people[who].deleted[0].as_ref();
@@ -1605,6 +1660,9 @@ fn the_rules_hold_whatever_happens() {
     assert!(changed > 0 && kept > 0 && elsewhere > 0, "too few channels");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
+    let answers = ANSWERS.load(Relaxed);
+    println!("{answers} answers seen with what they answer");
+    assert!(answers > 0, "nobody saw one");
     // Only a long run has enough messages for the proportion to mean anything.
     assert!(
         checked + excused < 400 || checked > excused * 2,
@@ -1646,7 +1704,7 @@ fn a_newcomers_message_waits_for_someone_removed_before_they_joined() {
     world.act(Action::Say(3));
     let has = |world: &World, p| {
         let messages = world.see(p).messages().unwrap();
-        messages.iter().any(|m| m.text == "3 at 4")
+        messages.iter().any(|m| m.text.starts_with("3 at 4"))
     };
     world.settle();
     world.check();
@@ -1676,7 +1734,28 @@ fn a_newcomers_message_does_not_wait_for_someone_who_was_invited_back() {
     assert!(!world.waits(&world.said[0], &headers));
     world.check();
     let messages = world.see(0).messages().unwrap();
-    assert_eq!(messages.iter().filter(|m| m.text == "3 at 4").count(), 1);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.text.starts_with("3 at 4"))
+            .count(),
+        1
+    );
+}
+
+/// Someone heard of a change by a newer version, and is removed and invited back by an admin's app that did
+/// not. They are in the group, but it can be that they need an update first.
+#[test]
+fn someone_who_needs_an_update_can_be_invited_back() {
+    // Which of two changes by the same person wins depends on their hashes.
+    for _ in 0..8 {
+        let mut world = World::new();
+        world.act(Action::Newer(1, 2, 0));
+        world.act(Action::Remove(1, 2));
+        world.act(Action::InviteBack(1, 0));
+        world.settle();
+        world.check();
+    }
 }
 
 /// The owner and an admin both remove someone, and the admin invites them back before hearing from

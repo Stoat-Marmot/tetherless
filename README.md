@@ -19,7 +19,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, show notifications, ask for an optional passphrase, and open where you left it |
+| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, mention and reply to people, mute channels, show notifications, ask for an optional passphrase, and open where you left it |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
@@ -83,7 +83,7 @@ If you set `CARGO_TARGET_DIR`, the program is in the `release` folder there inst
 - **To quit,** click the icon by the clock and choose Quit. In Settings, you can make the X quit instead.
 - **A passphrase is optional.** It is asked for when Tetherless starts, not each time you open the window. Until you type it, no messages or notifications arrive.
 - **A forgotten passphrase cannot be reset.** You can only delete the profile and join again as someone new, with a new invite. If you own the group, it then has no owner for good.
-- **Notifications** say who wrote and where, but not what. If several messages are unread, they say how many instead of who. You can change what they show in Settings. Windows may keep a copy of what they show.
+- **Notifications** say who wrote and where, but not what. If several messages are unread, they say how many instead of who. You can change what they show in Settings. In a channel you muted, they come only for mentions of you and replies to you. Windows may keep a copy of what they show.
 
 ### The command-line version
 

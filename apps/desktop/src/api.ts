@@ -63,6 +63,10 @@ export type Channel = {
   name: string;
   /** Other people's messages that they have not read. Not counted while they look at this channel. */
   unread: number;
+  /** How many of those mention or answer them. */
+  for_you: number;
+  /** They only want to be told about those. */
+  muted: boolean;
 };
 
 export type Deleted = {
@@ -71,6 +75,12 @@ export type Deleted = {
   /** When its messages may be deleted, in seconds since 1970. */
   until: number;
 };
+
+/** Where a text has `code`, show the name. */
+export type Mention = { code: string; name: string; you: boolean };
+
+/** The start of the message that another one answers, or no number if it is not on this PC. */
+export type Quote = { number: number | null; name: string; text: string };
 
 export type Line = {
   /** Stays the same for as long as the message exists. */
@@ -89,6 +99,11 @@ export type Line = {
   text: string;
   /** There is more to it, which needs a newer version. */
   partly: boolean;
+  /** Whom the text mentions. */
+  mentions: Mention[];
+  answers: Quote | null;
+  /** Someone mentions or answers them. */
+  for_you: boolean;
   state: "waiting" | "reached" | "stopped" | null;
 };
 
@@ -147,13 +162,17 @@ export const getMessages = (channel: string, around: number | null, read: number
 export const sawLate = (channel: string, last: number) => invoke<void>("saw_late", { channel, last });
 /** The person has read every message there up to `last`. Nobody else is told. */
 export const readUpTo = (channel: string, last: number) => invoke<void>("read_up_to", { channel, last });
-export const send = (channel: string, text: string) => invoke<void>("send", { channel, text });
+/** `answers` is the number of a message in the same channel. */
+export const send = (channel: string, text: string, answers: number | null) =>
+  invoke<void>("send", { channel, text, answers });
 /** Returns the ID of the new one. */
 export const makeChannel = (name: string) => invoke<string>("make_channel", { name });
 export const renameChannel = (id: string, name: string) => invoke<void>("rename_channel", { id, name });
 /** For everyone. Ask first. */
 export const deleteChannel = (id: string) => invoke<void>("delete_channel", { id });
 export const restoreChannel = (id: string) => invoke<void>("restore_channel", { id });
+/** Nobody else is told. */
+export const muteChannel = (id: string, muted: boolean) => invoke<void>("mute_channel", { id, muted });
 export const makeGroup = () => invoke<void>("make_group");
 /** Deletes what is left of the group they were removed from. */
 export const deleteGroup = () => invoke<void>("delete_group");

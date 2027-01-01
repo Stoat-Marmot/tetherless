@@ -1,14 +1,16 @@
 //! What the window is told. It gets text and short IDs, and never keys or addresses.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use tetherless_client::{
-    Engine, Error, Node, Unused,
-    show::{printable, short},
+    Answered, Engine, Error, Message, Node, Unused,
+    show::{mention, printable, short, with_names},
 };
 use tetherless_core::{ChannelId, Denied, MAX_CHANNEL_NAME, MAX_CHANNELS, MemberId, Rank, Roster};
 use tetherless_net::Error as NetError;
 
-use crate::locked::Asks;
+use crate::{locked::Asks, notify::Count};
 
 const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the disk full? It \
                               keeps trying.";
@@ -59,6 +61,10 @@ pub struct Channel {
     pub name: String,
     /// Other people's messages that they have not read. Not counted while they look at this channel.
     pub unread: u64,
+    /// How many of those mention or answer them.
+    pub for_you: u64,
+    /// They only want to be told about those.
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -194,7 +200,29 @@ pub struct Line {
     pub text: String,
     /// There is more to it, which needs a newer version.
     pub partly: bool,
+    /// Whom the text mentions.
+    pub mentions: Vec<Mention>,
+    pub answers: Option<Quote>,
+    /// Someone mentions or answers them.
+    pub for_you: bool,
     pub state: Option<State>,
+}
+
+/// Where the text has `code`, the page shows the name.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Mention {
+    pub code: String,
+    pub name: String,
+    pub you: bool,
+}
+
+/// The start of the message that another one answers, as it is on this PC.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Quote {
+    /// Nothing else is known if this is missing.
+    pub number: Option<i64>,
+    pub name: String,
+    pub text: String,
 }
 
 /// How far one of our own messages has got.
@@ -225,14 +253,59 @@ pub fn channel(id: &str) -> Result<ChannelId, Error> {
 }
 
 pub fn name(engine: &Engine, id: MemberId) -> Result<String, Error> {
-    let name = engine
-        .name(id)?
-        .map(|n| printable(&n).replace(['\n', '\t'], " "));
-    Ok(match name {
+    Ok(shown(engine, id, engine.name(id)?.as_deref()))
+}
+
+fn shown(engine: &Engine, id: MemberId, name: Option<&str>) -> String {
+    let name = name.map(|n| printable(n).replace(['\n', '\t'], " "));
+    match name {
         _ if id == engine.me() => "You".into(),
         Some(name) if !name.trim().is_empty() => name,
         _ => short(id),
-    })
+    }
+}
+
+/// What to call people, read once for everything on the page. One message can name hundreds.
+struct Names<'a>(&'a Engine, BTreeMap<MemberId, String>);
+
+impl<'a> Names<'a> {
+    fn load(engine: &'a Engine) -> Result<Self, Error> {
+        Ok(Self(engine, engine.names()?))
+    }
+
+    fn of(&self, id: MemberId) -> String {
+        shown(self.0, id, self.1.get(&id).map(|n| &**n))
+    }
+
+    fn all(&self, people: &[MemberId]) -> Vec<(MemberId, String)> {
+        people.iter().map(|id| (*id, self.of(*id))).collect()
+    }
+}
+
+/// What a message says, with names instead of codes.
+pub fn text(e: &Engine, m: &Message) -> Result<String, Error> {
+    let names = Names::load(e)?;
+    Ok(with_names(&printable(&m.text), &names.all(&m.mentions)))
+}
+
+fn quote(names: &Names, answers: &Answered) -> Quote {
+    match answers {
+        Answered::Missing => Quote {
+            number: None,
+            name: String::new(),
+            text: String::new(),
+        },
+        Answered::Here {
+            number,
+            author,
+            text,
+            mentions,
+        } => Quote {
+            number: Some(*number),
+            name: names.of(*author),
+            text: with_names(&printable(text), &names.all(mentions)),
+        },
+    }
 }
 
 /// Whether they are in no group, and were not removed from one either. While they join, what we have so
@@ -397,12 +470,16 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             rolled: e.renewed(),
             channels: channels
                 .iter()
-                .map(|c| Channel {
-                    id: channel_id(c.id),
-                    name: printable(&c.name),
-                    unread: 0,
+                .map(|c| {
+                    Ok(Channel {
+                        id: channel_id(c.id),
+                        name: printable(&c.name),
+                        unread: 0,
+                        for_you: 0,
+                        muted: e.is_muted(c.id)?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, Error>>()?,
             can_change_channels: can_invite,
             deleted: deleted
                 .iter()
@@ -521,6 +598,7 @@ pub fn why_not(error: &Error) -> String {
         }
         Error::NameTaken => "There is already a channel with this name.".into(),
         Error::NoChannel => "This channel was deleted.".into(),
+        Error::NoMessage => "The message you are answering is not here any more.".into(),
         Error::Behind => {
             "The group has just changed, and your app is still catching up. Try again \
                           in a moment."
@@ -580,6 +658,28 @@ pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
 /// so what the window holds never grows with the chat.
 ///
 /// `read` is the last message that the window knows they have read. It may not be saved yet.
+/// What they have not read. Counted elsewhere, since it depends on what they are looking at.
+pub fn add_counts(home: &mut Home, counts: &BTreeMap<ChannelId, Count>) {
+    for (id, count) in counts {
+        let id = channel_id(*id);
+        if let Some(channel) = home.channels.iter_mut().find(|c| c.id == id) {
+            channel.unread = count.all;
+            channel.for_you = count.for_you;
+        }
+    }
+}
+
+/// `answers` is the number of a message in the same channel.
+pub fn send(node: &Node, id: &str, text: &str, answers: Option<i64>) -> Result<(), Error> {
+    node.answer(channel(id)?, text, answers)
+}
+
+/// Nobody else is told.
+pub fn mute(node: &Node, id: &str, muted: bool) -> Result<(), Error> {
+    let id = channel(id)?;
+    node.with(|e| e.mute(id, muted))
+}
+
 pub fn chat(
     node: &Node,
     channel: ChannelId,
@@ -597,26 +697,36 @@ pub fn chat(
             });
         }
         let found = e.page(channel, around, PAGE, PAGE)?;
-        let lines = found.messages.into_iter().map(|m| {
-            Ok(Line {
-                number: m.number,
-                author: short(m.author),
-                name: name(e, m.author)?,
-                you: m.author == me,
-                sent: m.sent,
-                arrived: m.arrived,
-                late: m.late,
-                clocks_differ: m.sent > m.arrived.saturating_add(CLOCKS_DIFFER),
-                text: printable(&m.text),
-                partly: m.partly,
-                state: (m.author == me).then_some(match (m.held, m.carried) {
-                    (true, _) => State::Reached,
-                    (false, true) => State::Waiting,
-                    (false, false) => State::Stopped,
-                }),
-            })
+        let names = Names::load(e)?;
+        let lines = found.messages.into_iter().map(|m| Line {
+            number: m.number,
+            author: short(m.author),
+            name: names.of(m.author),
+            you: m.author == me,
+            sent: m.sent,
+            arrived: m.arrived,
+            late: m.late,
+            clocks_differ: m.sent > m.arrived.saturating_add(CLOCKS_DIFFER),
+            text: printable(&m.text),
+            partly: m.partly,
+            mentions: names
+                .all(&m.mentions)
+                .into_iter()
+                .map(|(id, name)| Mention {
+                    code: mention(id),
+                    name,
+                    you: id == me,
+                })
+                .collect(),
+            answers: m.answers.as_ref().map(|a| quote(&names, a)),
+            for_you: m.for_me.is_some(),
+            state: (m.author == me).then_some(match (m.held, m.carried) {
+                (true, _) => State::Reached,
+                (false, true) => State::Waiting,
+                (false, false) => State::Stopped,
+            }),
         });
-        let lines = lines.collect::<Result<Vec<Line>, Error>>()?;
+        let lines: Vec<Line> = lines.collect();
         let news = e.news_after(channel, read, lines.last().map(|l| l.number))?;
         Ok(Chat {
             lines,

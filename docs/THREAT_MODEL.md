@@ -60,6 +60,7 @@ One group of friends, not a public service. No independent audit has been arrang
 - Everyone in the group can read every channel. An altered app can also show and keep the messages of a deleted one.
 - An admin can delete any channel but the first. If nobody brings it back within 7 days, everyone's app deletes its messages. So a bad admin can cost the group those while the others are away.
 - A member with an altered app can write in up to 50 channels that do not exist. Nobody sees those messages, and they are deleted after 7 to 14 days. Until then they count towards that person's usual limit.
+- Any member can mention or answer you, and that gets through even if you muted the channel. There is no way yet to mute a person. An admin can remove them.
 - A PC clock that is far ahead can delete the messages of a deleted channel early.
 - If an admin is demoted just as they make a channel, that channel is gone, and what was written in it is hidden and then deleted.
 - Members learn which version of the app each other uses when they connect.
@@ -83,7 +84,7 @@ One group of friends, not a public service. No independent audit has been arrang
 - An invite is copied to the clipboard, where any program on that PC can read it until something else is copied. The desktop app keeps it out of Windows's clipboard history. The command-line client only prints it, so copying it there does not. Whoever uses an invite first gets in, so check that the person who joined is the one you invited.
 - An inviter's app that was closed gives other members only 10 seconds to say that someone was removed. If nobody who knows is there, an invite that the removed person was given still works, until 24 hours after it was made.
 - If the desktop app crashes or is forced to close, a crash report that may hold chat text can stay on the disk, unencrypted, until the app next opens that profile.
-- Windows keeps the contents of notifications in a file of its own, outside the encrypted profile. Usually ours say who wrote and in which channel, but not what. In Settings, each person can leave out the name, or add the message. An invite is never shown in one. The app removes its notifications from Windows' list once the chat is read and when it quits, but we have not checked whether Windows then also deletes them from that file.
+- Windows keeps the contents of notifications in a file of its own, outside the encrypted profile. Usually ours say who wrote and in which channel, and whether they mentioned or answered you, but not what. In Settings, each person can leave out the name, or add the message. An invite is never shown in one. The app removes its notifications from Windows' list once the chat is read and when it quits, but we have not checked whether Windows then also deletes them from that file.
 - For notifications, the Windows registry keeps the path to an icon in the folder of the profile that was opened last, also after that profile is deleted. It shows where the profile was, and can include the Windows user name.
 - Windows can save parts of memory to the disk, for example when the PC runs low on memory or hibernates. Parts of messages or keys could then be left there, outside the encrypted profile. Disk encryption, such as BitLocker, protects them while the PC is off.
 - The post-quantum MLS suites follow an IETF draft and may change.

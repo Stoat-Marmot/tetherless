@@ -6,11 +6,11 @@ import { type Draft, isUnsent, writer } from "../src/write.ts";
 
 /** The app saves a message only when told to. */
 function box(limit?: number) {
-  const asked: { text: string; save: () => void; fail: () => void }[] = [];
+  const asked: { text: string; answers: number | null; save: () => void; fail: () => void }[] = [];
   const now = { draft: { text: "", error: "", waiting: 0 } as Draft, sent: 0 };
   const known: (number | null)[] = [];
-  const send = (text: string) =>
-    new Promise<void>((save, fail) => asked.push({ text, save, fail: () => fail("the disk is full") }));
+  const send = (text: string, answers: number | null) =>
+    new Promise<void>((save, fail) => asked.push({ text, answers, save, fail: () => fail("the disk is full") }));
   const writing = writer(send, (draft) => (now.draft = draft), (at) => {
     now.sent += 1;
     known.push(at);
@@ -123,4 +123,61 @@ test("it knows whether closing would lose a message", async () => {
 
 test("it does not claim that nobody has a message", () => {
   assert.match(STATES.stopped, /^Nobody confirmed/);
+});
+
+test("an answer is sent once, and comes back with what could not be sent", async () => {
+  const { asked, now, writing, write } = box();
+  const to = { number: 7, name: "Sam", text: "on?" };
+  writing.answer(to);
+  write("yes");
+  assert.equal(now.draft.answers, undefined, "the next one is not an answer");
+  write("no");
+  asked[0]?.save();
+  await turn();
+  assert.deepEqual(asked.map((a) => a.answers), [7, null]);
+  asked[1]?.fail();
+  await turn();
+  assert.equal(now.draft.answers, undefined);
+
+  writing.type("");
+  writing.answer(to);
+  write("again");
+  asked[2]?.fail();
+  await turn();
+  assert.deepEqual([now.draft.text, now.draft.answers], ["again", to]);
+  // It belongs to the channel it was written in.
+  assert.equal(writing.take()?.answers, undefined);
+  assert.equal(now.draft.answers, undefined);
+  assert.equal(writing.take(), undefined);
+});
+
+test("what comes back as one text answers nothing that only a part of it did", async () => {
+  const { asked, now, writing, write } = box();
+  write("for all");
+  writing.answer({ number: 7, name: "Sam", text: "on?" });
+  writing.type("yes");
+  asked[0]?.fail();
+  await turn();
+  assert.deepEqual([now.draft.text, now.draft.answers], ["for all\nyes", undefined]);
+});
+
+test("whom they picked stays with the text, until it is sent", async () => {
+  const { asked, now, writing } = box();
+  const ben = { at: 0, label: "@Ben", code: "@aaaa" };
+  for (let i = 0; i < 2; i++) {
+    writing.type("@Ben ", 5, ben);
+    void writing.submit();
+  }
+  writing.type("and @Ben", 8, { ...ben, at: 4, code: "@bbbb" });
+  asked[0]?.fail();
+  await turn();
+  assert.equal(now.draft.text, "@Ben \n@Ben \nand @Ben");
+  void writing.submit();
+  assert.deepEqual(asked.map((a) => a.text), ["@aaaa ", "@aaaa \n@aaaa \nand @bbbb"]);
+  asked[1]?.save();
+  await turn();
+  // Typed by hand, it is only text.
+  writing.type("@Ben", 4);
+  void writing.submit();
+  assert.equal(asked[2]?.text, "@Ben");
 });
