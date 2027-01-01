@@ -25,7 +25,7 @@ import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels
 import { Dunes } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
-import { type Asked, Member, MemberPopup, Picture } from "./Members";
+import { type Asked, Former, Member, MemberPopup, Picture } from "./Members";
 import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
 import { saver } from "./reader";
@@ -278,12 +278,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   }, [made, gone]);
 
   const people = home?.people ?? [];
+  const left = home?.left ?? [];
   /** Nobody, once it is done or no longer possible. */
   const about = chosen && people.find((person) => person.id === chosen.id && person.can.includes(chosen.change));
   useEffect(() => {
     if (chosen && home && !about) setChosen(undefined);
   }, [chosen, home, about]);
-  const named = naming?.id === undefined ? undefined : people.find((person) => person.id === naming.id);
+  const named = naming?.id === undefined ? undefined : [...people, ...left].find((person) => person.id === naming.id);
   /** Not for someone who is out, or while another page is in front of the chat. */
   const canName = !!naming && !away && (naming.id === undefined || !!named);
   useEffect(() => {
@@ -523,9 +524,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           )}
           {asksName && (
             <p className="notice unnamed">
-              Your friends see you as a code, because you have not chosen a name.{" "}
-              <button onClick={() => setNaming({})}>Choose a name</button>
-              <button onClick={() => setUnnamed(true)}>Not now</button>
+              Your friends see you as a code, because you have not chosen a name.
+              <span>
+                <button onClick={() => setNaming({})}>Choose a name</button>
+                <button onClick={() => setUnnamed(true)}>Not now</button>
+              </span>
             </p>
           )}
           {!!home?.cancelled && (
@@ -604,6 +607,16 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
                 <Member key={person.id} person={person} ask={(change) => setChosen({ id: person.id, change })} name={() => setNaming({ id: person.id })} />
               ))}
             </ul>
+            {left.length > 0 && (
+              <section className="left" aria-labelledby="left">
+                <h2 id="left">Left the group, {left.length}</h2>
+                <ul>
+                  {left.map((person) => (
+                    <Former key={person.id} person={person} name={() => setNaming({ id: person.id })} />
+                  ))}
+                </ul>
+              </section>
+            )}
             {home?.can_invite && (
               <Invites invites={home.invites} make={invite} changed={() => void load(false)} />
             )}

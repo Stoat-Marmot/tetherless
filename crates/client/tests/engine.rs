@@ -5924,7 +5924,7 @@ type Label = ([u8; 16], u64, Option<u64>, Vec<[u8; 32]>, String);
 /// It is no different from writing in the first channel, and everyone sees it there.
 #[test]
 fn a_made_up_channel_is_shown_in_the_first_one() {
-    let [mut a, mut b, _c, mut d] = four();
+    let [mut a, b, _c, mut d] = four();
     let label: Label = ([1; 16], 5, None, Vec::new(), "x".into());
     let rest = postcard::to_allocvec(&(Some(label), [7u8; 16])).unwrap();
     let post = b.craft_bytes(&[vec![1u8, 60], rest].concat());
@@ -7375,4 +7375,118 @@ fn a_lost_channel_that_is_made_again_gets_its_messages_back() {
         assert_eq!(words_in(p, GENERAL), [""; 0]);
         assert_eq!(words_in(p, plans), ["one"]);
     }
+}
+
+/// Closes the profile, and puts a file in its place or copies it first.
+fn reopen(peer: Peer, from: &str, to: &str) -> Peer {
+    let Peer { engine, dir, .. } = peer;
+    drop(engine);
+    std::fs::copy(dir.path().join(from), dir.path().join(to)).unwrap();
+    Peer {
+        started: Instant::now(),
+        engine: open(&dir),
+        dir,
+    }
+}
+
+/// His clock was ahead when he chose a name, and then he put back his old profile.
+#[test]
+fn a_name_chosen_after_an_old_copy_was_put_back_stays() {
+    for (chooses, expected) in [(Some("Ben"), "Ben"), (None, "Mistake")] {
+        let [mut a, mut b, mut c, mut d] = four();
+        b.engine.set_my_name("Old").unwrap();
+        b = reopen(b, "profile.db", "old.db");
+        b.engine.clock_offset = 400 * DAY;
+        b.engine.set_my_name("Mistake").unwrap();
+        b.engine.send("hello").unwrap();
+        b.engine.take_outbox();
+        give_names(&b, &mut a);
+        give_names(&b, &mut c);
+
+        b = reopen(b, "old.db", "profile.db");
+        assert!(b.engine.is_old_copy());
+        if let Some(name) = chooses {
+            b.engine.set_my_name(name).unwrap();
+        }
+        // Not forgotten when the app is closed, or once he can send again.
+        b = reopen(b, "profile.db", "same.db");
+        for _ in 0..3 {
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            a.engine.repair().unwrap();
+        }
+        assert!(!b.engine.is_old_copy());
+        give_names(&a, &mut b);
+        assert_eq!(b.engine.my_name().unwrap().as_deref(), Some(expected));
+        for other in [&mut a, &mut c] {
+            give_names(&b, other);
+            assert_eq!(chosen(other, &b).as_deref(), Some(expected));
+        }
+
+        // He sent nothing after this copy, so nobody can tell that it is old. What he chose since is
+        // still the latest.
+        b = reopen(b, "profile.db", "later.db");
+        b.engine.clock_offset = 900 * DAY;
+        b.engine.set_my_name("Robert").unwrap();
+        give_names(&b, &mut a);
+        b = reopen(b, "later.db", "profile.db");
+        assert!(!b.engine.is_old_copy());
+        give_names(&a, &mut b);
+        assert_eq!(b.engine.my_name().unwrap().as_deref(), Some("Robert"));
+    }
+}
+
+/// Both would otherwise answer each other for ever.
+#[test]
+fn two_copies_of_one_profile_agree_on_a_name_in_the_end() {
+    let [mut a, mut b, ..] = four();
+    b = reopen(b, "profile.db", "old.db");
+    b.engine.send("hello").unwrap();
+    b.engine.take_outbox();
+    b = reopen(b, "old.db", "profile.db");
+    b.engine.set_my_name("Ben").unwrap();
+    let theirs = |b: &Peer, since| {
+        let name = Name {
+            community: a.engine.community().unwrap(),
+            text: "Other".into(),
+            since,
+            step: b.engine.log_tip().unwrap(),
+        };
+        Item::Name(b.engine.identity().sign_name(name).unwrap())
+    };
+    let mut kept = 0;
+    for n in 1..10 {
+        let item = theirs(&b, b.engine.now() + n * 500 * DAY);
+        b.engine.receive(item).unwrap();
+        kept += u32::from(b.engine.my_name().unwrap().as_deref() == Some("Ben"));
+    }
+    assert_eq!(kept, 3);
+    give_names(&b, &mut a);
+    assert_eq!(chosen(&a, &b).as_deref(), Some("Other"));
+}
+
+#[test]
+fn those_who_left_are_known_by_their_messages() {
+    let [mut a, mut b, mut c, d] = four();
+    for p in [&mut b, &mut c] {
+        p.engine.send("hello").unwrap();
+        p.engine.send("hello again").unwrap();
+        give(p, &mut a);
+    }
+    a.engine.send("hi").unwrap();
+    assert!(a.engine.people_who_left().unwrap().is_empty());
+    for id in [b.id(), d.id()] {
+        a.engine.remove(id).unwrap();
+    }
+    assert_eq!(a.engine.people_who_left().unwrap(), [b.id()]);
+
+    // Dave wrote nothing, but it says that he invited Eve.
+    let [mut a, _, _, mut d] = four();
+    a.engine.set_admins(vec![d.id()]).unwrap();
+    give_steps(&a, &mut d);
+    let mut e = Peer::new(9);
+    admit(&mut d, &mut [&mut e]);
+    give_steps(&d, &mut a);
+    a.engine.remove(d.id()).unwrap();
+    assert!(a.engine.is_member(e.id()));
+    assert_eq!(a.engine.people_who_left().unwrap(), [d.id()]);
 }

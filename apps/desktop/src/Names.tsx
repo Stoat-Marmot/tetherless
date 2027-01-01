@@ -1,6 +1,6 @@
 // What people are called: their own names, and the private nicknames that we give them.
 import { type ReactNode, useState } from "react";
-import { type Person, setMyName, setNickname } from "./api";
+import { type Left, setMyName, setNickname } from "./api";
 import { Ask } from "./Ask";
 import { called } from "./words";
 
@@ -52,7 +52,7 @@ export function NameAsk({ title, label = "Name, up to 32 letters", yes, first = 
 }
 
 /** `who` is someone to give a nickname, or nothing for their own name. */
-export function NamePopup({ who, mine, done }: { who?: Person; mine: string | null; done: () => void }) {
+export function NamePopup({ who, mine, done }: { who?: Left; mine: string | null; done: () => void }) {
   // As it was when they opened this, whatever that person calls themselves meanwhile.
   const [person] = useState(who);
   if (!person) {

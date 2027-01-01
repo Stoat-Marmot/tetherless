@@ -44,6 +44,8 @@ pub struct Home {
     pub on_relay: bool,
     /// Us first, then by rank.
     pub people: Vec<Person>,
+    /// Those who are no longer in the group, but whose messages or invites are still seen here.
+    pub left: Vec<Left>,
     /// What they want to be called, if they chose that.
     pub my_name: Option<String>,
     /// For the owner and admins.
@@ -145,6 +147,16 @@ pub struct Person {
     pub can: Vec<MemberChange>,
     /// Doing it also undoes recent changes that our app cannot use, by them or someone else.
     pub undoes: bool,
+}
+
+/// See `Person`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Left {
+    pub id: String,
+    pub name: String,
+    pub unclear: bool,
+    pub nicknamed: bool,
+    pub chosen: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,15 +302,22 @@ pub fn set_my_name(node: &Node, name: &str) -> Result<(), Error> {
     node.with(|e| e.set_my_name(name))
 }
 
-/// A private nickname for someone, or none if it is empty. Nobody else is told.
+/// A private nickname for someone, or none if it is empty. Nobody else is told. They may have left.
 pub fn set_nickname(node: &Node, id: &str, name: &str) -> Result<(), Error> {
     let name = name.trim();
     if !name.is_empty() && !is_person_name(name) {
         return Err(Error::BadName);
     }
-    node.with(|e| match member(e, id)? {
-        Some(who) => e.set_name(who, name),
-        None => Err(Error::UnknownPerson),
+    node.with(|e| {
+        let here = member(e, id)?;
+        let left = e.people_who_left()?;
+        let mut found = here
+            .into_iter()
+            .chain(left.into_iter().filter(|m| short(*m) == id));
+        match (found.next(), found.next()) {
+            (Some(who), None) => e.set_name(who, name),
+            _ => Err(Error::UnknownPerson),
+        }
     })
 }
 
@@ -479,6 +498,19 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 });
             }
         }
+        let mut left = Vec::new();
+        if group == Group::In {
+            for id in e.people_who_left()? {
+                let called = names.of(id);
+                left.push(Left {
+                    id: short(id),
+                    name: called.name,
+                    unclear: called.code.is_some(),
+                    nicknamed: names.nickname(id).is_some(),
+                    chosen: names.chosen(id).map(Into::into),
+                });
+            }
+        }
         let can_invite = problem.is_none() && e.my_rank() != Rank::NONE;
         let channels = match group {
             Group::In => e.channels(),
@@ -507,6 +539,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             notices,
             on_relay,
             people,
+            left,
             my_name: names.chosen(me).map(Into::into),
             rolled: e.renewed(),
             channels: channels

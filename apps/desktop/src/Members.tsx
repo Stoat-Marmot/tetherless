@@ -1,4 +1,4 @@
-import { changeMember, type MemberChange, type Person } from "./api";
+import { changeMember, type Left, type MemberChange, type Person } from "./api";
 import { Ask } from "./Ask";
 import { Menu } from "./Menu";
 import { Unclear } from "./Names";
@@ -68,6 +68,33 @@ export function Member({ person, ask, name }: {
         )}
         {about && <span className="role about">{about}</span>}
         {by && <span className="role">Invited by {by === "You" ? "you" : by}</span>}
+      </div>
+    </li>
+  );
+}
+
+/** They are only here to be given a nickname, which their messages then show. */
+export function Former({ person, name }: { person: Left; name: () => void }) {
+  return (
+    <li>
+      <Picture name={person.name} small />
+      <div className="who">
+        <div className="top">
+          <span className="name" dir="auto" title={person.name}>
+            {person.name}
+          </span>
+          <Menu
+            label={`Change ${called(person)}`}
+            choices={[{ key: "nickname" as const, words: person.nicknamed ? "Change nickname" : "Set nickname" }]}
+            pick={name}
+          />
+        </div>
+        {person.unclear && <Unclear code={person.id} />}
+        {person.nicknamed && person.chosen !== null && (
+          <span className="role">
+            Called themselves: <span dir="auto">{person.chosen}</span>
+          </span>
+        )}
       </div>
     </li>
   );

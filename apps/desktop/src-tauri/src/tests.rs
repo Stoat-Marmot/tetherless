@@ -2696,6 +2696,19 @@ async fn names_reach_everyone_and_look_alikes_are_marked() {
         seen(&a, me_b),
         is("Sam", false).map(|(name, _)| (name, true))
     );
+
+    // Once he is out, his name can still be hidden from his messages.
+    assert!(home(&a).unwrap().left.is_empty());
+    a.with(|e| e.remove(me_b)).unwrap();
+    let left = || {
+        let left = home(&a).unwrap().left;
+        let all = left.into_iter().map(|p| (p.id, p.name, p.nicknamed));
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(left(), [(short(me_b), "Sam".to_string(), false)]);
+    view::set_nickname(&a, &short(me_b), "Bob").unwrap();
+    assert_eq!(left(), [(short(me_b), "Bob".to_string(), true)]);
+    assert_eq!(chat(&a, None).unwrap().lines[0].name, "Bob");
     a.stop().await;
     c.stop().await;
 }

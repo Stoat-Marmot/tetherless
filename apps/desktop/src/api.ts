@@ -25,6 +25,9 @@ export type Person = {
   undoes: boolean;
 };
 
+/** Someone who is no longer in the group, but whose messages or invites are still seen here. */
+export type Left = Pick<Person, "id" | "name" | "unclear" | "nicknamed" | "chosen">;
+
 export type MemberChange = "promote" | "demote" | "remove";
 
 /** One of our own invites that nobody has used. What is in it stays in the app. */
@@ -49,6 +52,7 @@ export type Home = {
   can_write: boolean;
   on_relay: boolean;
   people: Person[];
+  left: Left[];
   /** What they want to be called, if they chose that. */
   my_name: string | null;
   can_invite: boolean;
