@@ -54,6 +54,8 @@ static NEW_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 /// How often someone saw an answer with the message it answers.
 static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+/// How often someone got a message again that they had deleted, since its author had to send it again.
+static SENT_AGAIN: AtomicUsize = AtomicUsize::new(0);
 
 /// What a message answers, by whom, and whom it names.
 type More = (Option<(MemberId, String)>, Option<MemberId>);
@@ -1223,9 +1225,13 @@ impl World {
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
             let deleted = self.people[who].deleted[0].as_ref();
+            let mut theirs_again = Vec::new();
             for text in once {
-                let gone = deleted.is_some_and(|d| d.texts.contains(text));
-                assert!(!gone, "{who} got {text:?} back after deleting it");
+                if deleted.is_some_and(|d| d.texts.contains(text)) {
+                    let sent_again = self.was_on_a_losing_side(who, text);
+                    assert!(sent_again, "{who} got {text:?} back after deleting it");
+                    theirs_again.push(text.clone());
+                }
                 assert!(!text.starts_with("lost"), "{who} has a message that failed");
             }
             let (Some(roster), Some(tip)) = (engine.roster(), engine.log_tip()) else {
@@ -1235,10 +1241,30 @@ impl World {
             for id in members {
                 self.counted.insert((who, id), self.when);
             }
+            if let Some(deleted) = &mut self.people[who].deleted[0] {
+                deleted.texts.retain(|text| !theirs_again.contains(text));
+                SENT_AGAIN.fetch_add(theirs_again.len(), Relaxed);
+            }
             if rank != Rank::NONE && self.power.last() != Some(&(who, tip)) {
                 self.power.push((who, tip));
             }
         }
+    }
+
+    /// Whether a message was written on a version of the group that lost, as far as someone who came back
+    /// after deleting the chat knows. Its author sends it again to everyone who is in the group by then.
+    fn was_on_a_losing_side(&self, who: usize, text: &str) -> bool {
+        let Some(said) = self.said.iter().find(|said| said.text == text) else {
+            return false;
+        };
+        let headers = self.headers();
+        let back = self.people[who].deleted[0].as_ref().and_then(|d| d.back);
+        let mut versions = back.into_iter().chain(self.see(who).log_tip());
+        versions.any(|version| {
+            let mut path =
+                std::iter::successors(Some(version), |id| headers.get(id).and_then(|h| h.parent));
+            path.all(|id| id != said.step)
+        })
     }
 
     /// Nobody can go on after a step that no app understands or can use, until the owner does.
@@ -1659,6 +1685,8 @@ fn the_rules_hold_whatever_happens() {
     assert!(changed > 0 && kept > 0 && elsewhere > 0, "too few channels");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
+    let again = SENT_AGAIN.load(Relaxed);
+    println!("{again} deleted messages sent again after a split");
     let answers = ANSWERS.load(Relaxed);
     println!("{answers} answers seen with what they answer");
     assert!(answers > 0, "nobody saw one");
@@ -1755,6 +1783,35 @@ fn someone_who_needs_an_update_can_be_invited_back() {
         world.settle();
         world.check();
     }
+}
+
+/// An admin makes a channel before hearing that the owner removed them. What someone wrote on that losing
+/// side is sent again to everyone, also to the admin, who has deleted the chat and is back by then. What
+/// was written before the split stays gone.
+#[test]
+fn a_deleted_message_comes_back_only_if_it_has_to_be_sent_again() {
+    let mut world = World::new();
+    world.act(Action::Say(2));
+    world.settle();
+    world.act(Action::Remove(0, 1));
+    world.act(Action::Channel(1, 0, Make::New));
+    world.act(Action::Meet(1, 2, CALM));
+    world.act(Action::Say(2));
+    world.act(Action::Meet(2, 1, CALM));
+    let has = |world: &World, who, text: &str| {
+        let all = everything(world.see(who));
+        all.iter().any(|m| m.text == text)
+    };
+    let [before, after] = [0, 1].map(|n| world.said[n].text.clone());
+    assert!(has(&world, 1, &before) && has(&world, 1, &after));
+    world.act(Action::Meet(0, 1, CALM));
+    world.act(Action::Delete(1));
+    assert!(!has(&world, 1, &before) && !has(&world, 1, &after));
+    world.act(Action::InviteBack(0, 0));
+    world.settle();
+    world.check();
+    assert!(has(&world, 0, &after) && has(&world, 1, &after));
+    assert!(has(&world, 0, &before) && !has(&world, 1, &before));
 }
 
 /// The owner and an admin both remove someone, and the admin invites them back before hearing from

@@ -340,3 +340,4 @@ Fix it, add a test, and add a line here.
 | The list of people to mention covered what they were replying to | Try changes in the real app |
 | In the smallest window, two letters were left of a muted channel's name | Is huge |
 | Nothing tested that the real app waits until a save is safely on the disk, since most tests do not wait | Break the code and see if a test fails |
+| The random group test did not expect a deleted message to come back when its author has to send it again after a split | Two things at once |
