@@ -1969,6 +1969,14 @@ async fn a_passphrase_can_be_chosen_typed_and_changed() {
     node.join(&invite).await.unwrap();
     drop(join);
     a.with(|n| n.send("before")).await.unwrap();
+    // Otherwise "after" may be from the same second, and then either can come first.
+    timeout(Duration::from_secs(60), async {
+        while all_texts(&b).await.is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     let me = a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap();
 
     // The current one is wrong or missing, or the new one is too short.

@@ -1073,13 +1073,20 @@ impl World {
                 .roster()
                 .is_none_or(|r| r.rank(signed.header.author) == Rank::NONE);
             let had = engine.step_ids().unwrap().len();
+            let before = (engine.log_tip(), engine.roster().cloned());
             if powerless {
                 let _ = engine.receive(Item::Step {
                     signed: signed.encode(),
                     payload: Some(payload.clone()),
                 });
                 let has = engine.step_ids().unwrap().len();
-                assert_eq!(has, had, "kept a step from someone without authority");
+                let after = (engine.log_tip(), engine.roster().cloned());
+                assert_eq!(
+                    after, before,
+                    "a step from someone without authority counted"
+                );
+                let may_keep = before.0.is_some() && has == had + 1;
+                assert!(has == had || may_keep, "kept a step without a group");
             }
         }
     }
@@ -1472,6 +1479,21 @@ impl World {
                 );
             }
             assert!(deleted.iter().all(|c| !live(c.id)), "both there and gone");
+        }
+        // Whoever heard what first, they find each message in the same place.
+        let mut place = BTreeMap::new();
+        for p in &self.people {
+            let engine = p.engine.as_ref().unwrap();
+            if !engine.is_current() || !roster.members().contains(&engine.me()) {
+                continue;
+            }
+            for channel in engine.every_channel().unwrap() {
+                for message in engine.messages_in(channel).unwrap() {
+                    let key = (message.author, message.sent, message.text);
+                    let first = *place.entry(key).or_insert(channel);
+                    assert_eq!(first, channel, "a message is in two places");
+                }
+            }
         }
         for (id, by) in &self.made {
             let maker = &self.people[*by];
@@ -1897,22 +1919,23 @@ fn a_change_that_could_not_be_saved_does_not_count() {
 }
 
 /// An admin invites someone back who the owner had removed, is removed at that moment, and deletes the
-/// chat. Then nobody can tell that person, as "Known weaknesses" in the threat model says.
+/// chat. The others keep the admin's step once they see it, from either of them, and so can tell that
+/// person.
 #[test]
-fn someone_let_in_by_an_admin_who_forgot_it_needs_a_new_invite() {
-    for deletes in [false, true] {
+fn someone_let_in_by_an_admin_who_forgot_it_is_still_told() {
+    for meets in [false, true] {
         let mut world = World::new();
         world.act(Action::Remove(0, 2));
         world.settle();
         world.act(Action::InviteBack(1, 0));
         world.act(Action::Remove(0, 1));
-        world.act(Action::Meet(1, 0, CALM));
-        if deletes {
-            world.act(Action::Delete(1));
+        if meets {
+            world.act(Action::Meet(1, 0, CALM));
         }
+        world.act(Action::Delete(1));
         world.settle();
-        assert_eq!(world.see(2).is_current(), deletes, "only the admin knew");
-        assert_eq!(world.has_heard_of(0, 2), !deletes);
+        assert!(!world.see(2).is_current(), "nobody told them");
+        assert!(world.has_heard_of(0, 2));
         world.check();
         world.act(Action::InviteBack(0, 1));
         world.settle();

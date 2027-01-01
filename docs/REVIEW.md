@@ -380,3 +380,12 @@ Fix it, add a test, and add a line here.
 | Moving messages to another channel and back left dates marked as wrong | Runs twice |
 | Someone removed while the clock was far behind was never told | Has the wrong time |
 | The terminal blamed the group when an inviter's app could not be connected to | Fails quietly |
+| The fix for clocks that jump again never believed the clock of someone who opens the app briefly or seldom, so nothing of theirs was ever deleted | Is old |
+| A clock that was put right was never believed by someone who opens the app seldom, even if all friends agreed | Has the wrong time |
+| After a clock that was far behind, two days alone were enough to say that someone may have been removed | Has the wrong time |
+| A friend's app with another version answered, and still counted as nobody | Is from a newer version |
+| The first start after an update looked for the answered message in the wrong channel | Is from an older version |
+| Messages of a deleted channel showed up for whoever heard of the demotion before the deletion | Two things at once |
+| Messages of a channel that was brought back stayed hidden, and were deleted, for whoever never heard that it was back | Two things at once |
+| A demoted admin could send the two halves of an old step apart, to get round the limit on its size (found while fixing the two above) | Is hostile |
+| The passphrase test failed now and then, since one person wrote before they had the other's message from the same second | Two things at once |

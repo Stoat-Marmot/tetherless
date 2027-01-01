@@ -212,10 +212,7 @@ CREATE TABLE IF NOT EXISTS channels (
 -- Channels that are there, or were and were deleted. What was written in any other is shown in the first
 -- one. See `Log::real_channels`.
 CREATE TABLE IF NOT EXISTS real_channels (
-    id      BLOB PRIMARY KEY,
-    -- We saw that it was deleted. So it counts as one that was there, whatever happens to the step that
-    -- deleted it, or its messages would come up again.
-    deleted INTEGER NOT NULL
+    id BLOB PRIMARY KEY
 ) STRICT;
 
 -- The messages that are shown in the first one for that, by their tag, and where they say they are.

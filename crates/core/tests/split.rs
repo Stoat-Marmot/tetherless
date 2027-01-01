@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
+use tetherless_core::log::MAX_LOST_EACH;
 use tetherless_core::{
     Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MAX_CHANNELS,
     MemberId, Rank, Request, SignatureCheck, SignedHeader, Step,
@@ -51,6 +52,9 @@ fn add_back(n: u8, tip: HeaderId) -> Change {
 }
 
 const OWNER: u8 = 0;
+
+/// Too large to keep from someone who has lost their authority.
+const HUGE: usize = 1024 * 1024;
 
 /// Number 0 is the one that every group has.
 fn channel(n: u8) -> ChannelId {
@@ -150,12 +154,9 @@ fn removed_admin_cannot_undo_their_removal() {
     // and removes two members for good measure.
     let changes = vec![Change::Remove(id(3)), Change::Remove(id(5))];
     let fake = Header::child(base, id(1), changes.clone(), [200; 32]).id();
-    assert!(w.with_hash(1, base, changes, [200; 32]).is_err());
-    assert!(w.by(1, fake, vec![Change::Add(id(66))]).is_err());
-    assert!(
-        w.heard_backwards().get(fake).is_some(),
-        "some devices have it"
-    );
+    // It is kept, and changes nothing.
+    w.with_hash(1, base, changes, [200; 32]).unwrap();
+    w.by(1, fake, vec![Change::Add(id(66))]).unwrap();
     w.assert_order_does_not_matter();
     assert_eq!(w.log.tip(), gone);
     assert!(w.log.roster().members().contains(&id(2)));
@@ -174,9 +175,10 @@ fn removed_admin_cannot_replace_their_own_earlier_commit() {
         .unwrap();
     let gone = w.by(OWNER, work, vec![Change::Remove(id(1))]).unwrap();
     for n in 0..=254 {
-        assert!(w.with_hash(1, base, vec![], [n; 32]).is_err());
+        let kept = w.with_hash(1, base, vec![], [n; 32]).is_ok();
+        assert_eq!(kept, usize::from(n) < MAX_LOST_EACH);
+        assert_eq!(w.log.tip(), gone);
     }
-    assert_eq!(w.log.tip(), gone);
     w.assert_order_does_not_matter();
 }
 
@@ -395,7 +397,9 @@ fn ignored_work_is_asked_for_when_its_author_is_an_admin_again() {
         .by(OWNER, base, vec![Change::SetAdmins(vec![id(1)])])
         .unwrap();
     assert!(!w.log.take_ask_again(), "nothing was ignored");
-    assert_eq!(w.by(2, base, vec![]), Err(InsertError::Ignored));
+    let old = sign(2, Header::child(base, id(2), vec![], [99; 32]));
+    let old = w.log.insert_sized(old, HUGE, &Fake);
+    assert_eq!(old, Err(InsertError::Ignored));
     let next = w.by(OWNER, demoted, vec![Change::Add(id(10))]).unwrap();
     assert!(!w.log.take_ask_again(), "it still does not count");
     let back = vec![Change::SetAdmins(vec![id(1), id(2)])];
@@ -460,9 +464,10 @@ fn removed_admin_cannot_fill_the_log() {
     for n in 0..3000u32 {
         let mut hash = [9; 32];
         hash[..4].copy_from_slice(&n.to_be_bytes());
-        assert!(w.with_hash(1, base, vec![], hash).is_err());
+        let kept = w.with_hash(1, base, vec![], hash).is_ok();
+        assert_eq!(kept, (n as usize) < MAX_LOST_EACH);
     }
-    assert_eq!(w.log.iter().count(), 3);
+    assert_eq!(w.log.iter().count(), 3 + MAX_LOST_EACH);
     w.by(OWNER, gone, vec![Change::Remove(id(2))]).unwrap();
 }
 
@@ -505,12 +510,12 @@ fn ignored_work_is_accepted_once_someone_senior_builds_on_it() {
     other.insert(w.all[1].clone(), &Fake).unwrap();
     other.insert(removal, &Fake).unwrap();
     assert!(
-        other.insert(w.all[2].clone(), &Fake).is_err(),
+        other.insert_sized(w.all[2].clone(), HUGE, &Fake).is_err(),
         "Bob was removed"
     );
     for _ in 0..3 {
         for step in &w.all[2..] {
-            let _ = other.insert(step.clone(), &Fake);
+            let _ = other.insert_sized(step.clone(), HUGE, &Fake);
         }
     }
     assert_eq!(other.tip(), owner);
@@ -526,7 +531,7 @@ fn ignored_work_does_not_change_what_is_redone() {
     // A split: admin 1 invites them again while the owner does something else.
     w.by(1, removed, vec![Change::Add(id(10))]).unwrap();
     w.by(OWNER, removed, vec![Change::Add(id(11))]).unwrap();
-    assert!(w.by(2, base, vec![]).is_err());
+    w.by(2, base, vec![]).unwrap();
     assert_eq!(w.log.carry_over().add, [id(10)].into());
     w.assert_order_does_not_matter();
 }
@@ -1265,6 +1270,44 @@ fn a_channel_is_real_if_it_was_ever_there_for_everyone() {
     w.by(OWNER, demoted, vec![Change::DeleteChannel(channel(1))])
         .unwrap();
     assert_eq!(*w.log.real_channels(), real);
+}
+
+/// Two admins make, delete and bring back a channel just as the owner demotes both. Whoever hears of that
+/// first gets what they did only afterwards, and must come to the same answer.
+#[test]
+fn what_demoted_admins_last_did_with_a_channel_counts_for_everyone() {
+    let gone = || vec![Change::DeleteChannel(channel(1))];
+    let there = || vec![set(1, "a")];
+    for (last, real) in [
+        (vec![], false),
+        (vec![gone()], true),
+        (vec![gone(), vec![], there()], false),
+        (vec![gone(), there(), vec![], gone(), vec![]], true),
+    ] {
+        let (mut w, base) = World::new();
+        let demoted = sign(
+            OWNER,
+            Header::child(base, id(OWNER), vec![Change::SetAdmins(vec![])], [99; 32]),
+        );
+        let mut first = Log::new(w.all[0].clone(), &Fake).unwrap();
+        first.insert(w.all[1].clone(), &Fake).unwrap();
+        first.insert(demoted.clone(), &Fake).unwrap();
+        let mut at = w.by(1, base, there()).unwrap();
+        for (n, changes) in last.into_iter().enumerate() {
+            at = w.by(1 + n as u8 % 2, at, changes).unwrap();
+        }
+        // At the same moment, so this says nothing about what the other did.
+        w.by(2, base, vec![set(2, "b")]).unwrap();
+        for step in &w.all {
+            first.insert(step.clone(), &Fake).unwrap();
+        }
+        w.log.insert(demoted, &Fake).unwrap();
+        for log in [&w.log, &first] {
+            assert_eq!(log.real_channels().contains(&channel(1)), real);
+            assert!(!log.real_channels().contains(&channel(2)));
+            assert_eq!(log.carry_over(), &Default::default());
+        }
+    }
 }
 
 /// Two admins each filled the group with channels. There is only room for some of the lost ones, and

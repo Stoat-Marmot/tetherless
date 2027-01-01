@@ -1262,6 +1262,12 @@ async fn dial_loop(inner: Arc<Inner>) {
                         dialled(inner, link, member, None).await;
                     }
                     Err(tetherless_net::Error::OtherVersion) => {
+                        let mut engine = lock_engine(&inner.engine);
+                        if engine.is_member(member) {
+                            // They are there, and did not turn us away.
+                            let _ = engine.heard_someone();
+                        }
+                        drop(engine);
                         if lock(&inner.other_version).insert(member) {
                             let _ = inner.events.send(Event::CannotConnect(member));
                         }
@@ -1487,11 +1493,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                 if engine.compare_clocks(&clocks).unwrap_or(false) {
                     cleaning.soon();
                 }
-                let others = lock(&inner.other_version);
-                // They are there, so that is why we hear nobody.
-                let nobody = note_heard(&mut engine, &links, &catch_up)
-                    && !others.iter().any(|id| engine.is_member(*id));
-                drop(others);
+                let nobody = note_heard(&mut engine, &links, &catch_up);
                 if nobody && !inner.heard_nobody.swap(nobody, Ordering::Relaxed) {
                     let _ = inner.events.send(Event::HeardNobody);
                 }

@@ -36,8 +36,9 @@ The answer never depends on the order headers arrived in.
 
 A former admin keeps their signing key, so they could sign old-dated headers forever. To stop them filling the log:
 
-- A device ignores new headers from anyone without authority in the winning version. These cannot change the winner: whoever removed or demoted the author was more senior, and that work already counts for more. They are also skipped when deciding what to redo.
+- From anyone without authority in the winning version, a device keeps at most 32 headers on losing versions, with at most 512 KB of data each. It ignores the rest. None of these can change the winner: whoever removed or demoted the author was more senior, and that work already counts for more. They are also skipped when deciding what to redo.
 - Headers that arrived while their author still had authority are kept, so devices may hold different sets. They still agree on the winner and on what to redo, except at the limit below.
+- The 32 are there for what an honest admin did just before they heard that they were demoted. They say whether a lost channel had been deleted, and who was let in. Until 2027-01-01, whoever heard of the demotion first ignored them, so apps disagreed about where messages belong. They still can if someone made more than 32.
 - If someone who outranks the author built on an ignored header, it is accepted the next time it arrives. Otherwise a device could never follow that person's version.
 - When the admin list changes, a device asks its peers again for anything it ignored.
 - A header may add, remove or re-add each person only once. The encryption makes all of a header's changes together, so two about one person could leave them with keys after the log says they are gone.
@@ -80,7 +81,7 @@ Steps about channels need version 2 of the header. An app from before that keeps
 | Retry commits to win | No effect. Rank decides, and the hash matters only between one admin's own versions |
 | Removed or demoted admin signs an old-dated version | Loses to the version containing the decision, which a more senior person made |
 | Removed or demoted admin hopes honest admins will carry over their old-dated changes | Ignored, because the author no longer has the authority |
-| Removed or demoted admin signs endless old-dated headers | Ignored, and not passed on |
+| Removed or demoted admin signs endless old-dated headers | 32 are kept and change nothing. The rest are ignored, and not passed on |
 | Ordinary member signs a header | Rejected as unauthorised |
 | An admin removes the other admins | Impossible. Only the owner can remove an admin |
 | An admin adds someone back with keys that they no longer have, to lock them out | Ignored, because the person did not sign a request for it |
@@ -90,7 +91,7 @@ Steps about channels need version 2 of the header. An app from before that keeps
 
 - An owner or admin can undo recent work by themselves and lower-ranked admins, until someone more senior builds on it.
 - Changes by an admin who was removed or demoted during a split are not carried over, even honest ones.
-- If a demoted admin adds someone before hearing of the demotion, then puts back an old profile, nobody has a record of the new person, so nobody can tell them they are not in the group.
+- If a demoted admin adds someone new before hearing of the demotion, and then puts back an old profile before meeting anyone, nobody has a record of the new person, so nobody can tell them they are not in the group.
 - If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list. A named successor is planned ([0008](0008-named-successor.md)).
 - A device that has not yet heard about a removal or demotion can briefly follow that admin's version.
 - A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
@@ -110,7 +111,8 @@ Steps about channels need version 2 of the header. An app from before that keeps
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.
-- A channel made by an admin who is demoted at that same moment is not carried over. What was written in it is shown in the first channel. Until 2027-01-01, it was hidden and then deleted.
+- A channel made by an admin who is demoted at that same moment is not carried over. What was written in it is shown in the first channel, unless the channel had been deleted. Until 2027-01-01, it was hidden and then deleted.
+- Someone without authority can use their 32 headers to say that such a channel had been deleted, or brought back.
 - While the owner is away, a bad admin can delete every channel but the first. Another admin or the owner can bring them back for 7 days. After that, the messages are gone.
 - An admin can use up their 2,000 steps by changing channels.
 

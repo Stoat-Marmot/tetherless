@@ -90,15 +90,21 @@ const AGAIN_AT_ONCE: usize = 200;
 /// How much of a limit must be free before we ask again for what it made us refuse. Peers then
 /// send all of that, so asking for every free place would cost far too much.
 const WORTH_ASKING: u64 = MAX_SHARE / 10;
-/// How long the clock must stay back before we believe that it was ahead earlier. It may be wrong
-/// now instead, and then dates would be right again once it is corrected.
+/// How far the clock may be from the times we know, or from the clocks of others.
 const CLOCK_SETTLES: u64 = 24 * 60 * 60;
+/// On how many days the app has to be online, with a clock that is further off, until we believe it.
+/// Counted like this, a clock that jumps again gains one day at most, and it does not matter how long or
+/// how often the app is open. It may be wrong now, and then dates would be right again once it is
+/// corrected.
+const CLOCK_DAYS: u64 = 3;
+/// The same for a clock that went back. Nothing is deleted at once if that is wrong, only dated anew,
+/// and an invite made while the clock was ahead would work until then.
+const CLOCK_BACK_DAYS: u64 = 2;
 /// The same if the members we are connected to say that it is wrong. Not for ever, or a few of them
 /// could make us keep old keys.
-const CLOCK_DISPUTED: u64 = 7 * 24 * 60 * 60;
-/// If the clock moved by more than this since we last looked, it may have jumped again, so the wait
-/// starts over. Enough for someone who opens the app once a day.
-const CLOCK_STEADY: u64 = 36 * 60 * 60;
+const CLOCK_DISPUTED: u64 = 7;
+/// How long until it is another day. Less than 24 hours, for someone who is there every evening.
+const ANOTHER_DAY: u64 = 20 * 60 * 60;
 
 /// How often to ask for messages we cannot read. Junk looks the same as a message we missed, and
 /// every member would ask for it.
@@ -721,20 +727,16 @@ const ASKED_AGAIN: &str = "asked_again";
 const CLOCK_BACK: &str = "clock_back";
 /// The latest time we have seen that we trust. See `trusted`.
 const LATEST: &str = "latest";
-/// When we first noticed that the clock is far past that.
-const CLOCK_AHEAD: &str = "clock_ahead";
 /// There while the clocks of others say that ours is wrong.
 const CLOCK_DENIED: &str = "clock_denied";
-/// What the clock said when we last looked at it for this.
-const CLOCK_SEEN: &str = "clock_seen";
+/// On how many days we could have heard that our clock is wrong, since it was first far off.
+const CLOCK_WAIT: &str = "clock_wait";
 /// When we were last connected to another member.
 const HEARD: &str = "heard";
 /// On how many days since then we could have heard from someone, and when the last of them was.
 const QUIET: &str = "quiet";
 /// How many that has to be.
 const QUIET_DAYS: u64 = 3;
-/// How long until it is another day. Less than 24 hours, for someone who is there every evening.
-const QUIET_AGAIN: u64 = 20 * 60 * 60;
 /// How long without that until it is likely that we were removed and nobody could tell us.
 const NOBODY_FOR: u64 = 7 * 24 * 60 * 60;
 /// How often that is saved.
@@ -774,15 +776,14 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 16] = [
+const NOT_GROUP: [&str; 15] = [
     "identity",
     ENCRYPTED,
     OLD_COPY,
     LATEST,
     CLOCK_BACK,
-    CLOCK_AHEAD,
     CLOCK_DENIED,
-    CLOCK_SEEN,
+    CLOCK_WAIT,
     UNDERSTOOD,
     READ_TO,
     SETTINGS,
@@ -1393,24 +1394,24 @@ fn naming_copies(db: &Connection, content: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Shows what was written in channels that were lost in a split in the first one, or it would be hidden
 /// and then deleted. If one of them is made after all, its messages go back to it. So where each
-/// message is shown depends only on the log, and is the same for everyone, except that what we saw
-/// deleted stays hidden here. Returns whether any moved.
+/// message is shown depends only on the log, and is the same for everyone. Returns whether any moved.
 fn sort_by_channel(db: &Connection, me: MemberId, log: &Log) -> Result<bool, Error> {
     let list = |sql: &str| -> Result<BTreeSet<ChannelId>, Error> {
         let mut find = db.prepare_cached(sql)?;
         let found = find.query_map([], |r| r.get(0).map(ChannelId))?;
         Ok(found.collect::<Result<_, _>>()?)
     };
-    let deleted = log.deleted_channels();
-    db.execute("DELETE FROM real_channels WHERE deleted = 0", [])?;
-    for channel in log.real_channels() {
-        db.prepare_cached("INSERT OR REPLACE INTO real_channels VALUES (?1, ?2)")?
-            .execute(params![channel.0, deleted.contains(channel)])?;
+    let real = log.real_channels();
+    let known = list("SELECT id FROM real_channels")?;
+    for channel in real.difference(&known) {
+        db.execute("INSERT INTO real_channels VALUES (?1)", [channel.0])?;
     }
-    let real = list("SELECT id FROM real_channels")?;
+    for channel in known.difference(real) {
+        db.execute("DELETE FROM real_channels WHERE id = ?1", [channel.0])?;
+    }
     let mut any = false;
     // Every channel that a message is in is listed here.
-    for channel in list("SELECT id FROM channels")?.difference(&real) {
+    for channel in list("SELECT id FROM channels")?.difference(real) {
         let here = "SELECT tag FROM messages WHERE channel = ?1";
         let here: Vec<Tag> = db
             .prepare_cached(here)?
@@ -1423,7 +1424,7 @@ fn sort_by_channel(db: &Connection, me: MemberId, log: &Log) -> Result<bool, Err
         }
         any |= move_messages(db, me, &here, *channel, ChannelId::GENERAL)?;
     }
-    for channel in list("SELECT DISTINCT channel FROM moved")?.intersection(&real) {
+    for channel in list("SELECT DISTINCT channel FROM moved")?.intersection(real) {
         let tags: Vec<Tag> = db
             .prepare_cached("DELETE FROM moved WHERE channel = ?1 RETURNING tag")?
             .query_map([channel.0], |r| r.get(0).map(Tag))?
@@ -1579,6 +1580,7 @@ impl Engine {
         let start = |engine: &mut Self| {
             engine.start_counting_new()?;
             engine.sort_out_old_posts()?;
+            engine.sort_by_channel()?;
             engine.read_later()?;
             engine.read_newer()?;
             engine.settle()
@@ -2345,23 +2347,44 @@ impl Engine {
             .max(meta_number(&self.db, LATEST)?.unwrap_or(0)))
     }
 
-    /// Whether the clock has been far from the times we know for long enough to believe it. Never before
-    /// anyone had the time to say that it is wrong.
-    fn has_settled(&self, noticed: u64, now: u64) -> Result<bool, Error> {
-        if !self.listening {
-            return Ok(false);
-        }
-        let wait = match meta(&self.db, CLOCK_DENIED)? {
+    /// Whether the clock has been far from the times we know for long enough to believe it. Only days on
+    /// which someone could have said that it is wrong count. `days` is how many, if nobody did.
+    fn has_settled(&self, days: u64) -> Result<bool, Error> {
+        let days = match meta(&self.db, CLOCK_DENIED)? {
             Some(_) => CLOCK_DISPUTED,
-            None => CLOCK_SETTLES,
+            None => days,
         };
-        Ok(now.saturating_sub(noticed) >= wait)
+        if self.listening {
+            self.count_day(CLOCK_WAIT, CLOCK_DISPUTED)?;
+        }
+        Ok(self.days(CLOCK_WAIT)?.1 >= days)
+    }
+
+    /// Counts today under this name, unless it was already or there are enough.
+    fn count_day(&self, name: &str, enough: u64) -> Result<(), Error> {
+        let now = self.now();
+        let (last, days) = self.days(name)?;
+        if days < enough && (days == 0 || now.abs_diff(last) >= ANOTHER_DAY) {
+            let days = [now.to_le_bytes(), (days + 1).to_le_bytes()];
+            set_meta(&self.db, name, &days.concat())?;
+        }
+        Ok(())
+    }
+
+    /// When a day was last counted under this name, and how many there are.
+    fn days(&self, name: &str) -> Result<(u64, u64), Error> {
+        let saved = meta(&self.db, name)?.unwrap_or_default();
+        let number = |at: usize| {
+            let bytes = saved.get(at..at + 8).and_then(|b| b.try_into().ok());
+            bytes.map_or(0, u64::from_le_bytes)
+        };
+        Ok((number(0), number(8)))
     }
 
     /// Believes the clock from now on.
     fn trust(&self, now: u64) -> Result<(), Error> {
         set_meta(&self.db, LATEST, &now.to_le_bytes())?;
-        self.forget_meta(&[CLOCK_AHEAD, CLOCK_DENIED])
+        self.forget_meta(&[CLOCK_WAIT, CLOCK_DENIED])
     }
 
     fn forget_meta(&self, names: &[&str]) -> Result<(), Error> {
@@ -2374,29 +2397,34 @@ impl Engine {
     }
 
     /// Compares our clock with what those of the members we are connected to say now, one for each. A
-    /// few may be wrong or lie, so most of them have to agree. Returns whether that is why we believe
-    /// ours now, so what is old can be deleted.
+    /// few may be wrong or lie, so most of them have to agree. Call this every second or so, also if
+    /// nobody is there. Returns whether we believe ours from now on, so `expire` has something to do.
     pub fn compare_clocks(&mut self, theirs: &[u64]) -> Result<bool, Error> {
         let now = self.now();
         let ahead = self.trusted()? < now;
-        if theirs.is_empty() || !ahead && meta(&self.db, CLOCK_BACK)?.is_none() {
+        if !ahead && meta(&self.db, CLOCK_BACK)?.is_none() {
             return Ok(false);
         }
-        let agree = theirs.iter().filter(|t| t.abs_diff(now) <= CLOCK_SETTLES);
-        let agree = 2 * agree.count() > theirs.len();
-        let denied = meta(&self.db, CLOCK_DENIED)?.is_some();
-        match agree {
-            true if ahead => self.trust(now)?,
-            true if denied => self.forget_meta(&[CLOCK_DENIED])?,
-            false if !denied => set_meta(&self.db, CLOCK_DENIED, &[])?,
-            _ => {}
+        if !theirs.is_empty() {
+            let agree = theirs.iter().filter(|t| t.abs_diff(now) <= CLOCK_SETTLES);
+            let agree = 2 * agree.count() > theirs.len();
+            if agree && ahead {
+                self.trust(now)?;
+                return Ok(true);
+            }
+            let denied = meta(&self.db, CLOCK_DENIED)?.is_some();
+            if agree && denied {
+                self.forget_meta(&[CLOCK_DENIED])?;
+            } else if !agree && !denied {
+                set_meta(&self.db, CLOCK_DENIED, &[])?;
+            }
         }
-        Ok(agree && ahead)
+        self.has_settled(if ahead { CLOCK_DAYS } else { CLOCK_BACK_DAYS })
     }
 
     /// We are connected to another member.
     pub fn heard_someone(&mut self) -> Result<(), Error> {
-        let now = self.trusted()?;
+        let now = self.trusted_date()?;
         let last = meta_number(&self.db, HEARD)?;
         self.forget_meta(&[QUIET])?;
         if last.is_none_or(|last| now.abs_diff(last) >= HEARD_AGAIN) {
@@ -2408,22 +2436,7 @@ impl Engine {
     /// We have been on a relay for long enough to hear from someone, and did not. Days on which the app
     /// was closed say nothing.
     pub fn heard_nothing(&mut self) -> Result<(), Error> {
-        let now = self.now();
-        let (last, days) = self.quiet_days()?;
-        if days < QUIET_DAYS && (days == 0 || now.abs_diff(last) >= QUIET_AGAIN) {
-            let days = [now.to_le_bytes(), (days + 1).to_le_bytes()];
-            set_meta(&self.db, QUIET, &days.concat())?;
-        }
-        Ok(())
-    }
-
-    fn quiet_days(&self) -> Result<(u64, u64), Error> {
-        let saved = meta(&self.db, QUIET)?.unwrap_or_default();
-        let number = |at: usize| {
-            let bytes = saved.get(at..at + 8).and_then(|b| b.try_into().ok());
-            bytes.map_or(0, u64::from_le_bytes)
-        };
-        Ok((number(0), number(8)))
+        self.count_day(QUIET, QUIET_DAYS)
     }
 
     /// Whether we have not been connected to anyone for so long that we may have been removed, and
@@ -2435,10 +2448,10 @@ impl Engine {
         }
         let last = meta_number(&self.db, HEARD)?;
         let long = match last {
-            Some(last) => self.trusted()? >= last.saturating_add(NOBODY_FOR),
+            Some(last) => self.now() >= last.saturating_add(NOBODY_FOR),
             None => false,
         };
-        Ok(long && self.quiet_days()?.1 >= QUIET_DAYS)
+        Ok(long && self.days(QUIET)?.1 >= QUIET_DAYS)
     }
 
     pub fn identity(&self) -> &Identity {
@@ -4370,6 +4383,7 @@ impl Engine {
             }
         };
         let id = signed.header.id();
+        let size = payload.as_ref().map_or(0, Vec::len);
         let could_follow = self.cannot_follow().is_none();
         if let Some(p) = &payload {
             Payload::decode(p)?;
@@ -4379,6 +4393,13 @@ impl Engine {
         }
         if self.log.as_ref().is_some_and(|l| l.get(id).is_some()) {
             let Some(p) = &payload else { return Ok(false) };
+            if !self
+                .log
+                .as_ref()
+                .is_some_and(|l| l.has_room_for_half(id, size))
+            {
+                return Ok(false);
+            }
             let filled = self.db.execute(
                 "UPDATE steps SET payload = ?2 WHERE id = ?1 AND payload IS NULL",
                 params![id.0, p],
@@ -4388,7 +4409,7 @@ impl Engine {
             }
         } else {
             match &mut self.log {
-                Some(log) => match log.insert(signed, &self.check) {
+                Some(log) => match log.insert_sized(signed, size, &self.check) {
                     Ok(_) => {}
                     Err(InsertError::Ignored) => return Ok(false),
                     Err(InsertError::MissingParent(_)) => return Err(Error::OutOfOrder),
@@ -5631,33 +5652,20 @@ impl Engine {
     /// Deletes carried ciphertext and old keys after 7 days. Run at start and then hourly.
     pub fn expire(&mut self) -> Result<(), Error> {
         let now = self.now();
-        let seen = meta_number(&self.db, CLOCK_SEEN)?;
-        if seen.is_none_or(|seen| now.abs_diff(seen) > CLOCK_STEADY) {
-            self.forget_meta(&[CLOCK_AHEAD, CLOCK_BACK])?;
-        }
-        set_meta(&self.db, CLOCK_SEEN, &now.to_le_bytes())?;
         let was_ahead = self.clock_was_ahead(now)?;
         if was_ahead {
             self.start_the_week_now(now)?;
         }
         let is_ahead = self.trusted()? < now;
-        let noticed = meta_number(&self.db, CLOCK_AHEAD)?.filter(|noticed| *noticed <= now);
-        if was_ahead {
+        if was_ahead || is_ahead && self.has_settled(CLOCK_DAYS)? {
             self.trust(now)?;
         } else if !is_ahead {
             if now > meta_number(&self.db, LATEST)?.unwrap_or(0) {
                 set_meta(&self.db, LATEST, &now.to_le_bytes())?;
             }
-            self.forget_meta(&[CLOCK_AHEAD])?;
             if meta(&self.db, CLOCK_BACK)?.is_none() {
-                self.forget_meta(&[CLOCK_DENIED])?;
+                self.forget_meta(&[CLOCK_WAIT, CLOCK_DENIED])?;
             }
-        } else if let Some(noticed) = noticed {
-            if self.has_settled(noticed, now)? {
-                self.trust(now)?;
-            }
-        } else {
-            set_meta(&self.db, CLOCK_AHEAD, &now.to_le_bytes())?;
         }
         if meta(&self.db, HEARD)?.is_none() {
             self.heard_someone()?;
@@ -5725,19 +5733,19 @@ impl Engine {
         let removed = meta_number(&self.db, REMOVED)?.unwrap_or(0);
         let heard = meta_number(&self.db, HEARD)?.unwrap_or(0);
         let later = later || self.date()? > now || removed.max(heard) > now;
-        let noticed = meta_number(&self.db, CLOCK_BACK)?;
-        match noticed {
+        match meta(&self.db, CLOCK_BACK)? {
             Some(_) if !later => {
-                self.db
-                    .execute("DELETE FROM meta WHERE name = ?1", [CLOCK_BACK])?;
+                self.forget_meta(&[CLOCK_BACK, CLOCK_WAIT, CLOCK_DENIED])?;
                 Ok(false)
             }
-            Some(noticed) if noticed <= now => self.has_settled(noticed, now),
-            _ if later => {
-                set_meta(&self.db, CLOCK_BACK, &now.to_le_bytes())?;
-                Ok(false)
+            Some(_) => self.has_settled(CLOCK_BACK_DAYS),
+            None if later => {
+                // What was counted while it was ahead says nothing about this.
+                self.forget_meta(&[CLOCK_WAIT, CLOCK_DENIED])?;
+                set_meta(&self.db, CLOCK_BACK, &[])?;
+                self.has_settled(CLOCK_BACK_DAYS)
             }
-            _ => Ok(false),
+            None => Ok(false),
         }
     }
 

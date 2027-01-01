@@ -19,6 +19,7 @@ use tetherless_client::{
     Answered, Contact, Engine, Error, Event, ForMe, Item, PostId, engine::MAX_TEXT, show::mention,
     stats::Times,
 };
+use tetherless_core::log::MAX_LOST_EACH;
 use tetherless_core::{Change, ChannelId, Denied, Header, HeaderId, MemberId, SignedHeader};
 use tetherless_crypto::{
     Address, Group, Invite, Mls, Name, Newcomer, Payload, Rejoin, key_package,
@@ -1253,9 +1254,10 @@ fn a_failed_save_leaves_nothing_half_done() {
     assert_eq!(a.texts(), ["hello", "reply"]);
 }
 
-/// Old steps from someone who has been removed are ignored, so they cannot fill anyone's disk.
+/// A few old steps from someone who has been removed are kept, since they may say what became of a
+/// channel. The rest are ignored, so they cannot fill anyone's disk.
 #[test]
-fn old_dated_steps_from_a_removed_admin_are_ignored() {
+fn most_old_dated_steps_from_a_removed_admin_are_ignored() {
     let [mut a, b, _c, d] = four();
     let old = a.engine.log_tip().unwrap();
     let step = |n: u8| Item::Step {
@@ -1275,7 +1277,9 @@ fn old_dated_steps_from_a_removed_admin_are_ignored() {
     for n in 1..100 {
         a.engine.receive(step(n)).unwrap();
     }
-    assert!(a.engine.take_outbox().is_empty(), "not passed on either");
+    let passed_on = a.engine.take_outbox();
+    let passed_on = passed_on.iter().filter(|i| matches!(i, Item::Step { .. }));
+    assert_eq!(passed_on.count(), MAX_LOST_EACH - 1);
     let a = a.restart();
     assert!(a.engine.is_current() && !a.engine.is_member(b.id()));
 }
@@ -1469,10 +1473,9 @@ fn a_clock_that_was_ahead_does_not_keep_old_keys() {
         d.engine.receive(step).unwrap();
     }
     // Now the clock is put right. After a day we believe it.
-    for days in [0, 1, 9, 10] {
-        d.engine.clock_offset = days * DAY;
-        d.engine.expire().unwrap();
-    }
+    d.engine.clock_offset = 0;
+    tidy(&mut d);
+    days_pass(&mut d, 10);
     for post in late {
         d.engine.receive(post).unwrap();
     }
@@ -1685,13 +1688,9 @@ fn a_wrong_clock_does_not_keep_a_removed_persons_chat() {
     d.engine.clock_offset = DAY + 60;
     d.engine.expire().unwrap();
     d.engine.delete_when_due(true).unwrap();
-    d.engine.clock_offset = 7 * DAY;
-    d.engine.expire().unwrap();
-    d.engine.delete_when_due(true).unwrap();
+    days_pass(&mut d, 6);
     assert_eq!(d.texts(), ["before"]);
-    d.engine.clock_offset = 8 * DAY + 120;
-    d.engine.expire().unwrap();
-    d.engine.delete_when_due(true).unwrap();
+    days_pass(&mut d, 2);
     assert!(d.texts().is_empty() && is_empty(&d));
 }
 
@@ -5837,9 +5836,13 @@ fn an_update_puts_messages_in_the_right_channel() {
     let [mut a, mut b, ..] = four();
     a.say("one");
     let plans = a.engine.make_channel("plans").unwrap();
+    say_in(&mut a, plans, "zero");
     give(&a, &mut b);
+    let (zero, _) = said_in(&b, plans)[0];
     let before = b.engine.post_ids().unwrap();
-    say_in(&mut b, plans, "two");
+    b.engine
+        .answer(plans, "two", Some(zero), Instant::now())
+        .unwrap();
     let post = *b
         .engine
         .post_ids()
@@ -5866,15 +5869,20 @@ fn an_update_puts_messages_in_the_right_channel() {
         .chain_update(&plain[3..plain.len() - rest.len()])
         .finalize();
     db.execute(
-        "UPDATE messages SET partly = 1, channel = zeroblob(16), tag = ?1 WHERE text = 'two'",
+        "UPDATE messages SET partly = 1, more = NULL, channel = zeroblob(16), tag = ?1
+         WHERE text = 'two'",
         params![&old[..]],
     )
     .unwrap();
+    // An app from before this was noted.
+    db.execute("DELETE FROM real_channels", []).unwrap();
     drop(db);
     let a = a.restart();
     assert_eq!(a.texts(), ["one", "three"]);
     let two = a.engine.messages_in(plans).unwrap();
-    assert_eq!((two.len(), &*two[0].text, two[0].partly), (1, "two", false));
+    assert_eq!(words_in(&a, plans), ["zero", "two"]);
+    assert_eq!((two[1].partly, two[1].late), (false, false));
+    assert_eq!(two[1].for_me, Some(ForMe::Answers));
     assert!(a.engine.needs_update_for().unwrap().is_empty());
 }
 
@@ -7190,7 +7198,7 @@ fn a_clock_that_jumps_ahead_deletes_nothing() {
 /// The app was closed for weeks, so the clock is right.
 #[test]
 fn what_is_old_goes_once_the_clock_is_believed() {
-    for (agree, more) in [(true, 0), (false, 24), (false, 7 * 24)] {
+    for (agree, more) in [(true, 0), (false, 2), (false, 6)] {
         let ([mut a, _b, _c, mut d], plans, late) = with_things_to_lose();
         a.engine.clock_offset = 21 * DAY;
         tidy(&mut a);
@@ -7200,12 +7208,77 @@ fn what_is_old_goes_once_the_clock_is_believed() {
             // One of them has the wrong time.
             assert!(a.engine.compare_clocks(&[now + 60, now - 60, 5]).unwrap());
             assert!(!a.engine.compare_clocks(&[now]).unwrap(), "only once");
-        } else if more > 24 {
+        } else if more > 2 {
             a.engine.compare_clocks(&[now - 21 * DAY]).unwrap();
         }
-        days_pass(&mut a, more / 24);
+        days_pass(&mut a, more - u64::from(more > 0));
+        if more > 0 {
+            assert_eq!(a.engine.messages_in(plans).unwrap().len(), 1);
+            days_pass(&mut a, 1);
+        }
         tidy(&mut a);
         assert_eq!(what_is_left(&mut a, &mut d, plans, late), [false; 3]);
+    }
+}
+
+/// How the app is used: each start, then whatever it does once it has been online for 10 minutes. It may
+/// be closed before the next hourly cleaning.
+fn open_briefly(mut p: Peer, days: u64, theirs: impl Fn(u64) -> Vec<u64>) -> Peer {
+    let clock = p.engine.clock_offset;
+    p = p.restart();
+    p.engine.listening = false;
+    p.engine.clock_offset = clock + days * DAY;
+    tidy(&mut p);
+    let clocks = theirs(p.engine.now());
+    assert!(!p.engine.compare_clocks(&clocks).unwrap() || !clocks.is_empty());
+    p.engine.listening = true;
+    if p.engine.compare_clocks(&clocks).unwrap() {
+        tidy(&mut p);
+    }
+    if clocks.is_empty() {
+        p.engine.heard_nothing().unwrap();
+    }
+    p
+}
+
+/// Nobody is there to say what time it is, and for someone who was removed nobody ever will be.
+#[test]
+fn someone_who_opens_the_app_briefly_or_seldom_still_has_old_things_deleted() {
+    for days in [1, 2, 3, 7] {
+        let ([mut a, ..], plans, _) = with_things_to_lose();
+        let mut d = one_removed().into_iter().next_back().unwrap();
+        tidy(&mut d);
+        let mut told = None;
+        let times = 15 / days + 4;
+        for time in 1..=times {
+            a = open_briefly(a, days, |_| vec![]);
+            d = open_briefly(d, days, |_| vec![]);
+            if told.is_none() && a.engine.heard_nobody().unwrap() {
+                told = Some(time * days);
+            }
+        }
+        assert!(a.engine.messages_in(plans).unwrap().is_empty(), "{days}");
+        assert!(is_empty(&d), "{days}");
+        assert_eq!(told, Some((3 * days).max(7).next_multiple_of(days)));
+    }
+}
+
+/// The clock was a year ahead, and is right now. All friends agree, whenever the app is open.
+#[test]
+fn a_clock_that_was_put_right_is_believed_by_someone_who_opens_the_app_seldom() {
+    for days in [1, 2, 7] {
+        let ([mut a, ..], plans, _) = with_things_to_lose();
+        a.engine.clock_offset = 365 * DAY;
+        let now = a.engine.now();
+        a.engine.compare_clocks(&[now]).unwrap();
+        a.engine.expire().unwrap();
+        a.engine.restore_channel(plans).unwrap();
+        a.engine.delete_channel(plans).unwrap();
+        a.engine.clock_offset = 0;
+        for _ in 0..(8 / days + 4) {
+            a = open_briefly(a, days, |now| vec![now; 3]);
+        }
+        assert!(a.engine.messages_in(plans).unwrap().is_empty(), "{days}");
     }
 }
 
@@ -7344,6 +7417,14 @@ fn someone_who_hears_nobody_for_a_week_is_told_why_that_may_be() {
     d.engine.heard_someone().unwrap();
     d.engine.clock_offset = 8 * DAY;
     assert!(alone_for(&mut d, 9));
+    // Someone was there while it was far behind. That is not a year ago.
+    let quiet = d.engine.clock_offset;
+    d.engine.expire().unwrap();
+    d.engine.clock_offset = 0;
+    d.engine.heard_someone().unwrap();
+    d.engine.clock_offset = quiet;
+    assert!(!alone_for(&mut d, 4));
+    assert!(alone_for(&mut d, 4));
     // Once they know that they are out, that says it all.
     a.engine.remove(d.id()).unwrap();
     give_steps(&a, &mut d);
@@ -7456,24 +7537,59 @@ fn what_moves_is_new_only_if_it_was_and_still_says_whom_it_answers() {
     assert_eq!(three.for_me, Some(ForMe::Answers));
 }
 
-/// Carol deleted Bob's channel, and then the owner demotes both. By the log alone, neither ever
-/// happened, and what was deleted would come up again.
+/// Sending the two halves of a step apart does not get round the limit on its size.
 #[test]
-fn what_we_saw_deleted_does_not_come_up_in_the_first_channel() {
-    let [mut a, mut b, mut c, mut d] = four();
-    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
-    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
-    let plans = b.engine.make_channel("plans").unwrap();
-    b.engine.send_to(plans, "secret", Instant::now()).unwrap();
-    give(&b, &mut c);
-    c.engine.delete_channel(plans).unwrap();
-    a.engine.rename_channel(GENERAL, "hall").unwrap();
-    heal(&mut [&mut a, &mut b, &mut c, &mut d], 4000);
-    a.engine.set_admins(vec![]).unwrap();
-    for _ in 0..3 {
-        heal(&mut [&mut a, &mut b, &mut c, &mut d], 4000);
-        for p in [&a, &b, &c, &d] {
-            assert_eq!(p.texts(), [""; 0]);
+fn a_removed_admin_cannot_add_large_halves_to_old_steps() {
+    let [mut a, b, ..] = four();
+    let old = a.engine.log_tip().unwrap();
+    a.engine.remove(b.id()).unwrap();
+    for (size, kept) in [(1000, true), (600 * 1024, false)] {
+        // That many bytes, and no welcome.
+        let payload = postcard::to_allocvec(&(vec![0u8; size], 0u8)).unwrap();
+        let header = Header::child(old, b.id(), vec![], Payload::hash(&payload));
+        let signed = b.engine.identity().sign_header(header).unwrap().encode();
+        let step = |payload| Item::Step {
+            signed: signed.clone(),
+            payload,
+        };
+        a.engine.receive(step(None)).unwrap();
+        a.engine.take_outbox();
+        a.engine.receive(step(Some(payload))).unwrap();
+        assert_eq!(!a.engine.take_outbox().is_empty(), kept, "{size}");
+    }
+}
+
+/// Carol deleted Bob's channel just before the owner demotes both, and may have brought it back. Dave
+/// hears of the demotion first, and what was written in the channel before he hears what became of it.
+#[test]
+fn a_channel_deleted_by_someone_demoted_then_is_the_same_for_everyone() {
+    for (returns, shown) in [(false, vec![]), (true, vec!["secret"])] {
+        for late in [false, true] {
+            let [mut a, mut b, mut c, mut d] = four();
+            a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            let plans = b.engine.make_channel("plans").unwrap();
+            b.engine.send_to(plans, "secret", Instant::now()).unwrap();
+            give(&b, &mut c);
+            c.engine.delete_channel(plans).unwrap();
+            if returns {
+                if late {
+                    give_steps(&c, &mut d);
+                }
+                c.engine.restore_channel(plans).unwrap();
+            }
+            if late {
+                a.engine.rename_channel(GENERAL, "hall").unwrap();
+                give_steps(&c, &mut a);
+            }
+            a.engine.set_admins(vec![]).unwrap();
+            give_steps(&a, &mut d);
+            for _ in 0..3 {
+                heal(&mut [&mut a, &mut b, &mut c, &mut d], 4000);
+            }
+            for p in [&a, &b, &c, &d] {
+                assert_eq!(p.texts(), shown, "{returns} {late}");
+            }
         }
     }
 }
