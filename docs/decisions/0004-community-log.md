@@ -110,7 +110,7 @@ Steps about channels need version 2 of the header. An app from before that keeps
 - Repairs need someone on the winning version who is an admin and online.
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.
-- A channel made by an admin who is demoted at that same moment is not carried over. What was written in it is hidden, and deleted after 7 days or more. Nobody can bring it back in the app, though a copy of the text may still be in the profile until then.
+- A channel made by an admin who is demoted at that same moment is not carried over. What was written in it is shown in the first channel. Until 2027-01-01, it was hidden and then deleted.
 - While the owner is away, a bad admin can delete every channel but the first. Another admin or the owner can bring them back for 7 days. After that, the messages are gone.
 - An admin can use up their 2,000 steps by changing channels.
 

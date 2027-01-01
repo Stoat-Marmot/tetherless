@@ -36,7 +36,7 @@ Status: draft, version 0. Nothing here is stable.
 - A removed member is sent their own removal, and nothing after it. An app that needs an update to understand the removal goes on sending to them until then.
 
 ### Old keys
-- An epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed.
+- An epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed. If it was closed for over a day, it first [checks its clock](#clocks).
 - At most 30 past epochs are kept, however recent. Someone who missed more changes than that asks for older messages again.
 - If deleting keys fails, the app says so and tries again after a minute, then less often, up to an hour.
 
@@ -142,7 +142,8 @@ Everyone in the group can read and write in every text channel. All of them use 
 - Anyone can mute a channel for themselves. This is saved in the encrypted profile and nobody else is told.
 - A name has 1 to 32 characters. Ones that cannot be seen or that turn text around are not allowed, and neither are more than 3 marks on one letter. Every app must agree on that, so it goes by fixed lists. The app also asks for at least one letter or digit. Two channels cannot get the same name from one app, but two people can each make one at the same moment, and then both stay.
 - When a channel is deleted, it disappears for everyone. For 7 days, the owner or an admin can bring it back with its messages. After that, each app deletes them. An app that has not heard from the owner or an admin lately waits 14 days instead, in case the channel is back and it does not know yet. Each app counts from when it heard of the deletion, so one that was away may still have messages that others have deleted.
-- An app that hears of a message before its channel keeps it hidden until the channel comes, and also deletes it after that time. It keeps up to 50 such channels from each person and ignores more, since an altered app can make them up.
+- If an admin is demoted just as they make a channel, nobody keeps that channel. What was written in it is shown in the first channel instead, for everyone. If the channel is made after all, its messages go back to it. A channel that an altered app made up is treated the same.
+- A message in a channel that was deleted, and whose messages are gone, is kept hidden in case the channel comes back, and deleted after the same time. An app keeps up to 50 such channels from each person and ignores more.
 - Every change to a channel sends each member about 17 KB in a group of four, and more in a larger one. Making many in a row can slow the connection down for a minute or two.
 - Every change to a channel changes the group's keys, and apps keep the last 30 old ones. So if more than 30 channels are made in a row, a message that was still on its way comes only once its author's app is online and sends it again.
 - Someone who joins sees every channel, but only messages from then on.
@@ -175,10 +176,22 @@ Joining keys carry dates, but the app ignores them, so they never keep anyone ou
 
 If the clock goes back, it may be the clock that is wrong now. New items are dated by the latest time seen so far, and stored dates are corrected only after the clock has stayed back for a day.
 
+If the clock is more than a day past the latest time the app trusts, either the app was closed or the clock is wrong. Until the app knows which, nothing counts as older than it was at that trusted time, so nothing is deleted for its age. When two members connect, each app says what time its PC has. Then:
+
+| Of the members who are connected | The app believes its own clock |
+|---|---|
+| Most have the same time, give or take a day | At once |
+| Most have another time | After a week |
+| None are there | After a day |
+
+The same waiting times apply to a clock that went back. Nobody's clock is ever set from someone else's, and no internet time service is asked.
+
 ## How two members sync
 1. The dialler proves who they are, and says which version of the app they have. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
 2. They swap lists of steps and send what the other lacks, then do the same for encrypted messages.
 3. The connection stays open, and new items are passed on as they appear.
+
+If a later version connects in another way, the two apps cannot talk at all. The one that is refused shows who it could not reach, and that one of the two needs an update.
 
 - Anything of a kind that an app does not know is skipped, and the connection stays open. So is a message or the encrypted half of a step that is larger than it takes. Damaged data still ends it, and so does anything over 8 MiB or a step whose readable half is over 1 MiB.
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
@@ -197,7 +210,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - Apps keep a few earlier addresses of each member and try those too, up to four at a time, since someone who put back an old copy of their profile answers there.
 - The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then every 4 to 8 minutes, until they know, for at most 14 days. Someone who is not there sees nothing of that. Once a call is answered, the next is about an hour later, and there are at most 20 of those. Each tries their latest address and an earlier one.
 - Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way.
-- Someone who was never told still thinks that they are a member, and finds nobody. A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
+- Someone who was never told still thinks that they are a member, and finds nobody. Once their app has been without anyone for a week, and has been online for 10 minutes, it says that the others may be offline or that they may have been removed. A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
 ## Invites and contacts
 - An invite starts with its version, so an older app can say that it needs an update instead of calling it damaged.
@@ -270,7 +283,7 @@ There are no accounts: a person is their identity key. Each person chooses what 
 
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
-- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off.
+- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, the window opens and says so.
 - A notification names the channel, and clicking it opens that one. What comes in another channel than the one on the screen also counts as unseen.
 - If a message mentions or answers the person, the notification says so, and keeps saying it while more messages come. In a muted channel, only those messages have a notification and count on the taskbar.
 - At first they show who wrote and where, or how many messages there are if several are unread. A person can choose to show less, or the message too. An invite is never shown.

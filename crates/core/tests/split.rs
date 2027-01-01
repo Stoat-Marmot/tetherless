@@ -124,6 +124,7 @@ impl World {
         let other = self.heard_backwards();
         assert_eq!(other.winning_path(), self.log.winning_path());
         assert_eq!(other.carry_over(), self.log.carry_over());
+        assert_eq!(other.real_channels(), self.log.real_channels());
     }
 }
 
@@ -703,6 +704,7 @@ proptest! {
         prop_assert_eq!(other.winning_path(), w.log.winning_path());
         prop_assert_eq!(other.roster(), w.log.roster());
         prop_assert_eq!(other.carry_over(), w.log.carry_over());
+        prop_assert_eq!(other.real_channels(), w.log.real_channels());
 
         let roster = w.log.roster();
         prop_assert!(roster.members().contains(&roster.owner()));
@@ -1230,10 +1232,39 @@ fn a_channel_that_the_owner_deleted_or_kept_stays_so() {
 fn changes_to_channels_by_a_demoted_admin_are_not_kept() {
     let (mut w, base) = World::new();
     w.by(1, base, vec![set(1, "theirs")]).unwrap();
-    w.by(OWNER, base, vec![Change::SetAdmins(vec![id(2)])])
+    assert!(w.log.real_channels().contains(&channel(1)));
+    let demoted = w
+        .by(OWNER, base, vec![Change::SetAdmins(vec![id(2)])])
         .unwrap();
     assert_eq!(w.log.carry_over().channels, []);
+    assert_eq!(*w.log.real_channels(), [ChannelId::GENERAL].into());
     w.assert_order_does_not_matter();
+    // An admin again, so it is made again.
+    let back = vec![Change::SetAdmins(vec![id(1), id(2)])];
+    let back = w.by(OWNER, demoted, back).unwrap();
+    assert_eq!(w.log.carry_over().channels, [set(1, "theirs")]);
+    assert!(w.log.real_channels().contains(&channel(1)));
+    w.by(OWNER, back, vec![set(1, "theirs")]).unwrap();
+    assert!(w.log.real_channels().contains(&channel(1)));
+}
+
+/// What was written in one that is not real is shown elsewhere. Not if it was deleted on purpose.
+#[test]
+fn a_channel_is_real_if_it_was_ever_there_for_everyone() {
+    let (mut w, base) = World::new();
+    let base = w.by(OWNER, base, vec![set(1, "a")]).unwrap();
+    let theirs = vec![set(0, "lobby"), set(1, "b"), set(2, "c"), set(3, "d")];
+    let theirs = w.by(1, base, theirs).unwrap();
+    w.by(2, theirs, vec![Change::DeleteChannel(channel(3))])
+        .unwrap();
+    let demoted = vec![Change::SetAdmins(vec![id(2)])];
+    let demoted = w.by(OWNER, base, demoted).unwrap();
+    let real = [0, 1, 3].map(channel).into();
+    assert_eq!(*w.log.real_channels(), real);
+    w.assert_order_does_not_matter();
+    w.by(OWNER, demoted, vec![Change::DeleteChannel(channel(1))])
+        .unwrap();
+    assert_eq!(*w.log.real_channels(), real);
 }
 
 /// Two admins each filled the group with channels. There is only room for some of the lost ones, and
@@ -1250,6 +1281,7 @@ fn lost_channels_are_kept_only_while_there_is_room() {
     let won = w.by(1, base, make(1, 45)).unwrap();
     let again = w.log.carry_over().channels.clone();
     assert_eq!(again.len(), MAX_CHANNELS - 46);
+    assert_eq!(w.log.real_channels().len(), MAX_CHANNELS);
     w.by(1, won, again).unwrap();
     assert_eq!(w.log.roster().channels().len(), MAX_CHANNELS);
     assert_eq!(w.log.carry_over().channels, []);

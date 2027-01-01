@@ -53,6 +53,7 @@ struct Node {
 struct Outcome {
     path: Vec<HeaderId>,
     carry_over: CarryOver,
+    real_channels: BTreeSet<ChannelId>,
     beyond_us: Vec<Beyond>,
 }
 
@@ -720,10 +721,12 @@ impl Log {
         self.outcome.get_or_init(|| {
             let path = self.find_path();
             let carry_over = self.find_carry_over(&path);
+            let real_channels = self.find_real_channels(&path, &carry_over);
             let beyond_us = self.find_beyond(&path);
             Outcome {
                 path,
                 carry_over,
+                real_channels,
                 beyond_us,
             }
         })
@@ -760,6 +763,40 @@ impl Log {
     /// version to have honest admins act for them.
     pub fn carry_over(&self) -> &CarryOver {
         &self.outcome().carry_over
+    }
+
+    /// Every channel that the winning version has or had, those that are about to be made again, and
+    /// those that were deleted on a losing version by someone who still may. Any other was only made on
+    /// a losing version, by someone without authority or when there was no room, and will not be back.
+    ///
+    /// Devices agree on this, as on `carry_over`. Some never hear of the others, see `insert`.
+    pub fn real_channels(&self) -> &BTreeSet<ChannelId> {
+        &self.outcome().real_channels
+    }
+
+    fn find_real_channels(&self, path: &[HeaderId], again: &CarryOver) -> BTreeSet<ChannelId> {
+        let winning: BTreeSet<_> = path.iter().copied().collect();
+        let roster = &self.nodes[path.last().unwrap_or(&self.first)].roster;
+        let mut real = BTreeSet::from([ChannelId::GENERAL]);
+        real.extend(again.channels.iter().filter_map(Change::channel));
+        for id in path {
+            let node = &self.nodes[id];
+            let changes = &node.signed.header.changes;
+            real.extend(changes.iter().filter_map(Change::channel));
+            for child in node.children.iter().filter(|c| !winning.contains(c)) {
+                for (_, node) in self.subtree(*child) {
+                    if roster.rank(node.signed.header.author) == Rank::NONE {
+                        continue;
+                    }
+                    for change in &node.signed.header.changes {
+                        if let Change::DeleteChannel(id) = change {
+                            real.insert(*id);
+                        }
+                    }
+                }
+            }
+        }
+        real
     }
 
     fn find_carry_over(&self, path: &[HeaderId]) -> CarryOver {

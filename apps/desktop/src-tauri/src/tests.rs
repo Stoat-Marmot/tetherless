@@ -18,7 +18,7 @@ use tetherless_client::{
 };
 use tetherless_core::{ChannelId, Header};
 use tetherless_crypto::{Invite, Payload};
-use tetherless_net::Relays;
+use tetherless_net::{Net, Relays};
 use tokio::{
     sync::Notify,
     time::{sleep, timeout},
@@ -1685,6 +1685,58 @@ async fn one_change_to_the_settings_does_not_undo_another() {
     );
     let saved = app.with(Settings::load).await.unwrap();
     assert_eq!(saved, both);
+}
+
+/// The menu by the clock has closed by then, so the window has to say it.
+#[tokio::test(flavor = "multi_thread")]
+async fn notifications_that_cannot_be_turned_off_say_so() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let app = app(open(&dir, &relays).await);
+    app.switch().await.unwrap();
+    assert!(!app.notices.settings().on);
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON meta WHEN new.name = 'settings'
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .unwrap();
+    let why = app.switch().await.unwrap_err();
+    assert!(
+        why.starts_with("Notifications could not be turned on: This could not be saved."),
+        "{why}"
+    );
+    assert!(!app.notices.settings().on, "as it was");
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    app.switch().await.unwrap();
+    assert!(app.notices.settings().on);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_says_who_needs_an_update_to_connect() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (a, b) = (open(&at_a, &relays).await, open(&at_b, &relays).await);
+    a.with(|e| e.create_community()).unwrap();
+    until("on a relay", || a.on_relay() && b.on_relay()).await;
+    let invite = a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite).await.unwrap();
+    until("connected", || a.connected().len() == 1).await;
+    assert!(home(&a).unwrap().notices.is_empty());
+    let (id, secret) = b.with(|e| (e.me(), e.endpoint_secret().unwrap()));
+    a.with(|e| e.set_name(id, "Bob")).unwrap();
+    b.stop().await;
+    let other = Net::start_other_version(secret, Relays::Test(relays));
+    let other = other.await.unwrap();
+    let answer = tokio::spawn(async move {
+        while let Some(call) = other.accept().await {
+            let _ = call.finish().await;
+        }
+    });
+    let says = "You and Bob have versions of Tetherless that cannot connect. One of you needs to \
+                update.";
+    until("says so", || home(&a).unwrap().notices == [says]).await;
+    answer.abort();
 }
 
 /// Stands in for Windows.

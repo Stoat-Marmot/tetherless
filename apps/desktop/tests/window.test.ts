@@ -1086,6 +1086,22 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until('app.ended === "quit"');
   });
 
+  page("a choice in the menu by the clock that fails is said at the chat", {}, async (p) => {
+    await p.until("app.using === FIRST");
+    await p.press("Settings");
+    await p.until(`!!document.querySelector(".chat.behind")`);
+    const why = "Notifications could not be turned off: This could not be saved.";
+    // Trying again does not say it twice.
+    for (let n = 0; n < 2; n++) {
+      await p.get("app.fire('shown')");
+      await p.get(`app.fire("unswitched", ${JSON.stringify(why)})`);
+    }
+    await p.until(`document.querySelector(".chat:not(.behind) .notice[role=status] p")?.innerText === ${JSON.stringify(why)}`);
+    assert.equal(await p.get(`document.querySelectorAll(".notice[role=status] p").length`), 1);
+    await p.press("OK");
+    await p.until(`!document.querySelector(".notice[role=status]")`);
+  });
+
   const WHY = `document.querySelector("#why")?.innerText`;
   const TITLE = `document.querySelector("dialog h1, .start h1")?.innerText`;
   const field = (n: number) => `document.querySelectorAll(".field input")[${n}]`;

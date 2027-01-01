@@ -518,3 +518,42 @@ async fn a_change_from_a_newer_app_reaches_friends_and_newcomers() {
     assert!(matches!(answer, Err(Error::NeedsUpdate)), "{answer:?}");
     assert_eq!(alice.with(|e| e.unused_invites()).unwrap().len(), 1);
 }
+
+/// Bob's app has an update that connects in another way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_friend_with_another_version_does_not_just_look_offline() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (dir, bob) = all.pop().unwrap();
+    let alice = &all[0].1;
+    let (id, secret) = bob.with(|e| (e.me(), e.endpoint_secret().unwrap()));
+    assert!(alice.cannot_connect().is_empty());
+    let mut events = alice.events();
+    bob.stop().await;
+    let newer = Net::start_other_version(secret, Relays::Test(relays.clone()));
+    let newer = newer.await.unwrap();
+    let answers = newer.clone();
+    let answering = tokio::spawn(async move {
+        while let Some(call) = answers.accept().await {
+            let _ = call.finish().await;
+        }
+    });
+    until("says so", || alice.cannot_connect() == [id].into()).await;
+    let said = std::iter::from_fn(|| events.try_recv().ok());
+    assert_eq!(said.filter(|e| *e == Event::CannotConnect(id)).count(), 1);
+
+    // An invite from them says it too.
+    let (_new_dir, new) = start(&relays).await;
+    let mut invite = alice.with(|e| e.create_invite()).unwrap();
+    invite.relay_only_endpoint = newer.id();
+    assert!(matches!(new.join(&invite).await, Err(Error::NeedsUpdate)));
+
+    // Once both have the same version, it is over.
+    answering.abort();
+    newer.close().await;
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let engine = Engine::open_without_waiting(dir.path(), None, marks).unwrap();
+    let _bob = Node::start(engine, Relays::Test(relays)).await.unwrap();
+    until("connected again", || alice.connected().len() == 1).await;
+    assert!(alice.cannot_connect().is_empty());
+}

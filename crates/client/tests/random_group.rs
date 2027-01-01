@@ -1461,6 +1461,15 @@ impl World {
             let engine = p.engine.as_ref().unwrap();
             let deleted = engine.deleted_channels().unwrap();
             let live = |id| engine.channels().iter().any(|c| c.id == id);
+            // What was written in a channel that is not there, and that nobody deleted, is elsewhere.
+            for id in engine.every_channel().unwrap() {
+                let known = live(id) || deleted.iter().any(|c| c.id == id);
+                let empty = engine.messages_in(id).unwrap().is_empty();
+                assert!(
+                    known || empty,
+                    "what was written in a lost channel is hidden"
+                );
+            }
             assert!(deleted.iter().all(|c| !live(c.id)), "both there and gone");
         }
         for (id, by) in &self.made {

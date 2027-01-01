@@ -30,6 +30,7 @@ const HELP: &str = "\
 Anything else is sent to the first channel. WHO is a nickname or the start of an ID.";
 
 const ONLINE: &str = "Connected to a relay.";
+const HEARD_NOBODY: &str = "Nobody in the community has answered for over a week. They may just be offline, or you may have been removed. If you were, you need a new invite to come back.";
 const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
 
 /// Runs until `/quit` or the input ends.
@@ -142,6 +143,11 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         )),
         Event::NeedsUpdate(who) => Some(needs_update(engine, *who)),
         Event::CannotFollow(who) => Some(cannot_follow(engine, *who)),
+        Event::CannotConnect(who) => Some(format!(
+            "You and {} have versions of Tetherless that cannot connect. One of you needs to update.",
+            label(engine, *who)
+        )),
+        Event::HeardNobody => Some(HEARD_NOBODY.into()),
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
         Event::Removed => Some(

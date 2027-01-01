@@ -77,15 +77,44 @@ pub const APP_VERSION: u32 = 1;
 
 impl About {
     const VERSION: u8 = 0;
+    /// The time on their PC. See `Engine::compare_clocks`.
+    const CLOCK: u8 = 1;
 
-    fn us() -> Self {
+    fn us(clock: u64) -> Self {
         let version = APP_VERSION.to_le_bytes().to_vec();
-        Self(vec![(Self::VERSION, version)])
+        let clock = clock.to_le_bytes().to_vec();
+        Self(vec![(Self::VERSION, version), (Self::CLOCK, clock)])
+    }
+
+    fn get<const N: usize>(&self, what: u8) -> Option<[u8; N]> {
+        let (_, bytes) = self.0.iter().find(|(is, _)| *is == what)?;
+        bytes.as_slice().try_into().ok()
     }
 
     fn version(&self) -> Option<u32> {
-        let (_, bytes) = self.0.iter().find(|(what, _)| *what == Self::VERSION)?;
-        Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+        self.get(Self::VERSION).map(u32::from_le_bytes)
+    }
+
+    fn clock(&self) -> Option<Clock> {
+        let time = self.get(Self::CLOCK).map(u64::from_le_bytes)?;
+        Some(Clock {
+            time,
+            at: Instant::now(),
+        })
+    }
+}
+
+/// What someone's clock said at one moment.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    time: u64,
+    at: Instant,
+}
+
+impl Clock {
+    /// What it says by now.
+    fn now(&self) -> u64 {
+        self.time.saturating_add(self.at.elapsed().as_secs())
     }
 }
 
@@ -197,6 +226,7 @@ struct Peer {
     monitor: Option<Monitor>,
     /// Which version of the app they have.
     version: Option<u32>,
+    clock: Option<Clock>,
 }
 
 impl Peer {
@@ -215,6 +245,7 @@ impl Peer {
             since: Instant::now(),
             monitor: None,
             version: None,
+            clock: None,
         }
     }
 
@@ -284,6 +315,9 @@ struct Inner {
     next: AtomicUsize,
     started: Instant,
     cannot_clean: AtomicBool,
+    /// Those whose app connects in another way than ours, since we last tried.
+    other_version: Mutex<BTreeSet<MemberId>>,
+    heard_nobody: AtomicBool,
 }
 
 /// A running client. Dropping it stops everything.
@@ -323,6 +357,8 @@ impl Node {
             next: AtomicUsize::new(0),
             started: Instant::now(),
             cannot_clean: AtomicBool::new(false),
+            other_version: Mutex::default(),
+            heard_nobody: AtomicBool::new(false),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(keep_addresses(inner.clone(), net));
@@ -368,6 +404,7 @@ impl Node {
             .await
             .map_err(|e| match e {
                 tetherless_net::Error::Closed => Error::NoAnswer,
+                tetherless_net::Error::OtherVersion => Error::NeedsUpdate,
                 other => other.into(),
             })?;
         self.with(|e| e.save_contact(&contact))?;
@@ -416,6 +453,20 @@ impl Node {
     /// Whether `Event::CleanupFailed` still holds.
     pub fn cannot_clean(&self) -> bool {
         self.inner.cannot_clean.load(Ordering::Relaxed)
+    }
+
+    /// Members we cannot connect to until one of us has an update.
+    pub fn cannot_connect(&self) -> BTreeSet<MemberId> {
+        let mut found = lock(&self.inner.other_version).clone();
+        found.retain(|id| !self.connected().contains(id));
+        let engine = lock_engine(&self.inner.engine);
+        found.retain(|id| engine.is_member(*id));
+        found
+    }
+
+    /// Whether nobody in the group has answered for so long that we may have been removed.
+    pub fn heard_nobody(&self) -> bool {
+        self.inner.heard_nobody.load(Ordering::Relaxed)
     }
 
     pub fn connected(&self) -> BTreeSet<MemberId> {
@@ -514,7 +565,7 @@ impl Inner {
                 .identity()
                 .prove_connection(Side::Dialler, &link.channel)?,
             invite,
-            about: About::us(),
+            about: About::us(engine.now()),
         })
     }
 
@@ -546,12 +597,13 @@ impl Inner {
             .prove_connection(Side::Listener, &link.channel)?;
         let ready = Frame::Ready {
             proof,
-            about: About::us(),
+            about: About::us(engine.now()),
         };
         let greeted = Greeted {
             member,
             invited,
             version: about.version(),
+            clock: about.clock(),
         };
         Ok((greeted, ready))
     }
@@ -563,6 +615,7 @@ struct Greeted {
     /// They have an invite of ours that works.
     invited: bool,
     version: Option<u32>,
+    clock: Option<Clock>,
 }
 
 /// Only the item that arrived is left out for whoever sent it. There may be others waiting, such as
@@ -716,7 +769,7 @@ async fn tell_removed(inner: Arc<Inner>) {
         let knock = async {
             let net = Net::start(random_secret()?, inner.relays.clone()).await?;
             let work = async {
-                let Some(link) = connect_any(&net, &addresses).await else {
+                let Ok(link) = connect_any(&net, &addresses).await else {
                     return Ok(());
                 };
                 lock_engine(&inner.engine).reached(member)?;
@@ -842,13 +895,14 @@ async fn dialled(
                 .write(&encode(&Frame::Join { secret, package }))
                 .await?;
         }
-        Ok(about.version())
+        Ok((about.version(), about.clock()))
     };
-    if let Ok(Ok(version)) = timeout(HANDSHAKE_WAIT, greeting).await {
+    if let Ok(Ok((version, clock))) = timeout(HANDSHAKE_WAIT, greeting).await {
         let who = Greeted {
             member: expected,
             invited: false,
             version,
+            clock,
         };
         run_link(inner, link, who).await;
     }
@@ -883,11 +937,13 @@ async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
         member,
         invited,
         version,
+        clock,
     } = who;
     let (queue, outgoing) = mpsc::unbounded_channel();
     let peer = Peer {
         monitor: Some(link.monitor),
         version,
+        clock,
         ..Peer::new(member, queue)
     };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
@@ -1140,19 +1196,23 @@ fn stored(
     Ok(())
 }
 
-/// Connects to whichever of someone's addresses answers first.
-async fn connect_any(net: &Net, addresses: &[Contact]) -> Option<Link> {
+/// Connects to whichever of someone's addresses answers first. If none of them do, says whether that
+/// is because their app is another version.
+async fn connect_any(net: &Net, addresses: &[Contact]) -> Result<Link, tetherless_net::Error> {
     let mut calls = JoinSet::new();
     for at in addresses {
         let (net, at) = (net.clone(), at.clone());
-        calls.spawn(async move { net.connect(&at.endpoint, &at.relay).await.ok() });
+        calls.spawn(async move { net.connect(&at.endpoint, &at.relay).await });
     }
+    let mut why = tetherless_net::Error::Closed;
     while let Some(call) = calls.join_next().await {
-        if let Ok(Some(link)) = call {
-            return Some(link);
+        match call {
+            Ok(Ok(link)) => return Ok(link),
+            Ok(Err(e @ tetherless_net::Error::OtherVersion)) => why = e,
+            _ => {}
         }
     }
-    None
+    Err(why)
 }
 
 /// Keeps trying to reach every member we are not connected to.
@@ -1196,14 +1256,25 @@ async fn dial_loop(inner: Arc<Inner>) {
             running.spawn(async move {
                 let link = connect_any(&net, &addresses).await;
                 lock(&dialling).remove(&member);
-                if let Some(link) = link {
-                    dialled(inner, link, member, None).await;
+                match link {
+                    Ok(link) => {
+                        lock(&inner.other_version).remove(&member);
+                        dialled(inner, link, member, None).await;
+                    }
+                    Err(tetherless_net::Error::OtherVersion) => {
+                        if lock(&inner.other_version).insert(member) {
+                            let _ = inner.events.send(Event::CannotConnect(member));
+                        }
+                    }
+                    // They may be offline, which says nothing about their version.
+                    Err(_) => {}
                 }
             });
         }
         // Someone who was reachable gets a quick retry if they drop off.
         for member in connected {
             retry.remove(&member);
+            lock(&inner.other_version).remove(&member);
         }
     }
 }
@@ -1276,6 +1347,42 @@ impl CatchUp {
         let awake = self.looked?.duration_since(self.awake_since?);
         (awake >= UNHEARD_WAIT).then_some(false)
     }
+
+    /// Whether we have been on a relay for so long that anyone who is there would have answered.
+    fn would_have_heard(&self) -> bool {
+        let online = self.looked.zip(self.online_since);
+        online.is_some_and(|(now, since)| now.duration_since(since) >= UNHEARD_WAIT)
+    }
+}
+
+/// Notes that we are connected to another member, or whether that was too long ago. Returns whether we
+/// may have been removed.
+fn note_heard(engine: &mut Engine, links: &Links, catch_up: &CatchUp) -> bool {
+    let me = engine.me();
+    let is_other = |p: &Peer| p.member != me && engine.is_member(p.member);
+    if links.values().any(is_other) {
+        // If it cannot be saved, it tries again in a second.
+        let _ = engine.heard_someone();
+        return false;
+    }
+    catch_up.would_have_heard() && engine.heard_nobody().unwrap_or(false)
+}
+
+/// What the clocks of the members we are connected to say now, one for each.
+fn clocks(engine: &Engine, links: &Links) -> Vec<u64> {
+    let me = engine.me();
+    let mut newest: BTreeMap<MemberId, Clock> = BTreeMap::new();
+    for peer in links.values() {
+        let Some(clock) = peer.clock else { continue };
+        if peer.member == me || !engine.is_member(peer.member) {
+            continue;
+        }
+        let known = newest.entry(peer.member).or_insert(clock);
+        if clock.at > known.at {
+            *known = clock;
+        }
+    }
+    newest.values().map(Clock::now).collect()
 }
 
 /// Admits people, repairs splits, and deletes old data.
@@ -1370,6 +1477,16 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                 }
                 // If this fails, it tries again next time.
                 let _ = engine.catch_up();
+                let links = lock(&inner.links);
+                let clocks = clocks(&engine, &links);
+                if engine.compare_clocks(&clocks).unwrap_or(false) {
+                    cleaning.soon();
+                }
+                let nobody = note_heard(&mut engine, &links, &catch_up);
+                if nobody && !inner.heard_nobody.swap(nobody, Ordering::Relaxed) {
+                    let _ = inner.events.send(Event::HeardNobody);
+                }
+                inner.heard_nobody.store(nobody, Ordering::Relaxed);
             }
             let now = inner.started.elapsed().as_secs();
             cleaning.run(now, heard, &inner.engine, &inner.events);
@@ -1393,6 +1510,13 @@ impl Cleaning {
         Self {
             next: if clean { CLEAN_EVERY } else { 0 },
             wait: CLEAN_AGAIN,
+        }
+    }
+
+    /// Something may be due now that was not before.
+    fn soon(&mut self) {
+        if !self.is_failing() {
+            self.next = 0;
         }
     }
 
@@ -1737,6 +1861,61 @@ mod tests {
         a.set_admins(vec![c.me()]).unwrap();
         assert_eq!(heard(a, &[b.me()]), None);
         assert_eq!(heard(a, &[c.me()]), Some(true));
+    }
+
+    /// With a clock that jumped ahead, and after a week without the others.
+    #[test]
+    fn only_members_count_as_company_and_for_the_time() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [mut a, mut b] = dirs.each_ref().map(|dir| {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+            let relay = "https://relay.example/".into();
+            engine.set_address([1; 32], relay).unwrap();
+            engine
+        });
+        a.create_community().unwrap();
+        let invite = a.create_invite().unwrap();
+        let package = b.start_join(&invite).unwrap();
+        let asked = a.check_join(b.me(), &invite.secret, &package);
+        a.admit(vec![asked.unwrap()]).unwrap();
+        a.expire().unwrap();
+
+        let start = Instant::now();
+        let with = |member, time| Peer {
+            clock: Some(Clock { time, at: start }),
+            ..Peer::new(member, mpsc::unbounded_channel().0)
+        };
+        let mut links = Links::from([(1, with(MemberId([9; 32]), 5)), (2, with(a.me(), 6))]);
+        assert!(clocks(&a, &links).is_empty());
+        let about = About::us(1234);
+        assert_eq!(about.version(), Some(APP_VERSION));
+        let said = about.clock().unwrap();
+        assert!(said.now() - 1234 < 60);
+        let later = Peer {
+            clock: Some(said),
+            ..with(b.me(), 0)
+        };
+        links.insert(3, with(b.me(), 7));
+        links.insert(4, later);
+        let now = clocks(&a, &links);
+        assert!(now.len() == 1 && now[0] >= 1234, "the newest of theirs");
+
+        let online = |seconds| CatchUp {
+            online_since: Some(start),
+            looked: Some(start + Duration::from_secs(seconds)),
+            ..Default::default()
+        };
+        a.clock_offset = 8 * 24 * 60 * 60;
+        assert!(!note_heard(&mut a, &links, &online(700)));
+        // That was saved, so the week starts again.
+        links.remove(&3);
+        links.remove(&4);
+        assert!(!note_heard(&mut a, &links, &online(700)));
+        a.clock_offset *= 2;
+        assert!(!note_heard(&mut a, &links, &online(500)), "just started");
+        assert!(note_heard(&mut a, &links, &online(700)));
+        assert!(!note_heard(&mut a, &links, &CatchUp::default()), "offline");
     }
 
     /// They may have been let back in while the app was closed or the PC asleep.

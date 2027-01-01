@@ -3,7 +3,7 @@
 //! Devices with the same messages must show them in the same order, whatever order they arrived in.
 //! So a message's place depends only on the messages themselves, and never on when or how they came.
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -463,6 +463,50 @@ pub fn take_out(db: &Connection, tag: Tag) -> rusqlite::Result<Option<u64>> {
     let below = followers(db, channel, tag)?.into_iter().collect();
     place_again(db, channel, below, &mut BTreeMap::new())?;
     Ok(Some(arrived as u64))
+}
+
+/// Moves a message that we have to another channel, where only the messages there count for its place.
+/// It keeps its number.
+pub fn move_to(db: &Connection, tag: Tag, channel: ChannelId) -> rusqlite::Result<()> {
+    let find = "SELECT author, id, sent, seen, text, arrived, seq, held, late, partly, more, for_me
+                FROM messages WHERE tag = ?1";
+    let found = db
+        .prepare_cached(find)?
+        .query_row([tag.0], |r| {
+            let message = Text {
+                id: r.get(1)?,
+                sent: r.get::<_, i64>(2)? as u64,
+                seen: r.get::<_, Option<i64>>(3)?.map(|seen| seen as u64),
+                after: Vec::new(),
+                text: r.get(4)?,
+            };
+            let rest: [Value; 6] = [
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+            ];
+            Ok((MemberId(r.get(0)?), message, r.get::<_, i64>(5)?, rest))
+        })
+        .optional()?;
+    let Some((author, mut message, arrived, [number, held, late, partly, more, for_me])) = found
+    else {
+        return Ok(());
+    };
+    message.after = db
+        .prepare_cached("SELECT before FROM follows WHERE tag = ?1")?
+        .query_map([tag.0], |r| r.get(0).map(Tag))?
+        .collect::<Result<_, _>>()?;
+    take_out(db, tag)?;
+    add(db, channel, author, &message, tag, arrived as u64)?;
+    db.prepare_cached(
+        "UPDATE messages SET seq = ?2, held = ?3, late = ?4, partly = ?5, more = ?6, for_me = ?7
+         WHERE tag = ?1",
+    )?
+    .execute(params![tag.0, number, held, late, partly, more, for_me])?;
+    Ok(())
 }
 
 /// Part of the chat: where it starts and how long it is.

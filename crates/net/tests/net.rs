@@ -115,3 +115,35 @@ async fn strangers_relays_are_never_contacted() {
     let visit = tokio::time::timeout(std::time::Duration::from_secs(2), trap.accept()).await;
     assert!(visit.is_err(), "nothing connected to it");
 }
+
+/// Otherwise it looks as if they were offline.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_connects_in_another_way_is_not_taken_for_offline() {
+    let (map, _, _relay) = run_relay_server().await.unwrap();
+    let start = |n| Net::start([n; 32], Relays::Test(map.clone()));
+    let (ours, same) = (start(1).await.unwrap(), start(2).await.unwrap());
+    let other = Net::start_other_version([3; 32], Relays::Test(map.clone()));
+    let other = other.await.unwrap();
+    for (from, to, differs) in [
+        (&ours, &other, true),
+        (&other, &ours, true),
+        (&ours, &same, false),
+    ] {
+        let (id, url) = to.address(None).await;
+        let answer = async { to.accept().await.unwrap().finish().await };
+        let (link, _) = tokio::join!(
+            async {
+                let mut link = from.connect(&id, &url).await?;
+                let _ = link.writer.write(b"first").await;
+                Ok::<_, Error>(link)
+            },
+            answer
+        );
+        assert_eq!(matches!(link, Err(Error::OtherVersion)), differs);
+        assert_eq!(link.is_ok(), !differs);
+    }
+    // Nobody is there at all.
+    let (id, url) = same.address(None).await;
+    same.close().await;
+    assert!(matches!(ours.connect(&id, &url).await, Err(Error::Closed)));
+}

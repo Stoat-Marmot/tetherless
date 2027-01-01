@@ -355,3 +355,10 @@ Fix it, add a test, and add a line here.
 | After choosing a name or saying not now, what someone typed went nowhere | Try it with only the keyboard |
 | Back did not stop someone from joining while their name was being saved | Two things at once |
 | After a refused answer in a pop-up, what someone typed went nowhere | Try it with only the keyboard |
+| A clock that jumped far ahead deleted undelivered messages, old keys, deleted channels and a removed person's chat at once | Has the wrong time |
+| A clock that jumped far ahead also stopped the app from telling someone that they were removed | Has the wrong time |
+| Two apps that connect in different ways each looked offline to the other, and nobody was told why | Is from a newer version |
+| Someone who was removed and not reached within 14 days never heard why nobody answered | Arrives late |
+| What was written in a channel was hidden and then deleted if the admin who made it was demoted at that moment | Two things at once |
+| The first fix for that looked at the demoted admin's steps, but whoever hears of the demotion first never keeps those | Arrives late |
+| Turning notifications on or off by the clock said nothing if it could not be saved | Fails quietly |
