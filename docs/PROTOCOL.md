@@ -222,7 +222,7 @@ If the clock goes back, it may be the clock that is wrong now. New items are dat
 - 7 to 14 days after an app learns that its person was removed, it deletes the messages, members, contacts and keys of that group. It keeps the identity, the settings, and the counts that stop a key from being used twice. If they are let back in before that, or the removal is undone, nothing is deleted. It waits so that a removal by mistake, or by a bad admin, does not cost anyone their history.
 - The app has to be running for that. It first hears from someone still in the group, in case they were let back in while it was closed or the PC was asleep. If it hears from nobody for 10 minutes, or only a newer version can read what happened, it waits until 14 days have passed. That is usual, since they no longer know where anyone is.
 - If a removal is undone only after that, the others see them as a member, but their app no longer knows the group. Any invite to it, even a used one, lets their app hear that they are a member. It then asks to be added back, which an admin's app does by itself.
-- Someone who comes back after the deletion is like a new member. Their app does not ask for what was sent before that.
+- Someone who comes back after the deletion is like a new member. Their app does not ask for what was sent before that. They can still get a message again that they had deleted, if it was written on the losing side of a split and its author sends it again once they are back, since that goes to everyone in the group.
 
 ### Noticing an old copy
 Message keys must never be used twice, which an old copy of a profile could do.
