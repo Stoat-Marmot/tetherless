@@ -1476,12 +1476,14 @@ describe("the window", { concurrency: 4 }, () => {
   });
 
   page("a name that is refused can be changed at once", { my_name: null, fail: ["set_my_name"] }, async (p) => {
-    await p.size(700, 900);
     const box = (words: string) =>
       p.get<{ left: number; top: number }>(
         `(({ left, top }) => ({ left, top }))([...document.querySelectorAll(".unnamed button")].find((b) => b.innerText === "${words}").getBoundingClientRect())`,
       );
-    assert.equal((await box("Choose a name")).top, (await box("Not now")).top);
+    for (let width = 640; width <= 1400; width += 20) {
+      await p.size(700, width);
+      assert.equal((await box("Choose a name")).top, (await box("Not now")).top, `${width} wide`);
+    }
     await p.press("Choose a name");
     await fillName(p, "Ann");
     await p.press("Save");

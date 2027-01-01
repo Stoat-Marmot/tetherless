@@ -517,9 +517,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           )}
           {asksName && (
             <p className="notice unnamed">
-              Your friends see you as a code, because you have not chosen a name.{" "}
-              <button onClick={() => setNaming({})}>Choose a name</button>
-              <button onClick={() => setUnnamed(true)}>Not now</button>
+              Your friends see you as a code, because you have not chosen a name.
+              <span>
+                <button onClick={() => setNaming({})}>Choose a name</button>
+                <button onClick={() => setUnnamed(true)}>Not now</button>
+              </span>
             </p>
           )}
           {!!home?.cancelled && (

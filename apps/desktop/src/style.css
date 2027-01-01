@@ -755,7 +755,8 @@ fieldset input {
 }
 
 /* Both buttons stay beside each other, under the text if there is no room. */
-.unnamed {
+.unnamed,
+.unnamed span {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
