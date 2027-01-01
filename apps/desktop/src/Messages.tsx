@@ -1,8 +1,10 @@
 // The messages of one channel, and where they are in them.
-import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, type KeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { type Chat, getMessages, type Home, type Line, sawLate } from "./api";
+import { type Chat, copyLink, getMessages, type Home, type Line, openLink, sawLate } from "./api";
 import { isFew } from "./emoji";
+import { type Asked, LinkMenu, LinkText } from "./LinkText";
+import { links, MOST } from "./links";
 import { pieces } from "./mentions";
 import { Picture } from "./Members";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
@@ -24,7 +26,7 @@ export type View = {
   focus: () => void;
 };
 
-function Message({ line, found, stop, answer, go }: {
+function Message({ line, found, stop, answer, go, open, ask }: {
   line: Line;
   found: boolean;
   /** Whether Tab stops here. The arrow keys go to the other messages. */
@@ -32,9 +34,14 @@ function Message({ line, found, stop, answer, go }: {
   answer?: (to: Answers) => void;
   /** Shows the message that this one answers. */
   go: (number: number) => void;
+  /** Opens a link. */
+  open: (url: string) => void;
+  /** They clicked a link with the right button. */
+  ask: (asked: Asked) => void;
 }) {
   const { number, answers } = line;
   const text = pieces(line.text, line.mentions);
+  const left = { links: MOST };
   const plain = () => text.map((part) => (typeof part === "string" ? part : `@${part.name}`)).join("");
   return (
     <li data-number={number} className={[found && "found", line.for_you && "for-you"].filter(Boolean).join(" ") || undefined}>
@@ -52,7 +59,7 @@ function Message({ line, found, stop, answer, go }: {
         <p dir="auto" className={isFew(line.text) ? "few" : undefined}>
           {text.map((part, i) =>
             typeof part === "string" ? (
-              part
+              <LinkText key={i} parts={links(part, left)} tab={stop} open={open} ask={ask} />
             ) : (
               <span key={i} className={part.you ? "mention you" : "mention"}>
                 @{part.name}
@@ -125,6 +132,10 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
   /** Which late messages they have been told about, and whether that could not be saved. */
   const [told, setTold] = useState(0);
   const [untold, setUntold] = useState("");
+  /** The link they clicked with the right button, and what went wrong with the last one. */
+  const [link, setLink] = useState<Asked>();
+  const [linkProblem, setLinkProblem] = useState("");
+  const closeLink = useCallback(() => setLink(undefined), []);
   const [reading] = useState(() => reader());
   /** The message that the line saying "New" is above. */
   const [newLine, setNewLine] = useState<number | null>(null);
@@ -344,6 +355,12 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
     void load(true);
   }
 
+  function withLink(work: (url: string) => Promise<void>, url: string) {
+    setLinkProblem("");
+    work(url).catch((why) => setLinkProblem(String(why)));
+  }
+  const open = (url: string) => withLink(openLink, url);
+
   /** From the buttons of one message to those of the next. */
   function move(event: KeyboardEvent<HTMLElement>) {
     const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
@@ -352,7 +369,8 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
     event.preventDefault();
     const lines = [...list.current!.querySelectorAll<HTMLElement>("li[data-number]")];
     const next = lines[lines.indexOf(from) + by];
-    (next?.querySelector<HTMLElement>(".reply") ?? next?.querySelector<HTMLElement>("button.quote"))?.focus();
+    const inNext = (what: string) => next?.querySelector<HTMLElement>(what);
+    (inNext(".reply") ?? inNext("button.quote") ?? inNext("a"))?.focus();
   }
 
   const last = chat.lines.at(-1)?.number;
@@ -400,7 +418,7 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
           {chat.lines.map((line) => (
             <Fragment key={line.number}>
               {line.number === newLine && <NewLine />}
-              <Message line={line} found={line.number === found} stop={line.number === stopAt} answer={answer} go={go} />
+              <Message line={line} found={line.number === found} stop={line.number === stopAt} answer={answer} go={go} open={open} ask={setLink} />
             </Fragment>
           ))}
           {chat.newer && <li className="older">Loading newer messages…</li>}
@@ -423,6 +441,8 @@ export function Messages({ channel, home, load, saving, here, view, answer, chil
           </button>
         )}
       </div>
+      {link && <LinkMenu asked={link} open={open} copy={(url) => withLink(copyLink, url)} close={closeLink} />}
+      {linkProblem && <p className="notice" role="alert">{linkProblem}</p>}
       {untold && <p className="notice">{untold}</p>}
       {chat.late && chat.late.last > told && (
         <p className="notice late">

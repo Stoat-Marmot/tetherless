@@ -3,6 +3,7 @@
 
 mod again;
 mod emoji;
+mod links;
 mod locked;
 mod notify;
 mod place;
@@ -753,6 +754,28 @@ fn copy_privately(text: String) -> Result<(), arboard::Error> {
 async fn copy(text: String) -> bool {
     let copied = async_runtime::spawn_blocking(|| copy_privately(text)).await;
     matches!(copied, Ok(Ok(())))
+}
+
+/// The page has this from a message, which anyone in the group can write.
+#[tauri::command]
+async fn open_link(url: String) -> Result<(), String> {
+    let link = links::checked(&url).ok_or("Tetherless only opens links to websites.")?;
+    let opened = async_runtime::spawn_blocking(move || links::open(&link)).await;
+    if !matches!(opened, Ok(true)) {
+        return Err("Windows could not open this link. You can copy it with a right-click.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn copy_link(url: String) -> Result<(), String> {
+    let link = links::checked(&url).ok_or("Tetherless only copies links to websites.")?;
+    if !copy(link.into()).await {
+        return Err(
+            "The link could not be copied. Another program may be using the clipboard.".into(),
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1567,6 +1590,8 @@ fn main() {
             saved_settings,
             change_settings,
             saved_emoji,
+            open_link,
+            copy_link,
             using,
             keep_running,
             fit,

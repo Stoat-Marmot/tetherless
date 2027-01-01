@@ -579,6 +579,8 @@ fn the_window_may_do_very_little() {
             "allow-saved-settings",
             "allow-change-settings",
             "allow-saved-emoji",
+            "allow-open-link",
+            "allow-copy-link",
             "allow-using",
             "allow-keep-running",
             "allow-fit",
@@ -827,6 +829,42 @@ fn only_our_own_page_can_open() {
         "about:blank",
     ] {
         assert!(!ours(other), "{other}");
+    }
+}
+
+#[test]
+fn only_links_to_websites_are_opened() {
+    let opens = |link: &str| crate::links::checked(link).map(String::from);
+    for (link, to) in [
+        ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"),
+        ("http://192.168.1.1:8080", "http://192.168.1.1:8080/"),
+        ("https://\u{430}pple.com/", "https://xn--pple-43d.com/"),
+        (
+            "https://example.com/\" & calc \u{202e}",
+            "https://example.com/%22%20&%20calc%20%E2%80%AE",
+        ),
+    ] {
+        assert_eq!(opens(link).as_deref(), Some(to));
+    }
+    let long = format!("https://example.com/{}", "a".repeat(crate::links::LONGEST));
+    for link in [
+        "",
+        "example.com",
+        "//example.com/",
+        "https://",
+        "file:///C:/Windows/System32/calc.exe",
+        r"\\example.com\share",
+        r"C:\Windows\System32\calc.exe",
+        "javascript:alert(1)",
+        "ms-settings:about",
+        "steam://run/1",
+        "tauri://localhost/",
+        "data:text/html,x",
+        "https://google.com@example.com/",
+        "https://:secret@example.com/",
+        &long,
+    ] {
+        assert_eq!(opens(link), None, "{link}");
     }
 }
 

@@ -218,4 +218,7 @@ export const changeSettings = (change: Partial<Settings>) => invoke<void>("chang
 /** Saves what they changed, if anything, and says what is saved then. `used` is an emoji they just used. */
 export const savedEmoji = (used: string | null = null, tone: number | null = null) =>
   invoke<SavedEmoji>("saved_emoji", { used, tone });
+/** In their own browser. The app checks it first. */
+export const openLink = (url: string) => invoke<void>("open_link", { url });
+export const copyLink = (url: string) => invoke<void>("copy_link", { url });
 export const onChange = (work: () => void) => listen("changed", work);
