@@ -1,4 +1,4 @@
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * A question in front of the window. Nothing happens before they say yes, and it stays until that
@@ -26,6 +26,13 @@ export function Ask({ title, yes, deletes, ready = true, go, done, children }: {
     (dialog?.querySelector("input") ?? no.current)?.focus();
     return () => dialog?.close();
   }, []);
+
+  // The button they pressed was off meanwhile, which left the keyboard nowhere.
+  useEffect(() => {
+    const dialog = box.current;
+    if (!error || busy || dialog?.querySelector(":focus")) return;
+    (dialog?.querySelector("input") ?? no.current)?.focus();
+  }, [error, busy]);
 
   async function run() {
     if (working.current) return;

@@ -22,7 +22,7 @@ const PLACES = [
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const root = join(import.meta.dirname, "../..");
 
-export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; group?: "none" | "removed"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean };
+export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; my_name?: string | null; group?: "none" | "removed"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
 
 export async function start(place?: string) {
@@ -167,8 +167,19 @@ export async function start(place?: string) {
           await sleep(300);
         },
         async click(what: string, button: "left" | "middle" | "right" = "left", clickCount = 1) {
+          // A notice that has just come moves the messages a moment later, and a click would miss.
           const at = await get<{ x: number; y: number }>(
-            `(() => { const r = ${what}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+            `(async () => {
+              const find = () => { const r = ${what}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; };
+              let at = find();
+              for (let still = 0, frames = 0; still < 3 && frames < 60; frames++) {
+                await new Promise((next) => setTimeout(next, 16));
+                const now = find();
+                still = now.x === at.x && now.y === at.y ? still + 1 : 0;
+                at = now;
+              }
+              return at;
+            })()`,
           );
           for (const type of ["mousePressed", "mouseReleased"]) {
             await ask("Input.dispatchMouseEvent", { type, ...at, button, clickCount });

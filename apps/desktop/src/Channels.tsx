@@ -2,13 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type Channel, type Deleted, deleteChannel, type Home, makeChannel, renameChannel, restoreChannel } from "./api";
 import { Ask } from "./Ask";
 import { Menu } from "./Menu";
+import { NameAsk } from "./Names";
 import { dayAndTime, newBelow } from "./words";
 
 /** The channel that every group has. Its name can change. */
 export const FIRST = "0".repeat(32);
-
-/** The app counts letters, which can take more than one place each. It says so if there are too many. */
-const LONGEST = 64;
 
 /** What they want to do about channels, until they say yes or no. */
 export type Wanted = { what: "make" | "deleted" } | { what: "rename" | "delete"; id: string };
@@ -147,30 +145,12 @@ function Rename({ channel, done }: { channel: Channel; done: () => void }) {
   return <Name title={`Rename # ${name}`} yes="Rename" first={name} go={(name) => renameChannel(id, name)} done={done} />;
 }
 
-function Name({ title, yes, first = "", go, done }: {
-  title: string;
-  yes: string;
-  first?: string;
-  go: (name: string) => Promise<void>;
-  done: () => void;
-}) {
-  const [name, setName] = useState(first);
+function Name({ first, ...rest }: Omit<Parameters<typeof NameAsk>[0], "children">) {
   return (
-    <Ask title={title} yes={yes} ready={name.trim() !== "" && name !== first} go={() => go(name.trim())} done={done}>
-      <label className="field">
-        Name, up to 32 letters
-        <input
-          value={name}
-          maxLength={LONGEST}
-          autoComplete="off"
-          spellCheck={false}
-          onFocus={(event) => event.target.select()}
-          onChange={(event) => setName(event.target.value)}
-        />
-      </label>
-      {first === "" && <p>Everyone in the group can read and write in it.</p>}
+    <NameAsk first={first} {...rest}>
+      {!first && <p>Everyone in the group can read and write in it.</p>}
       <p>Old names stay in the group&rsquo;s permanent record, so do not put anything private in a name.</p>
-    </Ask>
+    </NameAsk>
   );
 }
 

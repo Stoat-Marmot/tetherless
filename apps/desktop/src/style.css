@@ -754,6 +754,19 @@ fieldset input {
   padding: 4px 0 0;
 }
 
+/* Both buttons stay beside each other, under the text if there is no room. */
+.unnamed,
+.unnamed span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.notice.unnamed button {
+  margin-left: 0;
+  padding: 0;
+}
+
 /* Keeps a short chat at the bottom, beside the box you write in. */
 .chat li:first-child {
   margin-top: auto;
@@ -1132,6 +1145,29 @@ textarea::placeholder {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* A long name must not push the rest away, and the code is never cut off. */
+.me .who .name {
+  display: block;
+}
+
+.unclear {
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.who .unclear {
+  display: block;
+}
+
+.code {
+  font-family: Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.role [dir] {
+  overflow-wrap: anywhere;
 }
 
 .about::first-letter {

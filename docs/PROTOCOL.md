@@ -249,6 +249,18 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - If the channel on the screen is deleted, the window goes to the first one and says so.
 - Channels are in the order they were made. They cannot be moved yet.
 
+### Names
+There are no accounts: a person is their identity key. Each person chooses what they want to be called.
+
+- A name is signed by its owner for one group, with the date they chose it, and only the latest counts. So nobody can change someone's name, make one up, or bring it from another group.
+- Like addresses, names go only to members, over the encrypted connections between their apps. When two apps connect, each says how new the names are that it has, and gets newer ones, also those of people who are away. A name also says which step its owner was at. An app that does not have that step yet waits with the name, or it could pass it on to someone who was removed. An older app ignores all this and shows IDs.
+- An app takes at most 30 new names an hour from each person. Later ones come when it next connects.
+- A name has the same rules as that of a channel: 1 to 32 characters, with a letter or digit, and nothing that cannot be seen or that turns text around.
+- Someone's latest name is also shown beside their old messages, and stays there after they leave. It is deleted with the group. Your own stays in your profile, for the next group. If you put back an old copy of the profile, the name you chose after that copy comes back from the others, unless you have chosen another since. Your app then gives that one a later date than any name from before the group let you back in, at most three times, so that two copies of one profile do not go on for ever.
+- A private nickname that you set for someone replaces their name on your screen. It is saved in the encrypted profile and never sent. The member list still shows what they call themselves. It also lists those who left, if you still have messages from them or they invited someone who is still there, so that you can give them one too.
+- Names are not unique, and a name never proves who someone is. If two look alike, such as the same letters from another alphabet, both are shown with the start of their ID. The same goes for a name that looks like yours, like "You" or like an ID. What looks alike goes by the [lists of the Unicode standard](https://www.unicode.org/reports/tr39/), and capitals, accents, spaces and signs do not count.
+- The member list shows whose safety number was not checked.
+
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
@@ -286,12 +298,8 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - Only the owner will be able to change these times, for the whole group. They may change after testing.
 - A modified app could keep everything for longer.
 
-### Names and pictures
-There are no accounts: a person is their identity key.
-
-- Each person picks a display name and, optionally, a small picture. Both are sent encrypted, and only to their communities.
-- Names are not unique. The app warns when two members' names look alike, and always shows who is verified. A name never proves who someone is.
-- A private nickname that you set for someone replaces their chosen name on your screen. For now, there are only these nicknames.
+### Pictures
+- Each person can pick a small picture. It is sent encrypted, and only to their communities.
 - A picture comes from a file on the person's own PC. The app shrinks it and removes hidden details such as location before sending. It never loads one from a web address.
 - Received pictures are treated as unsafe: a fixed size limit, and still images only.
 

@@ -40,7 +40,7 @@ export function matching(people: Person[], typed: string) {
 /** What to write in the box for someone. Two people can have the same name. */
 export function labelOf(person: Person, people: Person[]) {
   const same = people.filter((one) => one.name.toLocaleLowerCase() === person.name.toLocaleLowerCase());
-  return same.length > 1 ? codeOf(person) : `@${person.name}`;
+  return person.unclear || same.length > 1 ? codeOf(person) : `@${person.name}`;
 }
 
 /** Someone they chose, where the text has the label for them. Typing the same name is not a mention. */

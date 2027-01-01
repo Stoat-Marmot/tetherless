@@ -19,6 +19,8 @@ fn main() {
         "mute_channel",
         "unsent",
         "close",
+        "set_my_name",
+        "set_nickname",
         "delete_group",
         "make_group",
         "invite",

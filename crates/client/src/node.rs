@@ -116,16 +116,18 @@ enum Frame {
     Stored(PostId),
     /// How new the address is that we have of each member.
     HaveAddresses(BTreeMap<MemberId, u64>),
+    /// How new the name is that we have of each member.
+    HaveNames(BTreeMap<MemberId, u64>),
 }
 
 fn encode(frame: &Frame) -> Vec<u8> {
     postcard::to_allocvec(frame).expect("frames always encode")
 }
 
-const FRAMES: u8 = 9;
+const FRAMES: u8 = 10;
 /// Where `Frame::Item` is in the list, and how many kinds of `Item` there are.
 const ITEM: u8 = 6;
-const ITEMS: u8 = 4;
+const ITEMS: u8 = 5;
 
 /// Nothing if it is of a kind that only a newer version of the app knows.
 fn decode_frame(bytes: &[u8]) -> Result<Option<Frame>, Error> {
@@ -158,6 +160,7 @@ struct Asked {
     list: bool,
     posts: Option<BTreeSet<PostId>>,
     addresses: Option<BTreeMap<MemberId, u64>>,
+    names: Option<BTreeMap<MemberId, u64>>,
 }
 
 /// How far we are in telling someone that they were removed. They answer each list of steps once they
@@ -940,8 +943,9 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             list,
             posts,
             addresses,
+            names,
         } = std::mem::take(&mut *lock(&peer.asked));
-        if steps.is_none() && !list && posts.is_none() && addresses.is_none() {
+        if steps.is_none() && !list && posts.is_none() && addresses.is_none() && names.is_none() {
             peer.wake.notified().await;
             continue;
         }
@@ -970,11 +974,20 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             }
             if engine.is_member(peer.member) {
                 peer.send(&Frame::HaveAddresses(engine.address_dates()?));
+                peer.send(&Frame::HaveNames(engine.name_dates()?));
             }
         }
         if let Some(have) = addresses {
             let engine = lock_engine(engine);
             for item in engine.addresses_missing_from(&have)? {
+                if engine.may_send(peer.member, &item) {
+                    peer.send(&Frame::Item(item));
+                }
+            }
+        }
+        if let Some(have) = names {
+            let engine = lock_engine(engine);
+            for item in engine.names_missing_from(&have)? {
                 if engine.may_send(peer.member, &item) {
                     peer.send(&Frame::Item(item));
                 }
@@ -1076,6 +1089,11 @@ async fn read_all(
                         engine.knows_our_address(peer.member)?;
                     }
                     peer.ask(|a| a.addresses = Some(have));
+                }
+            }
+            Frame::HaveNames(have) => {
+                if lock_engine(&inner.engine).is_member(peer.member) {
+                    peer.ask(|a| a.names = Some(have));
                 }
             }
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {

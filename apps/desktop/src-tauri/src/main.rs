@@ -778,6 +778,18 @@ async fn copy_link(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Everyone in the group is told, now or once they join one.
+#[tauri::command]
+async fn set_my_name(app: State<'_, App>, name: String) -> Result<(), String> {
+    app.with(|node| view::set_my_name(node, &name)).await
+}
+
+/// Nobody else is told.
+#[tauri::command]
+async fn set_nickname(app: State<'_, App>, id: String, name: String) -> Result<(), String> {
+    app.with(|node| view::set_nickname(node, &id, &name)).await
+}
+
 #[tauri::command]
 async fn make_group(app: State<'_, App>) -> Result<(), String> {
     app.with(|node| node.with(|e| e.create_community())).await?;
@@ -1577,6 +1589,8 @@ fn main() {
             mute_channel,
             unsent,
             close,
+            set_my_name,
+            set_nickname,
             delete_group,
             make_group,
             invite,

@@ -348,3 +348,12 @@ Fix it, add a test, and add a line here.
 | Selecting a part of a link with the mouse opened it | Does anything leave this PC before they ask for it? |
 | Scrolling with a link's menu open left the keyboard nowhere | Two things at once |
 | The limit on links in a message started again after each mention | Is hostile |
+| Someone who pressed Stop just as they began to join was not stopped, since their name was still being saved | Two things at once |
+| The button for a nickname had the same style name as a name, and was counted and drawn as one | Try changes in the real app |
+| Someone who was removed could get a new name from a member who had not heard of it yet | Is hostile |
+| A small L in the place of a capital I made a name that looked the same and was not marked | Is hostile |
+| After choosing a name or saying not now, what someone typed went nowhere | Try it with only the keyboard |
+| Back did not stop someone from joining while their name was being saved | Two things at once |
+| After a refused answer in a pop-up, what someone typed went nowhere | Try it with only the keyboard |
+| A rude name could not be hidden once its owner had left | What happens to what they leave behind |
+| After a wrong clock and an old copy of the profile, an earlier name replaced the latest | Has the wrong time |

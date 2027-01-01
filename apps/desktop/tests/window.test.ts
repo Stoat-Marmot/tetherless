@@ -386,11 +386,15 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!${notice("a few seconds")}`);
   });
 
+  /** This moves the buttons above it, so a click just as it shows would miss them. */
+  const SLOW = `document.querySelector("main").innerText.includes("The app is not answering")`;
+
   page("closing asks first if a message is unsent", {}, async (p) => {
     await p.get(`app.hold.add("send")`);
     await p.write("one");
     await p.write("two");
     await p.until(`app.unsent && ${notice("Sending 2 messages")}`);
+    await p.until(SLOW);
     await p.get(`app.fire("closing")`);
     await p.until(notice("If you close now"));
     await p.click(`document.querySelector(".closing button")`);
@@ -454,7 +458,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(notice("You are in the group."));
   });
 
-  page("someone who cannot reach anyone can use a new invite", { read: 300 }, async (p) => {
+  page("someone who cannot reach anyone can use a new invite", { read: 300, height: 900 }, async (p) => {
     await p.until(on(300));
     await p.press("Settings");
     await p.until(`document.querySelector(".settings")?.innerText.includes("Can't reach anyone?")`);
@@ -481,7 +485,7 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(notice("says that you are in the group.")), false, "one note is enough");
   });
 
-  page("someone whose app never heard that they were removed is told once that they are in", {}, async (p) => {
+  page("someone whose app never heard that they were removed is told once that they are in", { height: 900 }, async (p) => {
     const again = async () => {
       await p.press("Settings");
       await p.press("Use a new invite");
@@ -643,10 +647,10 @@ describe("the window", { concurrency: 4 }, () => {
     assert.deepEqual(await p.get("app.changes"), [["Cara", "promote"], ["Bob", "demote"], ["Cara", "remove"]]);
   });
 
-  page("only people who can be changed have the button, and the menu fits", { height: 420 }, async (p) => {
+  page("everyone else has the button, and the menu fits", { height: 420 }, async (p) => {
     await p.get(`(app.people = ${members}, app.fire("changed"))`);
     await p.until(more("Bob"));
-    assert.equal(await p.get(`document.querySelectorAll(".members .more").length`), 2);
+    assert.equal(await p.get(`document.querySelectorAll(".members .more").length`), 3);
     for (const width of [1100, 640]) {
       await p.size(420, width);
       for (const name of ["Bob", "Cara"]) {
@@ -764,6 +768,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.can_invite = true, app.hold.add("send"), app.fire("changed"))`);
     await p.write("hello");
     await p.until("app.unsent");
+    await p.until(SLOW);
     await p.press("Invite someone");
     await p.until(shows("Invite copied"));
     await p.get(`app.fire("closing")`);
@@ -1417,6 +1422,135 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`${PICK}.length === 0`);
   });
 
+  /** Puts a name in the place of what is in the field. */
+  async function fillName(p: Page, name: string) {
+    await p.until(NAME);
+    await p.get(`${NAME}.select()`);
+    await p.type(name);
+  }
+  const NAME = `document.querySelector(".field input")`;
+  const label = (number: number) => `document.querySelector("li[data-number='${number}'] .body").innerText`;
+
+  page("a new user chooses a name before they join or make a group", { group: "none", my_name: null }, async (p) => {
+    await p.press("Join a group");
+    await p.until(shows("What should friends call you?"));
+    assert.equal(await p.get(`document.activeElement === ${NAME}`), true);
+    await p.press("Join");
+    await p.until(shows("Choose a name first."));
+    await p.type("...");
+    await p.get(`document.querySelector("#invite").focus()`);
+    await p.type("tetherless0:x");
+    await p.press("Join");
+    await p.until(shows("A name needs a letter or number in it"));
+    assert.ok(!(await p.get("app.asked")).includes("join"), "nobody hears of them yet");
+    await p.press("Back");
+    await p.press("Make a group");
+    await fillName(p, "Ann");
+    await p.press("Make the group");
+    await p.until(notice("Your group is ready."));
+    assert.deepEqual(await p.get("[app.my_name, app.asked.indexOf('set_my_name') < app.asked.indexOf('make_group')]"), ["Ann", true]);
+    assert.equal(await p.get(`document.querySelector(".me .name").innerText`), "Ann");
+  });
+
+  page("someone in a group without a name is asked, and can say not now", { my_name: null }, async (p) => {
+    const ASKS = `document.querySelector(".notice.unnamed")`;
+    await p.until(ASKS);
+    await p.press("Not now");
+    await p.until(`!${ASKS}`);
+    await p.until(`document.activeElement === ${BOX}`);
+    await p.press("Settings");
+    await p.press("Choose a name");
+    await fillName(p, "Ann");
+    await p.key("Enter", 13);
+    await p.until(`!document.querySelector("dialog") && app.my_name === "Ann"`);
+    await p.press("Edit name");
+    await p.until(`${NAME}.value === "Ann"`);
+  });
+
+  page("the keyboard is in the box after choosing a name from the notice", { my_name: null }, async (p) => {
+    await p.press("Choose a name");
+    await fillName(p, "Ann");
+    await p.press("Save");
+    await p.until(`!document.querySelector("dialog, .notice.unnamed")`);
+    await p.until(`document.activeElement === ${BOX}`);
+  });
+
+  page("a name that is refused can be changed at once", { my_name: null, fail: ["set_my_name"] }, async (p) => {
+    const box = (words: string) =>
+      p.get<{ left: number; top: number }>(
+        `(({ left, top }) => ({ left, top }))([...document.querySelectorAll(".unnamed button")].find((b) => b.innerText === "${words}").getBoundingClientRect())`,
+      );
+    for (let width = 640; width <= 1400; width += 20) {
+      await p.size(700, width);
+      assert.equal((await box("Choose a name")).top, (await box("Not now")).top, `${width} wide`);
+    }
+    await p.press("Choose a name");
+    await fillName(p, "Ann");
+    await p.press("Save");
+    await p.until(`document.querySelector("dialog .error").innerText !== ""`);
+    await p.until(`document.activeElement === ${NAME}`);
+  });
+
+  page("nobody can go back while their name is saved just before joining", { group: "none" }, async (p) => {
+    await p.press("Join a group");
+    await p.get(`(app.hold.add("set_my_name"), 0)`);
+    await p.type("tetherless0:x");
+    await p.press("Join");
+    await p.until("app.held.length === 1");
+    await p.press("Back");
+    await p.get("app.answer()");
+    await p.until(notice("You are in the group."));
+  });
+
+  page("a nickname is set and taken away, and the name they chose can still be seen", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true }), app.person("aa11", { name: "Sam", chosen: "Sam" })], app.fire("changed"))`);
+    await choose(p, "Sam", "Set nickname");
+    await p.until(shows("They call themselves Sam."));
+    await fillName(p, "Sammy");
+    await p.press("Save");
+    await p.until(more("Sammy"));
+    assert.ok(await p.get(`document.querySelector(".members").innerText.includes("Calls themselves: Sam")`));
+    await choose(p, "Sammy", "Change nickname");
+    await p.until(`${NAME}.value === "Sammy"`);
+    await p.get(`${NAME}.select()`);
+    await p.key("Delete", 46);
+    await p.until(`${NAME}.value === ""`);
+    await p.press("Save");
+    await p.until(more("Sam"));
+  });
+
+  page("someone who left can still be given a nickname", {}, async (p) => {
+    const LEFT = `document.querySelector(".left")`;
+    await p.get(`(app.people = [app.person("me", { you: true })], app.fire("changed"))`);
+    await p.until(`!document.querySelector(".members button.more")`);
+    assert.equal(await p.get(LEFT), null);
+    const gone = (more: string) => `{ id: "aa11", name: "Rude", chosen: "Rude", unclear: false, nicknamed: false, ${more} }`;
+    await p.get(`(app.left = [${gone("")}], app.fire("changed"))`);
+    await p.until(`${LEFT}?.innerText.toLowerCase().includes("left the group, 1")`);
+    await choose(p, "Rude", "Set nickname");
+    await fillName(p, "Bob");
+    await p.press("Save");
+    await p.until(`!document.querySelector("dialog") && ${LEFT}.innerText.includes("Called themselves: Rude")`);
+    assert.equal(await p.get(`${LEFT}.querySelector(".name").innerText`), "Bob");
+  });
+
+  page("names that look alike are marked wherever it matters", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true }),
+      app.person("aa11", { name: "Sam", unclear: true, can: ["remove"] }), app.person("bb22", { name: "S\u0430m", unclear: true })],
+      app.add(1, { author: "bb22", name: "S\u0430m", unclear: true }))`);
+    await p.until(`${label(301)}.includes("Similar name, check the code: bb22")`);
+    assert.ok(!(await p.get(`${label(300)}.includes("Similar")`)));
+    await p.until(`document.querySelectorAll(".members .unclear").length === 2`);
+    await choose(p, "Sam (aa11)", "Remove from group");
+    await p.until(shows("Remove Sam (aa11) from the group?"));
+    await p.press("Cancel");
+    await p.get(`${BOX}.focus()`);
+    await p.type("@sam");
+    await p.until(`document.querySelector(".people")?.innerText.includes("Sam (aa11)")`);
+    await p.key("Enter", 13);
+    await p.until(`${BOX}.value === "@aa11 "`);
+  });
+
   const SMILEY = `document.querySelector(".smiley")`;
   const PANEL = `document.querySelector(".emoji:popover-open")`;
   const inPanel = (name: string) => `document.querySelector('.emoji:popover-open button[aria-label="${name}"]')`;
@@ -1645,6 +1779,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get(`(app.hold.add("send"), 0)`);
     await p.write("slow");
     await p.until("app.unsent");
+    await p.until(SLOW);
     await p.click(SMILEY);
     await p.until(PANEL);
     await p.get(`app.fire("closing")`);

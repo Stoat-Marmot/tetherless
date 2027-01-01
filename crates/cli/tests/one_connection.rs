@@ -467,8 +467,8 @@ async fn what_only_a_newer_app_sends_does_not_end_the_connection() {
 
     let large = postcard::to_allocvec(&(6u8, 1u8, step, vec![7u8; 40_000])).unwrap();
     for (what, frame, stays) in [
-        ("a new kind of frame", vec![9, 1, 2], true),
-        ("a new kind of item", vec![6, 4, 9], true),
+        ("a new kind of frame", vec![10, 1, 2], true),
+        ("a new kind of item", vec![6, 5, 9], true),
         ("a message that is too large", large, true),
         ("an empty frame", vec![], false),
         ("a damaged frame", vec![7, 1], false),

@@ -113,6 +113,8 @@ impl Community {
             .unwrap();
         items.push(Item::Rejoin(rejoin));
         items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
+        owner.set_my_name("Owner").unwrap();
+        items.extend(owner.names_missing_from(&Default::default()).unwrap());
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
             variant(
@@ -128,6 +130,7 @@ impl Community {
             variant(3, &member.step_ids().unwrap()),
             variant(5, &member.post_ids().unwrap()),
             variant(8, &owner.address_dates().unwrap()),
+            variant(9, &owner.name_dates().unwrap()),
             variant(7, &member.post_ids().unwrap().first().unwrap()),
         ]);
         frames.extend(items.iter().map(|item| variant(6, item)));

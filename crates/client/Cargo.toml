@@ -23,6 +23,8 @@ tetherless-net = { path = "../net" }
 tetherless-store = { path = "../store" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+# Which names look alike, from the lists of the Unicode standard.
+unicode-security = "0.1"
 
 [dev-dependencies]
 openmls = { version = "0.10", features = ["draft-ietf-mls-pq-ciphersuites"] }

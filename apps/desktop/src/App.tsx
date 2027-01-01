@@ -19,12 +19,13 @@ import {
   setUnsent,
   setUsing,
 } from "./api";
-import { ALREADY_IN, arrivals, isOver, wasDeleted } from "./arrivals";
+import { ALREADY_IN, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
 import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
 import { Dunes } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
-import { type Asked, Member, MemberPopup, Picture } from "./Members";
+import { type Asked, Former, Member, MemberPopup, Picture } from "./Members";
+import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
 import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
@@ -120,6 +121,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const listed = useRef(false);
   /** What they want to do about someone, until they say yes or no. */
   const [chosen, setChosen] = useState<Asked>();
+  /** Whom they are giving a name, until they say yes or no. Without an ID, it is their own. */
+  const [naming, setNaming] = useState<{ id?: string }>();
+  /** They do not want to choose a name now. */
+  const [unnamed, setUnnamed] = useState(false);
   /** The same about channels. */
   const [wanted, setWanted] = useState<Wanted>();
   const [load] = useState(() =>
@@ -147,8 +152,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         // The member list says it too, so the oldest ones can go.
         if (home.group === "removed") heard.current = true;
         setNotes((notes) => {
-          const left = notes.filter((note) => !isOver(note, more, home));
-          return more.length || left.length < notes.length ? [...left, ...more].slice(-3) : notes;
+          const left = notes.filter((note) => !isOver(note, more, home)).map((note) => withNames(note, home));
+          const same = left.length === notes.length && left.every((note, i) => note === notes[i]);
+          return more.length || !same ? [...left, ...more].slice(-3) : notes;
         });
         setHome(home);
       },
@@ -250,6 +256,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       // Only one thing at a time in front of the chat.
       setMade(undefined);
       setChosen(undefined);
+      setNaming(undefined);
       setWanted(undefined);
       setKeeping(true);
     }).catch(() => undefined);
@@ -264,11 +271,18 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   }, [made, gone]);
 
   const people = home?.people ?? [];
+  const left = home?.left ?? [];
   /** Nobody, once it is done or no longer possible. */
   const about = chosen && people.find((person) => person.id === chosen.id && person.can.includes(chosen.change));
   useEffect(() => {
     if (chosen && home && !about) setChosen(undefined);
   }, [chosen, home, about]);
+  const named = naming?.id === undefined ? undefined : [...people, ...left].find((person) => person.id === naming.id);
+  /** Not for someone who is out, or while another page is in front of the chat. */
+  const canName = !!naming && !away && (naming.id === undefined || !!named);
+  useEffect(() => {
+    if (naming && home && !canName) setNaming(undefined);
+  }, [naming, home, canName]);
   const change = wanted && home && possible(wanted, home) ? wanted : undefined;
   useEffect(() => {
     if (wanted && home && !change) setWanted(undefined);
@@ -323,6 +337,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setKeeping(false);
       setMade(undefined);
       setChosen(undefined);
+      setNaming(undefined);
       setWanted(undefined);
       const lost = latest.current.lost;
       if (lost) setPicked(lost);
@@ -330,6 +345,16 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
+
+  // The buttons for it go away, and the keyboard would be left nowhere.
+  const asksName = home?.group === "in" && home.my_name === null && !unnamed;
+  const askedName = useRef(false);
+  useEffect(() => {
+    if (asksName) askedName.current = true;
+    if (asksName || naming || !askedName.current) return;
+    askedName.current = false;
+    if (!elsewhere && document.activeElement === document.body) document.querySelector("textarea")?.focus();
+  }, [asksName, naming, elsewhere]);
 
   // Whatever had the keyboard in front of the chat is gone, and it would be left nowhere.
   useEffect(() => {
@@ -396,6 +421,17 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           }}
         />
       )}
+      {naming && canName && home && (
+        <NamePopup
+          key={naming.id ?? "me"}
+          who={named}
+          mine={home.my_name}
+          done={() => {
+            setNaming(undefined);
+            void load(true);
+          }}
+        />
+      )}
       {change && home && (
         <ChannelPopup
           // Another one starts afresh.
@@ -431,9 +467,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             }
           />
           <div className="me">
-            <Picture name="You" />
-            <span>
-              <span className="name">You</span>
+            <Picture name={home?.my_name ?? "You"} />
+            <span className="who">
+              <span className="name" dir="auto" title={home?.my_name ?? undefined}>
+                {home?.my_name ?? "You"}
+              </span>
               <span className="role">{home?.on_relay ? "Connected to a relay" : "Not connected to a relay"}</span>
             </span>
           </div>
@@ -445,6 +483,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         {settings && <SettingsPage
             home={home}
             note={changed}
+            name={() => setNaming({})}
             change={(way) => {
               setChanged("");
               setChanging(way);
@@ -475,6 +514,15 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               ))}
               <button onClick={() => setNotes([])}>OK</button>
             </div>
+          )}
+          {asksName && (
+            <p className="notice unnamed">
+              Your friends see you as a code, because you have not chosen a name.
+              <span>
+                <button onClick={() => setNaming({})}>Choose a name</button>
+                <button onClick={() => setUnnamed(true)}>Not now</button>
+              </span>
+            </p>
           )}
           {!!home?.cancelled && (
             <p className="notice cancelled">
@@ -549,9 +597,19 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             <h2>Members, {people.length}</h2>
             <ul>
               {people.map((person) => (
-                <Member key={person.id} person={person} ask={(change) => setChosen({ id: person.id, change })} />
+                <Member key={person.id} person={person} ask={(change) => setChosen({ id: person.id, change })} name={() => setNaming({ id: person.id })} />
               ))}
             </ul>
+            {left.length > 0 && (
+              <section className="left" aria-labelledby="left">
+                <h2 id="left">Left the group, {left.length}</h2>
+                <ul>
+                  {left.map((person) => (
+                    <Former key={person.id} person={person} name={() => setNaming({ id: person.id })} />
+                  ))}
+                </ul>
+              </section>
+            )}
             {home?.can_invite && (
               <Invites invites={home.invites} make={invite} changed={() => void load(false)} />
             )}

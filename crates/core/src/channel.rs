@@ -68,6 +68,11 @@ pub fn is_channel_name(name: &str) -> bool {
     is_allowed_name(name) && name.chars().any(char::is_alphanumeric)
 }
 
+/// Whether someone can call themselves this. Nobody can hide anything in it either.
+pub fn is_person_name(name: &str) -> bool {
+    is_channel_name(name)
+}
+
 /// Whether a step may give a channel this name. Everyone sees it, so an admin must not be able to use
 /// it to draw over other things, turn text around, or hide something in it.
 ///

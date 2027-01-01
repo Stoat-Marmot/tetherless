@@ -5,6 +5,12 @@ import { listen } from "@tauri-apps/api/event";
 export type Person = {
   id: string;
   name: string;
+  /** The name could be mistaken for someone else's, so show the ID beside it. See `called`. */
+  unclear: boolean;
+  /** `name` is a private nickname. */
+  nicknamed: boolean;
+  /** What they call themselves. */
+  chosen: string | null;
   role: "owner" | "admin" | null;
   you: boolean;
   /** They compared codes. */
@@ -18,6 +24,9 @@ export type Person = {
   /** Doing it also undoes recent changes that our app cannot use, by them or someone else. */
   undoes: boolean;
 };
+
+/** Someone who is no longer in the group, but whose messages or invites are still seen here. */
+export type Left = Pick<Person, "id" | "name" | "unclear" | "nicknamed" | "chosen">;
 
 export type MemberChange = "promote" | "demote" | "remove";
 
@@ -43,6 +52,9 @@ export type Home = {
   can_write: boolean;
   on_relay: boolean;
   people: Person[];
+  left: Left[];
+  /** What they want to be called, if they chose that. */
+  my_name: string | null;
   can_invite: boolean;
   invites: Invite[];
   /** How many of our invites were cancelled because the group changed, until `sawCancelled`. */
@@ -87,6 +99,8 @@ export type Line = {
   number: number;
   author: string;
   name: string;
+  /** The same as for a person. */
+  unclear: boolean;
   you: boolean;
   /** Seconds since 1970, by the author's clock. */
   sent: number;
@@ -176,6 +190,10 @@ export const deleteChannel = (id: string) => invoke<void>("delete_channel", { id
 export const restoreChannel = (id: string) => invoke<void>("restore_channel", { id });
 /** Nobody else is told. */
 export const muteChannel = (id: string, muted: boolean) => invoke<void>("mute_channel", { id, muted });
+/** Everyone in the group is told, now or once they join one. */
+export const setMyName = (name: string) => invoke<void>("set_my_name", { name });
+/** An empty one takes it away. Nobody else is told. */
+export const setNickname = (id: string, name: string) => invoke<void>("set_nickname", { id, name });
 export const makeGroup = () => invoke<void>("make_group");
 /** Deletes what is left of the group they were removed from. */
 export const deleteGroup = () => invoke<void>("delete_group");

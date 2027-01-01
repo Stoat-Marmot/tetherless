@@ -3,10 +3,12 @@ import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, ty
 import { PassphraseSetting, type Way } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, note, change: open, again, done }: {
+export function SettingsPage({ home, note, name, change: open, again, done }: {
   home?: Home;
   /** What just happened to the passphrase. */
   note: string;
+  /** They want to change their name. */
+  name: () => void;
   change: (way: Way) => void;
   /** They want to use a new invite to this group. */
   again: () => void;
@@ -117,6 +119,19 @@ export function SettingsPage({ home, note, change: open, again, done }: {
         // Not before the rest, which would push it away from under the mouse.
         home && (settings || error) && (
           <>
+            {home.group === "in" && (
+              <fieldset>
+                <legend>Your name</legend>
+                <div className="line">
+                  <p dir="auto">{home.my_name ?? "Your friends see you as a code."}</p>
+                  <div className="row">
+                    <button className="plain" onClick={name}>
+                      {home.my_name === null ? "Choose a name" : "Edit name"}
+                    </button>
+                  </div>
+                </div>
+              </fieldset>
+            )}
             <PassphraseSetting home={home} note={note} open={open} />
             <fieldset>
               <legend>Can't reach anyone?</legend>

@@ -5,7 +5,7 @@ import { drawable, naming, search, toned } from "./emoji";
 import { EmojiPanel } from "./EmojiPanel";
 import { Picture } from "./Members";
 import { asking, codeOf, labelOf, matching, type Chosen } from "./mentions";
-import { sending } from "./words";
+import { called, sending } from "./words";
 import type { Draft } from "./write";
 
 /** How many emoji the list offers for what they typed. */
@@ -70,7 +70,7 @@ export function Write({ draft, people, type, forget, submit }: {
       ? matching(people, person.typed).map((one) => ({
           id: `person-${one.id}`,
           picture: <Picture name={one.name} small />,
-          name: one.name,
+          name: called(one),
           take: () => choose(one),
         }))
       : named

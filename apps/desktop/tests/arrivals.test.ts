@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Home, Person } from "../src/api.ts";
-import { arrivals, isOver, wasDeleted } from "../src/arrivals.ts";
+import { arrivals, isOver, wasDeleted, withNames } from "../src/arrivals.ts";
 import { until } from "../src/words.ts";
 
 const person = (id: string, invited_by: string | null = null) => ({ id, name: id, you: id === "me", invited_by }) as Person;
@@ -68,4 +68,13 @@ test("an invite says on which day it ends", () => {
   assert.match(at(0), /today$/);
   assert.match(at(1), /tomorrow$/);
   assert.doesNotMatch(at(3), /today|tomorrow/);
+});
+
+test("a note gets their name once it is known", () => {
+  const known = { ...home("in", me), people: [{ ...sam, name: "Sam", unclear: false }, { ...ann, name: "Ann", unclear: true }] } as Home;
+  assert.equal(withNames("sam joined. ann invited them.", known), "Sam joined. Ann (ann) invited them.");
+  for (const note of ["Sam joined. You invited them.", "# sam joined. was deleted.", "sam"]) {
+    assert.equal(withNames(note, known), note);
+    assert.equal(withNames(withNames(note, known), known), note);
+  }
 });

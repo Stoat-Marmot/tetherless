@@ -1,4 +1,5 @@
 import type { Home } from "./api";
+import { called } from "./words.ts";
 
 export const BACK = "You are back in the group. You will not see messages from while you were out.";
 const JOINED = "You are in the group. You can see messages from now on, not older ones.";
@@ -13,6 +14,19 @@ export const wasDeleted = (name: string, draft: boolean) =>
 export const isOver = (note: string, more: string[], home: Home) =>
   (more.includes(BACK) && [ALREADY_IN, JOINED, BACK].includes(note)) ||
   home.channels.some(({ name }) => note.startsWith(deletedNote(name)));
+
+/** The same note once the names in it are known. Someone's name comes a moment after they do. */
+export const withNames = (note: string, home: Home) =>
+  home.people
+    .filter((person) => person.name !== person.id)
+    .reduce(
+      (note, person) =>
+        note.replace(
+          new RegExp(`(^|\\. )${person.id}(?= joined\\.| invited them\\.$)`),
+          (_, before) => before + called(person),
+        ),
+      note,
+    );
 
 /**
  * Says what changed about who is in the group while the window was open. Give it each new `Home`, in
@@ -43,7 +57,8 @@ export function arrivals() {
     }
     // Someone who was left out by a split for a moment did not join again. Nobody invited them.
     const joined = home.people.filter(({ id, you, invited_by: by }) => !you && !were.has(id) && (by || !wasHere.has(id)));
-    return joined.map(({ name, invited_by: by }) => {
+    return joined.map((person) => {
+      const [name, by] = [called(person), person.invited_by];
       if (!by) return `${name} joined.`;
       return `${name} joined. ${by} invited them.`;
     });

@@ -8,6 +8,7 @@
     number,
     author: "sam",
     name: "Sam",
+    unclear: false,
     you: false,
     sent: START + number * 60,
     arrived: START + number * 60,
@@ -54,6 +55,8 @@
     can_write: setup.group === undefined,
     can_invite: false,
     people: [],
+    left: [],
+    my_name: setup.my_name === undefined ? "Robin" : setup.my_name,
     /** What was done about members, in order. */
     changes: [],
     invites: [],
@@ -112,6 +115,9 @@
     person: (id, more) => ({
       id,
       name: more?.you ? "You" : id,
+      unclear: false,
+      nicknamed: false,
+      chosen: null,
       role: null,
       you: false,
       checked: false,
@@ -187,6 +193,8 @@
       can_write: app.can_write,
       can_invite: app.can_invite,
       people: app.people,
+      left: app.left,
+      my_name: app.my_name,
       invites: app.invites,
       cancelled: app.cancelled,
       rolled: app.rolled,
@@ -211,6 +219,16 @@
     change_passphrase: ({ current, new: now }) => {
       if (current !== app.secret) throw "That passphrase isn't right. Nothing was changed.";
       app.secret = now;
+      app.fire("changed");
+    },
+    set_my_name: ({ name }) => {
+      if (name === "...") throw "A name needs a letter or number in it, and at most 32 characters.";
+      app.my_name = name.trim();
+      app.fire("changed");
+    },
+    set_nickname: ({ id, name }) => {
+      const person = [...app.people, ...app.left].find((one) => one.id === id);
+      Object.assign(person, { name: name || (person.chosen ?? id), nicknamed: name !== "" });
       app.fire("changed");
     },
     delete_group: () => {
