@@ -21,6 +21,14 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2026-12-29 | The window can make and join a group. Unused invites are listed and can be cancelled, and removing someone cancels them all ([22](https://github.com/Stoat-Marmot/tetherless/pull/22)) |
 | 2026-12-30 | Notifications, unread counts, an icon by the clock and the first settings. Closing the window leaves the app running ([26](https://github.com/Stoat-Marmot/tetherless/pull/26)) |
 | 2026-12-30 | An optional passphrase in the window, asked for in a small window that grows into the whole one. It can be turned on, changed or turned off, and each time the database gets a new key. The window opens where you left it ([28](https://github.com/Stoat-Marmot/tetherless/pull/28)) |
+| 2026-12-31 | Apps keep what a newer app sends until they are updated, and bring older profiles up to date. Everyone had to update once ([31](https://github.com/Stoat-Marmot/tetherless/pull/31)) |
+| 2026-12-31 | Buttons to remove people and choose admins. Only the owner can remove an admin ([32](https://github.com/Stoat-Marmot/tetherless/pull/32)) |
+| 2026-12-31 | Nobody can be added back after a split without having asked. Everyone had to update once ([33](https://github.com/Stoat-Marmot/tetherless/pull/33)) |
+| 2026-12-31 | Someone who is removed no longer sees the chat, and their app deletes it after 7 to 14 days ([34](https://github.com/Stoat-Marmot/tetherless/pull/34)). Everyone who stays moves to a new address, so the removed person cannot see who is online ([35](https://github.com/Stoat-Marmot/tetherless/pull/35)) |
+| 2026-12-31 | Text channels ([36](https://github.com/Stoat-Marmot/tetherless/pull/36)) |
+| 2027-01-01 | Mentions, replies and muted channels, and much faster tests on GitHub ([38](https://github.com/Stoat-Marmot/tetherless/pull/38)) |
+| 2027-01-01 | An emoji picker ([40](https://github.com/Stoat-Marmot/tetherless/pull/40)), and links that open in the browser ([41](https://github.com/Stoat-Marmot/tetherless/pull/41)) |
+| 2027-01-01 | People choose a name, and can give others private nicknames ([42](https://github.com/Stoat-Marmot/tetherless/pull/42)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 
@@ -38,5 +46,7 @@ The bugs found along the way are listed in the [review checklist](REVIEW.md#when
 | Internet time services | They see IP addresses, and ordinary internet time can be faked ([0008](decisions/0008-named-successor.md)) |
 | A VPN built into the app | It adds little over an ordinary VPN, and a gap would leak an address the user thinks is hidden ([0010](decisions/0010-relays-and-ip-addresses.md)) |
 | Blocking someone | This is for one group of friends. Removing someone is enough |
+| Admins who can remove other admins | One bad admin could remove all the others ([0004](decisions/0004-community-log.md)) |
+| Locking the app after a while, and asking before a link opens | Not wanted. A passphrase when the app starts is optional |
 | An overlay on top of games | Not wanted |
 | A second voice codec, or codec plugins | More code that reads untrusted data, for little gain ([0011](decisions/0011-replaceable-voice-codec.md)) |

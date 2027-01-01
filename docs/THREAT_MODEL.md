@@ -27,7 +27,7 @@ From M3, verified contacts you connect to directly will see your IP address too.
 | Relay operator | See connected IPs, timing, volume; drop traffic | Content encrypted end to end | Learns who talks to whom through it |
 | Member carrying a message | Delay or drop it | Sender's signature and encryption stay in place; several members can carry the same message | Learns some metadata. Carried direct messages (**planned**) would also show who they are for |
 | **Planned:** viewer forwarding a stream | Alter or drop video, because members share the media keys | Sharer's signature on forwarded video, required before forwarding is enabled | Can still drop frames |
-| Someone who takes over the GitHub account | Publish a harmful update | None yet. **Planned (M6):** releases need a signature from a key kept off GitHub | Until then, whoever controls the account can change the code. After that, whoever holds the key can ship anything |
+| Someone who takes over the GitHub account | Publish a harmful update | None yet. **Planned (M4):** releases need a signature from a key kept off GitHub | Until then, whoever controls the account can change the code. After that, whoever holds the key can ship anything |
 | **Planned:** mailbox operator (optional) | Store, delay or drop ciphertext | End-to-end encryption; gaps are detectable | Learns metadata; can deny service |
 | Unverified member | Read the groups they are in | Everyone is on relay-only connections today, which hide your IP | Can copy anything sent to them |
 | **Planned:** bot, or whoever hosts it | Misuse what it receives | Never holds group keys; receives only commands; cannot listen by default | Sees who sent each command |

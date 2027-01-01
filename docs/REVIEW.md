@@ -18,7 +18,13 @@ Tests written by the person who wrote the code share that person's blind spots. 
 
 Also check that nothing breaks a rule in `CLAUDE.md`, and that no key, message, invite or IP address reaches a log.
 
-If the change affects what a person sees or does, check that the README and the friend test still match the app.
+Documents are part of the change. Search `README.md`, `docs/` and `SECURITY.md` for what you changed, and correct every line that is no longer true in the same pull request:
+
+- What a person sees or does: the README and the friend test.
+- What is sent, saved or checked, and every number in it: the protocol.
+- What someone could still do, or a fault that is left: "Known weaknesses" in the threat model. Leave a fault there only if the project owner has agreed to that.
+- Something that was planned and is now built: the table in the README, Part 2 of the protocol, and the status of its decision.
+- Each pull request that changes the app gets a line in the history.
 
 ## Tests
 
