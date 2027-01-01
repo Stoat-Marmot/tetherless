@@ -77,6 +77,8 @@
     /** What was copied last. */
     copied: null,
     stop: null,
+    /** The links that were opened. */
+    opened: [],
 
     /** Someone's messages come. `at` is where the first goes, counted from the end. */
     add(count, { at = 0, late = false, channel = FIRST, ...more } = {}) {
@@ -305,6 +307,12 @@
     saved_settings: () => app.settings,
     change_settings: ({ change }) => {
       app.settings = { ...app.settings, ...change };
+    },
+    open_link: ({ url }) => {
+      app.opened.push(url);
+    },
+    copy_link: ({ url }) => {
+      app.copied = url;
     },
     keep_running: () => {
       app.ended = "hidden";

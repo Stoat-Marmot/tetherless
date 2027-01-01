@@ -14,6 +14,7 @@
   --picture: #2459c4;
   --direct: #17693a;
   --relay: #1d55b0;
+  --link: #1d55b0;
   --warn: #8a3b00;
   --new: #b3261e;
   --danger: #b3261e;
@@ -48,6 +49,7 @@
     --field: #241a47;
     --direct: #5cf09a;
     --relay: #7cc4ff;
+    --link: #7cc4ff;
     --warn: #ffc23d;
     --new: #ff9a76;
     --danger: #ff5a4f;
@@ -883,6 +885,15 @@ li:hover > .reply,
   user-select: text;
 }
 
+/* The whole address, on as many lines as it takes. */
+.web {
+  cursor: pointer;
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  unicode-bidi: isolate;
+}
+
 /* Nothing but one to three emoji. */
 .body p.few {
   font-size: 32px;
@@ -1157,6 +1168,12 @@ textarea::placeholder {
   border-radius: 10px;
   color: var(--text);
   background: var(--solid);
+}
+
+/* Where they clicked. */
+.menu.at {
+  position-area: none;
+  margin: 0;
 }
 
 .menu button {

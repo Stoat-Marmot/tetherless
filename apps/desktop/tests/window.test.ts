@@ -1551,6 +1551,96 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(AT_END));
   });
 
+  const LINKS = `document.querySelectorAll("li[data-number]:last-of-type a")`;
+  const LINK_MENU = `document.querySelector(".menu.at:popover-open")`;
+  const OPENED = "app.opened.join(' ')";
+
+  page("a link opens in their browser, and never in the window", {}, async (p) => {
+    await p.get(`app.add(1, { text: "see https://a.com/b, @aa11 or www.b.org", mentions: [{ code: "@aa11", name: "Sam", you: false }] })`);
+    await p.until(`${LINKS}.length === 2`);
+    assert.equal(await p.get(`${last("p")}.innerText`), "see https://a.com/b, @Sam or www.b.org");
+    const address = await p.get("location.href");
+    assert.equal(await p.get(`document.querySelectorAll("[href]:not(link)").length`), 0, "the browser could visit it by itself");
+    await p.click(`${LINKS}[0]`);
+    await p.until(`${OPENED} === "https://a.com/b"`);
+    // A double click is still one page.
+    await p.click(`${LINKS}[1]`);
+    await p.click(`${LINKS}[1]`, "left", 2);
+    await p.click(`${LINKS}[1]`, "middle");
+    await p.until(`${OPENED} === "https://a.com/b https://www.b.org/ https://www.b.org/"`);
+    await p.get(`${LINKS}[0].focus()`);
+    await p.key("Enter", 13);
+    await p.until("app.opened.length === 4");
+    // Holding the key down is not for more.
+    await p.get(`${LINKS}[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true }))`);
+    // Selecting a part of it is not a click.
+    await p.drag(`${LINKS}[0]`, 50);
+    await p.until("getSelection().toString().length > 2");
+    await p.click(`${LINKS}[1]`);
+    await p.until("app.opened.length === 5");
+    assert.equal(await p.get("app.opened[4]"), "https://www.b.org/");
+    assert.equal(await p.get("location.href"), address);
+    assert.ok(await p.get(AT_END));
+  });
+
+  page("the arrow keys reach a link where nobody can answer", {}, async (p) => {
+    await p.get(`(app.add(2, { text: "https://a.com/b" }), app.can_write = false, app.fire("changed"))`);
+    await p.until(`${LINKS}.length === 1 && !document.querySelector(".reply")`);
+    await p.get(`${LINKS}[0].focus()`);
+    await p.key("ArrowUp", 38);
+    await p.until(`document.activeElement.matches("li[data-number]:nth-last-of-type(2) a")`);
+  });
+
+  page("a right-click on a link can open or copy it", {}, async (p) => {
+    await p.get(`app.add(1, { text: "https://a.com/b" })`);
+    await p.until(`${LINKS}.length === 1`);
+    await p.click(`${LINKS}[0]`, "right");
+    await p.until(LINK_MENU);
+    const inside = `(() => { const r = ${LINK_MENU}.getBoundingClientRect(), a = ${LINKS}[0].getBoundingClientRect();
+      return r.left >= a.left && r.left <= a.right && r.top <= a.bottom && r.right <= innerWidth && r.bottom <= innerHeight; })()`;
+    assert.ok(await p.get(inside), "it is where they clicked");
+    assert.equal(await p.get(`${LINK_MENU}.innerText.trim().split(/\\s*\\n\\s*/).join()`), "Open link,Copy link");
+    await p.click(`${LINK_MENU}.querySelectorAll("button")[1]`);
+    await p.until(`app.copied === "https://a.com/b" && !document.querySelector(".menu.at")`);
+    assert.ok(await p.get(`document.activeElement === ${LINKS}[0]`), "the keyboard goes back to the link");
+    assert.equal(await p.get("app.opened.length"), 0);
+    await p.click(`${LINKS}[0]`, "right");
+    await p.until(LINK_MENU);
+    await p.click(`${LINK_MENU}.querySelector("button")`);
+    await p.until(`${OPENED} === "https://a.com/b"`);
+    // It goes away without a choice, too.
+    await p.click(`${LINKS}[0]`, "right");
+    await p.until(LINK_MENU);
+    await p.key("Escape", 27);
+    await p.until(`!document.querySelector(".menu.at")`);
+    await p.click(`${LINKS}[0]`, "right");
+    await p.until(LINK_MENU);
+    await p.wheel(-60);
+    await p.until(`!document.querySelector(".menu.at") && document.activeElement === ${LINKS}[0]`);
+  });
+
+  page("they are told if a link does not open, until the next one does", {}, async (p) => {
+    await p.get(`(app.fail.add("open_link"), app.add(1, { text: "https://a.com/b" }))`);
+    await p.until(`${LINKS}.length === 1`);
+    await p.click(`${LINKS}[0]`);
+    await p.until(notice("the disk is full"));
+    await p.get(`app.fail.clear()`);
+    await p.click(`${LINKS}[0]`);
+    await p.until(`app.opened.length === 1 && !${notice("the disk is full")}`);
+  });
+
+  page("the whole of a long link can be seen, and letters around it do not turn it", {}, async (p) => {
+    await p.size(420, 640);
+    await p.get(`app.add(1, { text: "\\u202e\\u05d0 https://a.com/" + "b".repeat(600) })`);
+    await p.until(`${LINKS}.length === 1`);
+    assert.ok(await p.get(`${LIST}.scrollWidth <= ${LIST}.clientWidth`));
+    assert.equal(await p.get(`${LINKS}[0].innerText.length`), 614);
+    // Where the first and the last letter of the site are drawn.
+    const x = (at: number) => `(() => { const r = document.createRange(); const t = ${LINKS}[0].firstChild;
+      r.setStart(t, ${at}); r.setEnd(t, ${at} + 1); return r.getBoundingClientRect().left; })()`;
+    assert.ok((await p.get(x(0))) < (await p.get(x(12))));
+  });
+
   page("the emoji are not in front of the question about closing", {}, async (p) => {
     await p.get(`(app.hold.add("send"), 0)`);
     await p.write("slow");

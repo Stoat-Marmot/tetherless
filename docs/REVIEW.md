@@ -344,3 +344,7 @@ Fix it, add a test, and add a line here.
 | After a click beside the buttons in the emoji panel, it stayed in front of the question about an unsent message | Two things at once |
 | After an emoji took the place of the same one, the next letters went to the wrong place in the text | Runs twice |
 | A skin tone that could not be saved looked as if it was | Fails quietly |
+| The browser part got ready to visit a link as soon as the mouse went down on it. In the app that was blocked anyway, and the links no longer hold an address that it can use | Does anything leave this PC before they ask for it? |
+| Selecting a part of a link with the mouse opened it | Does anything leave this PC before they ask for it? |
+| Scrolling with a link's menu open left the keyboard nowhere | Two things at once |
+| The limit on links in a message started again after each mention | Is hostile |

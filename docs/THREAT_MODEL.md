@@ -61,6 +61,7 @@ One group of friends, not a public service. No independent audit has been arrang
 - An admin can delete any channel but the first. If nobody brings it back within 7 days, everyone's app deletes its messages. So a bad admin can cost the group those while the others are away.
 - A member with an altered app can write in up to 50 channels that do not exist. Nobody sees those messages, and they are deleted after 7 to 14 days. Until then they count towards that person's usual limit.
 - Any member can mention or answer you, and that gets through even if you muted the channel. There is no way yet to mute a person. An admin can remove them.
+- A member can send a link to a harmful site, or one made for a single person to see if and when they open it. Nothing is loaded before a click, and the app does not ask first. After a click, the site sees their IP address as with any link, and their browser may keep the address in its history, outside the encrypted profile.
 - A PC clock that is far ahead can delete the messages of a deleted channel early.
 - If an admin is demoted just as they make a channel, that channel is gone, and what was written in it is hidden and then deleted.
 - Members learn which version of the app each other uses when they connect.

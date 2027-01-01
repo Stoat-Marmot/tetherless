@@ -58,6 +58,7 @@ export async function start(place?: string) {
       "--disable-renderer-backgrounding",
       // Nothing but our own page can be reached.
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+      "--no-proxy-server",
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
@@ -165,13 +166,24 @@ export async function start(place?: string) {
           await ask("Input.dispatchMouseEvent", { type: "mouseWheel", x: 500, y: 300, deltaX: 0, deltaY: by });
           await sleep(300);
         },
-        async click(what: string) {
+        async click(what: string, button: "left" | "middle" | "right" = "left", clickCount = 1) {
           const at = await get<{ x: number; y: number }>(
             `(() => { const r = ${what}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
           );
           for (const type of ["mousePressed", "mouseReleased"]) {
-            await ask("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+            await ask("Input.dispatchMouseEvent", { type, ...at, button, clickCount });
           }
+        },
+        /** Holds the mouse down inside something, and lets go of it `by` further to the right. */
+        async drag(what: string, by: number) {
+          const at = await get<{ x: number; y: number }>(
+            `(() => { const r = ${what}.getBoundingClientRect(); return { x: r.x + 20, y: r.y + r.height / 2 }; })()`,
+          );
+          const mouse = (type: string, x: number) =>
+            ask("Input.dispatchMouseEvent", { type, x, y: at.y, button: "left", buttons: 1, clickCount: 1 });
+          await mouse("mousePressed", at.x);
+          await mouse("mouseMoved", at.x + by);
+          await mouse("mouseReleased", at.x + by);
         },
         /** What a person can see and click, by the words on it. */
         async press(words: string) {

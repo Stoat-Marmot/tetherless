@@ -32,6 +32,8 @@ fn main() {
         "saved_settings",
         "change_settings",
         "saved_emoji",
+        "open_link",
+        "copy_link",
         "using",
         "keep_running",
         "fit",
