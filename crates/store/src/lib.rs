@@ -21,7 +21,7 @@ pub use profile::{Held, Needs, Profile};
 pub use rusqlite;
 
 /// Goes up when saved data changes in a way that other versions of the app cannot use.
-const FORMAT: i64 = 5;
+const FORMAT: i64 = 6;
 /// The oldest one we can bring up to date. See `upgrade`.
 const OLDEST: i64 = 2;
 const DATABASE: &str = "profile.db";
@@ -112,6 +112,10 @@ pub fn empty_all_but(db: &Connection, keep: &str) -> Result<(), Error> {
 
 /// Opens a profile, creating it if the folder has none.
 pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error> {
+    open_or_make(folder, passphrase, true)
+}
+
+fn open_or_make(folder: &Path, passphrase: Option<&str>, waits: bool) -> Result<Connection, Error> {
     fs::create_dir_all(folder)?;
     profile::finish_wipe(folder)?;
     let (database, key_file) = (folder.join(DATABASE), folder.join(KEY));
@@ -126,7 +130,7 @@ pub fn open(folder: &Path, passphrase: Option<&str>) -> Result<Connection, Error
         sync_folder(folder)?;
         key
     };
-    open_with(folder, &key)
+    open_with(folder, &key, waits)
 }
 
 /// The database is saved safely from the start, and is useless without this. So the key must not be
@@ -174,7 +178,8 @@ fn connect(folder: &Path, name: &str, key: &DatabaseKey, make: bool) -> Result<C
     Ok(db)
 }
 
-fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
+/// `waits` is whether each save is safely on the disk before we go on. Only tests may do without.
+fn open_with(folder: &Path, key: &DatabaseKey, waits: bool) -> Result<Connection, Error> {
     profile::finish_change(folder, key)?;
     let mut db = connect(folder, DATABASE, key, true)?;
     let tables: i64 = db
@@ -188,6 +193,8 @@ fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
         i64::MIN..OLDEST => return Err(Error::OldFormat),
         _ => return Err(Error::NewerFormat),
     }
+    // Before the tables are made, since that saves hundreds of times.
+    db.pragma_update(None, "synchronous", if waits { "FULL" } else { "OFF" })?;
     // Overwrite deleted rows, so used-up message keys do not linger in free pages.
     db.pragma_update(None, "secure_delete", "ON")?;
     // Reuses one journal file, because creating and deleting it for every save is slow.
@@ -200,8 +207,11 @@ fn open_with(folder: &Path, key: &DatabaseKey) -> Result<Connection, Error> {
     if format <= 3 && format != 0 {
         upgrade::from_3(&db)?;
     }
-    if (OLDEST..FORMAT).contains(&format) {
+    if (OLDEST..=4).contains(&format) {
         upgrade::from_4(&mut db)?;
+    }
+    if (OLDEST..FORMAT).contains(&format) {
+        upgrade::from_5(&mut db)?;
     }
 
     SqliteStorageProvider::<Json, _>::new(&mut db)

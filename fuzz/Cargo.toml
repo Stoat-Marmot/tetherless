@@ -16,7 +16,7 @@ libfuzzer-sys = "0.4"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 serde = "1"
 tempfile = "3"
-tetherless-client = { path = "../crates/client" }
+tetherless-client = { path = "../crates/client", features = ["test-disk"] }
 tetherless-core = { path = "../crates/core" }
 tetherless-crypto = { path = "../crates/crypto" }
 

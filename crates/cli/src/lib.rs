@@ -4,7 +4,7 @@ use std::{io, time::Duration};
 
 use tetherless_client::{
     Engine, Error, Event, Message, Node, Stats,
-    show::{printable, short},
+    show::{printable, short, with_names},
     stats::{MAX_COUNTED, Times},
 };
 use tetherless_core::{ChannelId, MemberId, Rank};
@@ -136,7 +136,7 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
             "{}<{}> {}{}{}",
             place(engine, m),
             label(engine, m.author),
-            one_line(&m.text),
+            words(engine, m),
             partly(m),
             late(m)
         )),
@@ -213,6 +213,18 @@ fn late(m: &Message) -> &'static str {
     if m.late { " (arrived late)" } else { "" }
 }
 
+/// With names where it names people. What it answers is only in the window.
+fn words(engine: &Engine, m: &Message) -> String {
+    let name = |id: &MemberId| engine.name(*id).ok().flatten().map(|name| (*id, name));
+    let names: Vec<_> = m.mentions.iter().filter_map(name).collect();
+    let reply = if m.answers.is_some() {
+        " (a reply)"
+    } else {
+        ""
+    };
+    one_line(&with_names(&m.text, &names)) + reply
+}
+
 /// Keeps a message from faking extra lines.
 fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
@@ -269,7 +281,7 @@ async fn command(node: &Node, line: &str) -> Result<String, Error> {
                     "{}<{}> {}{}{}{state}",
                     place(e, m),
                     label(e, m.author),
-                    one_line(&m.text),
+                    words(e, m),
                     partly(m),
                     late(m)
                 )
@@ -407,4 +419,31 @@ fn members(node: &Node) -> Result<String, Error> {
         });
         Ok(lines.collect::<Vec<_>>().join("\n"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use tetherless_client::{Marks, show::mention};
+
+    use super::*;
+
+    #[test]
+    fn a_reply_says_so_and_has_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.create_community().unwrap();
+        let general = ChannelId::GENERAL;
+        e.set_name(e.me(), "Zoe").unwrap();
+        let text = format!("one\n{}?", mention(e.me()));
+        e.send(&text).unwrap();
+        let first = e.messages().unwrap().remove(0);
+        assert_eq!(words(&e, &first), "one @Zoe?");
+        e.answer(general, "two", Some(first.number), Instant::now())
+            .unwrap();
+        let last = e.messages().unwrap().pop().unwrap();
+        assert_eq!(words(&e, &last), "two (a reply)");
+    }
 }

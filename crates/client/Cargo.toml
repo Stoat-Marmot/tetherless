@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets tests save without waiting for the disk. Never enable it in a release.
+test-disk = ["tetherless-store/test-disk"]
+
 [dependencies]
 getrandom = "0.4"
 postcard.workspace = true
@@ -26,3 +30,4 @@ openmls_basic_credential.workspace = true
 openmls_traits.workspace = true
 proptest.workspace = true
 tempfile = "3"
+tetherless-client = { path = ".", features = ["test-disk"] }

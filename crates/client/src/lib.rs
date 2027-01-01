@@ -11,7 +11,8 @@ use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
 pub use engine::{
-    Contact, Deleted, Engine, Event, Item, Late, Message, News, Page, PostId, Unused,
+    Answered, Contact, Deleted, Engine, Event, ForMe, Item, Late, Message, News, Page, PostId,
+    Unused,
 };
 pub use node::Node;
 pub use stats::Stats;
@@ -43,6 +44,8 @@ pub enum Error {
     NameTaken,
     #[error("this channel was deleted")]
     NoChannel,
+    #[error("the message you are answering is not here any more")]
+    NoMessage,
     #[error("no single member matches that")]
     UnknownPerson,
     #[error("the profile is damaged")]

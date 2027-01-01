@@ -13,8 +13,7 @@ use tokio::time::{sleep, timeout};
 async fn start(relays: &RelayMap) -> (TempDir, Node) {
     let dir = tempfile::tempdir().unwrap();
     let marks = Marks::Folder(dir.path().join("marks"));
-    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
-    engine.never_wait_for_the_disk().unwrap();
+    let engine = Engine::open_without_waiting(dir.path(), None, marks).unwrap();
     let node = Node::start(engine, Relays::Test(relays.clone()))
         .await
         .unwrap();

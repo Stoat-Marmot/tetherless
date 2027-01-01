@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type Chat,
   close,
@@ -7,6 +7,7 @@ import {
   type Home,
   type Made,
   makeInvite,
+  muteChannel,
   onChange,
   onClosing,
   onHidden,
@@ -30,68 +31,16 @@ import { refresher, watcher } from "./refresh";
 import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
-import { cancelledNotice, sending } from "./words";
+import { cancelledNotice } from "./words";
+import { Write } from "./WriteBox";
 import { type Draft, isUnsent, writer } from "./write";
-
-function Write({ draft, type, submit }: { draft: Draft; type: (text: string) => void; submit: () => void }) {
-  const busy = draft.waiting > 0 && !draft.error;
-  /** Nearly always it is sent at once, and then this would only flicker. */
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    setSlow(false);
-    if (!busy) return;
-    const timer = setTimeout(() => setSlow(true), 500);
-    return () => clearTimeout(timer);
-  }, [busy]);
-
-  function key(event: KeyboardEvent) {
-    // While choosing a character in Japanese and similar, Enter only accepts it.
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      submit();
-    }
-  }
-
-  return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault();
-        submit();
-      }}
-    >
-      <p className="error" role="alert">
-        {draft.error}
-      </p>
-      <p className="sending" role="status">
-        {busy && slow && sending(draft.waiting)}
-      </p>
-      <div className="write">
-        <textarea
-          aria-label="Message"
-          placeholder="Write a message"
-          rows={1}
-          value={draft.text}
-          autoFocus
-          spellCheck={false}
-          onChange={(event) => type(event.target.value)}
-          onKeyDown={key}
-        />
-        <button className="send" aria-label="Send">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 12 20 4 14 20 11 13Z" />
-          </svg>
-        </button>
-      </div>
-    </form>
-  );
-}
 
 const EMPTY: Draft = { text: "", error: "", waiting: 0 };
 
 /** What they write in a channel and what they have read there. It stays while they are in another one. */
 function box(channel: string, tell: (part: Partial<Kept>) => void, sent: (known: number | null) => void) {
   return {
-    writing: writer((text) => send(channel, text), (draft) => tell({ draft }), sent),
+    writing: writer((text, answers) => send(channel, text, answers), (draft) => tell({ draft }), sent),
     saving: saver(
       (last) => readUpTo(channel, last),
       (why) =>
@@ -291,7 +240,8 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       const text = writing.take();
       const from = names.current.get(id);
       const where = from === undefined ? "a channel that was deleted" : `# ${from}, which was deleted`;
-      if (text) boxOf(FIRST).writing.give(text, `This was not sent. You wrote it in ${where}.`);
+      if (!text) continue;
+      boxOf(FIRST).writing.give(text, `This was not sent. You wrote it in ${where}.`);
     }
   }, [home, kept]);
 
@@ -473,6 +423,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               setPicked(id);
             }}
             ask={setWanted}
+            mute={(id, muted) =>
+              void muteChannel(id, muted).then(
+                () => load(false),
+                (why) => setNotes((notes) => [...notes, `This could not be saved: ${why}`].slice(-3)),
+              )
+            }
           />
           <div className="me">
             <Picture name="You" />
@@ -534,6 +490,14 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             saving={boxOf(current).saving}
             here={isHere}
             view={view}
+            answer={
+              home?.can_write
+                ? (to) => {
+                    boxOf(current).writing.answer(to);
+                    document.querySelector("textarea")?.focus();
+                  }
+                : undefined
+            }
           >
             <div className="rolling" role="status">
               {rolling > 0 && (
@@ -572,6 +536,8 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             <Write
               key={`write ${current}`}
               draft={kept[current]?.draft ?? EMPTY}
+              people={people}
+              forget={() => boxOf(current).writing.answer()}
               type={boxOf(current).writing.type}
               submit={() => void boxOf(current).writing.submit(view.current?.last() ?? null)}
             />

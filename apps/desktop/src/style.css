@@ -7,6 +7,7 @@
   --solid: #fff;
   --border: rgb(40 20 80 / 0.16);
   --hover: rgb(40 20 80 / 0.07);
+  --for-you: rgb(37 99 221 / 0.1);
   --field: #f1edf9;
   --accent: #2563dd;
   --on-accent: #fff;
@@ -43,6 +44,7 @@
     --solid: #110b26;
     --border: rgb(255 255 255 / 0.12);
     --hover: rgb(255 255 255 / 0.08);
+    --for-you: rgb(90 140 255 / 0.18);
     --field: #241a47;
     --direct: #5cf09a;
     --relay: #7cc4ff;
@@ -445,8 +447,48 @@ dialog::backdrop {
   color: var(--warn);
 }
 
-.unsent + .count {
+/* In a small window, the name needs the room more. */
+@media (max-width: 800px) {
+  .channels .channel {
+    padding: 0 6px;
+  }
+
+  .channels .count {
+    min-width: 18px;
+    padding: 0 4px;
+  }
+
+  /* Still read out. The colour says it too. */
+  .channel.muted:has(.you) .bell {
+    position: absolute;
+    opacity: 0;
+  }
+}
+
+.unsent ~ .count,
+.count ~ .count {
   margin-left: 0;
+}
+
+/* A word, a picture and the count say it too, so nothing depends on this alone. */
+.channel.muted:not([aria-current]) {
+  color: var(--soft);
+}
+
+.channel.muted .count:not(.you) {
+  font-weight: 400;
+  color: inherit;
+  background: none;
+}
+
+.bell {
+  flex: none;
+  width: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .toggle.deleted {
@@ -721,8 +763,118 @@ fieldset input {
   padding: 7px 0;
 }
 
+.chat li.for-you {
+  margin-inline: -12px;
+  padding-inline: 8px 12px;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--for-you);
+}
+
+.chat li.for-you.found {
+  background: var(--field);
+}
+
 .body {
+  flex: 1;
   min-width: 0;
+}
+
+.mention {
+  padding: 0 3px;
+  border-radius: 5px;
+  font-weight: 600;
+  background: var(--hover);
+}
+
+.mention.you {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+.quote {
+  display: block;
+  max-width: 100%;
+  margin-bottom: 2px;
+  padding: 0 0 0 8px;
+  border-left: 2px solid var(--soft);
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--soft);
+}
+
+button.quote:hover {
+  text-decoration: underline;
+}
+
+/* Beside the message and over nothing, so that a line never changes its height. */
+.reply {
+  flex: none;
+  align-self: flex-start;
+  padding: 2px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--soft);
+  opacity: 0;
+}
+
+li:hover > .reply,
+.reply:focus-visible {
+  color: var(--text);
+  background: var(--hover);
+  opacity: 1;
+}
+
+.answering {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px 0 18px;
+  font-size: 13px;
+  color: var(--soft);
+}
+
+.answering > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Over the chat, so that the messages stay where they are, and above what they are replying to. */
+.people {
+  position: absolute;
+  z-index: 1;
+  inset: auto 14px 100%;
+  max-height: 220px;
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid var(--soft);
+  border-radius: 10px;
+  background: var(--solid);
+}
+
+.chat .people li {
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.people li[aria-selected="true"] {
+  background: var(--hover);
+}
+
+.people .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .body p {
@@ -764,6 +916,10 @@ time,
   padding: 0 16px;
   font-size: 12px;
   color: var(--soft);
+}
+
+.writing {
+  position: relative;
 }
 
 .write {

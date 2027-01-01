@@ -14,13 +14,14 @@ const LONGEST = 64;
 export type Wanted = { what: "make" | "deleted" } | { what: "rename" | "delete"; id: string };
 
 /** On the left. `current` is what the window shows, or nothing if that is not a channel. */
-export function Channels({ home, current, unsent, open, ask }: {
+export function Channels({ home, current, unsent, open, ask, mute }: {
   home?: Home;
   current?: string;
   /** Whether something they wrote there could not be sent. */
   unsent: (id: string) => boolean;
   open: (id: string) => void;
   ask: (wanted: Wanted) => void;
+  mute: (id: string, muted: boolean) => void;
 }) {
   const can = !!home?.can_change_channels;
   const list = useRef<HTMLUListElement>(null);
@@ -43,7 +44,7 @@ export function Channels({ home, current, unsent, open, ask }: {
         {(home?.channels ?? []).map((channel) => (
           <li key={channel.id}>
             <button
-              className="channel"
+              className={channel.muted ? "channel muted" : "channel"}
               aria-current={channel.id === current ? "page" : undefined}
               onClick={() => open(channel.id)}
             >
@@ -51,24 +52,37 @@ export function Channels({ home, current, unsent, open, ask }: {
               <span className="name" dir="auto" title={channel.name}>
                 {channel.name}
               </span>
+              {channel.muted && (
+                <svg className="bell" viewBox="0 0 24 24" role="img" aria-label="Muted">
+                  <path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4ZM10 22h4M3 3l18 18" />
+                </svg>
+              )}
               {unsent(channel.id) && channel.id !== current && <span className="unsent">Not sent</span>}
+              {channel.for_you > 0 && (
+                <span className="count you" role="img" aria-label="Someone mentioned or replied to you">
+                  @
+                </span>
+              )}
               {channel.unread > 0 && (
                 <span className="count" aria-label={newBelow(channel.unread)}>
                   {channel.unread}
                 </span>
               )}
             </button>
-            {can && (
-              <Menu
-                label={`Change # ${channel.name}`}
-                choices={[
-                  { key: "rename" as const, words: "Rename" },
-                  // The first one can never go, so everyone always has a place to write.
-                  ...(channel.id === FIRST ? [] : [{ key: "remove" as const, words: "Delete" }]),
-                ]}
-                pick={(key) => ask({ what: key === "rename" ? "rename" : "delete", id: channel.id })}
-              />
-            )}
+            <Menu
+              label={`Change # ${channel.name}`}
+              choices={[
+                { key: "mute" as const, words: channel.muted ? "Unmute" : "Mute" },
+                ...(can ? [{ key: "rename" as const, words: "Rename" }] : []),
+                // The first one can never go, so everyone always has a place to write.
+                ...(can && channel.id !== FIRST ? [{ key: "remove" as const, words: "Delete" }] : []),
+              ]}
+              pick={(key) =>
+                key === "mute"
+                  ? mute(channel.id, !channel.muted)
+                  : ask({ what: key === "rename" ? "rename" : "delete", id: channel.id })
+              }
+            />
           </li>
         ))}
       </ul>

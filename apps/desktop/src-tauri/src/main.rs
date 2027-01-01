@@ -139,7 +139,7 @@ struct Notices {
     loaded: AtomicBool,
     /// One change at a time, or two could undo each other.
     changing: async_runtime::Mutex<()>,
-    unread: Mutex<BTreeMap<ChannelId, u64>>,
+    unread: Mutex<BTreeMap<ChannelId, notify::Count>>,
     /// The page was asked to say that closing keeps the app running.
     told_x: AtomicBool,
     clock: OnceLock<Clock>,
@@ -332,13 +332,7 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
         Stage::Failed(why) => problem(&format!("Tetherless could not start: {why}")),
         Stage::Open(node) => {
             let mut home = view::home(node).map_err(|e| e.to_string())?;
-            for (id, count) in &*lock(&app.notices.unread) {
-                let id = view::channel_id(*id);
-                let channel = home.channels.iter_mut().find(|c| c.id == id);
-                if let Some(channel) = channel {
-                    channel.unread = *count;
-                }
-            }
+            view::add_counts(&mut home, &lock(&app.notices.unread));
             home.passphrase = view::Passphrase {
                 on: app.access.as_ref().is_some_and(Access::has_passphrase),
                 always: locked::ALWAYS,
@@ -394,13 +388,24 @@ async fn read_up_to(app: State<'_, App>, channel: String, last: i64) -> Result<(
 }
 
 #[tauri::command]
-async fn send(app: State<'_, App>, channel: String, text: String) -> Result<(), String> {
+async fn send(
+    app: State<'_, App>,
+    channel: String,
+    text: String,
+    answers: Option<i64>,
+) -> Result<(), String> {
     match &*app.stage.read().await {
-        Stage::Open(node) => view::channel(&channel)
-            .and_then(|channel| node.send_to(channel, &text))
-            .map_err(|e| e.to_string()),
+        Stage::Open(node) => view::send(node, &channel, &text, answers).map_err(|e| e.to_string()),
         _ => Err("the profile is not open".into()),
     }
+}
+
+/// Nobody else is told.
+#[tauri::command]
+async fn mute_channel(app: State<'_, App>, id: String, muted: bool) -> Result<(), String> {
+    app.with(|node| view::mute(node, &id, muted)).await?;
+    app.notices.look.notify_one();
+    Ok(())
 }
 
 /// Returns how the page calls it.
@@ -686,7 +691,7 @@ async fn tell(app: &App, draw: impl Fn(u64), changed: impl Fn()) {
         if let Some(popup) = &step.popup {
             notices.show(popup);
         }
-        let count = step.counts.values().sum();
+        let count = step.counts.values().map(notify::Count::told).sum();
         if count == 0 {
             // There is nothing left that they were not told about.
             *lock(&notices.broken) = None;
@@ -1535,6 +1540,7 @@ fn main() {
             rename_channel,
             delete_channel,
             restore_channel,
+            mute_channel,
             unsent,
             close,
             delete_group,

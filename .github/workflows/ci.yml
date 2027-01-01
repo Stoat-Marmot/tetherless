@@ -39,9 +39,9 @@ jobs:
           key: ${{ matrix.name }}
       - if: matrix.name == 'lint'
         run: cargo fmt --all --check
-      # The program people run, without the options that only tests use.
+      # The programs people run, without the options that only tests use.
       - if: matrix.name == 'lint'
-        run: cargo clippy -p tetherless-cli --locked -- -D warnings
+        run: cargo clippy -p tetherless-cli -p tetherless-desktop --locked -- -D warnings
       - run: ${{ matrix.run }}
 
   # The page inside the desktop window. The Rust jobs build without it.

@@ -12,7 +12,10 @@ use std::{
 use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
-use tetherless_client::{Engine, Item, Marks, Needs, Node, Profile, show::short};
+use tetherless_client::{
+    Engine, ForMe, Item, Marks, Needs, Node, Profile,
+    show::{mention, short},
+};
 use tetherless_core::{ChannelId, Header};
 use tetherless_crypto::{Invite, Payload};
 use tetherless_net::Relays;
@@ -24,7 +27,7 @@ use tokio::{
 use crate::again;
 use crate::locked::{ALWAYS, Access, Asks};
 use crate::notify::{
-    self, Change, Closes, OnX, QUIET, Settings, Shows, Step, Unread, Watch, closes,
+    self, Change, Closes, Count, OnX, QUIET, Said, Settings, Shows, Step, Unread, Watch, closes,
 };
 use crate::place::{self, Area, Monitor, Place, Track};
 use crate::view::{
@@ -350,7 +353,10 @@ async fn inviting_and_joining() {
     a.send("just before").unwrap();
     until("b is told", || home(&b).unwrap().group == Group::Removed).await;
     let old = notify::unread(&b).unwrap();
-    assert!(old.last > 0 && old.text.is_empty(), "old if they come back");
+    assert!(
+        old.newest > 0 && old.last.is_none(),
+        "old if they come back"
+    );
     assert_eq!(old.count(), 0);
     let (_, text) = view::invite(&a).unwrap();
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
@@ -556,6 +562,7 @@ fn the_window_may_do_very_little() {
             "allow-rename-channel",
             "allow-delete-channel",
             "allow-restore-channel",
+            "allow-mute-channel",
             "allow-unsent",
             "allow-close",
             "allow-delete-group",
@@ -1032,26 +1039,37 @@ async fn someone_left_out_by_a_split_is_told_to_wait() {
     }
 }
 
-fn some_in(channel: ChannelId, count: u64) -> BTreeMap<ChannelId, u64> {
-    [(channel, count)]
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
-        .collect()
+fn some_in(channel: ChannelId, all: u64) -> BTreeMap<ChannelId, Count> {
+    let count = Count {
+        all,
+        ..Default::default()
+    };
+    let counts = [(channel, count)].into_iter();
+    counts.filter(|(_, n)| n.all > 0).collect()
+}
+
+fn said(number: i64) -> Said {
+    Said {
+        number,
+        channel: GENERAL,
+        channel_name: "general".into(),
+        who: "Mia".into(),
+        text: "Anyone on?".into(),
+        for_you: None,
+    }
 }
 
 fn came(count: u64, last: i64) -> Unread {
     Unread {
         counts: some_in(GENERAL, count),
-        last,
-        channel: Some(GENERAL),
-        channel_name: "general".into(),
-        who: "Mia".into(),
-        text: "Anyone on?".into(),
+        newest: last,
+        last: Some(said(last)),
+        for_you: None,
     }
 }
 
 fn sum(step: &Step) -> u64 {
-    step.counts.values().sum()
+    step.counts.values().map(Count::told).sum()
 }
 
 #[test]
@@ -1106,7 +1124,7 @@ fn what_comes_in_another_channel_counts_while_they_look_at_one() {
     let mut watch = Watch::default();
     watch.step(&Unread::default(), Some(GENERAL), usual, start);
     let mut both = came(1, 2);
-    both.counts.insert(plans, 2);
+    both.counts.extend(some_in(plans, 2));
     let step = watch.step(&both, Some(GENERAL), usual, start);
     assert_eq!((step.counts, step.popup), (some_in(plans, 2), None));
     // Now they look at the other one. What they had not read in the first counts again.
@@ -1114,8 +1132,11 @@ fn what_comes_in_another_channel_counts_while_they_look_at_one() {
     assert_eq!(sum(&step), 3);
     // They leave, and something else comes.
     let mut more = both.clone();
-    more.last = 3;
-    more.channel = Some(plans);
+    more.newest = 3;
+    more.last = Some(Said {
+        channel: plans,
+        ..said(3)
+    });
     let popup = watch.step(&more, None, usual, start).popup.unwrap();
     assert_eq!(popup.channel, Some(plans), "a click leads there");
 }
@@ -1149,7 +1170,8 @@ async fn channels_can_be_changed_from_the_window() {
         .unwrap();
     let found = notify::unread(&node).unwrap();
     assert_eq!(found.counts, some_in(plans, 1));
-    assert_eq!((&*found.channel_name, &*found.text), ("plans", "in plans"));
+    let last = found.last.unwrap();
+    assert_eq!((&*last.channel_name, &*last.text), ("plans", "in plans"));
 
     node.with(|e| e.delete_channel(plans)).unwrap();
     let after = home(&node).unwrap();
@@ -1172,6 +1194,186 @@ async fn channels_can_be_changed_from_the_window() {
     let many = said(node.with(|e| e.restore_channel(plans)));
     assert!(many.contains("50 channels at most"), "{many}");
     node.stop().await;
+}
+
+/// They hear of what is for them, and nothing else, also once the channel is no longer muted.
+#[test]
+fn a_muted_channel_only_tells_them_what_is_for_them() {
+    let (usual, start) = (Settings::default(), Instant::now());
+    let plans = ChannelId([1; 16]);
+    let muted = |all, for_you, newest, number| {
+        let count = Count {
+            all,
+            for_you,
+            muted: true,
+        };
+        let mine = (number > 0).then(|| Said {
+            channel: plans,
+            for_you: Some(ForMe::Names),
+            ..said(number)
+        });
+        Unread {
+            counts: [(plans, count)].into(),
+            newest,
+            last: mine.clone(),
+            for_you: mine,
+        }
+    };
+    let mut watch = Watch::default();
+    watch.step(&came(0, 0), None, usual, start);
+    let quiet = watch.step(&muted(3, 0, 3, 0), None, usual, start);
+    assert_eq!((sum(&quiet), quiet.popup), (0, None));
+    assert_eq!(quiet.counts[&plans].all, 3, "the list still shows them");
+    let step = watch.step(&muted(5, 1, 5, 4), None, usual, start);
+    assert_eq!(sum(&step), 1);
+    assert_eq!(step.popup.unwrap().title, "Mia mentioned you in # general");
+    let step = watch.step(&muted(6, 1, 6, 4), None, usual, start);
+    assert_eq!(step.popup, None, "once each");
+    // No longer muted. All of that was there before.
+    let step = watch.step(&came(6, 6), None, usual, start);
+    assert_eq!((sum(&step), step.popup), (6, None));
+}
+
+#[test]
+fn what_is_for_them_comes_before_what_was_written_after_it() {
+    let pops = |shows, how, number, all| {
+        let mut watch = Watch::default();
+        let settings = Settings {
+            shows,
+            ..Default::default()
+        };
+        watch.step(&came(0, 1), None, settings, Instant::now());
+        let mut unread = came(all, 4);
+        unread.for_you = Some(Said {
+            who: "Sam".into(),
+            text: "@You, on?".into(),
+            for_you: Some(how),
+            ..said(number)
+        });
+        let step = watch.step(&unread, None, settings, Instant::now());
+        let popup = step.popup.unwrap();
+        (popup.title, popup.body)
+    };
+    let two = |title: &str, body: &str| (title.to_string(), body.to_string());
+    let title = "Sam mentioned you in # general";
+    assert_eq!(pops(Shows::Who, ForMe::Names, 4, 1), two(title, ""));
+    let several = "3 new messages";
+    assert_eq!(pops(Shows::Who, ForMe::Names, 2, 3), two(title, several));
+    let replied = "Sam replied to you in # general";
+    let text = "@You, on? (3 new)";
+    assert_eq!(
+        pops(Shows::Message, ForMe::Answers, 2, 3),
+        two(replied, text)
+    );
+    assert_eq!(pops(Shows::Nothing, ForMe::Names, 2, 3), two(several, ""));
+    // That one was there before.
+    assert_eq!(
+        pops(Shows::Who, ForMe::Names, 1, 3),
+        two(several, "# general")
+    );
+}
+
+#[test]
+fn who_mentioned_them_stays_while_others_write() {
+    let mut watch = Watch::default();
+    let usual = Settings::default();
+    let start = Instant::now();
+    let title = |step: Step| step.popup.map(|p| (p.title, p.body));
+    let with = |all, last| Unread {
+        for_you: Some(Said {
+            who: "Sam".into(),
+            for_you: Some(ForMe::Names),
+            ..said(2)
+        }),
+        ..came(all, last)
+    };
+    watch.step(&came(0, 1), None, usual, start);
+    let sam = "Sam mentioned you in # general".to_string();
+    let step = watch.step(&with(1, 2), None, usual, start);
+    assert_eq!(title(step), Some((sam.clone(), String::new())));
+    assert_eq!(title(watch.step(&with(1, 2), None, usual, start)), None);
+    let step = watch.step(&with(2, 3), None, usual, start);
+    assert_eq!(title(step), Some((sam, "2 new messages".into())));
+    // They looked, which took it away, but left that one unread.
+    assert!(watch.step(&with(2, 3), Some(GENERAL), usual, start).clear);
+    let step = watch.step(&with(3, 4), None, usual, start);
+    assert_eq!(
+        title(step),
+        Some(("3 new messages".into(), "# general".into()))
+    );
+}
+
+/// With the real engine behind it: what one person means for another reaches their window.
+#[tokio::test(flavor = "multi_thread")]
+async fn mentions_replies_and_mutes_reach_the_window() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let a = open(&at_a, &relays).await;
+    let b = open(&at_b, &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    let plans = a.with(|e| e.make_channel("plans")).unwrap();
+    let invite = a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite).await.unwrap();
+    let (ann, bob) = (a.with(|e| e.me()), b.with(|e| e.me()));
+    a.with(|e| e.set_name(bob, "Bob")).unwrap();
+    b.with(|e| e.set_name(ann, "Ann")).unwrap();
+    until("b has the channel", || {
+        home(&b).unwrap().channels.len() == 2
+    })
+    .await;
+    let id = view::channel_id(plans);
+    let last = |n: &Node| view::chat(n, plans, None, 0).unwrap().lines.pop();
+    let text = |n: &Node| last(n).map(|l| l.text);
+    let counts = |n: &Node| {
+        let mut home = home(n).unwrap();
+        view::add_counts(&mut home, &notify::unread(n).unwrap().counts);
+        let channel = home.channels.remove(1);
+        (channel.unread, channel.for_you, channel.muted)
+    };
+
+    let to_bob = format!("on, {}?", mention(bob));
+    view::send(&a, &id, &to_bob, None).unwrap();
+    until("the mention", || text(&b).as_ref() == Some(&to_bob)).await;
+    let line = last(&b).unwrap();
+    assert!(line.for_you && line.answers.is_none());
+    let [named] = &line.mentions[..] else {
+        panic!("one is named")
+    };
+    assert_eq!(
+        (&*named.code, &*named.name, named.you),
+        (&*mention(bob), "You", true)
+    );
+    let ours = last(&a).unwrap();
+    assert_eq!((&*ours.mentions[0].name, ours.for_you), ("Bob", false));
+    assert_eq!(counts(&b), (1, 1, false));
+    let unread = notify::unread(&b).unwrap();
+    let said = unread.for_you.unwrap();
+    assert_eq!(
+        (&*said.who, &*said.text, said.for_you),
+        ("Ann", "on, @You?", Some(ForMe::Names))
+    );
+
+    // Muted, what others write is not told, but an answer to them is.
+    view::mute(&a, &id, true).unwrap();
+    assert_eq!(counts(&a), (0, 0, true));
+    b.send_to(plans, "anyone").unwrap();
+    until("it comes", || text(&a).as_deref() == Some("anyone")).await;
+    let unread = notify::unread(&a).unwrap();
+    assert_eq!((unread.count(), counts(&a)), (0, (1, 0, true)));
+    assert!(unread.newest > 0 && unread.last.is_none());
+    let number = view::chat(&b, plans, None, 0).unwrap().lines[0].number;
+    view::send(&b, &id, "yes", Some(number)).unwrap();
+    until("the answer", || text(&a).as_deref() == Some("yes")).await;
+    let quote = last(&a).unwrap().answers.unwrap();
+    assert_eq!((&*quote.name, &*quote.text), ("You", "on, @Bob?"));
+    assert_eq!(quote.number, Some(ours.number));
+    let unread = notify::unread(&a).unwrap();
+    assert_eq!((unread.count(), counts(&a)), (1, (2, 1, true)));
+    assert_eq!(unread.last, unread.for_you);
+    assert_eq!(unread.last.unwrap().for_you, Some(ForMe::Answers));
+    view::mute(&a, &id, false).unwrap();
+    assert_eq!(notify::unread(&a).unwrap().count(), 2);
 }
 
 /// Windows keeps what a pop-up says, so it must be exactly what they chose.
@@ -1207,11 +1409,14 @@ fn a_popup_says_no_more_than_they_chose() {
         two("Mia in # general", "Anyone on? (3 new)")
     );
     let elsewhere = |others: u8| {
-        let counts = (0..=others).map(|n| (ChannelId([n; 16]), 1)).collect();
-        let name = "plans".into();
+        let counts = (0..=others).flat_map(|n| some_in(ChannelId([n; 16]), 1));
+        let last = Said {
+            channel_name: "plans".into(),
+            ..said(1)
+        };
         Unread {
-            counts,
-            channel_name: name,
+            counts: counts.collect(),
+            last: Some(last),
             ..one.clone()
         }
     };
@@ -1222,15 +1427,19 @@ fn a_popup_says_no_more_than_they_chose() {
     let body = "# plans and 2 other channels";
     assert_eq!(who(2), two("3 new messages", body));
     assert_eq!(says(Shows::Nothing, &elsewhere(2)).1, "");
-    let long = Unread {
-        text: "é".repeat(5000),
-        ..one.clone()
+    let saying = |text: &str| {
+        let last = Said {
+            text: text.into(),
+            ..said(1)
+        };
+        Unread {
+            last: Some(last),
+            ..one.clone()
+        }
     };
+    let long = saying(&"é".repeat(5000));
     assert_eq!(says(Shows::Message, &long).1.chars().count(), 201);
-    let invite = Unread {
-        text: "here: tetherless0:abc".into(),
-        ..one
-    };
+    let invite = saying("here: tetherless0:abc");
     assert_eq!(
         says(Shows::Message, &invite),
         two("Mia sent a message", "# general"),
@@ -1311,14 +1520,15 @@ async fn unread_messages_and_settings_are_kept() {
     let a = open(&dir, &relays).await;
     assert_eq!(Settings::load(&a).unwrap(), chosen);
     let found = notify::unread(&a).unwrap();
-    assert_eq!((found.count(), found.text.as_str()), (3, "three"));
-    a.with(|e| e.read_up_to(GENERAL, found.last)).unwrap();
+    let last = found.last.as_ref().unwrap();
+    assert_eq!((found.count(), last.text.as_str()), (3, "three"));
+    a.with(|e| e.read_up_to(GENERAL, found.newest)).unwrap();
     assert_eq!(
         notify::unread(&a).unwrap().count(),
         1,
         "it has its own notice"
     );
-    a.with(|e| e.saw_late(GENERAL, found.last)).unwrap();
+    a.with(|e| e.saw_late(GENERAL, found.newest)).unwrap();
     assert_eq!(notify::unread(&a).unwrap(), Unread::default());
 
     // From a newer version, or damaged. What they may have turned off must not come back.

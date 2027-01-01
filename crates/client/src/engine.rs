@@ -30,6 +30,7 @@ use crate::{
     Error,
     backoff::Backoff,
     order::{self, Added, MAX_AFTER, Tag, Text},
+    show::named_in,
     stats::{Confirmations, Timings},
 };
 
@@ -56,6 +57,8 @@ const MAX_MISSING: usize = 500;
 const MAX_ANSWERED: usize = 400;
 /// Most earlier copies that a message sent again may name.
 const MAX_COPIES: usize = 64;
+/// How many characters of a message are shown above an answer to it.
+const QUOTED: usize = 300;
 /// Most people that one message may name.
 const MAX_MENTIONS: usize = 256;
 /// Most posts that we note as answered by one person, and as many again that they told us about and
@@ -164,7 +167,8 @@ enum Content {
         post: PostId,
         all: Vec<PostId>,
     },
-    /// Text in any channel. What is in the first one is still sent as `Text`.
+    /// Text in any channel, or that answers or names someone. The rest of what is in the first one is
+    /// still sent as `Text`.
     Said(Said),
     /// The same for `Said` as `TextAgain` is for `Text`.
     SaidAgain {
@@ -180,9 +184,9 @@ struct Said {
     /// the ID, so it covers that too.
     label: Label,
     channel: ChannelId,
-    /// The message it answers. Nothing sets this or `mentions` yet, but apps with this version keep
-    /// them for when they are updated.
+    /// The message it answers. What that one said is never sent along, or anyone could make it up.
     replies_to: Option<Tag>,
+    /// Whom the text names. See `show::mention`.
     mentions: Vec<MemberId>,
     /// Makes each ID different.
     salt: [u8; 16],
@@ -206,13 +210,18 @@ impl Said {
         if self.mentions.len() > MAX_MENTIONS {
             return None;
         }
-        let more = self.replies_to.is_some() || !self.mentions.is_empty();
+        // An altered app could call people to a message that does not say why, or list hundreds who
+        // would all have to be looked up.
+        let mut mentions = named_in(&text.text, &self.mentions);
+        mentions.sort();
+        mentions.dedup();
+        let more = self.replies_to.is_some() || !mentions.is_empty();
         Some(Shown {
             text,
             plain: false,
             channel: self.channel,
-            partly: more,
-            more: more.then(|| encode(&(self.replies_to, self.mentions))),
+            partly: false,
+            more: more.then(|| encode(&(self.replies_to, mentions))),
         })
     }
 }
@@ -236,9 +245,34 @@ struct Shown {
     channel: ChannelId,
     /// There is more to it than this version can show.
     partly: bool,
-    /// That part, if we could read it.
+    /// What it answers and whom it names, if anything. See `More`.
     more: Option<Vec<u8>>,
 }
+
+/// What a message answers, and whom it names, as it is saved.
+type More = (Option<Tag>, Vec<MemberId>);
+
+fn read_more(saved: Option<Vec<u8>>) -> More {
+    let more = saved.and_then(|bytes| postcard::from_bytes(&bytes).ok());
+    more.unwrap_or_default()
+}
+
+/// Whether a message is for `me`.
+fn for_me(db: &Connection, me: MemberId, message: &Shown) -> Result<i64, Error> {
+    let (answers, mentions) = read_more(message.more.clone());
+    if let Some(tag) = answers {
+        let ours = "SELECT 1 FROM messages WHERE tag = ?1 AND author = ?2 AND channel = ?3";
+        let mut ours = db.prepare_cached(ours)?;
+        if ours.exists(params![tag.0, me.0, message.channel.0])? {
+            return Ok(ANSWERS_ME);
+        }
+    }
+    Ok(if mentions.contains(&me) { NAMES_ME } else { 0 })
+}
+
+/// What `for_me` is in the database.
+const NAMES_ME: i64 = 1;
+const ANSWERS_ME: i64 = 2;
 
 impl Shown {
     fn tag(&self, author: MemberId) -> Tag {
@@ -388,6 +422,59 @@ pub struct Message {
     pub carried: bool,
     /// There is more to it, which only a newer version of the app can show.
     pub partly: bool,
+    /// Whom its text names.
+    pub mentions: Vec<MemberId>,
+    pub answers: Option<Answered>,
+    /// Whether someone else meant it for us.
+    pub for_me: Option<ForMe>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForMe {
+    Names,
+    Answers,
+}
+
+impl ForMe {
+    fn read(saved: i64) -> Option<Self> {
+        match saved {
+            NAMES_ME => Some(Self::Names),
+            ANSWERS_ME => Some(Self::Answers),
+            _ => None,
+        }
+    }
+}
+
+/// The message that another one answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answered {
+    /// It is from before we joined, still on its way, or made up.
+    Missing,
+    /// As we have it ourselves.
+    Here {
+        number: i64,
+        author: MemberId,
+        /// Only the start of it.
+        text: String,
+        mentions: Vec<MemberId>,
+    },
+}
+
+fn answered(db: &Connection, channel: ChannelId, tag: Tag) -> Result<Answered, Error> {
+    let find = "SELECT seq, author, substr(text, 1, ?3), more FROM messages
+                WHERE tag = ?1 AND channel = ?2";
+    let found = db
+        .prepare_cached(find)?
+        .query_row(params![tag.0, channel.0, QUOTED as i64], |r| {
+            Ok(Answered::Here {
+                number: r.get(0)?,
+                author: MemberId(r.get(1)?),
+                text: r.get(2)?,
+                mentions: read_more(r.get(3)?).1,
+            })
+        })
+        .optional()?;
+    Ok(found.unwrap_or(Answered::Missing))
 }
 
 /// A channel that was deleted, and can still be brought back with its messages.
@@ -636,6 +723,12 @@ const NOT_GROUP: [&str; 10] = [
     "identity", ENCRYPTED, OLD_COPY, LATEST, CLOCK_BACK, UNDERSTOOD, READ_TO, SETTINGS, PLACE,
     ANNOUNCED,
 ];
+
+/// Where we save that the person has muted a channel. It goes with the group. Never sent.
+fn muted_mark(ChannelId(id): ChannelId) -> String {
+    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    format!("muted:{id}")
+}
 
 /// Where we save how far the person has read in a channel.
 fn read_mark(channel: ChannelId) -> String {
@@ -969,11 +1062,19 @@ fn add_message(
     let Some(added) = order::add(db, *channel, author, text, tag, now)? else {
         return Ok(None);
     };
-    if *partly {
-        db.execute(
-            "UPDATE messages SET partly = 1, more = ?2 WHERE seq = ?1",
-            params![added.number, more],
-        )?;
+    if *partly || more.is_some() {
+        db.prepare_cached(
+            "UPDATE messages SET partly = ?2, more = ?3, for_me = ?4 WHERE seq = ?1",
+        )?
+        .execute(params![
+            added.number,
+            partly,
+            more,
+            match author == me {
+                true => 0,
+                false => for_me(db, me, message)?,
+            }
+        ])?;
     }
     let read = meta_number(db, &read_mark(*channel))?.unwrap_or(0) as i64;
     for number in &added.moved {
@@ -999,9 +1100,15 @@ fn show(
         return Ok(None);
     }
     let Some(added) = add_message(db, me, author, &message, now)? else {
-        complete(db, author, &message)?;
+        complete(db, me, author, &message)?;
         return Ok(None);
     };
+    let for_me = match author == me {
+        true => None,
+        false => ForMe::read(for_me(db, me, &message)?),
+    };
+    let (answers, mentions) = read_more(message.more);
+    let answers = answers.map(|tag| answered(db, message.channel, tag));
     Ok(Some(Message {
         number: added.number,
         channel: message.channel,
@@ -1013,17 +1120,29 @@ fn show(
         held: false,
         carried: false,
         partly: message.partly,
+        mentions,
+        answers: answers.transpose()?,
+        for_me,
     }))
 }
 
 /// Before an update, only the label of this message could be shown. Now we have read the rest.
-fn complete(db: &Connection, author: MemberId, message: &Shown) -> Result<(), Error> {
+fn complete(db: &Connection, me: MemberId, author: MemberId, message: &Shown) -> Result<(), Error> {
     if message.partly && message.more.is_none() {
         return Ok(());
     }
     db.execute(
-        "UPDATE messages SET partly = ?2, more = ?3 WHERE tag = ?1 AND partly = 1 AND more IS NULL",
-        params![message.tag(author).0, message.partly, message.more],
+        "UPDATE messages SET partly = ?2, more = ?3, for_me = ?4
+         WHERE tag = ?1 AND partly = 1 AND more IS NULL",
+        params![
+            message.tag(author).0,
+            message.partly,
+            message.more,
+            match author == me {
+                true => 0,
+                false => for_me(db, me, message)?,
+            }
+        ],
     )?;
     Ok(())
 }
@@ -1222,6 +1341,20 @@ impl Engine {
     /// Tests keep their marks in a folder, so they leave nothing behind in the registry.
     pub fn open_with(folder: &Path, passphrase: Option<&str>, marks: Marks) -> Result<Self, Error> {
         Self::open_profile(&Profile::claim(folder)?, passphrase, marks)
+    }
+
+    /// The same, but never waits for the disk, not even while making the profile. A power cut could
+    /// then damage it, so the real app is built without this.
+    #[cfg(feature = "test-disk")]
+    pub fn open_without_waiting(
+        folder: &Path,
+        passphrase: Option<&str>,
+        marks: Marks,
+    ) -> Result<Self, Error> {
+        let profile = Profile::claim(folder)?.never_wait_for_the_disk();
+        let engine = Self::open_profile(&profile, passphrase, marks)?;
+        engine.never_wait_for_others()?;
+        Ok(engine)
     }
 
     /// Opens a profile that is already ours, creating it if there is none.
@@ -1453,12 +1586,20 @@ impl Engine {
         Ok(self.db.query_row(&set, [], |_| Ok(()))?)
     }
 
-    /// Tests use this so saves are quick, and one that cannot happen fails at once. A power cut
-    /// could then damage the profile, so nothing else may call it.
+    /// Tests use this so a save that cannot happen fails at once.
     #[doc(hidden)]
-    pub fn never_wait_for_the_disk(&self) -> Result<(), Error> {
-        self.db.pragma_update(None, "synchronous", "OFF")?;
+    pub fn never_wait_for_others(&self) -> Result<(), Error> {
         Ok(self.db.busy_timeout(std::time::Duration::ZERO)?)
+    }
+
+    /// Whether every save is safely on the disk before we go on.
+    #[doc(hidden)]
+    pub fn waits_for_the_disk(&self) -> Result<bool, Error> {
+        const FULL: i64 = 2;
+        let level: i64 = self
+            .db
+            .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        Ok(level >= FULL)
     }
 
     /// Whether our keys are for exactly the members in the log.
@@ -2572,7 +2713,9 @@ impl Engine {
                     [channel.0],
                 )?;
                 tx.execute("DELETE FROM messages WHERE channel = ?1", [channel.0])?;
-                tx.execute("DELETE FROM meta WHERE name = ?1", [read_mark(*channel)])?;
+                for name in [read_mark(*channel), muted_mark(*channel)] {
+                    tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
+                }
                 tx.execute("DELETE FROM channels WHERE id = ?1", [channel.0])?;
             }
             // Including what only a newer version could show. One at a time, since it can be a lot.
@@ -2709,6 +2852,18 @@ impl Engine {
         text: &str,
         started: Instant,
     ) -> Result<(), Error> {
+        self.answer(channel, text, None, started)
+    }
+
+    /// Sends a message that answers the one with number `to`, if any, which must be in the same
+    /// channel. It names every member whose `show::mention` is in the text.
+    pub fn answer(
+        &mut self,
+        channel: ChannelId,
+        text: &str,
+        to: Option<i64>,
+        started: Instant,
+    ) -> Result<(), Error> {
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err(Error::BadLength);
         }
@@ -2720,12 +2875,23 @@ impl Engine {
         if !self.has_channel(channel) {
             return Err(Error::NoChannel);
         }
+        let find = "SELECT tag FROM messages WHERE seq = ?1 AND channel = ?2";
+        let to = match to {
+            Some(number) => {
+                let mut find = self.db.prepare_cached(find)?;
+                let tag = find.query_row(params![number, channel.0], |r| r.get(0).map(Tag));
+                Some(tag.optional()?.ok_or(Error::NoMessage)?)
+            }
+            None => None,
+        };
+        let mentions = self.roster().map(|r| named_in(text, r.members()));
+        let more = (to, mentions.unwrap_or_default());
         let seen = match order::seen(&self.db, self.me())? {
             None => meta_number(&self.db, INVITED)?,
             seen => seen,
         };
         let after = order::newest(&self.db, channel)?;
-        let id = self.send_text(channel, self.now(), seen, after, text)?;
+        let id = self.send_text(channel, self.now(), seen, after, text, more)?;
         self.timings.sent(id, started);
         Ok(())
     }
@@ -2738,16 +2904,18 @@ impl Engine {
         seen: Option<u64>,
         after: Vec<Tag>,
         text: &str,
+        more: More,
     ) -> Result<[u8; 16], Error> {
+        let plain = channel == ChannelId::GENERAL && more == More::default();
+        let (replies_to, mentions) = more.clone();
         let mut said = Said {
             label: None,
             channel,
-            replies_to: None,
-            mentions: Vec::new(),
+            replies_to,
+            mentions,
             salt: random_id()?,
         };
-        let first = channel == ChannelId::GENERAL;
-        let id = if first { random_id()? } else { said.id() };
+        let id = if plain { random_id()? } else { said.id() };
         let text = Text {
             id,
             sent,
@@ -2756,16 +2924,16 @@ impl Engine {
             text: text.into(),
         };
         said.label = Some(text.clone());
-        let content = match first {
+        let content = match plain {
             true => Content::Text(text.clone()),
             false => Content::Said(said),
         };
         let message = Shown {
             text,
-            plain: first,
+            plain,
             channel,
             partly: false,
-            more: None,
+            more: (more != More::default()).then(|| encode(&more)),
         };
         let (me, arrived) = (self.me(), self.date()?);
         self.post(&pack(&content), |tx| {
@@ -2795,22 +2963,24 @@ impl Engine {
                 order::newest(&self.db, channel)?,
             ),
         };
-        self.send_text(channel, sent, seen, after, text)?;
+        self.send_text(channel, sent, seen, after, text, More::default())?;
         Ok(())
     }
 
-    /// For tests: sends a message with what only a later version can write or show.
+    /// For tests: sends a message that names anyone and answers anything at all, as an altered app
+    /// could.
     #[doc(hidden)]
     pub fn send_with_more(
         &mut self,
         channel: ChannelId,
         text: &str,
+        replies_to: Option<Tag>,
         mentions: Vec<MemberId>,
     ) -> Result<(), Error> {
         let mut said = Said {
             label: None,
             channel,
-            replies_to: order::newest(&self.db, channel)?.pop(),
+            replies_to,
             mentions,
             salt: random_id()?,
         };
@@ -2822,6 +2992,12 @@ impl Engine {
             text: text.into(),
         });
         self.post(&pack(&Content::Said(said)), |_| Ok(()))
+    }
+
+    /// For tests: what others call the last message in a channel.
+    #[doc(hidden)]
+    pub fn last_tag(&self, channel: ChannelId) -> Result<Option<Tag>, Error> {
+        Ok(order::newest(&self.db, channel)?.pop())
     }
 
     /// For tests: how many of our messages nobody has followed yet.
@@ -2898,7 +3074,7 @@ impl Engine {
         };
         let start = part.first;
         let limit = i64::try_from(part.length).unwrap_or(i64::MAX);
-        let mut messages: Vec<Message> = self
+        let found: Vec<(Message, Option<Tag>)> = self
             .db
             .prepare_cached(
                 "SELECT author, sent, text, held, seq, arrived, late,
@@ -2908,7 +3084,7 @@ impl Engine {
                              CAST(x'0100' || messages.id AS BLOB),
                              substr(CAST(x'010601' || messages.id AS BLOB), 1, 18))
                          AND body IS NOT NULL),
-                     partly
+                     partly, more, for_me
                  FROM messages
                  WHERE channel = ?7 AND (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
                  ORDER BY at, turn, sent, tag LIMIT ?6",
@@ -2925,7 +3101,8 @@ impl Engine {
                     channel.0
                 ],
                 |r| {
-                    Ok(Message {
+                    let (answers, mentions) = read_more(r.get(9)?);
+                    let message = Message {
                         number: r.get(4)?,
                         channel,
                         author: MemberId(r.get(0)?),
@@ -2936,10 +3113,19 @@ impl Engine {
                         held: r.get(3)?,
                         carried: r.get(7)?,
                         partly: r.get(8)?,
-                    })
+                        mentions,
+                        answers: None,
+                        for_me: ForMe::read(r.get(10)?),
+                    };
+                    Ok((message, answers))
                 },
             )?
             .collect::<Result<_, _>>()?;
+        let mut messages = Vec::with_capacity(found.len());
+        for (mut message, to) in found {
+            message.answers = to.map(|tag| answered(&self.db, channel, tag)).transpose()?;
+            messages.push(message);
+        }
         let newer = messages.len() > part.length;
         messages.truncate(part.length);
         Ok(Page {
@@ -3069,6 +3255,44 @@ impl Engine {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         Ok(last.map(|last| (last, count as u64)))
+    }
+
+    /// What the person has not read yet, or not been shown if it is late, and is for them: the number of
+    /// the last one, and how many there are. As quick as `count_news`.
+    pub fn count_for_me(&self, channel: ChannelId) -> Result<Option<(i64, u64)>, Error> {
+        let (last, count): (Option<i64>, i64) = self
+            .db
+            .prepare_cached(
+                "SELECT max(seq), count(*) FROM (
+                     SELECT seq FROM messages INDEXED BY messages_for_me
+                     WHERE channel = ?1 AND for_me > 0 AND seq > ?2 AND late = 0
+                     UNION ALL
+                     SELECT seq FROM messages INDEXED BY messages_late
+                     WHERE channel = ?1 AND for_me > 0 AND late = 1)",
+            )?
+            .query_row(params![channel.0, self.read(channel)?], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        Ok(last.map(|last| (last, count as u64)))
+    }
+
+    /// Whether the person wants to hear only of what is for them in this channel.
+    pub fn is_muted(&self, channel: ChannelId) -> Result<bool, Error> {
+        Ok(meta(&self.db, &muted_mark(channel))?.is_some())
+    }
+
+    /// Nobody else is told.
+    pub fn mute(&mut self, channel: ChannelId, muted: bool) -> Result<(), Error> {
+        self.get_in_step()?;
+        if !self.has_channel(channel) {
+            return Err(Error::NoChannel);
+        }
+        if muted {
+            return set_meta(&self.db, &muted_mark(channel), &[1]);
+        }
+        self.db
+            .execute("DELETE FROM meta WHERE name = ?1", [muted_mark(channel)])?;
+        Ok(())
     }
 
     /// The person has read every message in a channel up to number `last`. This never goes back.
@@ -3354,6 +3578,14 @@ impl Engine {
             )
             .optional()?;
         Ok(found.flatten())
+    }
+
+    /// What we call everyone we have named. Quicker than asking for many of them one by one.
+    pub fn names(&self) -> Result<BTreeMap<MemberId, String>, Error> {
+        let find = "SELECT member, name FROM contacts WHERE name IS NOT NULL";
+        let mut find = self.db.prepare_cached(find)?;
+        let names = find.query_map([], |r| Ok((MemberId(r.get(0)?), r.get(1)?)))?;
+        Ok(names.collect::<Result<_, _>>()?)
     }
 
     pub fn is_verified(&self, member: MemberId) -> Result<bool, Error> {

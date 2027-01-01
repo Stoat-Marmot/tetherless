@@ -115,6 +115,26 @@ fn forced_shutdowns_never_reuse_a_key() {
     println!("{} messages sent across 25 forced shutdowns", sent.len());
 }
 
+/// Otherwise a power cut could damage the profile, or bring back keys that were already used. Most
+/// other tests do not wait, so they would not notice.
+#[test]
+fn the_real_app_waits_for_the_disk() {
+    let dir = Profile::new();
+    let marks = || Marks::Folder(dir.folder("marks"));
+    for when in ["new", "opened again"] {
+        let engine = dir.open().unwrap();
+        assert!(engine.waits_for_the_disk().unwrap(), "{when}");
+    }
+    // The window claims the profile first, so it can ask for the passphrase.
+    let profile = tetherless_store::Profile::claim(&dir.path()).unwrap();
+    let engine = Engine::open_profile(&profile, None, marks()).unwrap();
+    assert!(engine.waits_for_the_disk().unwrap(), "claimed first");
+    drop((engine, profile));
+    // And the check can tell the difference.
+    let engine = dir.open_without_waiting().unwrap();
+    assert!(!engine.waits_for_the_disk().unwrap());
+}
+
 /// Two copies of the app on one profile would each use the same keys for different messages.
 #[test]
 fn a_profile_opens_only_once() {
@@ -251,7 +271,7 @@ fn an_old_copy_stays_one_if_adding_it_back_fails() {
     let steps = a.steps_missing_from(&b.step_ids().unwrap()).unwrap();
 
     // First the disk refuses to save.
-    b.never_wait_for_the_disk().unwrap();
+    b.never_wait_for_others().unwrap();
     let reader = tetherless_store::open(&b_dir.path(), None).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     let count = "SELECT count(*) FROM posts";

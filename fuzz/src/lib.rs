@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Item, Marks};
+use tetherless_client::{Engine, Error, Item, Marks, show::mention};
 use tetherless_crypto::Side;
 
 /// Everything a small community has sent, and the engine of one member who has it all.
@@ -23,8 +23,7 @@ fn open(folders: &mut Vec<TempDir>) -> Engine {
     let folder = tempfile::tempdir().unwrap();
     let marks = Marks::Folder(folder.path().join("marks"));
     // Only Windows can keep a profile without a passphrase.
-    let mut engine = Engine::open_with(folder.path(), Some("fuzz"), marks).unwrap();
-    engine.never_wait_for_the_disk().unwrap();
+    let mut engine = Engine::open_without_waiting(folder.path(), Some("fuzz"), marks).unwrap();
     let relay = "https://relay.example/".into();
     engine
         .set_address([folders.len() as u8; 32], relay)
@@ -83,6 +82,12 @@ impl Community {
                 .send_to(channel, "in a channel", Instant::now())
                 .unwrap();
         }
+        // One that answers another and names someone.
+        let answered = owner.messages_in(plans).unwrap()[0].number;
+        let text = format!("yes {}", mention(member.me()));
+        owner
+            .answer(plans, &text, Some(answered), Instant::now())
+            .unwrap();
         owner.delete_channel(old).unwrap();
         // A step that holds a request to be added back.
         let asked = admin.identity();

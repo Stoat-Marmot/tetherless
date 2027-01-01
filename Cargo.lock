@@ -6534,6 +6534,7 @@ dependencies = [
  "serde",
  "sha2",
  "tempfile",
+ "tetherless-client",
  "tetherless-core",
  "tetherless-crypto",
  "tetherless-net",

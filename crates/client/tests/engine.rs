@@ -16,7 +16,8 @@ use openmls_traits::signatures::Signer;
 use sha2::Digest as _;
 use tempfile::TempDir;
 use tetherless_client::{
-    Contact, Engine, Error, Event, Item, PostId, engine::MAX_TEXT, stats::Times,
+    Answered, Contact, Engine, Error, Event, ForMe, Item, PostId, engine::MAX_TEXT, show::mention,
+    stats::Times,
 };
 use tetherless_core::{Change, ChannelId, Denied, Header, HeaderId, MemberId, SignedHeader};
 use tetherless_crypto::{Address, Group, Invite, Mls, Newcomer, Payload, Rejoin, key_package};
@@ -35,10 +36,15 @@ struct Peer {
 
 fn open(dir: &TempDir) -> Engine {
     let marks = Marks::Folder(dir.path().join("marks"));
-    let engine = Engine::open_with(dir.path(), None, marks).unwrap();
-    // Losing power is tested in `crash.rs`. Waiting here only makes these slow.
-    engine.never_wait_for_the_disk().unwrap();
-    engine
+    // The nightly run does wait, as the real app does.
+    if std::env::var("DISK").is_ok_and(|v| v == "real") {
+        let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        assert!(engine.waits_for_the_disk().unwrap());
+        engine.never_wait_for_others().unwrap();
+        return engine;
+    }
+    // None of these are about losing power, and waiting made them take most of the time on GitHub.
+    Engine::open_without_waiting(dir.path(), None, marks).unwrap()
 }
 
 impl Peer {
@@ -5250,9 +5256,10 @@ fn as_in_format_2(profile: &std::path::Path) {
     }
     db.execute_batch(
         "DROP INDEX messages_by_place; DROP INDEX messages_newest; DROP INDEX messages_late;
-         DROP INDEX messages_by_channel; DROP TABLE channels; DROP TABLE later_steps;
+         DROP INDEX messages_for_me; DROP INDEX messages_by_channel; DROP TABLE channels; DROP TABLE later_steps;
          ALTER TABLE messages DROP COLUMN channel; ALTER TABLE messages DROP COLUMN more;
          ALTER TABLE messages DROP COLUMN partly; ALTER TABLE follows DROP COLUMN channel;
+         ALTER TABLE messages DROP COLUMN for_me;
          PRAGMA user_version = 2;",
     )
     .unwrap();
@@ -5628,29 +5635,183 @@ fn someone_new_does_not_see_channels_from_before() {
     assert_eq!(channels(&e), expected);
 }
 
-/// The next version can answer and name people. What this one gets of that must not be lost.
+fn answer_in(p: &mut Peer, channel: ChannelId, text: &str, to: &str) {
+    let all = p.engine.messages_in(channel).unwrap();
+    let to = all.iter().find(|m| m.text == to).unwrap().number;
+    let now = Instant::now();
+    p.engine.answer(channel, text, Some(to), now).unwrap();
+}
+
+/// What someone sees of the last message in a channel: what it answers, and how it is for them.
+fn last_more(p: &Peer, channel: ChannelId) -> (Option<String>, Option<ForMe>) {
+    let last = p.engine.messages_in(channel).unwrap().pop().unwrap();
+    assert!(!last.partly);
+    let answers = last.answers.map(|a| match a {
+        Answered::Missing => "missing".into(),
+        Answered::Here { text, .. } => text,
+    });
+    (answers, last.for_me)
+}
+
 #[test]
-fn what_a_message_answers_and_names_is_kept_for_the_next_version() {
+fn people_see_what_a_message_answers_and_whom_it_names() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    for channel in [ChannelId::GENERAL, plans] {
+        say_in(&mut a, channel, "who is coming?");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        b.engine.take_events();
+        a.engine.take_events();
+        let text = format!("me, and {}?", mention(c.id()));
+        answer_in(&mut b, channel, &text, "who is coming?");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        let question = Some("who is coming?".to_string());
+        assert_eq!(
+            last_more(&a, channel),
+            (question.clone(), Some(ForMe::Answers))
+        );
+        assert_eq!(
+            last_more(&c, channel),
+            (question.clone(), Some(ForMe::Names))
+        );
+        assert_eq!(
+            last_more(&b, channel),
+            (question.clone(), None),
+            "their own"
+        );
+        assert_eq!(last_more(&d, channel), (question, None));
+        let all = a.engine.messages_in(channel).unwrap();
+        assert_eq!(all[1].mentions, [c.id()]);
+        assert!(
+            matches!(all[1].answers, Some(Answered::Here { number, author, .. })
+            if (number, author) == (all[0].number, a.id()))
+        );
+        // What is shown when it comes is the same as later.
+        let events = a.engine.take_events();
+        assert!(events.contains(&Event::Message(all[1].clone())));
+
+        // It counts until it is read.
+        let count = |p: &Peer| p.engine.count_for_me(channel).unwrap();
+        assert_eq!(count(&a), Some((all[1].number, 1)));
+        assert_eq!((count(&b), count(&d)), (None, None));
+        a.engine.read_up_to(channel, i64::MAX).unwrap();
+        assert_eq!(count(&a), None);
+    }
+    // The same after a restart.
+    let before = a.engine.messages_in(plans).unwrap();
+    let mut a = a.restart();
+    assert_eq!(a.engine.messages_in(plans).unwrap(), before);
+    // Only what is in the same channel can be answered.
+    let other = Some(a.engine.messages().unwrap()[0].number);
+    for (channel, to) in [(plans, other), (plans, Some(9999))] {
+        let sent = a.engine.answer(channel, "x", to, Instant::now());
+        assert!(matches!(sent, Err(Error::NoMessage)));
+    }
+
+    // Someone new does not have what it answers, and is not told what that was.
+    let mut e = Peer::new(5);
+    a.engine.set_address([1; 32], RELAY.into()).unwrap();
+    admit(&mut a, &mut [&mut e]);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    answer_in(&mut b, plans, "see above", "who is coming?");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    assert_eq!(last_more(&e, plans), (Some("missing".into()), None));
+    assert_eq!(last_more(&a, plans).1, Some(ForMe::Answers));
+}
+
+/// Otherwise an altered app could call someone to a message that does not say why.
+#[test]
+fn someone_is_only_named_if_the_text_says_so() {
     let [mut a, mut b, ..] = four();
     let plans = a.engine.make_channel("plans").unwrap();
-    say_in(&mut a, plans, "who is coming?");
     give(&a, &mut b);
-    b.engine
-        .send_with_more(plans, "Alice?", vec![a.id()])
-        .unwrap();
-    let sent = b.engine.take_outbox();
-    for item in sent {
-        a.engine.receive(item).unwrap();
+    let text = format!("hi {}", mention(a.id()));
+    for (text, named, is) in [
+        ("hi", vec![a.id()], None),
+        (&*text, vec![], None),
+        (&*text, vec![a.id(), b.id(), a.id()], Some(ForMe::Names)),
+    ] {
+        b.engine.send_with_more(plans, text, None, named).unwrap();
+        for item in b.engine.take_outbox() {
+            a.engine.receive(item).unwrap();
+        }
+        // They can be from the same second, and then the last to come is not always at the end.
+        let messages = a.engine.messages_in(plans).unwrap();
+        let last = messages.iter().max_by_key(|m| m.number).unwrap();
+        assert_eq!((&*last.text, last.for_me), (text, is));
+        assert_eq!(last.mentions, Vec::from_iter(is.map(|_| a.id())));
     }
-    let all = a.engine.messages_in(plans).unwrap();
-    assert_eq!((&*all[1].text, all[1].partly), ("Alice?", true));
-    let db = tetherless_store::open(a.dir.path(), None).unwrap();
-    let find = "SELECT more FROM messages WHERE text = 'Alice?'";
-    let more: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
-    let find = "SELECT tag FROM messages WHERE text = 'who is coming?'";
-    let tag: [u8; 32] = db.query_row(find, [], |r| r.get(0)).unwrap();
-    let (answers, names): (Option<[u8; 32]>, Vec<MemberId>) = postcard::from_bytes(&more).unwrap();
-    assert_eq!((answers, names), (Some(tag), vec![a.id()]));
+    assert_eq!(a.engine.count_for_me(plans).unwrap().unwrap().1, 1);
+}
+
+/// An altered app could say that it answers something in another channel.
+#[test]
+fn only_what_is_in_the_same_channel_is_quoted() {
+    let [mut a, mut b, ..] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    a.say("in general");
+    give(&a, &mut b);
+    let other = b.engine.last_tag(ChannelId::GENERAL).unwrap();
+    assert!(other.is_some());
+    b.engine
+        .send_with_more(plans, "see", other, vec![])
+        .unwrap();
+    give(&b, &mut a);
+    assert_eq!(last_more(&a, plans), (Some("missing".into()), None));
+}
+
+/// It is above others then, and has a notice of its own until they have been told.
+#[test]
+fn a_late_message_for_someone_counts_until_they_are_told() {
+    let [mut a, mut b, mut c, _d] = four();
+    say_in(&mut b, ChannelId::GENERAL, &mention(a.id()));
+    a.engine.clock_offset = 600;
+    c.engine.clock_offset = 600;
+    c.say("later");
+    give(&c, &mut a);
+    a.engine.clock_offset = 1200;
+    a.engine.read_up_to(ChannelId::GENERAL, i64::MAX).unwrap();
+    give(&b, &mut a);
+    let late = a.engine.unseen_late(ChannelId::GENERAL).unwrap().unwrap();
+    let count = |p: &Peer| p.engine.count_for_me(ChannelId::GENERAL).unwrap();
+    assert_eq!(count(&a), Some((late.last, 1)));
+    a.engine.saw_late(ChannelId::GENERAL, late.last).unwrap();
+    assert_eq!(count(&a), None);
+}
+
+/// A mute is about one channel of one group, and nobody else hears of it.
+#[test]
+fn a_mute_goes_with_its_channel_and_its_group() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    give(&a, &mut d);
+    let muted = |p: &Peer| [ChannelId::GENERAL, plans].map(|c| p.engine.is_muted(c).unwrap());
+    d.engine.mute(plans, true).unwrap();
+    d.engine.mute(plans, true).unwrap();
+    assert_eq!(muted(&d), [false, true]);
+    d.engine.mute(ChannelId::GENERAL, true).unwrap();
+    d.engine.mute(plans, false).unwrap();
+    let mut d = d.restart();
+    assert_eq!(muted(&d), [true, false]);
+    assert!(d.engine.take_outbox().is_empty());
+    let nowhere = d.engine.mute(ChannelId([7; 16]), true);
+    assert!(matches!(nowhere, Err(Error::NoChannel)));
+
+    // It is still muted if the channel comes back, but not once that is gone for good.
+    a.engine.mute(plans, true).unwrap();
+    a.engine.delete_channel(plans).unwrap();
+    a.engine.restore_channel(plans).unwrap();
+    assert_eq!(muted(&a), [false, true]);
+    a.engine.delete_channel(plans).unwrap();
+    a.engine.clock_offset = 7 * DAY + 60;
+    a.engine.delete_when_due(true).unwrap();
+    assert_eq!(muted(&a), [false, false]);
+    a.engine.clock_offset = 0;
+
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.delete_group().unwrap();
+    assert_eq!(muted(&d), [false, false], "the next group has one too");
 }
 
 /// What someone wrote in a channel, as an app that did not know channels saved it.

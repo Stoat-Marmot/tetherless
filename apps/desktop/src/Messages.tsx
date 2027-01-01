@@ -1,11 +1,13 @@
 // The messages of one channel, and where they are in them.
-import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { type Chat, getMessages, type Home, type Late, type Line, sawLate } from "./api";
+import { type Chat, getMessages, type Home, type Line, sawLate } from "./api";
+import { pieces } from "./mentions";
 import { Picture } from "./Members";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, type saver } from "./reader";
 import { lateNotice, newBelow, STATES, times } from "./words";
+import type { Answers } from "./write";
 
 /** What the rest of the window can ask of the messages it shows. */
 export type View = {
@@ -21,16 +23,55 @@ export type View = {
   focus: () => void;
 };
 
-function Message({ line, found }: { line: Line; found: boolean }) {
+function Message({ line, found, stop, answer, go }: {
+  line: Line;
+  found: boolean;
+  /** Whether Tab stops here. The arrow keys go to the other messages. */
+  stop: boolean;
+  answer?: (to: Answers) => void;
+  /** Shows the message that this one answers. */
+  go: (number: number) => void;
+}) {
+  const { number, answers } = line;
+  const text = pieces(line.text, line.mentions);
+  const plain = () => text.map((part) => (typeof part === "string" ? part : `@${part.name}`)).join("");
   return (
-    <li data-number={line.number} className={found ? "found" : undefined}>
+    <li data-number={number} className={[found && "found", line.for_you && "for-you"].filter(Boolean).join(" ") || undefined}>
       <Picture name={line.name} />
       <div className="body">
+        {answers && answers.number !== null && (
+          <button className="quote" tabIndex={stop ? 0 : -1} onClick={() => go(answers.number!)}>
+            <span className="name">{answers.name}</span> <span dir="auto">{answers.text}</span>
+          </button>
+        )}
+        {answers && answers.number === null && (
+          <span className="quote">This answers a message that is not on this PC</span>
+        )}
         <span className="name">{line.name}</span> <time>{times(line)}</time>
-        <p dir="auto">{line.text}</p>
+        <p dir="auto">
+          {text.map((part, i) =>
+            typeof part === "string" ? (
+              part
+            ) : (
+              <span key={i} className={part.you ? "mention you" : "mention"}>
+                @{part.name}
+              </span>
+            ),
+          )}
+        </p>
         {line.partly && <span className="state">Update Tetherless to see all of this</span>}
         {line.state && <span className={`state ${line.state}`}>{STATES[line.state]}</span>}
       </div>
+      {answer && (
+        <button
+          className="reply"
+          tabIndex={stop ? 0 : -1}
+          aria-label={`Reply to ${line.name}`}
+          onClick={() => answer({ number, name: line.name, text: plain().slice(0, 300) })}
+        >
+          Reply
+        </button>
+      )}
     </li>
   );
 }
@@ -43,7 +84,7 @@ const NewLine = () => (
 );
 
 /** Starts afresh for each channel, so give it another `key`. It says what it can do in `view`. */
-export function Messages({ channel, home, load, saving, here, view, children }: {
+export function Messages({ channel, home, load, saving, here, view, answer, children }: {
   channel: string;
   home?: Home;
   load: (everything: boolean) => Promise<void>;
@@ -51,6 +92,8 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
   /** Whether they are using the window already. */
   here: () => boolean;
   view: { current: View | undefined };
+  /** They want to answer a message. Nothing if they cannot write. */
+  answer?: (to: Answers) => void;
   children: ReactNode;
 }) {
   const [chat, setChat] = useState<Chat>({
@@ -70,9 +113,14 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
   const kept = useRef<{ number: number; top: number }>(undefined);
   /** Whether they were at the end of what was loaded, before the messages now being drawn. */
   const wasAtEnd = useRef(false);
-  /** Late messages to go to once they are loaded, and the last one we went to. */
-  const goTo = useRef<Late>(undefined);
+  /** A message to go to once it is loaded, and the last one we went to. `late` is for the first of some
+   * late ones, and the last of those to come. */
+  const goTo = useRef<{ number: number; late?: number }>(undefined);
+  /** Whether we stay at that message, although it is close to the end, until they scroll. */
+  const stays = useRef(false);
   const [found, setFound] = useState<number>();
+  /** The message that has the keyboard, or had it last. */
+  const [stop, setStop] = useState<number>();
   /** Which late messages they have been told about, and whether that could not be saved. */
   const [told, setTold] = useState(0);
   const [untold, setUntold] = useState("");
@@ -128,6 +176,7 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
 
   /** Only the last thing they asked for counts, so this forgets any other place we were going to. */
   function toTheEnd() {
+    stays.current = false;
     goTo.current = undefined;
     asked.current = undefined;
     pages.forget();
@@ -208,22 +257,27 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
   function settle() {
     const at = list.current;
     if (!at) return;
-    const late = goTo.current;
-    const wanted = late && lineOf(late.first);
+    const to = goTo.current;
+    const wanted = to && lineOf(to.number);
     const following = isFollowing();
     const stop = !wanted && following ? pushedOff(at) : null;
     if (wanted) {
       wanted.scrollIntoView({ block: "center" });
       goTo.current = undefined;
-      setFound(late.first);
-      setTold(late.last);
-      sawLate(channel, late.last).then(
-        () => {
-          setUntold("");
-          void load(true);
-        },
-        (why) => setUntold(`This could not be saved, so the notice may come back later: ${why}`),
-      );
+      // What they pressed may be gone, and the keyboard would be left nowhere.
+      wanted.tabIndex = -1;
+      wanted.focus({ preventScroll: true });
+      setFound(to.number);
+      if (to.late !== undefined) {
+        setTold(to.late);
+        sawLate(channel, to.late).then(
+          () => {
+            setUntold("");
+            void load(true);
+          },
+          (why) => setUntold(`This could not be saved, so the notice may come back later: ${why}`),
+        );
+      }
     } else if (stop) {
       // With a little of what they have read above it.
       at.scrollTop = stop.top - 70;
@@ -246,6 +300,12 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
       // Worked out again, since in a short chat nothing scrolls, and the last messages can be added
       // without anyone scrolling.
       atBottom.current = atEnd(at, chat.newer, !wanted && wasAtEnd.current) && !pushedOff(at);
+      // Going to the end from here would push what they asked for off the top.
+      if (wanted) {
+        const top = at.scrollTop + wanted.getBoundingClientRect().top - at.getBoundingClientRect().top;
+        stays.current = top < at.scrollHeight - at.clientHeight;
+      }
+      if (stays.current) atBottom.current = false;
       if (atBottom.current && !wanted) at.scrollTop = at.scrollHeight;
     }
     bottom.current = at.scrollTop;
@@ -274,15 +334,28 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
     };
   }, []);
 
-  function showLate() {
-    if (!chat.late) return;
+  function go(number: number, late?: number) {
     reading.moved();
     asked.current = undefined;
     atBottom.current = false;
-    goTo.current = chat.late;
-    pages.show(chat.late.first);
+    goTo.current = { number, late };
+    pages.show(number);
     void load(true);
   }
+
+  /** From the buttons of one message to those of the next. */
+  function move(event: KeyboardEvent<HTMLElement>) {
+    const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    const from = by && event.target !== list.current && (event.target as HTMLElement).closest("li");
+    if (!from) return;
+    event.preventDefault();
+    const lines = [...list.current!.querySelectorAll<HTMLElement>("li[data-number]")];
+    const next = lines[lines.indexOf(from) + by];
+    (next?.querySelector<HTMLElement>(".reply") ?? next?.querySelector<HTMLElement>("button.quote"))?.focus();
+  }
+
+  const last = chat.lines.at(-1)?.number;
+  const stopAt = chat.lines.some((line) => line.number === stop) ? stop : last;
 
   return (
     <>
@@ -292,6 +365,11 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
           ref={list}
           tabIndex={0}
           aria-label="Messages"
+          onKeyDown={move}
+          onFocus={({ target }) => {
+            const line = target.closest<HTMLElement>("li[data-number]");
+            if (line) setStop(Number(line.dataset.number));
+          }}
           onScroll={({ currentTarget: at }) => {
             // It can say so again without having moved, which must not stop us from going to the end.
             // If it has another size now, the browser moves it only when it would go past its end.
@@ -300,6 +378,7 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
               put.current = at.scrollTop;
             } else if (Math.abs(at.scrollTop - put.current) > 1) {
               put.current = at.scrollTop;
+              stays.current = false;
               reading.moved();
               if (asked.current !== undefined) {
                 // They want to be here, not at the line.
@@ -320,7 +399,7 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
           {chat.lines.map((line) => (
             <Fragment key={line.number}>
               {line.number === newLine && <NewLine />}
-              <Message line={line} found={line.number === found} />
+              <Message line={line} found={line.number === found} stop={line.number === stopAt} answer={answer} go={go} />
             </Fragment>
           ))}
           {chat.newer && <li className="older">Loading newer messages…</li>}
@@ -346,7 +425,7 @@ export function Messages({ channel, home, load, saving, here, view, children }: 
       {untold && <p className="notice">{untold}</p>}
       {chat.late && chat.late.last > told && (
         <p className="notice late">
-          {lateNotice(chat.late.count)} <button onClick={showLate}>Show</button>
+          {lateNotice(chat.late.count)} <button onClick={() => chat.late && go(chat.late.first, chat.late.last)}>Show</button>
         </p>
       )}
     </>

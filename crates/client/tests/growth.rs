@@ -33,10 +33,8 @@ struct Peer {
 }
 
 fn open(profile: &Profile) -> Engine {
-    let engine = profile.open().unwrap();
     // Measures our work, not the disk.
-    engine.never_wait_for_the_disk().unwrap();
-    engine
+    profile.open_without_waiting().unwrap()
 }
 
 impl Peer {

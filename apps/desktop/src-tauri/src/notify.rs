@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tetherless_client::{Error, Node, show::printable};
+use tetherless_client::{Engine, Error, ForMe, Node, show::printable};
 use tetherless_core::ChannelId;
 use tetherless_crypto::Invite;
 
@@ -133,58 +133,112 @@ pub trait Popups: Send + Sync {
     fn clear(&self);
 }
 
-/// Other people's messages that this person has not read, with the late ones.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Unread {
-    /// How many in each channel that has any.
-    pub counts: BTreeMap<ChannelId, u64>,
-    /// The number of the last one to arrive, or 0.
-    pub last: i64,
-    /// Where that one is, who wrote it, and what.
-    pub channel: Option<ChannelId>,
+/// What is unread in a channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    pub all: u64,
+    /// Those that mention or answer them.
+    pub for_you: u64,
+    pub muted: bool,
+}
+
+impl Count {
+    /// How many they want to be told about.
+    pub fn told(&self) -> u64 {
+        match self.muted {
+            true => self.for_you,
+            false => self.all,
+        }
+    }
+}
+
+/// A message that they may be told about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub number: i64,
+    pub channel: ChannelId,
     pub channel_name: String,
     pub who: String,
     pub text: String,
+    pub for_you: Option<ForMe>,
+}
+
+/// Other people's messages that this person has not read, with the late ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unread {
+    /// For each channel that has any.
+    pub counts: BTreeMap<ChannelId, Count>,
+    /// The number of the last one to arrive, or 0. It may be in a muted channel.
+    pub newest: i64,
+    /// The last one that they want to be told about.
+    pub last: Option<Said>,
+    /// The last one that mentions or answers them.
+    pub for_you: Option<Said>,
 }
 
 impl Unread {
+    /// How many they want to be told about.
     pub fn count(&self) -> u64 {
-        self.counts.values().sum()
+        self.counts.values().map(Count::told).sum()
     }
 }
 
 pub fn unread(node: &Node) -> Result<Unread, Error> {
     node.with(|e| {
         let mut found = Unread::default();
+        let mut last = (0, ChannelId::GENERAL);
+        let mut for_you = last;
         for channel in e.channels() {
-            let (news, late) = (e.count_news(channel.id)?, e.unseen_late(channel.id)?);
-            let last = news.map_or(0, |n| n.0).max(late.map_or(0, |l| l.last));
-            let count = news.map_or(0, |n| n.1) + late.map_or(0, |l| l.count);
-            if count > 0 {
-                found.counts.insert(channel.id, count);
+            let id = channel.id;
+            let (news, late) = (e.count_news(id)?, e.unseen_late(id)?);
+            let newest = news.map_or(0, |n| n.0).max(late.map_or(0, |l| l.last));
+            let all = news.map_or(0, |n| n.1) + late.map_or(0, |l| l.count);
+            if all == 0 {
+                continue;
             }
-            if last > found.last {
-                found.last = last;
-                found.channel = Some(channel.id);
-                found.channel_name = printable(&channel.name);
-            }
+            let (theirs, count) = e.count_for_me(id)?.unwrap_or_default();
+            let count = Count {
+                all,
+                for_you: count,
+                muted: e.is_muted(id)?,
+            };
+            found.counts.insert(id, count);
+            found.newest = found.newest.max(newest);
+            for_you = for_you.max((theirs, id));
+            last = last.max((if count.muted { theirs } else { newest }, id));
         }
         // They cannot see those any more, and a pop-up that is still there goes too. The last one still
         // counts as old, so it does not pop up if they are let back in.
         if e.is_removed() {
             return Ok(Unread {
-                last: found.last,
+                newest: found.newest,
                 ..Unread::default()
             });
         }
-        if let Some(channel) = found.channel
-            && let Some(message) = e.page(channel, Some(found.last), 0, 0)?.messages.first()
-        {
-            found.who = crate::view::name(e, message.author)?;
-            found.text = printable(&message.text);
-        }
+        found.last = said(e, last)?;
+        found.for_you = said(e, for_you)?;
         Ok(found)
     })
+}
+
+/// `number` is 0 if there is none.
+fn said(e: &Engine, (number, channel): (i64, ChannelId)) -> Result<Option<Said>, Error> {
+    if number == 0 {
+        return Ok(None);
+    }
+    let found = e.page(channel, Some(number), 0, 0)?.messages;
+    let Some(message) = found.first() else {
+        return Ok(None);
+    };
+    let name = e.channels().iter().find(|c| c.id == channel);
+    Ok(Some(Said {
+        number,
+        channel,
+        channel_name: name.map_or_else(String::new, |c| printable(&c.name)),
+        who: crate::view::name(e, message.author)?,
+        text: crate::view::text(e, message)?,
+        for_you: message.for_me,
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,42 +250,49 @@ pub struct Popup {
     pub channel: Option<ChannelId>,
 }
 
-fn words(shows: Shows, unread: &Unread) -> (String, String) {
+fn words(shows: Shows, unread: &Unread, said: &Said) -> (String, String) {
     let count = unread.count();
     let several = format!("{count} new messages");
-    let channel = format!("# {}", unread.channel_name);
+    let channel = format!("# {}", said.channel_name);
     // An invite lets anyone in, and Windows keeps what pop-ups say.
-    let hide = Invite::may_be_in(&unread.text);
+    let hide = Invite::may_be_in(&said.text);
+    let for_you = said.for_you.map(|how| match how {
+        ForMe::Names => format!("{} mentioned you in {channel}", said.who),
+        ForMe::Answers => format!("{} replied to you in {channel}", said.who),
+    });
     match shows {
         Shows::Nothing if count > 1 => (several, String::new()),
         Shows::Nothing => ("New message".into(), String::new()),
         Shows::Message if !hide => {
-            let mut text: String = unread.text.chars().take(FITS).collect();
-            if text.len() < unread.text.len() {
+            let mut text: String = said.text.chars().take(FITS).collect();
+            if text.len() < said.text.len() {
                 text.push('…');
             }
             if count > 1 {
                 text += &format!(" ({count} new)");
             }
-            (format!("{} in {channel}", unread.who), text)
+            let title = for_you.unwrap_or_else(|| format!("{} in {channel}", said.who));
+            (title, text)
         }
+        _ if let Some(title) = for_you => (title, if count > 1 { several } else { String::new() }),
         _ if count > 1 => {
-            let others = match unread.counts.len() {
+            let channels = unread.counts.values().filter(|c| c.told() > 0);
+            let others = match channels.count() {
                 0 | 1 => String::new(),
                 2 => " and another channel".into(),
                 n => format!(" and {} other channels", n - 1),
             };
             (several, channel + &others)
         }
-        _ => (format!("{} sent a message", unread.who), channel),
+        _ => (format!("{} sent a message", said.who), channel),
     }
 }
 
 /// What to do now.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Step {
-    /// For each channel. The taskbar and the clock show them together.
-    pub counts: BTreeMap<ChannelId, u64>,
+    /// For each channel. The taskbar and the clock show together what they want to be told about.
+    pub counts: BTreeMap<ChannelId, Count>,
     pub popup: Option<Popup>,
     /// Take away the pop-up that is there.
     pub clear: bool,
@@ -243,9 +304,11 @@ pub struct Watch {
     /// The last message they were told about, or that came while they were looking. Whatever was
     /// there at the start is not news.
     told: Option<i64>,
-    counts: BTreeMap<ChannelId, u64>,
+    counts: BTreeMap<ChannelId, Count>,
     started: bool,
     popped: Option<Instant>,
+    /// Whether that one says that something is for them.
+    called: bool,
 }
 
 impl Watch {
@@ -257,17 +320,21 @@ impl Watch {
         settings: Settings,
         now: Instant,
     ) -> Step {
-        let told = *self.told.get_or_insert(unread.last);
-        self.told = Some(told.max(unread.last));
+        // What comes in a muted channel is old as well by the time they turn that off.
+        let told = *self.told.get_or_insert(unread.newest);
+        self.told = Some(told.max(unread.newest));
         // What they are looking at counts as read two seconds later. Until then, a count would only
         // flicker.
         let started = self.started;
         self.started = true;
         let mut counts = unread.counts.clone();
         if let Some(channel) = using.filter(|_| started) {
-            let before = self.counts.get(&channel).copied().unwrap_or(0);
-            counts.entry(channel).and_modify(|n| *n = before.min(*n));
-            counts.retain(|_, n| *n > 0);
+            let before = self.counts.get(&channel).copied().unwrap_or_default();
+            counts.entry(channel).and_modify(|now| {
+                now.all = before.all.min(now.all);
+                now.for_you = before.for_you.min(now.for_you);
+            });
+            counts.retain(|_, n| n.all > 0);
         }
         self.counts = counts.clone();
         let mut step = Step {
@@ -277,14 +344,26 @@ impl Watch {
         // In our window they can see the counts, so there is no pop-up about another channel either.
         if using.is_some() || unread.count() == 0 || !settings.on {
             step.clear = self.popped.take().is_some();
-        } else if unread.last > told {
-            let (title, body) = words(settings.shows, unread);
+            self.called = false;
+        } else if let Some(said) = match (&unread.for_you, &unread.last) {
+            // What is for them comes first, also if others wrote something after it. It stays there
+            // while more comes, or the next message would hide who wanted them.
+            (Some(theirs), last)
+                if theirs.number > told
+                    || self.called && last.as_ref().is_some_and(|l| l.number > told) =>
+            {
+                Some(theirs)
+            }
+            (_, last) => last.as_ref().filter(|l| l.number > told),
+        } {
+            self.called = said.for_you.is_some();
+            let (title, body) = words(settings.shows, unread, said);
             let quiet = self.popped.is_some_and(|at| now.duration_since(at) < QUIET);
             step.popup = Some(Popup {
                 title,
                 body,
                 sound: settings.sound && !quiet,
-                channel: unread.channel,
+                channel: Some(said.channel),
             });
             self.popped = Some(now);
         }

@@ -325,3 +325,18 @@ Fix it, add a test, and add a line here.
 | "# games was deleted" stayed on the screen after the channel was back | Leave and come back |
 | The check with damaged data could fail on a busy machine, because building its example group counted as part of the first try | Run it many times |
 | The random group test took someone who was let back in for someone whom the others had heard of, and failed on a known weakness | Two things at once |
+| The random group test took someone who needed an update for someone who was not let back in | Is from a newer version |
+| One message could name hundreds of made-up people, and each was looked up whenever the chat was shown | Is huge |
+| No test noticed if the window was never told about mentions, replies or mutes, because each side was tested with a made-up other side | Break the code and see if a test fails |
+| The next message took away the pop-up that said who had mentioned them | Two things at once |
+| Tab stopped at every message on the way to the box | Try it with only the keyboard |
+| A name typed straight into the next word was sent as text instead of a mention, and it could be a private nickname | Is any of it sent that should not be? |
+| A name typed by hand mentioned someone who was called that earlier | Is old |
+| A failed message and a reply came back as one text, and all of it became the reply | Stops halfway |
+| The terminal stopped saying that it did not show everything in a message | Fails quietly |
+| Two files of the page had names that differ only in a capital letter, so it was built on Linux but not on Windows | Try changes in the real app |
+| The crossed-out bell had the same style name as the dot for "Not connected", and squashed it | Try changes in the real app |
+| In a chat just longer than the window, going to a message left its top cut off, since that close to the end it went on to the end | Try changes in the real app |
+| The list of people to mention covered what they were replying to | Try changes in the real app |
+| In the smallest window, two letters were left of a muted channel's name | Is huge |
+| Nothing tested that the real app waits until a save is safely on the disk, since most tests do not wait | Break the code and see if a test fails |
