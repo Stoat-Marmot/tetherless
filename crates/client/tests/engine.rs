@@ -7650,7 +7650,8 @@ fn the_other_half_is_asked_for_once_it_is_needed() {
     give_steps(&a, &mut c);
     let removed = c.engine.log_tip().unwrap();
     // Between two versions by the same person, the one with the lower ID wins.
-    let by_bob = (0..500).map(|n| old_dated(&b, old, vec![], 1000 + n));
+    // Usually a few tries are enough, but now and then the other ID is very low.
+    let by_bob = (0..10_000).map(|n| old_dated(&b, old, vec![], 1000 + n));
     let id_of = |i: &Item| match i {
         Item::Step { signed, .. } => SignedHeader::decode(signed).unwrap().header.id(),
         _ => unreachable!(),

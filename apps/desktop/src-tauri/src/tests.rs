@@ -384,7 +384,11 @@ async fn inviting_and_joining() {
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
     until("a sees them again", || home(&a).unwrap().people.len() == 2).await;
     a.send("hello again").unwrap();
-    until("it arrives", || texts(&b) == ["hello again"]).await;
+    // "just before" may come too. Nobody was there to get it, so it waited for whoever joins.
+    until("it arrives", || {
+        texts(&b).last().is_some_and(|text| text == "hello again")
+    })
+    .await;
     a.stop().await;
     b.stop().await;
 }
@@ -565,6 +569,8 @@ fn the_window_may_do_very_little() {
             "allow-delete-channel",
             "allow-restore-channel",
             "allow-mute-channel",
+            "allow-saw-missed",
+            "allow-still-here",
             "allow-unsent",
             "allow-close",
             "allow-set-my-name",

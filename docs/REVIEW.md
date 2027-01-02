@@ -400,3 +400,4 @@ Fix it, add a test, and add a line here.
 | With years of messages that nobody confirmed, looking for those to send again froze the app for half a second every 5 seconds | Is huge |
 | The question about someone who was away for months went away for 10 minutes each time the relay was lost for a moment | Two things at once |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
+| A test that looks for a step with a lower ID gave up after 500 tries, which fails about once in 500 runs | Run it many times |
