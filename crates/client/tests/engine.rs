@@ -9656,3 +9656,62 @@ fn an_owner_with_the_wrong_keys_can_start_over_if_nobody_can_help() {
         assert!(a.engine.is_current() && !a.engine.is_old_copy());
     }
 }
+
+/// Puts a backup on another PC, which takes the place of the copy that it came from.
+fn put_back_elsewhere(file: &std::path::Path, helpers: &mut [&mut Peer]) -> Peer {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = tetherless_client::Profile::claim(dir.path()).unwrap();
+    profile.restore(file, "a long passphrase", None).unwrap();
+    drop(profile);
+    let mut new = Peer {
+        started: Instant::now(),
+        engine: open(&dir),
+        dir,
+    };
+    new.engine.set_address([42; 32], RELAY.into()).unwrap();
+    for _ in 0..3 {
+        let mut all: Vec<&mut Peer> = helpers.iter_mut().map(|p| &mut **p).collect();
+        all.push(&mut new);
+        later(&mut all, 4000);
+        helpers[0].engine.repair().unwrap();
+    }
+    assert!(new.engine.is_current());
+    new
+}
+
+/// The group goes on from the other PC, so nothing is wrong with it here.
+#[test]
+fn a_replaced_copy_with_the_wrong_keys_says_only_that_it_was_replaced() {
+    let [mut a, mut b, ..] = with_one_admin();
+    let stranger = Peer::new(5);
+    let package = stranger.package(0, 1, 0);
+    let file = a.dir.path().join("backup.tetherless");
+    a.engine.save_backup(&file, "a long passphrase").unwrap();
+    a.change_only_the_keys(Change::Add(stranger.id()), Some(&package));
+    a.read_the_keys_again();
+    assert!(is_wrong_members(&a.engine.make_channel("games").map(drop)));
+    assert!(a.engine.may_start_over());
+    let _new = put_back_elsewhere(&file, &mut [&mut b]);
+    a.engine.clock_offset = b.engine.clock_offset;
+    give_steps(&b, &mut a);
+    assert!(a.engine.stopped().is_some());
+    assert!(!a.engine.has_wrong_keys() && !a.engine.may_start_over() && !a.engine.is_stuck());
+    assert!(a.engine.delete_group().is_err());
+}
+
+/// It may not have been counted outside the profile, so an older copy could use its key again.
+#[test]
+fn what_waited_to_go_out_is_dropped_when_a_copy_is_used_again() {
+    let [mut a, _b, _c, mut d] = with_one_admin();
+    let file = d.dir.path().join("backup.tetherless");
+    d.engine.save_backup(&file, "a long passphrase").unwrap();
+    let _new = put_back_elsewhere(&file, &mut [&mut a]);
+    d.engine.take_outbox();
+    d.engine.send("written just before").unwrap();
+    d.engine.clock_offset = a.engine.clock_offset;
+    give_steps(&a, &mut d);
+    assert!(d.engine.stopped().is_some());
+    d.engine.use_this_copy().unwrap();
+    let out = d.engine.take_outbox();
+    assert!(!out.iter().any(|i| matches!(i, Item::Post { .. })));
+}

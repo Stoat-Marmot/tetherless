@@ -505,3 +505,5 @@ Fix it, add a test, and add a line here.
 | The random group test did not expect an app to hear, just before it sends, that the person a message names is not in the group | Run it many times |
 | The random group test did not expect a request to leave to come first when what it names arrives in another order | Run it many times |
 | The app waited for an admin who had asked to leave, and whose app does nothing for the group any more (found before it was merged) | Leave and come back |
+| A message that waited to go out when another copy took over could still go out with a key that an older copy may use again | Arrives late |
+| An old copy that another PC had replaced was told that its keys were wrong, and could delete the group (found before it was merged) | Arrives late |
