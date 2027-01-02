@@ -1594,8 +1594,10 @@ fn is_empty(peer: &Peer) -> bool {
     let find = "SELECT name FROM sqlite_schema WHERE type = 'table'";
     let mut find = db.prepare(find).unwrap();
     let tables = find.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    // `deleted` only has hashes, so that what they deleted stays gone if they come back.
     let kept = [
         "meta",
+        "deleted",
         "sqlite_sequence",
         "openmls_sqlite_storage_migrations",
     ];
@@ -2194,6 +2196,56 @@ fn what_they_deleted_does_not_come_back_while_they_wait_to_be_let_in() {
     settle(&mut [&mut a, &mut b, &mut c, &mut d]);
     assert!(d.engine.reused_keys.is_empty());
     assert_eq!(d.texts(), ["welcome"]);
+}
+
+/// Bob was out before he got a message that Dave had, and asks for it once he is back. It is sent to
+/// everyone, and Dave is back too by then. He deleted it, was in another group, and moved to another PC.
+#[test]
+fn what_they_deleted_does_not_come_back_if_someone_else_needs_it() {
+    for (leaves, moves) in [(false, false), (false, true), (true, false)] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.say("before");
+        give(&a, &mut d);
+        assert_eq!(d.texts(), ["before"]);
+        a.engine.remove(b.id()).unwrap();
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(b.texts().is_empty());
+        admit(&mut a, &mut [&mut b]);
+        sync(&mut [&mut a, &mut c, &mut d]);
+        if leaves {
+            d.engine.leave(false).unwrap();
+            assert!(d.texts().is_empty());
+            a.engine.receive(leave_of(&d)).unwrap();
+            a.engine.repair().unwrap();
+        } else {
+            a.engine.remove(d.id()).unwrap();
+        }
+        give(&a, &mut d);
+        d.engine.delete_group().unwrap();
+
+        let mut other = Peer::new(8);
+        other.engine.create_community().unwrap();
+        admit(&mut other, &mut [&mut d]);
+        other.engine.remove(d.id()).unwrap();
+        give(&other, &mut d);
+        d.engine.delete_group().unwrap();
+        let mut d = d.restart();
+        d.engine.set_address([4; 32], RELAY.into()).unwrap();
+        // While he was out. He never had this.
+        c.say("meanwhile");
+        give(&c, &mut a);
+        admit(&mut a, &mut [&mut d]);
+        if moves {
+            d = moving::to_another_pc(d, 9);
+        }
+        moving::settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(a.engine.times_sent_to("before", d.id()).unwrap() > 1);
+        assert_eq!(sorted(b.texts()), ["before", "meanwhile"]);
+        assert!(d.texts().is_empty());
+        b.say("welcome");
+        moving::settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_eq!(d.texts(), ["welcome"]);
+    }
 }
 
 /// They came back with an invite and regret it at once. The inviter's app, which was waiting for them, must
@@ -6535,8 +6587,8 @@ fn a_mute_goes_with_its_channel_and_its_group() {
 }
 
 /// What someone wrote in a channel, as an app that did not know channels saved it.
-#[test]
-fn an_update_puts_messages_in_the_right_channel() {
+/// Alice has "one", "two" and "three", and only the label of "two".
+fn from_before_channels() -> (Peer, ChannelId) {
     let [mut a, mut b, ..] = four();
     a.say("one");
     let plans = a.engine.make_channel("plans").unwrap();
@@ -6580,7 +6632,12 @@ fn an_update_puts_messages_in_the_right_channel() {
     .unwrap();
     // An app from before this was noted.
     db.execute("DELETE FROM real_channels", []).unwrap();
-    drop(db);
+    (a, plans)
+}
+
+#[test]
+fn an_update_puts_messages_in_the_right_channel() {
+    let (a, plans) = from_before_channels();
     let a = a.restart();
     assert_eq!(a.texts(), ["one", "three"]);
     let two = a.engine.messages_in(plans).unwrap();
@@ -6588,6 +6645,22 @@ fn an_update_puts_messages_in_the_right_channel() {
     assert_eq!((two[1].partly, two[1].late), (false, false));
     assert_eq!(two[1].for_me, Some(ForMe::Answers));
     assert!(a.engine.needs_update_for().unwrap().is_empty());
+}
+
+/// The update gives it another tag, and it is still the message that they deleted.
+#[test]
+fn a_label_that_was_deleted_before_an_update_stays_gone() {
+    let (a, plans) = from_before_channels();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "INSERT INTO deleted SELECT tag FROM messages WHERE text = 'two';
+         DELETE FROM messages WHERE text = 'two';",
+    )
+    .unwrap();
+    drop(db);
+    let a = a.restart();
+    assert_eq!(a.texts(), ["one", "three"]);
+    assert_eq!(words_in(&a, plans), ["zero"]);
 }
 
 /// The ID stands for where a message was said. An altered app cannot show one message in different

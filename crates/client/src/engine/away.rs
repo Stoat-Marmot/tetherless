@@ -358,6 +358,7 @@ impl Engine {
                      ), missing AS MATERIALIZED (
                          SELECT before FROM (SELECT DISTINCT before FROM came) AS named
                          WHERE NOT EXISTS (SELECT 1 FROM messages WHERE tag = named.before)
+                         AND NOT EXISTS (SELECT 1 FROM deleted WHERE tag = named.before)
                          AND NOT EXISTS (
                              SELECT 1 FROM follows AS earlier
                              CROSS JOIN messages AS old ON old.tag = earlier.tag
