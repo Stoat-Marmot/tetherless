@@ -545,11 +545,18 @@ impl Engine {
     }
 }
 
-/// Every message, and what we kept to pass on. Not what tells us who is in the group, or how to reach
+/// Every message and picture, and what we kept to pass on. Not what tells us who is in the group, or how to reach
 /// them, since they still have to hear that we left.
 fn delete_chat(db: &Connection) -> Result<(), Error> {
     for table in [
-        "posts", "messages", "follows", "answered", "sent", "requests", "moved",
+        "posts",
+        "messages",
+        "follows",
+        "answered",
+        "sent",
+        "requests",
+        "moved",
+        "signed_pictures",
     ] {
         db.execute(&format!("DELETE FROM {table}"), [])?;
     }

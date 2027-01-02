@@ -14,7 +14,8 @@ use super::leaving::{ASKED_WITH, CHOSE, COMING_BACK, LEFT, LEFT_TOLD};
 use super::{
     ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, HEARD, INVITED,
     KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND, SETTINGS,
-    STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, random_id, set_meta,
+    STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures, random_id,
+    set_meta,
 };
 use crate::Error;
 
@@ -34,7 +35,7 @@ const MOVES_NOTED: &str = "moves_noted";
 
 /// What a backup has of our own notes. Anything that is added later stays out of it, unless it is named
 /// here. Keys that encrypt must not be in it, or two copies could use one twice.
-const IN_BACKUP: [&str; 34] = [
+const IN_BACKUP: [&str; 36] = [
     "identity",
     "position",
     "joined",
@@ -60,6 +61,8 @@ const IN_BACKUP: [&str; 34] = [
     MOVES_NOTED,
     MY_NAME,
     OLD_ENDPOINT,
+    pictures::KEEP_MINE,
+    pictures::MINE,
     READ_TO,
     REMOVED,
     RESEND,
@@ -73,7 +76,7 @@ const IN_BACKUP: [&str; 34] = [
 /// The same for those with the ID of a channel behind it.
 const EACH_CHANNEL: [&str; 2] = ["read:", "muted:"];
 /// Everything else in there is about keys, or about invites that only work from one copy.
-const TABLES: [&str; 21] = [
+const TABLES: [&str; 22] = [
     "meta",
     "steps",
     "later_steps",
@@ -87,6 +90,7 @@ const TABLES: [&str; 21] = [
     "addresses",
     "signed_addresses",
     "signed_names",
+    "signed_pictures",
     "leaves",
     "knows_address",
     "not_heard",

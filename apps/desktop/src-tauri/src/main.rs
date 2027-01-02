@@ -32,12 +32,13 @@ use tauri::{
     Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     async_runtime::{self, RwLock},
     image::Image,
+    ipc::{InvokeBody, Request, Response},
     menu::{Menu, MenuItem},
     tray::{TrayIcon, TrayIconBuilder},
     utils::config::{Color, WindowConfig},
     webview::NewWindowResponse,
 };
-use tetherless_client::{Engine, Event, Marks, Needs, Node, Profile};
+use tetherless_client::{Engine, Event, Marks, Needs, Node, Profile, picture};
 use tetherless_core::ChannelId;
 use tetherless_crypto::Invite;
 use tetherless_net::Relays;
@@ -951,6 +952,46 @@ async fn copy_link(url: String) -> Result<(), String> {
 #[tauri::command]
 async fn set_my_name(app: State<'_, App>, name: String) -> Result<(), String> {
     app.with(|node| view::set_my_name(node, &name)).await
+}
+
+/// Reads a file they chose for their picture, and returns it smaller, to choose a part of.
+#[tauri::command]
+async fn open_picture(request: Request<'_>) -> Result<Response, String> {
+    let file = bytes(&request)?;
+    let opened = async_runtime::spawn_blocking(move || picture::open(&file)).await;
+    let opened = opened.map_err(|_| view::why_not(&tetherless_client::Error::BadPicture))?;
+    opened.map(Response::new).map_err(|e| view::why_not(&e))
+}
+
+/// Takes what `open_picture` returned, with the part they chose as `part: x,y,side`, or nothing to
+/// take their picture away. Everyone in the group is told, now or once they join one.
+#[tauri::command]
+async fn set_my_picture(app: State<'_, App>, request: Request<'_>) -> Result<(), String> {
+    let preview = bytes(&request)?;
+    let image = match preview.is_empty() {
+        true => None,
+        false => {
+            let part = request.headers().get("part").and_then(|p| p.to_str().ok());
+            let part = part.and_then(view::part).ok_or("No part was chosen.")?;
+            Some(picture::make(&preview, part).map_err(|e| view::why_not(&e))?)
+        }
+    };
+    app.with(|node| view::set_my_picture(node, image)).await
+}
+
+/// Someone's picture, or nothing if they have none.
+#[tauri::command]
+async fn picture(app: State<'_, App>, id: String) -> Result<Response, String> {
+    let found = app.with(|node| view::picture(node, &id)).await;
+    found.map(Response::new)
+}
+
+/// What the page sent as it is, and not as text.
+fn bytes(request: &Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        InvokeBody::Json(_) => Err("The picture could not be read.".into()),
+    }
 }
 
 /// Nobody else is told.
@@ -1906,6 +1947,9 @@ fn main() {
             unsent,
             close,
             set_my_name,
+            open_picture,
+            set_my_picture,
+            picture,
             set_nickname,
             leave_group,
             delete_kept_chat,

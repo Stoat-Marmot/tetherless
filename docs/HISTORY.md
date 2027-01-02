@@ -35,6 +35,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2027-01-02 | Leaving a group, deleting one made by mistake, starting with Windows, and light or dark colours ([50](https://github.com/Stoat-Marmot/tetherless/pull/50)) |
 | 2027-01-02 | Backups, and moving to another PC so that only one copy of a profile counts. Everyone had to update once ([51](https://github.com/Stoat-Marmot/tetherless/pull/51)) |
 | 2027-01-02 | Messages wait for a friend with no time limit, someone who was away is told if messages are missing, and the owner and admins are asked about members who have not been online for 3 months ([53](https://github.com/Stoat-Marmot/tetherless/pull/53)) |
+| 2027-01-02 | People can choose a picture ([52](https://github.com/Stoat-Marmot/tetherless/pull/52)) |
 | 2027-01-02 | Fixes for eleven small faults, in links, channels, opening the window and reaching friends after a removal ([54](https://github.com/Stoat-Marmot/tetherless/pull/54)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).

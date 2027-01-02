@@ -303,7 +303,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 A backup is one file. The app writes it where the person chooses, and never sends it anywhere ([decision](decisions/0006-backup-and-recovery.md)).
 
 - It is a copy of the database, encrypted with SQLCipher and a new random key. That key and a hash of the copy are at the start of the file, locked with the passphrase (Argon2id, 64 MiB, and XChaCha20-Poly1305). So it opens on any PC and with no Windows account.
-- It has the identity key, the community log, contacts and who is verified, nicknames, messages, and settings. It also has which messages still wait for a friend, and when the person and the others were last there. So a profile made from an old backup goes on sending those, and says if messages are missing. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
+- It has the identity key, the community log, contacts and who is verified, nicknames, everyone's names and pictures, messages, and settings. It also has which messages still wait for a friend, and when the person and the others were last there. So a profile made from an old backup goes on sending those, and says if messages are missing. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
 - A new file first has `.part` behind its name. It gets its real name only after the app has read it back and found it whole, so a failed backup never damages an earlier one. The app makes the copy first and writes the file after that, so messages still arrive while it writes to a slow drive. Only for a move does everything wait.
 - It is refused if the passphrase is wrong, if anything in it was changed or is missing, if anything is behind it, or if it is from a newer version of the app. The app checks all of that before it asks anything else. Restoring makes a new profile with a new key, only where there is none yet. If that is cut off, there still is none. An open profile that was never in a group makes way for a backup, but only after the file was found good.
 - Saving one also saves the count [that notices an old copy](#noticing-an-old-copy), since messages that wait to be sent leave the PC with the file.
@@ -348,12 +348,23 @@ There are no accounts: a person is their identity key. Each person chooses what 
 
 - A name is signed by its owner for one group, with the date they chose it, and only the latest counts. So nobody can change someone's name, make one up, or bring it from another group.
 - Like addresses, names go only to members, over the encrypted connections between their apps. When two apps connect, each says how new the names are that it has, and gets newer ones, also those of people who are away. A name also says which step its owner was at. An app that does not have that step yet waits with the name, or it could pass it on to someone who was removed. An older app ignores all this and shows IDs.
-- An app takes at most 30 new names an hour from each person. Later ones come when it next connects.
+- An app takes at most 30 new names an hour from each person. If more came, it asks again once the hour is over.
 - A name has the same rules as that of a channel: 1 to 32 characters, with a letter or digit, and nothing that cannot be seen or that turns text around.
 - Someone's latest name is also shown beside their old messages, and stays there after they leave. It is deleted with the group. Your own stays in your profile, for the next group. If you put back an old copy of the profile, the name you chose after that copy comes back from the others, unless you have chosen another since. Your app then gives that one a later date than any name from before the group let you back in, at most three times, so that two copies of one profile do not go on for ever.
 - A private nickname that you set for someone replaces their name on your screen. It is saved in the encrypted profile and never sent. The member list still shows what they call themselves. It also lists those who left, if you still have messages from them or they invited someone who is still there, so that you can give them one too.
 - Names are not unique, and a name never proves who someone is. If two look alike, such as the same letters from another alphabet, both are shown with the start of their ID. The same goes for a name that looks like yours, like "You" or like an ID. What looks alike goes by the [lists of the Unicode standard](https://www.unicode.org/reports/tr39/), and capitals, accents, spaces and signs do not count.
 - The member list shows whose safety number was not checked.
+
+### Pictures
+Each person can choose a picture, which shows beside their name and their messages. Without one, they have the first letter of their name.
+
+- It comes from a JPG, PNG or WebP file on the person's own PC, of up to 25 MB, 30,000 dots wide or high, and 110 million dots in all. It is never loaded from a web address. If the file moves, only its first image is used. The person chooses which part shows.
+- The app draws that part again as a JPEG of 256 by 256 dots and at most 64 KB, and lowers the quality until it fits. Only what can be seen is in the copy, so hidden details like the place where a photo was taken are left out. If the file says what it means by each colour, as many phones do, the copy has the usual colours that look the same. The file itself is not changed.
+- A picture is signed and dated, and goes to members in the same way as a [name](#names). What is said there about dates, steps, leaving and old copies of a profile is the same here. Taking a picture away is a change like any other, and those who get that delete the picture. Someone who leaves and deletes the chat deletes everyone else's pictures with it.
+- When two apps connect, each says how new the pictures are that it has, and gets only newer ones. An app takes at most 10 new ones an hour from each person. If more came, or the person took theirs away after that, it asks again once the hour is over. An older app ignores them all and shows letters.
+- A picture from someone else may have been made to do harm. An app takes only a whole JPEG of exactly that size and no more than 64 KB, of the simple kind that our own app writes, with nothing else in it or behind it. It checks that before it saves the picture or passes it on. What reaches the window is never the file that was sent, but what our own app drew from it. The parts that read pictures are written in Rust, and [damaged pictures are tried on them](../fuzz).
+- A picture never proves who someone is, since anyone can copy one. Nobody can take away someone else's.
+- Notifications do not have pictures, since Windows would keep a copy outside the encrypted profile.
 
 ### Safety numbers
 - A safety number is 60 digits, made from the identities of two people, so both see the same. If someone were posing as either of them, the digits would differ. They compare them in person or on a call, not in the chat.
@@ -422,11 +433,6 @@ If two people change the group without knowing of each other, it splits and has 
 - Files and GIFs will be deleted after 7 days (M5). Only the app's own copies: whatever someone saved to a folder of their own is never touched.
 - Only the owner will be able to change these times, for the whole group. They may change after testing.
 - A modified app could keep everything for longer.
-
-### Pictures
-- Each person can pick a small picture. It is sent encrypted, and only to their communities.
-- A picture comes from a file on the person's own PC. The app shrinks it and removes hidden details such as location before sending. It never loads one from a web address.
-- Received pictures are treated as unsafe: a fixed size limit, and still images only.
 
 ### Profiles and versions
 - The app tells people when a friend's app is older or newer than theirs. Apps already tell each other.

@@ -5,6 +5,7 @@ pub mod engine;
 pub mod names;
 pub mod node;
 mod order;
+pub mod picture;
 pub mod show;
 pub mod stats;
 
@@ -45,6 +46,10 @@ pub enum Error {
     NameTaken,
     #[error("a person cannot have this name")]
     BadName,
+    #[error("this is not a picture that the app can read")]
+    BadPicture,
+    #[error("this picture is too large")]
+    LargePicture,
     #[error("this channel was deleted")]
     NoChannel,
     #[error("the message you are answering is not here any more")]

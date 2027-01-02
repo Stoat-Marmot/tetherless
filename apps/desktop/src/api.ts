@@ -11,6 +11,8 @@ export type Person = {
   nicknamed: boolean;
   /** What they call themselves. */
   chosen: string | null;
+  /** Another text for each picture they choose, or null if they have none. See `getPicture`. */
+  picture: string | null;
   role: "owner" | "admin" | null;
   you: boolean;
   /** They asked to be taken off the list, which an admin's app will do. */
@@ -34,7 +36,7 @@ export type Person = {
 };
 
 /** Someone who is no longer in the group, but whose messages or invites are still seen here. */
-export type Left = Pick<Person, "id" | "name" | "unclear" | "nicknamed" | "chosen">;
+export type Left = Pick<Person, "id" | "name" | "unclear" | "nicknamed" | "chosen" | "picture">;
 
 /**
  * Whom the app has heard from, before this person changes the group. With "nobody", the app refuses, and
@@ -278,6 +280,14 @@ export const sawMissed = (id: string) => invoke<void>("saw_missed", { id });
 export const stillHere = (id: string) => invoke<void>("still_here", { id });
 /** Everyone in the group is told, now or once they join one. */
 export const setMyName = (name: string) => invoke<void>("set_my_name", { name });
+/** Reads a file for their picture, and returns it smaller, as a JPEG to choose a part of. */
+export const openPicture = (file: Uint8Array) => invoke<ArrayBuffer>("open_picture", file);
+/** Uses a square part of what `openPicture` returned. Everyone in the group is told. */
+export const setMyPicture = (from: Uint8Array, x: number, y: number, side: number) =>
+  invoke<void>("set_my_picture", from, { headers: { part: `${x},${y},${side}` } });
+export const removeMyPicture = () => invoke<void>("set_my_picture", new Uint8Array());
+/** A JPEG that our own app drew, or nothing if they have no picture. */
+export const getPicture = (id: string) => invoke<ArrayBuffer>("picture", { id });
 /** An empty one takes it away. Nobody else is told. */
 export const setNickname = (id: string, name: string) => invoke<void>("set_nickname", { id, name });
 export const makeGroup = () => invoke<void>("make_group");

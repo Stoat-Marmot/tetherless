@@ -43,7 +43,8 @@ This keeps the test profile in a `Profile` folder beside the app, away from any 
 | 8 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive, in the same order for both of you. Note how long it takes |
 | 9 | Either | Optional: turn on a passphrase in Settings, quit, and open the app again | It asks for the passphrase, and your messages are still there |
 | 10 | Both | Under **Members**, click the three dots beside your friend and choose **Check safety number**. Read the digits out on a call. If they match, both click **They match** | You both see the same 60 digits. Above the chat, it then says `All codes checked` |
-| 11 | Host | Last of all, after part 2 if you do that. Both open the window again and wait until the other shows as connected. Under **Members**, click the three dots beside your friend, choose **Remove from group** and confirm. Then send a message | The friend's chat disappears, and the window says that they were removed |
+| 11 | Either | Optional: in Settings, click **Choose picture**, pick a photo and save | The other person sees it beside your name within a second or two |
+| 12 | Host | Last of all, after part 2 if you do that. Both open the window again and wait until the other shows as connected. Under **Members**, click the three dots beside your friend, choose **Remove from group** and confirm. Then send a message | The friend's chat disappears, and the window says that they were removed |
 
 ## Part 2: what still needs the command line
 

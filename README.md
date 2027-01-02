@@ -22,7 +22,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, pick emoji, open links, mention and reply to people, choose a name, give others private nicknames, compare safety numbers, mute channels, show notifications, ask for an optional passphrase, start with Windows, use light or dark colours, leave a group, and open where you left it |
+| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, pick emoji, open links, mention and reply to people, choose a name and a picture, give others private nicknames, compare safety numbers, mute channels, show notifications, ask for an optional passphrase, start with Windows, use light or dark colours, leave a group, and open where you left it |
 | Backups and moving to another PC | Works |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |

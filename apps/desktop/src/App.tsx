@@ -1,4 +1,4 @@
-import { useEffect, useInsertionEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type Chat,
   close,
@@ -33,10 +33,11 @@ import { Backdrop } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
 import { canLeave, DeleteKept, LeavePopup } from "./Leave";
-import { type Asked, Former, Member, MemberPopup, openMenu, Picture } from "./Members";
+import { type Asked, Former, Member, MemberPopup, openMenu } from "./Members";
 import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
 import { onPainted } from "./painted";
+import { forgetPictures, Picture, Pictured, pictured } from "./Picture";
 import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
 import { type Kind, Moved, SaveBackup } from "./Backup";
@@ -66,7 +67,11 @@ type Kept = { draft: Draft; unsaved: string };
 /** Starts afresh once a group is deleted, so that nothing about it is left in the next one. */
 export function App() {
   const [start, setStart] = useState<{ after: number; home?: Home }>({ after: 0 });
-  return <Group key={start.after} first={start.home} over={(home) => setStart(({ after }) => ({ after: after + 1, home }))} />;
+  function over(home: Home) {
+    forgetPictures();
+    setStart(({ after }) => ({ after: after + 1, home }));
+  }
+  return <Group key={start.after} first={start.home} over={over} />;
 }
 
 /** `first` is what is known already. `over` is called when the group they were in is deleted. */
@@ -392,6 +397,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
 
   const people = home?.people ?? [];
   const left = home?.left ?? [];
+  const pictures = useMemo(() => pictured([...people, ...left]), [home]);
   /** Nobody, once it is done or no longer possible. */
   const about = chosen && people.find((person) => person.id === chosen.id && person.can.includes(chosen.change));
   useEffect(() => {
@@ -534,7 +540,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const problem = failed || (stopped ? null : home?.problem);
   const backs = restoring && !!home?.unused;
   return (
-    <>
+    <Pictured value={pictures}>
       <Backdrop look={look} />
       {home && (home.asks || backs) && (
         <Lock
@@ -697,7 +703,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             }
           />
           <div className="me">
-            <Picture name={home?.my_name ?? "You"} />
+            <Picture id={people.find((one) => one.you)?.id} name={home?.my_name ?? "You"} />
             <span className="who">
               <span className="name" dir="auto" title={home?.my_name ?? undefined}>
                 {home?.my_name ?? "You"}
@@ -922,6 +928,6 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           </aside>
         )}
       </main>
-    </>
+    </Pictured>
   );
 }
