@@ -63,6 +63,12 @@ pub fn from_5(db: &mut Connection) -> Result<(), Error> {
     Ok(tx.commit()?)
 }
 
+/// Format 7 may have steps in which a profile moved to another PC. Nothing else is different, but the
+/// older version would call such a profile damaged.
+pub fn from_6(db: &Connection) -> Result<(), Error> {
+    Ok(db.pragma_update(None, "user_version", 7)?)
+}
+
 /// The older version may have been cut off at its very first start, before it made its tables.
 fn has_table(tx: &Connection, table: &str) -> Result<bool, Error> {
     let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
@@ -268,6 +274,24 @@ mod tests {
             let db = open(dir.path(), Some("p")).unwrap();
             let count = "SELECT user_version FROM pragma_user_version, steps WHERE signed = ?1";
             let format: i64 = db.query_row(count, [[2; 9]], |r| r.get(0)).unwrap();
+            assert_eq!(format, FORMAT);
+        }
+    }
+
+    #[test]
+    fn a_profile_of_format_6_can_note_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), Some("p")).unwrap();
+        let new = shape(&db);
+        db.execute_batch("DROP TABLE moves; PRAGMA user_version = 6;")
+            .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = open(dir.path(), Some("p")).unwrap();
+            assert_eq!(shape(&db), new);
+            let format: i64 = db
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
             assert_eq!(format, FORMAT);
         }
     }

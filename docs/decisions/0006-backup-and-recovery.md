@@ -1,6 +1,6 @@
 # 0006: Backup and recovery
 
-Date: 2026-12-25. Status: approved by the project owner for M2a, the simple desktop app. Not built. [0009](0009-stolen-profiles-and-moving.md) adds safe moves between PCs.
+Date: 2026-12-25. Status: approved by the project owner. Built on 2027-01-02. [How it works](../PROTOCOL.md#backups-and-moving-to-another-pc). [0009](0009-stolen-profiles-and-moving.md) adds safe moves between PCs.
 
 ## Problem
 
@@ -13,7 +13,7 @@ An identity exists only on one PC. If that PC is lost, a member has to be invite
 - The file holds the identity key, contacts, community log and message history.
 - It does **not** hold group encryption keys. Restoring old ones could reuse keys that were already used.
 - After restoring, the app asks to be added back with fresh keys, as it does after a network split. That replaces the old PC, which stops receiving messages.
-- The app reminds the owner to make a backup when they create a community.
+- The app suggests a backup when someone makes a group, and the settings show when the last one was saved. An owner without an admin is warned in red to choose one first.
 
 ## Limits
 

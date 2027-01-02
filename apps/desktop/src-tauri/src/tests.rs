@@ -555,6 +555,13 @@ fn the_window_may_do_very_little() {
             "allow-unlock",
             "allow-start-again",
             "allow-change-passphrase",
+            "allow-pick-backup",
+            "allow-save-backup",
+            "allow-check-backup",
+            "allow-restore",
+            "allow-start-over",
+            "allow-use-this-pc",
+            "allow-saw-move",
             "allow-messages",
             "allow-saw-late",
             "allow-read-up-to",
@@ -1650,6 +1657,7 @@ fn stands_for(access: Option<Access>, stage: crate::Stage) -> crate::App {
         shown: Default::default(),
         joining: Default::default(),
         notices: Default::default(),
+        picked: Default::default(),
     }
 }
 
@@ -2722,4 +2730,119 @@ async fn names_reach_everyone_and_look_alikes_are_marked() {
     assert_eq!(chat(&a, None).unwrap().lines[0].name, "Bob");
     a.stop().await;
     c.stop().await;
+}
+
+/// A new PC takes over from the old one with the real network between them, and the old one stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_moves_to_another_pc() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let [at_a, at_b, new] = [(); 3].map(|()| TempDir::new().unwrap());
+    let a = started(&at_a, &relays);
+    a.enter(Asks::Choice, ONE).await.unwrap();
+    a.with(|n| n.with(|e| e.create_community())).await.unwrap();
+    on_relay(&a).await;
+    let b = started(&at_b, &relays);
+    b.enter(Asks::Choice, ONE).await.unwrap();
+    on_relay(&b).await;
+    let about = async |app: &crate::App| app.with(home).await.unwrap();
+    assert!(about(&b).await.unused && !about(&a).await.unused);
+    let invite = a.with(|n| n.with(|e| e.create_invite())).await.unwrap();
+    if let crate::Stage::Open(node) = &*b.stage.read().await {
+        node.join(&invite).await.unwrap();
+    }
+    a.with(|n| n.send("before")).await.unwrap();
+    within("it arrives", async || all_texts(&b).await == ["before"]).await;
+
+    // Nobody could let the owner in again.
+    assert!(about(&a).await.needs_admin && !about(&b).await.needs_admin);
+    let file = at_a.path().join("moved.tetherless");
+    a.pick(file.clone());
+    let why = a.save_backup("correct horse", true).await.unwrap_err();
+    assert!(why.contains("Make someone an admin"), "{why}");
+    assert!(!file.exists());
+
+    assert!(
+        b.save_backup("correct horse", false).await.is_err(),
+        "none chosen"
+    );
+    let file = at_b.path().join("b.tetherless");
+    assert_eq!(b.pick(file.clone()), "b.tetherless");
+    assert!(b.save_backup("short", true).await.is_err());
+    assert_eq!(about(&b).await.backed_up, None);
+    b.save_backup("correct horse", true).await.unwrap();
+    let now = about(&b).await;
+    assert_eq!(now.stopped, Some(crate::view::Stopped::Moved));
+    assert!(!now.can_write && !now.can_back_up && now.backed_up.is_some());
+    assert!(b.with(|n| n.send("no")).await.is_err());
+    // It is connected to nobody.
+    let links = |n: &Node| Ok(n.connected().len());
+    within("they part", async || a.with(links).await == Ok(0)).await;
+
+    let c = started(&new, &relays);
+    c.pick(file.clone());
+    let why = c.check_backup("wrong horse").unwrap_err();
+    assert!(why.contains("isn't the passphrase"), "{why}");
+    c.check_backup("correct horse").unwrap();
+    let wrong = Some((file.as_path(), "wrong horse"));
+    assert!(c.enter_with(Asks::Choice, TWO, wrong).await.is_err());
+    assert_eq!(asks(&c).await, Some(Asks::Choice), "nothing was made");
+    let backup = Some((file.as_path(), "correct horse"));
+    c.enter_with(Asks::Choice, TWO, backup).await.unwrap();
+    assert_eq!(all_texts(&c).await, ["before"]);
+    within("they are let in", async || about(&c).await.can_write).await;
+    c.with(|n| n.send("from the new one")).await.unwrap();
+    within("it arrives", async || all_texts(&a).await.len() == 2).await;
+    let moves = about(&a).await.moves;
+    assert_eq!(moves.len(), 1);
+    let (id, number) = (moves[0].id.clone(), moves[0].number);
+    a.with(|n| crate::view::saw_move(n, &id, number))
+        .await
+        .unwrap();
+    assert!(about(&a).await.moves.is_empty());
+
+    // The old one is used again, and only then hears that it was replaced.
+    b.with(|n| n.with(|e| e.use_this_copy())).await.unwrap();
+    let replaced = Some(crate::view::Stopped::Replaced);
+    within("it stops", async || about(&b).await.stopped == replaced).await;
+    for app in [a, b, c] {
+        quit(app).await;
+    }
+}
+
+async fn within(what: &str, done: impl AsyncFn() -> bool) {
+    let started = Instant::now();
+    while !done().await {
+        assert!(started.elapsed() < Duration::from_secs(90), "never: {what}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// They clicked through the first question, and only then saw that they can use a backup.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_profile_that_was_never_used_makes_way_for_a_backup() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let a = started(&dir, &relays);
+    a.enter(Asks::Choice, ONE).await.unwrap();
+    let before = a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap();
+    a.start_over().await.unwrap();
+    assert_eq!(asks(&a).await, Some(Asks::Choice));
+    assert!(a.start_over().await.is_err(), "nothing is open");
+    a.enter(Asks::Choice, ONE).await.unwrap();
+    assert_ne!(a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap(), before);
+    a.with(|n| n.with(|e| e.create_community())).await.unwrap();
+    let why = a.start_over().await.unwrap_err();
+    assert!(why.contains("was kept"), "{why}");
+    assert!(a.with(|n| n.send("still here")).await.is_ok());
+    quit(a).await;
+}
+
+#[test]
+fn a_backup_gets_a_safe_name() {
+    let name = crate::backup::file_name;
+    assert_eq!(
+        name("2027-01-02"),
+        "Tetherless backup 2027-01-02.tetherless"
+    );
+    assert_eq!(name("..\\..\\x/1"), "Tetherless backup 1.tetherless");
 }

@@ -1,5 +1,5 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { deleteGroup, type Home, join, makeGroup, setMyName, stopJoining } from "./api";
+import { deleteGroup, type Home, join, makeGroup, setMyName, startOver, stopJoining } from "./api";
 import { OwnerWarning } from "./Lock";
 import { NameField } from "./Names";
 import { day } from "./words";
@@ -7,11 +7,15 @@ import { day } from "./words";
 type Step = "start" | "sure" | "delete" | "join" | "joining";
 
 /** What someone sees while they are in no group, also after they were removed from one. */
-export function Start({ home, failed, again, done }: {
+export function Start({ home, failed, again, made, backup, done }: {
   home: Home;
   failed: string;
   /** They came from the settings to use an invite to the group that they are in. */
   again: boolean;
+  /** They have just made a group. */
+  made: () => void;
+  /** They have a backup, and are asked for it next. */
+  backup: () => void;
   /** They made a group or are in one, or what was left of the old one is gone. Or they went back. */
   done: (joined?: boolean) => void;
 }) {
@@ -120,6 +124,20 @@ export function Start({ home, failed, again, done }: {
             {removed ? "Delete the old messages first." : "You become its owner and invite your friends."}
           </span>
         </button>
+        {home.unused && (
+          <button
+            className="pick"
+            onClick={() =>
+              void run(async () => {
+                await startOver();
+                backup();
+              })
+            }
+          >
+            <b>I have a backup</b>
+            <span className="soft">You used Tetherless before, and want your messages and your place in the group back.</span>
+          </button>
+        )}
         {removed && (
           <div className="row">
             <button className="plain" onClick={() => go("delete")}>
@@ -155,6 +173,7 @@ export function Start({ home, failed, again, done }: {
           void run(async () => {
             await setMyName(name);
             await makeGroup();
+            made();
           });
         }}
       >

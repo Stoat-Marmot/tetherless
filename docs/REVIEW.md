@@ -395,3 +395,6 @@ Fix it, add a test, and add a line here.
 | A demoted admin could make "Invited by" disappear for others | Is hostile |
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
+| An older copy of a profile folder was not noticed if only a backup had what was written after it, so a key could be used twice | Is old |
+| A test failed now and then, because its clock went exactly a day ahead and a second more is too much to believe | Has the wrong time |
+| A profile that was never in a group counted as used, so a backup could not take its place. Only a test of the real app side noticed | Try changes in the real app |

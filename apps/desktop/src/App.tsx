@@ -16,6 +16,7 @@ import {
   onUnswitched,
   readUpTo,
   sawCancelled,
+  sawMove,
   send,
   setUnsent,
   setUsing,
@@ -30,10 +31,11 @@ import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
 import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
+import { type Kind, Moved, SaveBackup } from "./Backup";
 import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
-import { cancelledNotice } from "./words";
+import { cancelledNotice, movedNotice } from "./words";
 import { Write } from "./WriteBox";
 import { type Draft, isUnsent, writer } from "./write";
 
@@ -96,7 +98,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   /** Their app has heard since then that they were removed, so it also says when they are back. */
   const heard = useRef(false);
   /** The chat is behind the page for opening the profile, or for making or joining a group. */
-  const away = again || !!home?.asks || home?.group === "none" || home?.group === "removed";
+  const away = again || !!home?.asks || !!home?.stopped || home?.group === "none" || home?.group === "removed";
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -108,6 +110,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   /** The profile is being opened, and the window has not grown yet. */
   const opening = useRef(false);
   const [changed, setChanged] = useState("");
+  /** They are saving a backup or moving, and what came of it. */
+  const [backing, setBacking] = useState<Kind>();
+  const [saved, setSaved] = useState("");
+  /** They have a backup, so they are asked for that first. */
+  const [restoring, setRestoring] = useState(false);
+  /** They just made a group, and have not said what they think of a backup. */
+  const [suggests, setSuggests] = useState(false);
   const [notes, setNotes] = useState<string[]>([]);
   /** Set while they are told that the group moves to new keys. */
   const [rolling, setRolling] = useState(0);
@@ -348,7 +357,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setWanted(undefined);
       const lost = latest.current.lost;
       if (lost) setPicked(lost);
-      if (!working.current) setChanging(undefined);
+      if (!working.current) {
+        setChanging(undefined);
+        setBacking(undefined);
+      }
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
@@ -386,14 +398,17 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   return (
     <>
       <Dunes />
-      {home?.asks && <Lock key={home.asks} home={home} failed={failed} opening={opening} done={() => void load(true)} />}
-      {away && home && !home.asks && (
+      {home?.asks && <Lock key={home.asks} home={home} failed={failed} backup={restoring} opening={opening} done={() => void load(true)} />}
+      {home?.stopped && <Moved key={home.stopped} home={home} failed={failed} done={() => void load(true)} />}
+      {away && home && !home.asks && !home.stopped && (
         <Start
           // Hearing that they were removed must not stop what they are doing about it.
           key={again ? "again" : home.group}
           home={home}
           failed={failed}
           again={again}
+          made={() => setSuggests(true)}
+          backup={() => setRestoring(true)}
           done={(joined) => {
             if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
             setAgain(false);
@@ -412,6 +427,22 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             // They may have left the settings meanwhile.
             if (inSettings.current) setChanged(note);
             else setNotes((notes) => [...notes, note]);
+            void load(false);
+          }}
+        />
+      )}
+      {backing && (
+        <SaveBackup
+          kind={backing}
+          working={working}
+          home={home}
+          close={(note) => {
+            setBacking(undefined);
+            if (note) {
+              setSuggests(false);
+              if (inSettings.current) setSaved(note);
+              else setNotes((notes) => [...notes, note].slice(-3));
+            }
             void load(false);
           }}
         />
@@ -490,6 +521,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         {settings && <SettingsPage
             home={home}
             note={changed}
+            saved={saved}
+            backUp={(kind) => {
+              setSaved("");
+              setBacking(kind);
+            }}
             name={() => setNaming({})}
             change={(way) => {
               setChanged("");
@@ -521,6 +557,21 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               ))}
               <button onClick={() => setNotes([])}>OK</button>
             </div>
+          )}
+          {home?.moves.map((move) => (
+            <p className="notice moved" key={`${move.id} ${move.number}`}>
+              {movedNotice(move)}{" "}
+              <button onClick={() => void sawMove(move.id, move.number).then(() => load(false), setFailed)}>OK</button>
+            </p>
+          ))}
+          {suggests && home?.backed_up === null && (
+            <p className="notice backup">
+              {home.needs_admin
+                ? "If this PC breaks, your group has no owner. Once a friend has joined, make them an admin and save a backup. You find it in Settings."
+                : "If this PC breaks, you lose your messages and your place in the group. A backup keeps them safe."}{" "}
+              {!home.needs_admin && <button onClick={() => setBacking("save")}>Save a backup</button>}
+              <button onClick={() => setSuggests(false)}>{home.needs_admin ? "OK" : "Not now"}</button>
+            </p>
           )}
           {asksName && (
             <p className="notice unnamed">

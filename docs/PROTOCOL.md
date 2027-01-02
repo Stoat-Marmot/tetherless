@@ -248,6 +248,25 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split. That request is signed and goes into the log with the change, so nobody can be added back who did not ask ([decision](decisions/0004-community-log.md)).
 - The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Deleting a profile keeps its count, or an older copy could be put back without anyone noticing. Someone who reads it repeatedly could see how often the profile sends.
 
+### Backups and moving to another PC
+A backup is one file. The app writes it where the person chooses, and never sends it anywhere ([decision](decisions/0006-backup-and-recovery.md)).
+
+- It is a copy of the database, encrypted with SQLCipher and a new random key. That key and a hash of the copy are at the start of the file, locked with the passphrase (Argon2id, 64 MiB, and XChaCha20-Poly1305). So it opens on any PC and with no Windows account.
+- It has the identity key, the community log, contacts and who is verified, nicknames, messages, and settings. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
+- A new file first has `.part` behind its name. It gets its real name only after the app has read it back and found it whole, so a failed backup never damages an earlier one.
+- It is refused if the passphrase is wrong, if anything in it was changed or is missing, or if it is from a newer version of the app. Restoring makes a new profile with a new key, only where there is none yet. If that is cut off, there still is none.
+- Saving one also saves the count [that notices an old copy](#noticing-an-old-copy), since messages that wait to be sent leave the PC with the file.
+
+**Which copy counts.** Everyone's log says how often each member has moved.
+
+- A restored profile asks an owner or admin to add it back with fresh keys, as [an old copy](#noticing-an-old-copy) does. Its signed request also has a move number, one higher than the log had when the backup was saved, and a random ID for this copy.
+- The step that adds it back says both. Everyone checks that the member signed them and that the number is exactly one higher than before. So of two copies from one backup, the first that is let in counts, and the other stops.
+- A copy that learns that another one counts stops. It disconnects, sends nothing, answers nobody, and says that the profile has moved. It can still be read. "Use this PC instead" asks for the next number, and then the other one stops. It never does that by itself.
+- "Move to another PC" saves a backup, and then stops this copy before the other one exists. "Use this PC again" undoes that.
+- A restored profile has a new address, as the other copy may still answer at the old one.
+- Everyone sees in their window that someone moved, until they click it away. The log says nothing about the PC, and nothing about an IP address. Someone who joins later is not told of earlier moves.
+- An owner who has no admin cannot move, because nobody could let them back in. They can save a backup, with a warning in red.
+
 ## Desktop app
 
 ### Making and joining a group
@@ -319,7 +338,6 @@ There are no accounts: a person is their identity key. Each person chooses what 
 - Received pictures are treated as unsafe: a fixed size limit, and still images only.
 
 ### Profiles and versions
-- Encrypted backups, and moving to another PC ([decision](decisions/0006-backup-and-recovery.md)).
 - The app tells people when a friend's app is older or newer than theirs. Apps already tell each other.
 - Message contents, saved profiles, steps, connections and invites already say which version they are. Everything signed, saved or sent will say which version and encryption it uses, so the group can move to stronger encryption later. It can never move back to weaker.
 

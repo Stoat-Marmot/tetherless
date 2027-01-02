@@ -1,6 +1,6 @@
 import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { blank, changePassphrase, fit, type Home, makeProfile, onGrowing, startAgain, unlock } from "./api";
+import { blank, changePassphrase, checkBackup, fit, type Home, makeProfile, onGrowing, pickBackup, restore, startAgain, unlock } from "./api";
 
 export const SHORTEST = 8;
 
@@ -9,6 +9,8 @@ const OWNER = {
   is: ["You own this group", "If you forget your passphrase, the group has no owner for good."],
   /** They make a group, and have a passphrase. */
   becomes: ["You will own this group", "If you forget your passphrase, the group has no owner for good."],
+  /** They save a backup or move, and the group has no admin. */
+  alone: ["Choose an admin first", "Only an admin can let you in on another PC. Without one, the group has no owner for good if this PC is lost."],
   /** They delete the profile. While it is locked, the app cannot know whether they are the owner. */
   maybe: ["Do you own your group?", "If you delete this profile, the group has no owner for good."],
 };
@@ -53,7 +55,7 @@ function Field({ label, value, set, error, first, type = "password" }: {
 }
 
 /** Runs one thing at a time, and says why it did not work. */
-function useWork() {
+export function useWork() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
@@ -75,20 +77,24 @@ function useWork() {
 }
 
 /** What is wrong with a new passphrase, or nothing. */
-function wrong(first: string, second: string) {
+export function wrong(first: string, second: string) {
   if ([...first].length < SHORTEST) return `Use at least ${SHORTEST} characters.`;
   return first === second ? "" : "The two don't match. Type both again.";
 }
 
-function Facts() {
+const LOCKED = [
+  ["If you forget it, nobody can reset it.", "You lose this profile and would need a new invite."],
+  ["No messages or notifications", "arrive until you type it, also when Tetherless starts with Windows."],
+];
+
+export function Facts({ of = LOCKED }: { of?: string[][] }) {
   return (
     <ul className="facts">
-      <li>
-        <b>If you forget it, nobody can reset it.</b> You lose this profile and would need a new invite.
-      </li>
-      <li>
-        <b>No messages or notifications</b> arrive until you type it, also when Tetherless starts with Windows.
-      </li>
+      {of.map(([first, rest]) => (
+        <li key={first}>
+          <b>{first}</b> {rest}
+        </li>
+      ))}
     </ul>
   );
 }
@@ -99,19 +105,24 @@ const Problem = ({ text }: { text: string }) => (
   </p>
 );
 
-type Step = "ask" | "make" | "open" | "forgot" | "wipe";
+type Step = "ask" | "make" | "open" | "forgot" | "wipe" | "backup";
 
 const WIDTH = 480;
 
 /** Before the profile is open: a new user may choose a passphrase, and later has to type it. */
-export function Lock({ home, failed, opening, done }: {
+export function Lock({ home, failed, backup, opening, done }: {
   home: Home;
   failed: string;
+  /** They said already that they have a backup. */
+  backup: boolean;
   opening: RefObject<boolean>;
   done: () => void;
 }) {
-  const first: Step = home.asks === "passphrase" ? "open" : home.passphrase.always ? "make" : "ask";
-  const [step, setStep] = useState<Step>(first);
+  const begin: Step = home.passphrase.always ? "make" : "ask";
+  const [step, setStep] = useState<Step>(home.asks === "passphrase" ? "open" : backup ? "backup" : begin);
+  /** The name of the backup they chose, and its passphrase once that was right. */
+  const [file, setFile] = useState("");
+  const [its, setIts] = useState<string>();
   const [wants, setWants] = useState(false);
   const [text, setText] = useState("");
   const [again, setAgain] = useState("");
@@ -149,6 +160,7 @@ export function Lock({ home, failed, opening, done }: {
   }, [step]);
 
   function go(to: Step) {
+    if (to === "backup" || step === "backup") setIts(undefined);
     setError("");
     setText("");
     setAgain("");
@@ -171,13 +183,24 @@ export function Lock({ home, failed, opening, done }: {
     }
   }
 
+  const make = (passphrase: string | null) => (its === undefined ? makeProfile(passphrase) : restore(its, passphrase));
+
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (step === "backup") {
+      if (!file) return setError("Choose the file first.");
+      if (!text) return setError("Type the passphrase of the backup first.");
+      return void run(async () => {
+        await checkBackup(text);
+        go(begin);
+        setIts(text);
+      });
+    }
     if (step === "ask" && wants) return go("make");
-    if (step === "ask") return void run(() => finish(makeProfile(null)));
+    if (step === "ask") return void run(() => finish(make(null)));
     if (step === "make") {
       const why = wrong(text, again);
-      return why ? setError(why) : void run(() => finish(makeProfile(text)));
+      return why ? setError(why) : void run(() => finish(make(text)));
     }
     if (step === "open") return void (text ? run(() => finish(unlock(text))) : setError("Type your passphrase first."));
     if (step === "forgot") return go("open");
@@ -207,6 +230,12 @@ export function Lock({ home, failed, opening, done }: {
     </label>
   );
 
+  const old = (
+    <button type="button" className="link-button" disabled={busy} onClick={() => go("backup")}>
+      I have a backup
+    </button>
+  );
+
   const steps: Record<Step, () => ReactNode> = {
     ask: () => (
       <>
@@ -220,7 +249,8 @@ export function Lock({ home, failed, opening, done }: {
           {choice(true, "Yes, add a passphrase", "For a shared PC, or if someone else knows your Windows password.")}
         </fieldset>
         <Problem text={error} />
-        {buttons(busy ? "Opening…" : "Continue")}
+        {buttons(busy ? "Opening…" : "Continue", its !== undefined && other("backup", "Back"))}
+        {its === undefined && old}
       </>
     ),
     make: () => (
@@ -228,7 +258,36 @@ export function Lock({ home, failed, opening, done }: {
         <h1>Choose a passphrase</h1>
         <Facts />
         <New {...{ text, setText, again, setAgain, error }} first />
-        {buttons(busy ? "Setting it…" : "Set passphrase", !home.passphrase.always && other("ask", "Back"))}
+        {buttons(busy ? "Setting it…" : "Set passphrase", !home.passphrase.always ? other("ask", "Back") : its !== undefined && other("backup", "Back"))}
+        {home.passphrase.always && its === undefined && old}
+      </>
+    ),
+    backup: () => (
+      <>
+        <h1>Use a backup</h1>
+        <p>
+          You get your messages and your place in the group back. If you still have the old PC, Tetherless stops there.
+        </p>
+        <div className="line">
+          <p className="file" dir="auto">{file || "No file chosen."}</p>
+          <button
+            type="button"
+            className="plain"
+            autoFocus
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const name = await pickBackup(false);
+                if (name !== null) setFile(name);
+              })
+            }
+          >
+            Choose file
+          </button>
+        </div>
+        <Field label="Passphrase of the backup" value={text} set={setText} error={error} />
+        <Problem text={error} />
+        {buttons(busy ? "Checking…" : "Continue", other(begin, "Back"))}
       </>
     ),
     open: () => (
@@ -277,17 +336,18 @@ export function Lock({ home, failed, opening, done }: {
   );
 }
 
-function New({ text, setText, again, setAgain, error, first }: {
+export function New({ text, setText, again, setAgain, error, label = "New passphrase", first }: {
   text: string;
   setText: (text: string) => void;
   again: string;
   setAgain: (text: string) => void;
   error: string;
+  label?: string;
   first?: boolean;
 }) {
   return (
     <>
-      <Field label="New passphrase" value={text} set={setText} error={error} first={first} />
+      <Field label={label} value={text} set={setText} error={error} first={first} />
       <Field label="Type it again" value={again} set={setAgain} error={error} />
       <p className="soft">At least {SHORTEST} characters. Four or five random words work well.</p>
       <Problem text={error} />

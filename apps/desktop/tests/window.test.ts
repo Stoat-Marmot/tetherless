@@ -1361,6 +1361,119 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get("app.secret"), null);
   });
 
+  const GO = `document.querySelector("dialog button.main")`;
+  page("a backup is saved with a passphrase, and the settings say when", { height: 1000 }, async (p) => {
+    await p.press("Settings");
+    await p.until(set("No backup yet"));
+    await p.press("Save a backup");
+    await p.until(shows("can be you"));
+    assert.equal(await p.get(`document.querySelector(".danger")`), null);
+    await fill(p, "short", "short");
+    await p.click(GO);
+    await p.until(`${WHY} === "Use at least 8 characters."`);
+    await fill(p, "correct horse", "correct horse");
+    // They close the question about where it goes.
+    await p.get(`(app.picks = null, 0)`);
+    await p.click(GO);
+    await p.until(`app.backups.length === 1 && !${GO}.disabled`);
+    assert.match(await p.get("app.backups[0][1]"), /^\d{4}-\d\d-\d\d$/);
+    await p.get(`(app.picks = "my.tetherless", app.hold.add("save_backup"), 0)`);
+    await p.click(GO);
+    await p.until("app.held.length === 1");
+    for (let i = 0; i < 3; i++) await p.key("Escape", 27);
+    await p.until(shows("Keep Tetherless open"));
+    await p.get("app.answer()");
+    await p.until(`${settle} && ${set("Backup saved.")} && ${set("Last backup:")}`);
+    assert.deepEqual(await p.get("app.backups.at(-1)"), ["saved", "correct horse", false]);
+  });
+
+  page("a backup that fails says so", { height: 1000 }, async (p) => {
+    await p.press("Settings");
+    await p.press("Save a backup");
+    await fill(p, "correct horse", "correct horse");
+    await p.get(`(app.fail.add("save_backup"), 0)`);
+    await p.click(GO);
+    await p.until(`document.querySelector("dialog")?.open && ${WHY}?.includes("disk is full")`);
+    assert.ok(await p.get(set("No backup yet")));
+  });
+
+  page("moving stops this PC until they use it again", { height: 1000 }, async (p) => {
+    await p.press("Settings");
+    await p.press("Move to another PC");
+    await fill(p, "correct horse", "correct horse");
+    await p.click(GO);
+    await p.until(`${TITLE} === "Ready to move" && ${settle}`);
+    assert.deepEqual(await p.get("app.backups.at(-1)"), ["saved", "correct horse", true]);
+    assert.equal(await p.get(`getComputedStyle(document.querySelector("main")).visibility`), "hidden");
+    await p.press("Use this PC again");
+    await p.until(`!document.querySelector(".start")`);
+  });
+
+  page("a copy that was replaced says so, and asks before it takes over", { stopped: "replaced" }, async (p) => {
+    await p.until(`${TITLE} === "This profile has moved"`);
+    assert.ok(await p.get(shows("If this wasn't you")));
+    await p.press("Use this PC instead");
+    await p.until(`${TITLE} === "Use this PC instead?"`);
+    await p.press("Back");
+    await p.press("Use this PC instead");
+    await p.press("Use this PC");
+    await p.until(`!document.querySelector(".start") && app.stopped === null`);
+  });
+
+  page("an owner without an admin is warned, and cannot move", { needs_admin: true, height: 1000 }, async (p) => {
+    await p.press("Settings");
+    await p.until(set("You can't move yet"));
+    assert.ok(await p.get(`[...document.querySelectorAll("button")].find((b) => b.innerText === "Move to another PC").disabled`));
+    await p.press("Save a backup");
+    await p.until(DANGER);
+    assert.ok(await p.get(shows("Choose an admin first")));
+  });
+
+  page("a new PC starts from a backup", { asks: "choice", group: "none" }, async (p) => {
+    await p.press("I have a backup");
+    await p.until(`${TITLE} === "Use a backup"`);
+    await p.press("Continue");
+    await p.until(`${WHY} === "Choose the file first."`);
+    await p.press("Choose file");
+    await p.until(shows("my.tetherless"));
+    await fill(p, "wrong horse");
+    await p.press("Continue");
+    await p.until(`${WHY} === "That isn't the passphrase of this backup."`);
+    await fill(p, "old horse battery");
+    await p.press("Continue");
+    await p.until(`${TITLE} === "Do you want a passphrase?"`);
+    assert.equal(await p.get(shows("I have a backup")), false);
+    await p.press("Back");
+    await p.until(`${TITLE} === "Use a backup" && ${field(0)}.value === ""`);
+    await fill(p, "old horse battery");
+    await p.press("Continue");
+    await p.until(`document.querySelectorAll("input[name=wants]").length === 2`);
+    await p.click(`document.querySelectorAll("input[name=wants]")[1]`);
+    await p.press("Continue");
+    await fill(p, "correct horse", "correct horse");
+    await p.press("Set passphrase");
+    await p.until(`!document.querySelector(".start")`);
+    assert.deepEqual(await p.get("app.backups.at(-1)"), ["restored", "old horse battery", "correct horse"]);
+  });
+
+  page("someone who clicked past it can still use a backup", { group: "none" }, async (p) => {
+    await p.press("I have a backup");
+    await p.until(`${TITLE} === "Use a backup" && app.asks === "choice"`);
+  });
+
+  page("everyone is told who moved until they know, and a new owner hears about backups", { asks: "choice", group: "none" }, async (p) => {
+    await p.press("Continue");
+    await p.press("Make a group");
+    await p.press("Make the group");
+    await p.until(notice("If this PC breaks"));
+    await p.press("Not now");
+    await p.until(`!${notice("If this PC breaks")}`);
+    await p.get(`(app.moves = [{ id: "sam", name: "Sam", number: 1, at: 1790000000 }], app.fire("changed"))`);
+    await p.until(notice("Sam moved to another PC"));
+    await p.click(`document.querySelector(".notice.moved button")`);
+    await p.until(`!${notice("Sam moved")} && app.moves.length === 0`);
+  });
+
   page("a passphrase change that fails says so, wherever they went meanwhile", {}, async (p) => {
     await p.press("Settings");
     await p.press("Turn on");

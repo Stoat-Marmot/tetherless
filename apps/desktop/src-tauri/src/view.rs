@@ -35,6 +35,18 @@ pub struct Home {
     /// The profile is not open yet, and they have to say how. Nothing else is known then.
     pub asks: Option<Asks>,
     pub passphrase: Passphrase,
+    /// This copy of the profile is not used any more. The page then shows nothing else.
+    pub stopped: Option<Stopped>,
+    /// They have a profile that was never in a group, so a backup can take its place.
+    pub unused: bool,
+    /// They can save a backup, or move to another PC.
+    pub can_back_up: bool,
+    /// When they last did, in seconds since 1970.
+    pub backed_up: Option<u64>,
+    /// They own the group and it has no admin, so nobody could add them back on another PC.
+    pub needs_admin: bool,
+    /// Those who moved to another PC, until this person has seen that.
+    pub moves: Vec<Move>,
     /// Something that stops this person from chatting, in plain words.
     pub problem: Option<String>,
     /// What is wrong at the moment. Each goes away once it works again.
@@ -64,6 +76,24 @@ pub struct Home {
     pub deleted: Vec<Deleted>,
     /// When the chat of the group they were removed from is deleted, in seconds since 1970.
     pub deletes_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stopped {
+    /// They moved it to another PC themselves.
+    Moved,
+    /// The group lets another copy of it in now.
+    Replaced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Move {
+    pub id: String,
+    pub name: String,
+    pub number: u64,
+    /// When our app heard of it, in seconds since 1970.
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -379,6 +409,10 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             suspects.push(name(*who));
         }
         let suspects = suspects.join(" or ");
+        let stopped = e.stopped().map(|why| match why {
+            tetherless_client::Stopped::Retired => Stopped::Moved,
+            tetherless_client::Stopped::Replaced => Stopped::Replaced,
+        });
         let problem = if is_out(e) {
             group = Group::None;
             Some("You are not in a group yet.")
@@ -407,6 +441,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         } else if e.is_removed() {
             group = Group::Removed;
             Some("You are no longer in this group. You need a new invite to come back.")
+        } else if stopped.is_some() {
+            Some("This profile moved to another PC, so this copy is not used any more.")
+        } else if e.is_moving() {
+            Some(
+                "Your profile is on this PC now. You can read, but not send until the app of an \
+                 admin who is online lets this PC in. That happens by itself.",
+            )
         } else if e.is_old_copy() {
             Some(
                 "This profile was replaced with an older copy. You can read, but not send until \
@@ -511,6 +552,15 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 });
             }
         }
+        let mut moves = Vec::new();
+        for moved in e.new_moves()?.iter().filter(|_| group == Group::In) {
+            moves.push(Move {
+                id: short(moved.member),
+                name: name(moved.member),
+                number: moved.number,
+                at: moved.noted,
+            });
+        }
         let can_invite = problem.is_none() && e.my_rank() != Rank::NONE;
         let channels = match group {
             Group::In => e.channels(),
@@ -527,6 +577,12 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         Ok(Home {
             asks: None,
             passphrase: Passphrase::default(),
+            stopped: stopped.filter(|_| group == Group::In),
+            unused: group == Group::None && e.is_unused(),
+            can_back_up: problem.is_none() && group == Group::In,
+            backed_up: e.last_backup()?,
+            needs_admin: e.nobody_could_add_us_back(),
+            moves,
             group,
             can_invite,
             invites,
@@ -632,6 +688,17 @@ pub fn change_member(
     })
 }
 
+/// They were told that someone moved.
+pub fn saw_move(node: &Node, id: &str, number: u64) -> Result<(), Error> {
+    node.with(|e| {
+        let moves = e.new_moves()?;
+        for moved in moves.iter().filter(|m| short(m.member) == id) {
+            e.saw_move(moved.member, number)?;
+        }
+        Ok(())
+    })
+}
+
 /// Does nothing if it was used or has expired in the meantime.
 pub fn cancel_invite(node: &Node, id: &str) -> Result<(), Error> {
     node.with(|e| {
@@ -669,6 +736,10 @@ pub fn why_not(error: &Error) -> String {
             "A name needs a letter or number in it, and at most {MAX_CHANNEL_NAME} characters. Some \
              signs that cannot be seen are not allowed, and a few emoji have those in them."
         ),
+        Error::NoAdmin => "Only an admin can let you in on another PC, and your group has none. Make \
+                           someone an admin under Members first."
+            .into(),
+        Error::Stopped => "Your profile moved to another PC, so this copy is not used any more.".into(),
         Error::NameTaken => "There is already a channel with this name.".into(),
         Error::NoChannel => "This channel was deleted.".into(),
         Error::NoMessage => "The message you are answering is not here any more.".into(),

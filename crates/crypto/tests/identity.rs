@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use tetherless_core::{Change, Header, HeaderId, InsertError, Log};
+use tetherless_core::{Change, Header, HeaderId, InsertError, Log, Moved};
 use tetherless_crypto::{Error, Identity, Invite, InviteSecret, Side, Verifier, safety_number};
 
 #[test]
@@ -55,21 +55,45 @@ fn a_request_to_be_added_back_cannot_be_forged_or_changed() {
     let [alice, mallory] = [(); 2].map(|()| Identity::generate().unwrap());
     let (tip, keys) = (HeaderId([1; 32]), vec![2; 40]);
     let real = alice.sign_rejoin(tip, keys.clone()).unwrap();
-    assert!(check.check_rejoin(&real));
+    assert!(check.check_rejoin(&real, None));
     assert_eq!(real.member(), alice.id());
 
     let mut later = real.clone();
     later.request.tip = HeaderId([3; 32]);
-    assert!(!check.check_rejoin(&later), "for another step");
+    assert!(!check.check_rejoin(&later, None), "for another step");
     let mut other_keys = real.clone();
     other_keys.key_package[0] ^= 1;
-    assert!(!check.check_rejoin(&other_keys), "with other keys");
+    assert!(!check.check_rejoin(&other_keys, None), "with other keys");
 
     let forged = mallory.sign_rejoin(tip, keys).unwrap();
     let mut mixed = real.clone();
     mixed.request.signature = forged.request.signature;
     assert_eq!(mixed.member(), alice.id());
-    assert!(!check.check_rejoin(&mixed), "signed by someone else");
+    assert!(!check.check_rejoin(&mixed, None), "signed by someone else");
+}
+
+/// Otherwise a move could be passed on as an ordinary request, and nobody would hear of it.
+#[test]
+fn a_request_to_move_counts_only_for_that_move() {
+    let check = Verifier::new().unwrap();
+    let alice = Identity::generate().unwrap();
+    let (tip, keys) = (HeaderId([1; 32]), vec![2; 40]);
+    let moved = Moved {
+        number: 1,
+        copy: [5; 16],
+    };
+    let real = alice.sign_move(tip, keys.clone(), moved).unwrap();
+    assert!(check.check_rejoin(&real, Some(moved)));
+    assert!(!check.check_rejoin(&real, None), "as an ordinary one");
+    let next = Moved { number: 2, ..moved };
+    assert!(!check.check_rejoin(&real, Some(next)), "another number");
+    let other = Moved {
+        copy: [6; 16],
+        ..moved
+    };
+    assert!(!check.check_rejoin(&real, Some(other)), "another copy");
+    let plain = alice.sign_rejoin(tip, keys).unwrap();
+    assert!(!check.check_rejoin(&plain, Some(moved)), "not a move");
 }
 
 #[test]

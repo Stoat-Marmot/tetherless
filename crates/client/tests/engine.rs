@@ -1723,7 +1723,7 @@ fn settings_survive_a_deleted_chat() {
             .prepare(
                 "SELECT name, value FROM meta WHERE name NOT IN
                  ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend',
-                  'endpoint', 'told_at', 'emoji')
+                  'endpoint', 'told_at', 'emoji', 'moves_noted')
                  ORDER BY name",
             )
             .unwrap();
@@ -2759,14 +2759,15 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
     }
 
     a.engine.expire().unwrap();
-    a.engine.clock_offset = 48 * DAY;
+    // Each step is well under a day, or a second that passes meanwhile makes it too far to be believed.
+    a.engine.clock_offset = 48 * DAY + DAY / 2;
     let now = a.engine.now();
     a.engine.expire().unwrap();
     assert!(a.engine.compare_clocks(&[now]).unwrap(), "it was closed");
     a.engine.expire().unwrap();
     assert_eq!(count("SELECT count(*) FROM answered"), 1500);
     // Each is asked for once more before it is forgotten, which again takes several requests.
-    a.engine.clock_offset = 49 * DAY;
+    a.engine.clock_offset = 49 * DAY + DAY / 4;
     a.engine.expire().unwrap();
     a.engine.clock_offset = 50 * DAY;
     a.engine.expire().unwrap();
@@ -4873,7 +4874,7 @@ fn step_from_a_newer_app(by: &Peer, parent: HeaderId, payload: &[u8]) -> (Header
     let known = Header::child(parent, by.id(), vec![], Payload::hash(payload));
     let known = postcard::to_allocvec(&known).unwrap();
     let header = [
-        &[3],
+        &[4],
         &known[1..known.len() - 33],
         &[1, 99, 5],
         &known[known.len() - 32..],
@@ -5028,7 +5029,9 @@ fn what_came_before_an_update_is_read_after_it() {
                 db.execute(insert, params![id.unwrap().0, step.0, body, now])
                     .unwrap();
             }
-            Item::Rejoin(_) | Item::Address(_) | Item::Name(_) => unreachable!(),
+            Item::Rejoin(_) | Item::Move(..) | Item::Address(_) | Item::Name(_) => {
+                unreachable!()
+            }
         }
     }
     drop(db);
@@ -5178,7 +5181,7 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let mut b = Peer::new(2);
     a.engine.create_community().unwrap();
     let mut invite = a.engine.create_invite().unwrap();
-    let header = [&[3, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
+    let header = [&[4, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
     let signed = [b"tetherless/header/0\0", &header[..]].concat();
     invite.community = HeaderId(sha2::Sha256::digest(&signed).into());
     let signature = a.signer().sign(&signed).unwrap();
@@ -7901,3 +7904,6 @@ fn those_who_left_are_known_by_their_messages() {
     assert!(a.engine.is_member(e.id()));
     assert_eq!(a.engine.people_who_left().unwrap(), [d.id()]);
 }
+
+#[path = "engine/moving.rs"]
+mod moving;

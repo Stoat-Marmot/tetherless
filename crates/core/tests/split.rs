@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use tetherless_core::log::MAX_LOST_EACH;
 use tetherless_core::{
     Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MAX_CHANNELS,
-    MemberId, Rank, Request, SignatureCheck, SignedHeader, Step,
+    MemberId, Moved, Rank, Request, SignatureCheck, SignedHeader, Step,
 };
 
 /// Stands in for real signatures: the "signature" repeats the key and message.
@@ -35,10 +35,10 @@ fn sign(n: u8, header: Header) -> SignedHeader {
     }
 }
 
-/// A member's real request to be added back.
-fn request(n: u8, tip: HeaderId) -> Request {
+/// A member's real request to be added back, or to move.
+fn request(n: u8, tip: HeaderId, moved: Option<Moved>) -> Request {
     let keys = [n; 32];
-    let signature = [key(n), Request::signing_bytes(tip, &keys)].concat();
+    let signature = [key(n), Request::signing_bytes(tip, &keys, moved)].concat();
     Request {
         tip,
         keys,
@@ -48,7 +48,17 @@ fn request(n: u8, tip: HeaderId) -> Request {
 }
 
 fn add_back(n: u8, tip: HeaderId) -> Change {
-    Change::AddBack(request(n, tip))
+    Change::AddBack(request(n, tip, None))
+}
+
+fn stamp(number: u64, copy: u8) -> Moved {
+    let copy = [copy; 16];
+    Moved { number, copy }
+}
+
+fn moved(n: u8, tip: HeaderId, number: u64, copy: u8) -> Change {
+    let moved = stamp(number, copy);
+    Change::Move(request(n, tip, Some(moved)), moved)
 }
 
 const OWNER: u8 = 0;
@@ -381,7 +391,7 @@ fn steps_from_a_newer_version_or_with_too_many_changes_are_refused() {
 
     let mut encoded = sign(1, Header::child(base, id(1), vec![], [9; 32])).encode();
     assert_eq!(encoded[1], 0, "the version comes after the length");
-    encoded[1] = 3;
+    encoded[1] = 4;
     assert_eq!(SignedHeader::decode(&encoded), None);
     assert!(matches!(Step::read(&encoded), Some(Step::Later(_))));
 }
@@ -546,19 +556,19 @@ fn nobody_is_added_back_without_a_new_request_from_them() {
     let start = w.log.community();
     let one = w.by(OWNER, base, vec![]).unwrap();
     let elsewhere = w.by(1, base, vec![]).unwrap();
-    let mut by_an_admin = request(3, one);
-    by_an_admin.signature = [key(1), Request::signing_bytes(one, &[3; 32])].concat();
-    let mut other_keys = request(3, one);
+    let mut by_an_admin = request(3, one, None);
+    by_an_admin.signature = [key(1), Request::signing_bytes(one, &[3; 32], None)].concat();
+    let mut other_keys = request(3, one, None);
     other_keys.keys = [9; 32];
-    let mut other_step = request(3, base);
+    let mut other_step = request(3, base, None);
     other_step.tip = one;
     let fakes = [
         ("signed by an admin", by_an_admin),
         ("with other keys", other_keys),
         ("moved to another step", other_step),
-        ("from before they joined", request(3, start)),
-        ("from another version", request(3, elsewhere)),
-        ("from nowhere", request(3, HeaderId([9; 32]))),
+        ("from before they joined", request(3, start, None)),
+        ("from another version", request(3, elsewhere, None)),
+        ("from nowhere", request(3, HeaderId([9; 32]), None)),
     ];
     // Not a fault in whoever passes it on, since a later version may allow more.
     for by in [OWNER, 1] {
@@ -630,6 +640,8 @@ fn change() -> impl Strategy<Value = Change> {
         4 => who.clone().prop_map(Change::Remove),
         // The step it names is filled in later.
         2 => (1u8..7).prop_map(|n| add_back(n, HeaderId([0; 32]))),
+        2 => (1u8..7, 1u64..3, any::<u8>())
+            .prop_map(|(n, number, copy)| moved(n, HeaderId([0; 32]), number, copy)),
         2 => prop::collection::vec(who, 0..4).prop_map(Change::SetAdmins),
         2 => (0u8..4, 0u8..3).prop_map(|(n, name)| set(n, &format!("name {name}"))),
         1 => (0u8..4).prop_map(|n| Change::DeleteChannel(channel(n))),
@@ -650,11 +662,14 @@ proptest! {
         for (author, parent, mut changes) in steps {
             let parent = *parent.get(&ids);
             for change in &mut changes {
-                if let Change::AddBack(asked) = change {
-                    // Fresh, or from the start, so that it may have been used already.
-                    let n = asked.keys[0];
-                    *asked = request(n, if n % 2 == 0 { parent } else { base });
-                }
+                let (asked, moved) = match change {
+                    Change::AddBack(asked) => (asked, None),
+                    Change::Move(asked, moved) => (asked, Some(*moved)),
+                    _ => continue,
+                };
+                // Fresh, or from the start, so that it may have been used already.
+                let n = asked.keys[0];
+                *asked = request(n, if n % 2 == 0 { parent } else { base }, moved);
             }
             // Not every random change is allowed. Those are simply not made.
             if let Ok(new) = w.by(author, parent, changes) {
@@ -675,7 +690,8 @@ proptest! {
             let before = w.log.roster_at(parent).unwrap();
             // It might have come from a newer version.
             let newer = header.changes.iter().any(|c| {
-                matches!(c, Change::AddBack(_) | Change::SetChannel(_) | Change::DeleteChannel(_))
+                let of_channel = matches!(c, Change::SetChannel(_) | Change::DeleteChannel(_));
+                of_channel || c.request().is_some()
             });
             let unasked = w.log.check_requests(parent, &header.changes, &Fake).is_err();
             // Or it was allowed in an older one.
@@ -759,7 +775,7 @@ proptest! {
 
 /// A step with a kind of change that we have never heard of. The rest is as the format promises.
 fn from_a_newer_version(n: u8, parent: HeaderId, salt: u8) -> Later {
-    let mut header = vec![3];
+    let mut header = vec![4];
     header.extend(postcard::to_allocvec(&(Some(parent), id(n))).unwrap());
     header.extend([1, 200, 7, 7, 7]);
     header.extend([salt; 32]);
@@ -965,7 +981,7 @@ fn a_step_from_a_newer_version_on_the_losing_side_may_still_lose() {
 fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     let (mut w, base) = World::new();
     // From here on it is as if we had been updated.
-    let mut header = vec![3];
+    let mut header = vec![4];
     header.extend(postcard::to_allocvec(&(Some(base), id(1))).unwrap());
     header.extend([1, 200, 7, 7, 7]);
     header.extend([5; 32]);
@@ -973,7 +989,7 @@ fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     let sealed = (header, key(1), [key(1), signed].concat());
     let bytes = postcard::to_allocvec(&sealed).unwrap();
     assert!(matches!(Step::read(&bytes), Some(Step::Later(_))));
-    let Some(Step::Wrong(junk)) = Step::read_as(&bytes, 3) else {
+    let Some(Step::Wrong(junk)) = Step::read_as(&bytes, 4) else {
         panic!("not wrong");
     };
     assert_eq!(w.log.refuse(&junk, &Fake), InsertError::Ignored);
@@ -985,7 +1001,7 @@ fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     // Readable, but not allowed.
     let theft = Header::child(base, id(1), vec![Change::Remove(id(OWNER))], [6; 32]);
     let theft = sign(1, theft.newer());
-    let known = Step::read_as(&theft.encode(), 3);
+    let known = Step::read_as(&theft.encode(), 4);
     assert_eq!(known, Some(Step::Known(theft.clone())));
     assert_eq!(w.log.insert(theft, &Fake), Err(InsertError::Ignored));
     assert_eq!(w.log.tip(), base);
@@ -1181,6 +1197,72 @@ fn only_a_change_to_a_channel_needs_the_newest_version() {
         let seen = Step::read_as(&sign(1, header).encode(), 1).unwrap();
         assert_eq!(matches!(seen, Step::Later(_)), newer);
     }
+}
+
+/// The same for a profile that moved to another PC.
+#[test]
+fn only_a_move_needs_the_newest_version() {
+    for (change, newer) in [
+        (moved(3, HeaderId([0; 32]), 1, 7), true),
+        (set(1, "plans"), false),
+        (add_back(3, HeaderId([0; 32])), false),
+    ] {
+        let header = Header::child(HeaderId([0; 32]), id(1), vec![change], [1; 32]);
+        let seen = Step::read_as(&sign(1, header).encode(), 2).unwrap();
+        assert_eq!(matches!(seen, Step::Later(_)), newer);
+    }
+}
+
+/// Otherwise two copies of one profile could both count, or an older one could come back.
+#[test]
+fn only_one_copy_of_a_profile_counts() {
+    let (mut w, base) = World::new();
+    let copy = |w: &World| w.log.roster().moved(id(3)).map(|m| (m.number, m.copy[0]));
+    // An app that does not know of moves would pass these on, so nobody is blamed for it.
+    let already = Err(InsertError::Ignored);
+    assert_eq!(copy(&w), None);
+    let late = Header::child(base, id(1), vec![moved(3, base, 2, 7)], [1; 32]);
+    assert_eq!(w.log.roster().apply(&late), Err(Denied::AlreadyMoved));
+    // It has to be the next one.
+    assert_eq!(w.by(1, base, vec![moved(3, base, 2, 7)]), already);
+    assert_eq!(w.by(1, base, vec![moved(3, base, 0, 7)]), already);
+    let twice = vec![moved(3, base, 1, 7), moved(3, base, 1, 8)];
+    assert_eq!(w.by(1, base, twice), already);
+    let first = w.by(1, base, vec![moved(3, base, 1, 7)]).unwrap();
+    assert_eq!(copy(&w), Some((1, 7)));
+    // Another copy from the same backup comes too late, though it asks anew.
+    assert_eq!(w.by(1, first, vec![moved(3, first, 1, 8)]), already);
+    // Nobody can move their own profile, or that of someone who did not ask for just this.
+    let own = w.by(3, first, vec![moved(3, first, 2, 8)]);
+    assert!(own.is_err());
+    let Change::Move(request, _) = moved(3, first, 2, 8) else {
+        unreachable!()
+    };
+    for altered in [
+        Change::Move(request.clone(), stamp(2, 9)),
+        Change::AddBack(request),
+    ] {
+        let forged = w.by(1, first, vec![altered]);
+        assert_eq!(forged, Err(InsertError::Ignored));
+    }
+    // It is remembered after they are gone, since the old copy may still be somewhere.
+    let gone = w.by(OWNER, first, vec![Change::Remove(id(3))]).unwrap();
+    let back = w.by(OWNER, gone, vec![Change::Add(id(3))]).unwrap();
+    assert_eq!(copy(&w), Some((1, 7)));
+    w.by(1, back, vec![moved(3, back, 2, 8)]).unwrap();
+    assert_eq!(copy(&w), Some((2, 8)));
+    w.assert_order_does_not_matter();
+}
+
+/// Two admins each let in another copy at the same moment.
+#[test]
+fn a_split_settles_which_copy_counts() {
+    let (mut w, base) = World::new();
+    w.by(2, base, vec![moved(3, base, 1, 8)]).unwrap();
+    w.by(1, base, vec![moved(3, base, 1, 7)]).unwrap();
+    let moved = w.log.roster().moved(id(3)).unwrap();
+    assert_eq!((moved.number, moved.copy[0]), (1, 7));
+    w.assert_order_does_not_matter();
 }
 
 /// The owner and an admin change channels at the same moment.

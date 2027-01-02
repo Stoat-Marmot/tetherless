@@ -698,13 +698,13 @@ impl Log {
         check: &impl SignatureCheck,
     ) -> Result<(), Denied> {
         for change in changes {
-            let Change::AddBack(request) = change else {
+            let Some((request, moved)) = change.request() else {
                 continue;
             };
             let member = request.member();
             let mut before = self.ancestors(parent);
             let reached = before.find(|at| *at == request.tip || self.adds(*at, member));
-            if reached != Some(request.tip) || !request.is_authentic(check) {
+            if reached != Some(request.tip) || !request.is_authentic(moved, check) {
                 return Err(Denied::NotAsked);
             }
         }

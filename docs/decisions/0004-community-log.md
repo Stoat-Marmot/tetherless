@@ -74,6 +74,18 @@ Added on 2026-12-31. The list of text channels is part of the log too, so that e
 
 Steps about channels need version 2 of the header. An app from before that keeps them, and says that an update is needed.
 
+### Moving to another PC
+
+Added on 2027-01-02. The log also says which copy of a profile counts ([0009](0009-stolen-profiles-and-moving.md)).
+
+- A request to be added back can carry a move number and a random ID. The member signs them with the rest of the request. They are signed in a way that differs from an ordinary request, so neither can be passed off as the other.
+- Everyone accepts the step only if the number is exactly one higher than the one the log has for that member. If two requests have the same number, the first step wins.
+- A step that comes too late for that is ignored, and its author is not blamed. They may not have known of the other one.
+- An ordinary request to be added back, as after a split, leaves the number as it is.
+- If a split is repaired, a move on the losing version is made again like any other request.
+
+These steps need version 3 of the header. An app from before that keeps them, and says that an update is needed.
+
 ## Attacks considered
 
 | Attack | Result |

@@ -1,0 +1,383 @@
+//! Backups, and moving a profile to another PC.
+
+use super::*;
+use std::path::PathBuf;
+use tetherless_client::{Profile, Stopped, check_backup};
+
+const PHRASE: &str = "correct horse";
+
+fn file(from: &Peer) -> PathBuf {
+    from.dir.path().join("my.backup")
+}
+
+fn back_up(from: &mut Peer) -> PathBuf {
+    let to = file(from);
+    from.engine.save_backup(&to, PHRASE).unwrap();
+    to
+}
+
+/// Opens a backup on another PC, which has no marks of it.
+fn restore(backup: &std::path::Path, endpoint: u8) -> Peer {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::claim(dir.path()).unwrap();
+    profile.restore(backup, PHRASE, None).unwrap();
+    drop(profile);
+    let mut engine = open(&dir);
+    engine.set_address([endpoint; 32], RELAY.into()).unwrap();
+    Peer {
+        started: Instant::now(),
+        engine,
+        dir,
+    }
+}
+
+/// Items go round for a few hours, and admins repair what needs it, as the app does by itself.
+fn settle(group: &mut [&mut Peer]) {
+    for _ in 0..6 {
+        let now = group.iter().map(|p| p.engine.clock_offset).max().unwrap() + 30 * 60;
+        for p in group.iter_mut() {
+            p.engine.clock_offset = now;
+            if p.engine.stopped().is_none() {
+                p.engine.catch_up().unwrap();
+            }
+        }
+        meet(group);
+        // The others wait for whoever is highest.
+        let first = group.iter_mut().find(|p| p.engine.needs_repair().unwrap());
+        if let Some(admin) = first {
+            admin.engine.repair().unwrap();
+        }
+    }
+    meet(group);
+}
+
+/// Like `sync`, but also passes on requests, and a stopped copy is not connected to anyone.
+fn meet(group: &mut [&mut Peer]) {
+    for _ in 0..4 {
+        for i in 0..group.len() {
+            for j in 0..group.len() {
+                if i == j {
+                    continue;
+                }
+                let [a, b] = group.get_disjoint_mut([i, j]).unwrap();
+                if a.engine.stopped().is_some() || b.engine.stopped().is_some() {
+                    continue;
+                }
+                give(a, b);
+                for item in a.engine.rejoin_requests() {
+                    b.engine.receive(item).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_pc_is_replaced_by_its_backup() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("from the old pc");
+    b.say("hello");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    a.engine.set_verified(d.id(), true).unwrap();
+    d.engine.set_verified(a.id(), true).unwrap();
+    let kept = d.texts();
+    assert_eq!(d.engine.last_backup().unwrap(), None);
+    let backup = back_up(&mut d);
+    assert!(d.engine.last_backup().unwrap().is_some());
+    b.say("after the backup");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+
+    let id = d.id();
+    let mut new = restore(&backup, 9);
+    drop(d);
+    assert_eq!(new.id(), id);
+    assert_eq!(new.texts(), kept, "can be read before anyone is there");
+    assert!(new.engine.last_backup().unwrap().is_some());
+    assert!(new.engine.is_moving() && new.engine.stopped().is_none());
+    assert!(new.engine.send("too early").is_err());
+    assert!(new.engine.save_backup(&file(&new), PHRASE).is_err());
+
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_together(&[&a, &b, &c, &new]);
+    assert!(!new.engine.is_moving());
+    new.say("from the new pc");
+    sync(&mut [&mut a, &mut b, &mut c, &mut new]);
+    // What was written in between comes too, as for anyone who was away.
+    assert_eq!(sorted(new.texts()), sorted(a.texts()));
+    assert!(new.texts().contains(&"after the backup".into()));
+    assert!(a.engine.is_verified(id).unwrap() && new.engine.is_verified(a.id()).unwrap());
+
+    // Everyone hears of it once, except those who moved.
+    for p in [&mut a, &mut b, &mut c] {
+        let moves = p.engine.new_moves().unwrap();
+        assert_eq!(moves.len(), 1);
+        assert_eq!((moves[0].member, moves[0].number), (id, 1));
+        p.engine.saw_move(id, 1).unwrap();
+        assert!(p.engine.new_moves().unwrap().is_empty());
+    }
+    assert!(new.engine.new_moves().unwrap().is_empty());
+    a = a.restart();
+    assert!(a.engine.new_moves().unwrap().is_empty());
+    new = new.restart();
+    new.say("still me");
+}
+
+#[test]
+fn moving_locks_the_old_copy_and_the_group_then_drops_it() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("before");
+    let to = file(&d);
+    d.engine.move_away(&to, PHRASE).unwrap();
+    assert!(d.engine.take_events().contains(&Event::Stopped));
+    assert_eq!(d.engine.stopped(), Some(Stopped::Retired));
+    assert!(matches!(d.engine.send("no"), Err(Error::Stopped)));
+    assert!(matches!(d.engine.create_invite(), Err(Error::Stopped)));
+    assert!(d.engine.to_dial().unwrap().is_empty());
+    d = d.restart();
+    assert_eq!(d.engine.stopped(), Some(Stopped::Retired));
+    assert_eq!(d.texts(), ["before"]);
+
+    let mut new = restore(&to, 9);
+    assert!(new.texts().contains(&"before".into()));
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_together(&[&a, &b, &c, &new]);
+    assert_eq!(a.texts(), ["before"]);
+
+    // The old one only hears of it once it goes on.
+    d.engine.use_this_copy().unwrap();
+    assert_eq!(d.engine.stopped(), None);
+    d.say("unheard");
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(d.engine.stopped(), Some(Stopped::Replaced));
+    assert!(matches!(d.engine.send("no"), Err(Error::Stopped)));
+    d = d.restart();
+    assert_eq!(d.engine.stopped(), Some(Stopped::Replaced));
+    assert!(d.texts().contains(&"before".into()));
+
+    // And then may take its place again, which stops the other.
+    d.engine.use_this_copy().unwrap();
+    assert!(d.engine.is_moving());
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c, &d]);
+    d.say("back here");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_eq!(new.engine.stopped(), Some(Stopped::Replaced));
+    assert!(a.texts().contains(&"back here".into()));
+    let moves = a.engine.new_moves().unwrap();
+    assert_eq!((moves.len(), moves[0].number), (1, 2));
+}
+
+#[test]
+fn the_old_copy_can_go_on_if_the_new_one_never_came() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let to = file(&d);
+    d.engine.move_away(&to, PHRASE).unwrap();
+    a.say("meanwhile");
+    d.engine.use_this_copy().unwrap();
+    d.say("still here");
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c, &d]);
+    assert_eq!(a.texts(), d.texts());
+    assert!(a.engine.new_moves().unwrap().is_empty());
+}
+
+#[test]
+fn of_two_copies_from_one_backup_only_one_counts() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let (mut one, mut two) = (restore(&backup, 8), restore(&backup, 9));
+    settle(&mut [&mut a, &mut b, &mut c, &mut one, &mut two]);
+    let size = a.engine.step_ids().unwrap().len();
+    let left = [&one, &two].map(|p| p.engine.stopped());
+    assert!(left.contains(&None) && left.contains(&Some(Stopped::Replaced)));
+    // They do not take turns for ever.
+    settle(&mut [&mut a, &mut b, &mut c, &mut one, &mut two]);
+    assert_eq!(a.engine.step_ids().unwrap().len(), size);
+    let winner = if left[0].is_none() { one } else { two };
+    assert_together(&[&a, &b, &c, &winner]);
+}
+
+/// The PC that was thought lost is switched on again, and a second restore comes long after the first.
+#[test]
+fn an_older_copy_never_takes_over_by_itself() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut new = restore(&backup, 9);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut d]);
+    assert_eq!(d.engine.stopped(), Some(Stopped::Replaced));
+    assert!(new.engine.is_current());
+
+    let mut late = restore(&backup, 7);
+    assert!(late.engine.is_moving(), "it cannot know yet");
+    settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut late]);
+    assert_eq!(late.engine.stopped(), Some(Stopped::Replaced));
+    assert!(new.engine.is_current());
+    late.engine.use_this_copy().unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut late]);
+    assert_eq!(new.engine.stopped(), Some(Stopped::Replaced));
+    assert_together(&[&a, &b, &c, &late]);
+}
+
+/// Each admin lets in another copy while they are apart. Afterwards one of them counts for everyone.
+#[test]
+fn a_split_leaves_one_copy() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let (mut one, mut two) = (restore(&backup, 8), restore(&backup, 9));
+    settle(&mut [&mut b, &mut one]);
+    settle(&mut [&mut c, &mut two]);
+    assert!(one.engine.is_current() && two.engine.is_current());
+    one.say("from one");
+    two.say("from two");
+    meet(&mut [&mut b, &mut one]);
+    meet(&mut [&mut c, &mut two]);
+    for _ in 0..2 {
+        settle(&mut [&mut a, &mut b, &mut c, &mut one, &mut two]);
+    }
+    let left = [&one, &two].map(|p| p.engine.stopped());
+    assert!(left.contains(&None) && left.contains(&Some(Stopped::Replaced)));
+    let (winner, said) = match left[0] {
+        None => (one, "from one"),
+        _ => (two, "from two"),
+    };
+    assert_together(&[&a, &b, &c, &winner]);
+    // Only the copy that wrote something during a split can send it again, and the other has stopped.
+    assert!(a.texts().contains(&said.into()));
+}
+
+#[test]
+fn an_owner_needs_an_admin_to_move() {
+    let [mut a, mut b] = [1, 2].map(Peer::new);
+    a.engine.create_community().unwrap();
+    admit(&mut a, &mut [&mut b]);
+    let to = file(&a);
+    assert!(a.engine.nobody_could_add_us_back());
+    assert!(!b.engine.nobody_could_add_us_back());
+    assert!(matches!(
+        a.engine.move_away(&to, PHRASE),
+        Err(Error::NoAdmin)
+    ));
+    assert!(!to.exists() && a.engine.stopped().is_none());
+    // Their chat can still be kept.
+    a.engine.save_backup(&to, PHRASE).unwrap();
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    assert!(!a.engine.nobody_could_add_us_back());
+    sync(&mut [&mut a, &mut b]);
+    a.engine.move_away(&to, PHRASE).unwrap();
+    let mut new = restore(&to, 9);
+    settle(&mut [&mut b, &mut new]);
+    assert_together(&[&b, &new]);
+    assert_eq!(new.engine.my_rank(), tetherless_core::Rank::OWNER);
+    new.engine.set_admins(vec![]).unwrap();
+}
+
+/// Its keys must not be in there, or two copies could encrypt with the same one.
+#[test]
+fn a_backup_has_no_keys_of_the_group() {
+    let [_a, _b, _c, mut d] = four();
+    d.say("hello");
+    let _invite = d.engine.create_invite();
+    let backup = back_up(&mut d);
+    check_backup(&backup, PHRASE).unwrap();
+    assert!(check_backup(&backup, "wrong horse").is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::claim(dir.path()).unwrap();
+    profile.restore(&backup, PHRASE, None).unwrap();
+    drop(profile);
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    let count = |table: &str| -> i64 {
+        let find = format!("SELECT count(*) FROM \"{table}\"");
+        db.query_row(&find, [], |r| r.get(0)).unwrap()
+    };
+    let tables: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for table in tables {
+        let of_keys = table.starts_with("openmls_") && !table.contains("migrations");
+        if of_keys || table == "epochs" || table == "invites" {
+            assert_eq!(count(&table), 0, "{table}");
+        }
+    }
+    assert!(count("posts") > 0 && count("steps") > 0);
+}
+
+/// Someone who adds a note of the engine's has to say here whether it belongs in a backup.
+#[test]
+fn every_note_is_known_to_be_in_a_backup_or_not() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    d.engine.set_my_name("Dave").unwrap();
+    a.engine.remove(c.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.say("hello");
+    d.engine.expire().unwrap();
+    d.engine.endpoint_secret().unwrap();
+    back_up(&mut d);
+    let mut left: BTreeSet<String> = BTreeSet::new();
+    for p in [&a, &b, &c, &d] {
+        let notes = p.engine.notes().unwrap();
+        left.extend(notes.into_iter().filter(|n| !n.1).map(|n| n.0));
+    }
+    let meant = [
+        "back_at",
+        "clock_back",
+        "clock_denied",
+        "clock_wait",
+        "encrypted",
+        "group",
+        "heard",
+        "joining",
+        "old_copy",
+        "place",
+        "quiet",
+        "retired",
+        "told_at",
+    ];
+    for name in left {
+        assert!(meant.contains(&name.as_str()), "{name}: not decided");
+    }
+}
+
+#[test]
+fn a_newcomer_is_not_told_of_earlier_moves() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut new = restore(&backup, 9);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut e]);
+    assert!(e.engine.new_moves().unwrap().is_empty());
+    // But of later ones.
+    let to = file(&new);
+    new.engine.move_away(&to, PHRASE).unwrap();
+    let mut newer = restore(&to, 10);
+    settle(&mut [&mut a, &mut b, &mut c, &mut newer, &mut e]);
+    assert_eq!(e.engine.new_moves().unwrap().len(), 1);
+}
+
+/// Removing someone while their backup waits leaves it as removed as they are.
+#[test]
+fn a_backup_does_not_undo_a_removal() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    a.engine.remove(d.id()).unwrap();
+    let mut new = restore(&backup, 9);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert!(new.engine.is_removed());
+    assert!(!a.engine.roster().unwrap().members().contains(&d.id()));
+    // Let in again with an invite, the copy they use then is the one that counts.
+    let invite = a.engine.create_invite().unwrap();
+    let package = new.engine.start_join(&invite).unwrap();
+    let joiner = a.engine.check_join(new.id(), &invite.secret, &package);
+    a.engine.admit(vec![joiner.unwrap()]).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_together(&[&a, &b, &c, &new]);
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(new.engine.is_current());
+}

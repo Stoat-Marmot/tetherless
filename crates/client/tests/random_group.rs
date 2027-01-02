@@ -54,6 +54,9 @@ static NEW_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
 static MOST_LOOSE_ENDS: AtomicUsize = AtomicUsize::new(0);
 /// How often someone saw an answer with the message it answers.
 static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+/// How often someone was let in on another PC, and how often the group had already let in a later copy.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
+static REPLACED: AtomicUsize = AtomicUsize::new(0);
 /// How often someone got a message again that they had deleted, since its author had to send it again.
 static SENT_AGAIN: AtomicUsize = AtomicUsize::new(0);
 
@@ -92,6 +95,10 @@ enum Action {
     BackUp(u8),
     /// Puts back the profile folder saved by `BackUp`.
     Restore(u8),
+    /// Saves a backup, as the app does.
+    SaveBackup(u8),
+    /// Loses their PC, and restores that backup on another one.
+    NewPc(u8),
     OpenTwice(u8),
     /// The disk refuses to save while something arrives and a message is written.
     FullDisk(u8, u8),
@@ -171,6 +178,8 @@ fn action() -> impl Strategy<Value = Action> {
         1 => (1u8..24).prop_map(Action::Wait),
         3 => who().prop_map(Action::BackUp),
         3 => who().prop_map(Action::Restore),
+        3 => who().prop_map(Action::SaveBackup),
+        3 => who().prop_map(Action::NewPc),
         1 => who().prop_map(Action::OpenTwice),
         2 => (who(), who()).prop_map(|(a, b)| Action::FullDisk(a, b)),
         2 => (who(), who(), 0u8..12).prop_map(|(a, b, n)| Action::NoSpace(a, b, n)),
@@ -209,9 +218,18 @@ fn careless() -> impl Strategy<Value = Vec<Action>> {
         Action::Restore(2),
         meet.clone(),
     ];
+    // The second copy comes too late, unless something in between changes that.
+    let used_twice = vec![
+        Action::SaveBackup(2),
+        Action::NewPc(2),
+        Action::Settle,
+        Action::NewPc(2),
+    ];
     let one = prop_oneof![
         2 => Just(Action::BackUp(2)),
         2 => Just(Action::Restore(2)),
+        2 => Just(Action::SaveBackup(2)),
+        2 => Just(Action::NewPc(2)),
         2 => Just(Action::Say(2)),
         2 => Just(meet),
         3 => Just(Action::Repair(0)),
@@ -222,7 +240,11 @@ fn careless() -> impl Strategy<Value = Vec<Action>> {
         2 => (0u8..2).prop_map(|by| Action::AddBackUnasked(by, 2)),
         2 => action(),
     ];
-    prop_oneof![1 => Just(becomes_old), 5 => one.prop_map(|a| vec![a])]
+    prop_oneof![
+        1 => Just(becomes_old),
+        1 => Just(used_twice),
+        5 => one.prop_map(|a| vec![a]),
+    ]
 }
 
 /// People keep being removed and invited back, which also needs several things in a row.
@@ -261,11 +283,13 @@ struct Person {
     engine: Option<Engine>,
     profile: Profile,
     backed_up: bool,
-    /// The number of the last message they read in each channel, now and in the saved profile.
-    read: [BTreeMap<ChannelId, i64>; 2],
+    has_backup: bool,
+    /// The number of the last message they read in each channel, now, in the saved profile and in the
+    /// backup.
+    read: [BTreeMap<ChannelId, i64>; 3],
     restored: bool,
-    /// Whether they deleted the chat, now and in the saved profile.
-    deleted: [Option<Deleted>; 2],
+    /// The same for whether they deleted the chat.
+    deleted: [Option<Deleted>; 3],
     /// Put back an old profile, and has not caught up since.
     stale: bool,
     /// Someone removed them, or whoever added them lost the authority to.
@@ -336,6 +360,7 @@ fn is_refusal(e: &Error) -> bool {
         Error::Behind
             | Error::Removed
             | Error::OldCopy
+            | Error::Stopped
             | Error::NotAdmin
             | Error::NotMember
             | Error::NeedsUpdate
@@ -401,9 +426,10 @@ impl World {
             engine: None,
             profile: Profile::new(),
             backed_up: false,
+            has_backup: false,
             read: Default::default(),
             restored: false,
-            deleted: [None, None],
+            deleted: Default::default(),
             stale: false,
             may_be_gone: false,
             added_by: 0,
@@ -498,6 +524,10 @@ impl World {
 
     /// `to` gets what it lacks and may have, as over a real connection. True if anything was new.
     fn pass(&mut self, from: usize, to: usize, trouble: Option<&Trouble>) -> bool {
+        // A copy that was replaced is not connected to anyone.
+        if [from, to].iter().any(|p| self.see(*p).stopped().is_some()) {
+            return false;
+        }
         let (them, me) = (self.see(from).me(), self.see(to).me());
         let mut state = trouble.map_or(1, |t| t.seed);
         let mut new = false;
@@ -809,6 +839,37 @@ impl World {
                     self.open(p);
                 }
             }
+            Action::SaveBackup(p) => {
+                let p = self.person(p);
+                let to = self.people[p].profile.folder("backup");
+                match self.at(p).save_backup(&to, "correct horse") {
+                    Ok(()) => {
+                        let person = &mut self.people[p];
+                        person.has_backup = true;
+                        person.read[2] = person.read[0].clone();
+                        person.deleted[2] = person.deleted[0].clone();
+                    }
+                    Err(e) => assert!(is_refusal(&e), "{e}"),
+                }
+            }
+            Action::NewPc(p) => {
+                let p = self.person(p);
+                let person = &mut self.people[p];
+                if person.has_backup {
+                    person.engine = None;
+                    person.profile.restore_on_new_pc("backup", "correct horse");
+                    // An owner whom the group stops cannot always go on, so they use each only once.
+                    person.has_backup = p != 0;
+                    // That was on the old PC.
+                    person.backed_up = false;
+                    person.restored = true;
+                    person.read[0] = person.read[2].clone();
+                    person.deleted[0] = person.deleted[2].clone();
+                    person.stale = true;
+                    self.open(p);
+                    assert!(self.see(p).is_moving() && self.see(p).is_old_copy());
+                }
+            }
             Action::OpenTwice(p) => {
                 let profile = &self.people[self.person(p)].profile;
                 profile.copy("profile", "twin");
@@ -974,7 +1035,7 @@ impl World {
                 payload.as_mut().unwrap_or(signed)
             }
             Item::Step { signed, .. } => signed,
-            Item::Rejoin(request) => &mut request.key_package,
+            Item::Rejoin(request) | Item::Move(request, _) => &mut request.key_package,
             Item::Address(_) | Item::Name(_) => unreachable!("not in either list"),
         };
         let at = n as usize * 31 % bytes.len();
@@ -1250,6 +1311,8 @@ impl World {
                 continue;
             };
             let (members, rank) = (roster.members().clone(), engine.my_rank());
+            let moved = engine.is_current() && roster.moved(engine.me()).is_some();
+            MOVED.fetch_add(moved.into(), Relaxed);
             for id in members {
                 self.counted.insert((who, id), self.when);
             }
@@ -1322,7 +1385,7 @@ impl World {
                 }
             }
             self.look();
-            if busy || self.time_helps() {
+            if busy || self.go_on() || self.time_helps() {
                 continue;
             }
             let needs = |p: &usize| self.see(*p).needs_repair().unwrap();
@@ -1335,6 +1398,20 @@ impl World {
             }
         }
         panic!("the group never settles");
+    }
+
+    /// Everyone whose copy was replaced uses it all the same.
+    fn go_on(&mut self) -> bool {
+        let stopped = |p: &usize| self.see(*p).stopped().is_some();
+        let Some(p) = (0..self.people.len()).find(stopped) else {
+            return false;
+        };
+        REPLACED.fetch_add(1, Relaxed);
+        self.people[p].stale = true;
+        match self.at(p).use_this_copy() {
+            Ok(()) => true,
+            Err(e) => panic!("{p} is stopped for good: {e}"),
+        }
     }
 
     /// Someone deleted everything before their removal was undone. Any invite lets them hear of it.
@@ -1655,6 +1732,14 @@ fn the_rules_hold_whatever_happens() {
     world.settle();
     world.act(Action::AddBackUnasked(1, 2));
     assert_eq!(USED_AGAIN.load(Relaxed), 1);
+    // Nor to restore one backup twice.
+    world.act(Action::SaveBackup(2));
+    for _ in 0..2 {
+        world.act(Action::NewPc(2));
+        world.settle();
+        assert!(world.see(2).is_current());
+    }
+    assert_eq!(REPLACED.load(Relaxed), 1);
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));
@@ -1728,6 +1813,9 @@ fn the_rules_hold_whatever_happens() {
     let answers = ANSWERS.load(Relaxed);
     println!("{answers} answers seen with what they answer");
     assert!(answers > 0, "nobody saw one");
+    let [moved, replaced] = [&MOVED, &REPLACED].map(|n| n.load(Relaxed));
+    println!("{moved} moves to another PC, {replaced} copies replaced");
+    assert!(moved > 0 && replaced > 0, "nobody moved");
     // Only a long run has enough messages for the proportion to mean anything.
     assert!(
         checked + excused < 400 || checked > excused * 2,

@@ -1,15 +1,19 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, type Settings } from "./api";
+import { BackupSetting, type Kind } from "./Backup";
 import { PassphraseSetting, type Way } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, note, name, change: open, again, done }: {
+export function SettingsPage({ home, note, saved, name, change: open, backUp, again, done }: {
   home?: Home;
   /** What just happened to the passphrase. */
   note: string;
+  /** What came of the backup they just made. */
+  saved: string;
   /** They want to change their name. */
   name: () => void;
   change: (way: Way) => void;
+  backUp: (kind: Kind) => void;
   /** They want to use a new invite to this group. */
   again: () => void;
   done: () => void;
@@ -133,6 +137,7 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
               </fieldset>
             )}
             <PassphraseSetting home={home} note={note} open={open} />
+            {home.group === "in" && <BackupSetting home={home} note={saved} open={backUp} />}
             <fieldset>
               <legend>Can't reach anyone?</legend>
               <div className="line">

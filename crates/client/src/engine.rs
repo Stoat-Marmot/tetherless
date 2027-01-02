@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
-    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank,
-    Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
+    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Moved,
+    Rank, Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
@@ -132,6 +132,8 @@ pub enum Item {
     Rejoin(Rejoin),
     Address(SignedAddress),
     Name(SignedName),
+    /// Like `Rejoin`, for a profile that was moved to another PC or restored from a backup.
+    Move(Rejoin, Moved),
 }
 
 impl Item {
@@ -424,6 +426,9 @@ pub enum Event {
     /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
     /// and it keeps trying.
     CannotSend,
+    /// This copy of the profile does nothing more, because another one takes its place. See
+    /// `Engine::stopped`.
+    Stopped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -591,7 +596,7 @@ pub struct Engine {
     corrected: (u32, u64),
     /// Steps whose encrypted half did not work. Not retried until restart.
     broken: BTreeSet<HeaderId>,
-    rejoins: BTreeMap<MemberId, Rejoin>,
+    rejoins: BTreeMap<MemberId, Asked>,
     asking: Backoff,
     looking_far: Backoff,
     /// Whose messages we have found by looking far ahead since starting.
@@ -643,7 +648,44 @@ pub struct Engine {
     /// Tests set this so that undoing a failed change fails too.
     #[doc(hidden)]
     pub undo_fails: bool,
+    /// Which copy of the profile this is, and whether it was locked because another takes its place.
+    copy: moving::Copy,
+    /// Whether we have said that this copy has stopped.
+    said_stopped: bool,
     _held: Held,
+}
+
+/// Someone who waits to be added back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Asked {
+    rejoin: Rejoin,
+    /// Set if they moved to another copy of their profile.
+    moved: Option<Moved>,
+}
+
+impl Asked {
+    fn member(&self) -> MemberId {
+        self.rejoin.member()
+    }
+
+    fn tip(&self) -> HeaderId {
+        self.rejoin.request.tip
+    }
+
+    fn change(&self) -> Change {
+        let request = self.rejoin.request.clone();
+        match self.moved {
+            None => Change::AddBack(request),
+            Some(moved) => Change::Move(request, moved),
+        }
+    }
+
+    fn item(&self) -> Item {
+        match self.moved {
+            None => Item::Rejoin(self.rejoin.clone()),
+            Some(moved) => Item::Move(self.rejoin.clone(), moved),
+        }
+    }
 }
 
 impl std::fmt::Debug for Engine {
@@ -776,7 +818,7 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 15] = [
+const NOT_GROUP: [&str; 16] = [
     "identity",
     ENCRYPTED,
     OLD_COPY,
@@ -792,6 +834,7 @@ const NOT_GROUP: [&str; 15] = [
     MY_NAME,
     KEEP_MY_NAME,
     BACK_AT,
+    moving::COPY,
 ];
 
 /// Where we save that the person has muted a channel. It goes with the group. Never sent.
@@ -817,6 +860,18 @@ fn count_encryption(db: &Connection) -> Result<(), Error> {
     set_meta(db, ENCRYPTED, &(count + 1).to_le_bytes())
 }
 
+/// From now on, this counts as an old copy, until it is added back with fresh keys.
+fn note_old_copy(db: &Connection, marked: u64) -> Result<(), Error> {
+    forget_key_packages(db)?;
+    set_meta(db, OLD_COPY, &marked.to_le_bytes())?;
+    // We may have chosen a later name than the one in here.
+    set_meta(db, KEEP_MY_NAME, &0u64.to_le_bytes())?;
+    db.execute("DELETE FROM meta WHERE name = ?1", [BACK_AT])?;
+    // People may have learned our address since this copy was made.
+    db.execute("DELETE FROM meta WHERE name = ?1", [TOLD_AT])?;
+    Ok(())
+}
+
 /// Compares the profile with its mark. Returns the mark now, and whether this is an old copy.
 fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error> {
     let count = meta_number(db, ENCRYPTED)?;
@@ -826,13 +881,7 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
             // This may be an old copy of an old copy, so compare which mark it was behind.
             if old_copy != Some(marked) {
                 let tx = Nested::begin(db)?;
-                forget_key_packages(&tx)?;
-                set_meta(&tx, OLD_COPY, &marked.to_le_bytes())?;
-                // We may have chosen a later name than the one in here.
-                set_meta(&tx, KEEP_MY_NAME, &0u64.to_le_bytes())?;
-                tx.execute("DELETE FROM meta WHERE name = ?1", [BACK_AT])?;
-                // People may have learned our address since this copy was made.
-                tx.execute("DELETE FROM meta WHERE name = ?1", [TOLD_AT])?;
+                note_old_copy(&tx, marked)?;
                 tx.commit()?;
             }
             Ok((marked, Some(marked)))
@@ -1526,6 +1575,7 @@ impl Engine {
         let check = Verifier::new()?;
         let mark = marks.claim(&mark_name(&me))?;
         let (marked, old_copy) = check_mark(&db, &mark)?;
+        let old_copy = moving::begin(&db, marked, old_copy)?;
 
         let log = load_log(&db, &check)?;
         let mut engine = Self {
@@ -1572,6 +1622,8 @@ impl Engine {
             channels_noted: None,
             channels_sorted: None,
             undo_fails: false,
+            copy: moving::Copy::default(),
+            said_stopped: false,
             _held: held,
         };
         engine.reload()?;
@@ -1647,6 +1699,7 @@ impl Engine {
             Some(id) => Group::load(&mls(&self.db)?, &id)?,
             None => None,
         };
+        self.copy = moving::Copy::read(&self.db)?;
         self.out_of_step = false;
         Ok(())
     }
@@ -1862,6 +1915,7 @@ impl Engine {
 
     fn check_may_encrypt(&self) -> Result<(), Error> {
         match self.old_copy {
+            _ if self.stopped().is_some() => Err(Error::Stopped),
             Some(_) => Err(Error::OldCopy),
             None => Ok(()),
         }
@@ -1884,6 +1938,9 @@ impl Engine {
     /// The key for the endpoint we had before someone was removed, while no other member is known to
     /// have the new address.
     pub fn old_endpoint_secret(&self) -> Result<Option<[u8; 32]>, Error> {
+        if self.stopped().is_some() {
+            return Ok(None);
+        }
         let old = meta(&self.db, OLD_ENDPOINT)?;
         old.map(|b| b.try_into().map_err(|_| Error::Damaged))
             .transpose()
@@ -1947,6 +2004,9 @@ impl Engine {
     /// seeing when we are online. Only those who are still in the group hear of the new one.
     fn renew_address(&mut self) -> Result<(), Error> {
         let Some(log) = &self.log else { return Ok(()) };
+        if self.stopped().is_some() {
+            return Ok(());
+        }
         let version = (log.size(), log.tip(), self.is_current());
         if self.address_checked == Some(version) {
             return Ok(());
@@ -2133,6 +2193,10 @@ impl Engine {
     /// Something we said that is newer than what we know of. We went back to an old copy of the profile
     /// since, so others would take what we say now for something old.
     fn receive_our_address(&mut self, signed: SignedAddress) -> Result<(), Error> {
+        // It is where the copy is that counts.
+        if self.stopped().is_some() {
+            return Ok(());
+        }
         let Address {
             endpoint,
             relay,
@@ -2213,7 +2277,7 @@ impl Engine {
     /// Whom to connect to, each with all their addresses, latest first. Never someone who is out of
     /// the group: whoever connects shows their own address.
     pub fn to_dial(&self) -> Result<Vec<Vec<Contact>>, Error> {
-        let Some(log) = &self.log else {
+        let Some(log) = self.log.as_ref().filter(|_| self.stopped().is_none()) else {
             return Ok(Vec::new());
         };
         let mut members = log.roster().members().clone();
@@ -2443,7 +2507,7 @@ impl Engine {
     /// nobody could tell us.
     pub fn heard_nobody(&self) -> Result<bool, Error> {
         let others = self.roster().is_some_and(|r| r.members().len() > 1);
-        if !others || self.is_removed() || !self.was_let_in() {
+        if !others || self.is_removed() || !self.was_let_in() || self.stopped().is_some() {
             return Ok(false);
         }
         let last = meta_number(&self.db, HEARD)?;
@@ -2504,6 +2568,7 @@ impl Engine {
             && self.position == Some(log.tip())
             && self.is_member(self.me())
             && log.beyond_us().is_none()
+            && self.is_right_copy()
     }
 
     /// Whether we have been let in. A newer app may have changed the group since.
@@ -2530,7 +2595,7 @@ impl Engine {
                 && l.beyond_us()
                     .is_some_and(|who| l.roster().may_remove(rank, who))
         };
-        self.is_in() && !self.is_old_copy() && self.log.as_ref().is_some_and(may)
+        self.is_in() && self.check_may_encrypt().is_ok() && self.log.as_ref().is_some_and(may)
     }
 
     /// The admins who may have made what keeps us from going on, if removing or demoting one of them
@@ -3330,6 +3395,7 @@ impl Engine {
     fn why_not_current(&self) -> Error {
         match &self.log {
             None => Error::NotMember,
+            Some(_) if self.stopped().is_some() => Error::Stopped,
             Some(_) if self.cannot_follow().is_some() => Error::NeedsUpdate,
             Some(_) if self.is_member(self.me()) || self.will_be_added_back() => Error::Behind,
             Some(_) => Error::Removed,
@@ -3974,7 +4040,7 @@ impl Engine {
             return Ok(());
         };
         let me = self.me();
-        if !self.is_member(me) {
+        if !self.is_member(me) || self.stopped().is_some() {
             return Ok(());
         }
         let find = "SELECT record FROM signed_names WHERE member = ?1";
@@ -4332,7 +4398,7 @@ impl Engine {
     }
 
     pub fn rejoin_requests(&self) -> Vec<Item> {
-        self.rejoins.values().cloned().map(Item::Rejoin).collect()
+        self.rejoins.values().map(Asked::item).collect()
     }
 
     pub fn posts_missing_from(&self, have: &BTreeSet<PostId>) -> Result<Vec<Item>, Error> {
@@ -4380,15 +4446,29 @@ impl Engine {
                 )?;
                 Ok(read.then_some(id))
             }
-            Item::Rejoin(request) => {
-                if self.rejoin_is_useful(&request) {
-                    self.rejoins.insert(request.member(), request.clone());
-                    self.outbox.push(Item::Rejoin(request));
-                }
+            Item::Rejoin(rejoin) => {
+                self.receive_rejoin(Asked {
+                    rejoin,
+                    moved: None,
+                });
+                Ok(None)
+            }
+            Item::Move(rejoin, moved) => {
+                self.receive_rejoin(Asked {
+                    rejoin,
+                    moved: Some(moved),
+                });
                 Ok(None)
             }
             Item::Address(signed) => self.receive_address(signed).map(|()| None),
             Item::Name(signed) => self.receive_name(signed).map(|()| None),
+        }
+    }
+
+    fn receive_rejoin(&mut self, asked: Asked) {
+        if self.rejoin_is_useful(&asked) {
+            self.outbox.push(asked.item());
+            self.rejoins.insert(asked.member(), asked);
         }
     }
 
@@ -4641,7 +4721,11 @@ impl Engine {
         self.sort_by_channel()?;
         self.advance()?;
         self.note_channels()?;
+        self.note_moves()?;
         self.read_posts()?;
+        if self.note_stopped() {
+            return Ok(());
+        }
         self.read_far()?;
         self.ask_for_missing()?;
         self.send_again()?;
@@ -4720,7 +4804,7 @@ impl Engine {
                 return Err(Error::Behind);
             }
             let tx = Nested::begin(&engine.db)?;
-            tetherless_store::empty_all_but(&tx, "meta")?;
+            tetherless_store::empty_all_but(&tx, &["meta"])?;
             let names: Vec<String> = tx
                 .prepare("SELECT name FROM meta")?
                 .query_map([], |r| r.get(0))?
@@ -5520,7 +5604,11 @@ impl Engine {
         let mut let_in = path.filter(|id| log.adds(**id, self.me()));
         let has_keys = self.group.is_some() || self.is_old_copy();
         let could_have = has_keys || let_in.next().is_some_and(|id| self.broken.contains(id));
-        if self.is_current() || self.next_move()?.is_some() || !could_have {
+        if self.is_current()
+            || self.next_move()?.is_some()
+            || !could_have
+            || self.stopped().is_some()
+        {
             return Ok(false);
         }
         Ok(self.is_member(self.me()) || log.carry_over().add.contains(&self.me()))
@@ -5531,11 +5619,12 @@ impl Engine {
             return Ok(());
         }
         let me = self.me();
-        if self
-            .rejoins
-            .get(&me)
-            .is_some_and(|r| self.rejoin_still_applies(r) && !self.others_were_added_since(r))
-        {
+        let moved = self.wants_to_move();
+        // Another copy of us may have asked too, for itself.
+        let asked = self.rejoins.get(&me).is_some_and(|r| {
+            r.moved == moved && self.rejoin_still_applies(r) && !self.others_were_added_since(r)
+        });
+        if asked {
             return Ok(());
         }
         let Some(tip) = self.log.as_ref().map(Log::tip) else {
@@ -5544,60 +5633,70 @@ impl Engine {
         let tx = Nested::begin(&self.db)?;
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
-        let request = self.me.sign_rejoin(tip, package)?;
-        self.rejoins.insert(me, request.clone());
-        self.outbox.push(Item::Rejoin(request));
+        let rejoin = match moved {
+            None => self.me.sign_rejoin(tip, package),
+            Some(moved) => self.me.sign_move(tip, package, moved),
+        }?;
+        let asked = Asked { rejoin, moved };
+        self.outbox.push(asked.item());
+        self.rejoins.insert(me, asked);
         Ok(())
     }
 
     /// A request counts only until the member is added again after the step it names.
-    fn rejoin_still_applies(&self, request: &Rejoin) -> bool {
+    fn rejoin_still_applies(&self, request: &Asked) -> bool {
         let Some(log) = &self.log else { return false };
         let path = log.winning_path();
-        let Some(index) = path.iter().position(|p| *p == request.request.tip) else {
+        let Some(index) = path.iter().position(|p| *p == request.tip()) else {
             return false;
         };
         let member = request.member();
         let answered = path[index + 1..].iter().any(|id| log.adds(*id, member));
-        !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
+        let next = log.roster().next_move(member);
+        let in_turn = request.moved.is_none_or(|moved| moved.number == next);
+        !answered && in_turn && (self.is_member(member) || log.carry_over().add.contains(&member))
     }
 
     /// One of them may have used a copy of our keys, which then no longer work for us.
-    fn others_were_added_since(&self, request: &Rejoin) -> bool {
+    fn others_were_added_since(&self, request: &Asked) -> bool {
         let Some(log) = &self.log else { return false };
         let path = log.winning_path().iter().rev();
-        path.take_while(|id| **id != request.request.tip)
+        path.take_while(|id| **id != request.tip())
             .filter_map(|id| log.get(*id))
             .flat_map(|step| &step.header.changes)
             .any(|change| change.added().is_some())
     }
 
-    /// Whether `request` was made after `old`, going by the step each names.
-    fn is_newer(&self, request: &Rejoin, old: &Rejoin) -> bool {
+    /// Whether `request` was made after `old`, going by the step each names. One copy of a profile may
+    /// ask to move while another only wants to be added back. Then the move counts.
+    fn is_newer(&self, request: &Asked, old: &Asked) -> bool {
+        if request.moved.is_some() != old.moved.is_some() {
+            return request.moved.is_some();
+        }
         let path = self.log.as_ref().map_or(&[][..], Log::winning_path);
-        let place = |r: &Rejoin| path.iter().position(|id| *id == r.request.tip);
+        let place = |r: &Asked| path.iter().position(|id| *id == r.tip());
         place(request) > place(old)
     }
 
-    fn rejoin_is_useful(&self, request: &Rejoin) -> bool {
+    fn rejoin_is_useful(&self, request: &Asked) -> bool {
         let known = self.rejoins.get(&request.member()).is_some_and(|old| {
             old == request || self.rejoin_still_applies(old) && !self.is_newer(request, old)
         });
         !known
             && self.rejoin_still_applies(request)
-            && self.check.check_rejoin(request)
+            && self.check.check_rejoin(&request.rejoin, request.moved)
             && self.rejoin_is_usable(request).unwrap_or(false)
     }
 
     /// Whether the keys in a request are what they should be, and nobody else asked with the same
     /// ones first. Otherwise a copy could keep the person it was copied from out.
-    fn rejoin_is_usable(&self, request: &Rejoin) -> Result<bool, Error> {
+    fn rejoin_is_usable(&self, request: &Asked) -> Result<bool, Error> {
         let (member, mls) = (request.member(), mls(&self.db)?);
-        let asked = Newcomer::parse(&mls, &request.key_package)?;
+        let asked = Newcomer::parse(&mls, &request.rejoin.key_package)?;
         let others = self.rejoins.iter().filter(|(id, _)| **id != member);
         let clashes = others
             .filter(|(_, other)| self.rejoin_still_applies(other))
-            .filter_map(|(_, other)| Newcomer::parse(&mls, &other.key_package).ok())
+            .filter_map(|(_, other)| Newcomer::parse(&mls, &other.rejoin.key_package).ok())
             .any(|other| asked.clashes_with(&other));
         Ok(asked.id == member && !clashes)
     }
@@ -5636,14 +5735,14 @@ impl Engine {
             {
                 continue;
             }
-            let Ok(newcomer) = Newcomer::parse(&mls(&self.db)?, &request.key_package) else {
+            let Ok(newcomer) = Newcomer::parse(&mls(&self.db)?, &request.rejoin.key_package) else {
                 continue;
             };
             if newcomer.id != *id {
                 continue;
             }
             changes.push(if self.is_member(*id) {
-                Change::AddBack(request.request.clone())
+                request.change()
             } else {
                 Change::Add(*id)
             });
@@ -5716,6 +5815,9 @@ impl Engine {
             forget_old_keys(&self.db, group, now)?;
         }
         self.retry_refused()?;
+        if self.stopped().is_some() {
+            return Ok(());
+        }
         self.together(|engine| {
             engine.ask_again()?;
             // We may have been away all that time, so ask once more before forgetting these.
@@ -5882,6 +5984,10 @@ fn tell_at(log: &Log, told: &mut Vec<HeaderId>) {
         told.push(log.tip());
     }
 }
+
+#[path = "engine/moving.rs"]
+mod moving;
+pub use moving::{Move, Stopped};
 
 fn encode_steps(steps: &[HeaderId]) -> Vec<u8> {
     postcard::to_allocvec(steps).expect("steps always encode")

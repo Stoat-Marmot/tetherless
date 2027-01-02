@@ -20,7 +20,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
 | Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, pick emoji, open links, mention and reply to people, choose a name, give others private nicknames, mute channels, show notifications, ask for an optional passphrase, and open where you left it |
-| Backups and moving to another PC | Planned (M2a) |
+| Backups and moving to another PC | Works |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
 | Direct messages between two people | Planned (M2b, after voice) |
@@ -108,7 +108,12 @@ Anything else you type is sent as a message.
 
 **Saved formats can still change.** The app brings an older profile up to date when it opens it. Only one from the first test versions, before 28 December 2026, is left unchanged, and you start a new group.
 
-**There are no backups yet.** If you lose the profile folder or your Windows account, you lose that identity and its messages.
+**Save a backup.** If you lose the profile folder or your Windows account, a backup is the only way back to your identity and messages. The Settings have a button for it, and "Move to another PC".
+
+- Keep the file somewhere other than this PC. Nobody can reset its passphrase, and anyone with both can be you in the group.
+- It has only what was there when you saved it, so save a new one now and then.
+- After you use one, you can read everything at once. To write, you wait until an owner or admin is online, whose app lets you in again by itself.
+- If you own the group, choose an admin first. Without one, nobody could let you back in.
 
 ## Documents
 

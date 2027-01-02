@@ -18,7 +18,9 @@ use rusqlite::{
 };
 
 use crate::{
-    DATABASE, Error, FORMAT, KEY, NEW_DATABASE, NEW_KEY, OLDEST, connect,
+    DATABASE, Error, FORMAT, KEY, NEW_DATABASE, NEW_KEY, OLDEST,
+    backup::COPY,
+    connect,
     key::{self, DatabaseKey},
     lock,
     mark::Lock,
@@ -92,7 +94,11 @@ impl Profile {
         key::unlock(&fs::read(self.folder.join(KEY))?, passphrase)
     }
 
-    fn closed(&self) -> Result<(), Error> {
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub(crate) fn closed(&self) -> Result<(), Error> {
         match Arc::strong_count(&self.only_one) {
             1 => Ok(()),
             _ => Err(Error::InUse),
@@ -143,7 +149,7 @@ impl Profile {
 }
 
 /// Copies the database exactly, page by page, but locked with another key.
-fn copy(folder: &Path, db: &Connection, key: &DatabaseKey) -> Result<(), Error> {
+pub fn copy(folder: &Path, db: &Connection, key: &DatabaseKey) -> Result<(), Error> {
     forget_unfinished(folder);
     let mut new = connect(folder, NEW_DATABASE, key, true)?;
     // If this is cut off, the whole copy is thrown away.
@@ -152,20 +158,18 @@ fn copy(folder: &Path, db: &Connection, key: &DatabaseKey) -> Result<(), Error> 
         return Err(Error::InUse);
     }
     drop(new);
-    check_copy(folder, key)
+    check_whole(folder, NEW_DATABASE, key)
 }
 
 /// Reads the copy back from the file, since it is about to be the only one.
-fn check_copy(folder: &Path, key: &DatabaseKey) -> Result<(), Error> {
-    let new = connect(folder, NEW_DATABASE, key, false)?;
+pub fn check_whole(folder: &Path, name: &str, key: &DatabaseKey) -> Result<(), Error> {
+    let new = connect(folder, name, key, false)?;
     let damaged = new.prepare("PRAGMA cipher_integrity_check")?.exists([])?;
     if damaged || !is_whole(&new)? {
         return Err(Error::BadCopy);
     }
     drop(new);
-    let file = File::options()
-        .write(true)
-        .open(folder.join(NEW_DATABASE))?;
+    let file = File::options().write(true).open(folder.join(name))?;
     Ok(file.sync_all()?)
 }
 
@@ -217,7 +221,7 @@ pub fn finish_wipe(folder: &Path) -> Result<(), Error> {
         remove(folder, name)?;
     }
     sync_folder(folder)?;
-    for name in [DATABASE, NEW_DATABASE] {
+    for name in [DATABASE, NEW_DATABASE, COPY] {
         for more in ["", "-journal", "-wal", "-shm"] {
             remove(folder, &format!("{name}{more}"))?;
         }
@@ -226,7 +230,7 @@ pub fn finish_wipe(folder: &Path) -> Result<(), Error> {
     remove(folder, WIPE)
 }
 
-fn remove(folder: &Path, name: &str) -> Result<(), Error> {
+pub fn remove(folder: &Path, name: &str) -> Result<(), Error> {
     let gone = || match fs::remove_file(folder.join(name)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         done => done,
@@ -258,16 +262,22 @@ mod tests {
         let db = open(at, Some("correct horse")).unwrap();
         let (key, _) = key::create(Some("battery staple")).unwrap();
         copy(at, &db, &key).unwrap();
-        check_copy(at, &key).unwrap();
+        check_whole(at, NEW_DATABASE, &key).unwrap();
         let whole = fs::read(at.join(NEW_DATABASE)).unwrap();
         for place in [5000, whole.len() / 2, whole.len() - 1] {
             let mut damaged = whole.clone();
             damaged[place] ^= 1;
             fs::write(at.join(NEW_DATABASE), damaged).unwrap();
-            assert!(matches!(check_copy(at, &key), Err(Error::BadCopy)));
+            assert!(matches!(
+                check_whole(at, NEW_DATABASE, &key),
+                Err(Error::BadCopy)
+            ));
         }
         fs::write(at.join(NEW_DATABASE), "").unwrap();
-        assert!(matches!(check_copy(at, &key), Err(Error::BadCopy)));
+        assert!(matches!(
+            check_whole(at, NEW_DATABASE, &key),
+            Err(Error::BadCopy)
+        ));
     }
 
     #[test]

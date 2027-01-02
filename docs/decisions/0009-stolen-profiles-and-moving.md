@@ -1,6 +1,6 @@
 # 0009: Stolen profiles and moving to another PC
 
-Date: 2026-12-26. Status: approved by the project owner. Not built. Safe moves are planned for M2a. The rest is planned before friends rely on the app.
+Date: 2026-12-26. Status: approved by the project owner. Moving to another PC was built on 2027-01-02. The rest is planned before friends rely on the app.
 
 ## Problem
 
@@ -12,8 +12,10 @@ Date: 2026-12-26. Status: approved by the project owner. Not built. Safe moves a
 
 ### Moving to another PC
 - **Move to another PC** saves an encrypted backup ([0006](0006-backup-and-recovery.md)) and retires that copy.
-- Each move has a signed number that only goes up. A copy that sees a higher one stops, and says that the profile has moved.
-- If one backup is restored on two PCs, the first one that the group accepts wins.
+- Each move has a signed number that only goes up. A copy that sees a higher one stops, and says that the profile has moved. It can go on only if the person asks for that, which is a move of its own.
+- "Use this PC again" undoes a move that nobody finished.
+- An owner who has no admin cannot move, since nobody could let them back in.
+- If one backup is restored on two PCs, the first one that the group accepts wins. Each has a random ID, so that everyone can tell them apart.
 - Everyone sees a notice of the move, since a thief could make one too. Friends' apps learn nothing about the hardware or IP address.
 
 ### Owner key
