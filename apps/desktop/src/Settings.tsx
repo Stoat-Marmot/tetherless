@@ -1,10 +1,11 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { changeSettings, getSettings, type Home, keepRunning, type Look, onChange, quit, type Settings, startWithWindows } from "./api";
+import { BackupSetting, type Kind } from "./Backup";
 import { LeaveSetting } from "./Leave";
 import { PassphraseSetting, type Way } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, look, restyle, unsaved, note, name, change: open, again, leave, done }: {
+export function SettingsPage({ home, look, restyle, unsaved, note, saved, name, change: open, backUp, again, leave, done }: {
   home?: Home;
   /** How the window looks now, which may not be saved yet. */
   look: Look | null;
@@ -13,9 +14,12 @@ export function SettingsPage({ home, look, restyle, unsaved, note, name, change:
   unsaved: string;
   /** What just happened to the passphrase. */
   note: string;
+  /** What came of the backup they just made. */
+  saved: string;
   /** They want to change their name. */
   name: () => void;
   change: (way: Way) => void;
+  backUp: (kind: Kind) => void;
   /** They want to use a new invite to this group. */
   again: () => void;
   /** They want to leave the group, or delete it. */
@@ -214,6 +218,7 @@ export function SettingsPage({ home, look, restyle, unsaved, note, name, change:
               </fieldset>
             )}
             <PassphraseSetting home={home} note={note} open={open} />
+            {home.group === "in" && <BackupSetting home={home} note={saved} open={backUp} />}
             {home.group === "in" && <fieldset>
               <legend>Can't reach anyone?</legend>
               <div className="line">

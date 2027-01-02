@@ -1,4 +1,4 @@
-import type { Line, Person } from "./api";
+import type { Line, Move, Person } from "./api";
 
 /** What to call someone in a sentence, with their code if the name could be someone else's. */
 export const called = ({ id, name, unclear }: Pick<Person, "id" | "name" | "unclear">) => (unclear ? `${name} (${id})` : name);
@@ -38,6 +38,10 @@ export function until(seconds: number) {
 export const cancelledNotice = (count: number, canInvite: boolean) =>
   `The group changed, so ${count === 1 ? "your unused invite was" : `your ${count} unused invites were`} cancelled. ` +
   (canInvite ? "Make a new one if you still need it." : "Only the owner and admins can make a new one.");
+
+/** Someone who has their backup could be behind it, so friends should notice. */
+export const movedNotice = (move: Move) =>
+  `${move.name} moved to another PC on ${day(move.at)}. If they did not tell you about it, ask them, but not in Tetherless.`;
 
 /** When a message was written, and when it came if that explains where it is. */
 export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_differ">) {

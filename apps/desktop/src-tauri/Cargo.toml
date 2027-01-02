@@ -21,6 +21,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 arboard = { version = "3", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 serde.workspace = true
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
@@ -28,6 +29,7 @@ tetherless-client = { path = "../../../crates/client" }
 tetherless-core = { path = "../../../crates/core" }
 tetherless-crypto = { path = "../../../crates/crypto" }
 tetherless-net = { path = "../../../crates/net" }
+tetherless-store = { path = "../../../crates/store" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 zeroize = { version = "1", features = ["serde"] }
 
@@ -40,5 +42,4 @@ windows-registry = "0.101"
 iroh = { version = "1.7", default-features = false, features = ["test-utils"] }
 tempfile = "3"
 tetherless-net = { path = "../../../crates/net", features = ["test-relay"] }
-tetherless-store = { path = "../../../crates/store" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

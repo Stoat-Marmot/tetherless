@@ -229,3 +229,13 @@ CREATE TABLE IF NOT EXISTS moved (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS moved_by_channel ON moved (channel);
+
+-- Whose profile moved to another PC, and whether the person has been told.
+CREATE TABLE IF NOT EXISTS moves (
+    member BLOB PRIMARY KEY,
+    -- Which copy of it counts now.
+    copy   BLOB NOT NULL,
+    number INTEGER NOT NULL,
+    noted  INTEGER NOT NULL,
+    seen   INTEGER NOT NULL
+) STRICT;

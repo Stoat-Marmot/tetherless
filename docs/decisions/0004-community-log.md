@@ -90,6 +90,19 @@ Added on 2027-01-02. Someone who leaves signs a request. An admin's app then tak
 
 Both this step and one that names old removals need version 3 of the header. An app from before that keeps it, and says that an update is needed.
 
+### Moving to another PC
+
+Added on 2027-01-02. The log also says which copy of a profile counts ([0009](0009-stolen-profiles-and-moving.md)).
+
+- A request to be added back can carry a move number and a random ID. The member signs them with the rest of the request. They are signed in a way that differs from an ordinary request, so neither can be passed off as the other.
+- Everyone accepts the step only if the number is exactly one higher than the one the log has for that member. If two requests have the same number, the first step wins.
+- A step that comes too late for that is ignored, and its author is not blamed. They may not have known of the other one.
+- A request can also say that the copy stays as it is, after someone saved their profile to move and then did not. It takes the next number, but gives nobody new keys. So an owner or admin may write it about themselves, unlike a real move. What another copy asked for with that number is then refused.
+- An ordinary request to be added back, as after a split, leaves the number as it is.
+- If a split is repaired, a move on the losing version is made again like any other request.
+
+These steps need version 4 of the header. An app from before that keeps them, and says that an update is needed.
+
 ## Attacks considered
 
 | Attack | Result |
