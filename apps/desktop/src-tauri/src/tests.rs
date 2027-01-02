@@ -5,6 +5,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -1818,6 +1819,63 @@ async fn notifications_that_cannot_be_turned_off_say_so() {
     db.execute_batch("DROP TRIGGER full").unwrap();
     app.switch().await.unwrap();
     assert!(app.notices.settings().on);
+}
+
+/// The profile is busy, and everything that waits for it holds up all the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_choice_by_the_clock_that_takes_long_says_so() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let app = Arc::new(app(open(&dir, &relays).await));
+    // As the app does when it starts.
+    app.with(|node| app.notices.load(node)).await.unwrap();
+    let (said, heard) = mpsc::channel();
+    let limit = Duration::from_millis(200);
+    let switch = |said: mpsc::Sender<String>| {
+        let what = app.switches_to();
+        let working = crate::unless_done_in(limit, move || said.send(crate::slow(what)).unwrap());
+        let app = app.clone();
+        tokio::spawn(async move {
+            app.switch().await.unwrap();
+            drop(working);
+        })
+    };
+    let (busy, free) = (app.clone(), Duration::from_secs(1));
+    let (started, has_started) = mpsc::channel();
+    let holds = std::thread::spawn(move || {
+        let stage = busy.stage.blocking_read();
+        let crate::Stage::Open(node) = &*stage else {
+            panic!("it is open")
+        };
+        node.with(|_| {
+            started.send(()).unwrap();
+            std::thread::sleep(free);
+        });
+    });
+    has_started.recv().unwrap();
+    let asked = Instant::now();
+    let switched = switch(said.clone());
+    let why = heard.recv_timeout(free).unwrap();
+    assert!(asked.elapsed() < free, "only once it was done");
+    assert!(
+        why.starts_with("Turning notifications off takes longer"),
+        "{why}"
+    );
+    switched.await.unwrap();
+    holds.join().unwrap();
+    assert!(!app.notices.settings().on, "it still worked");
+
+    // Usually it is done at once, and then there is nothing to say.
+    switch(said).await.unwrap();
+    assert!(app.notices.settings().on);
+    let nothing = heard.recv_timeout(2 * limit);
+    assert!(nothing.is_err(), "{nothing:?}");
+
+    // Only a real menu can be clicked, so this checks that it is used there.
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    let used =
+        "unless_done_in(LONG,move||{show(&stuck);let_=stuck.emit(\"unswitched\",slow(what));});";
+    assert!(code.contains(used));
 }
 
 #[tokio::test(flavor = "multi_thread")]

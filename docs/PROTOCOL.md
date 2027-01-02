@@ -215,7 +215,7 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - Someone who was never told still thinks that they are a member, and finds nobody. Once their app has been without anyone for a week, and was online for 10 minutes on at least three days of it, it says that the others may be offline or that they may have been removed. If the app is not opened every day, that can take a few days longer, until it [believes the clock](#clocks). A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
 ### Leaving
-Only the owner and admins can change who is in the group, so someone who leaves asks for it. An admin's app then takes them out by itself, with an ordinary removal.
+Only the owner and admins can change who is in the group, so someone who leaves asks for it. An admin's app then takes them out by itself, with a step that says they asked for it ([decision](decisions/0004-community-log.md#leaving)).
 
 - The request is signed. It names the group and every step that ever added this person. So it counts only for that stay: once they are let in again, nobody can use it a second time. It is not a step in the log.
 - From then on their app sends no messages and takes none. The others send them no messages, names or addresses, and only help them to finish leaving. The list of members shows them as leaving.
@@ -224,9 +224,10 @@ Only the owner and admins can change who is in the group, so someone who leaves 
 - Their app keeps their place in the group until it hears that they are out. Until then it answers its old friends, but no longer invites anyone.
 - If a split puts them back in the group, their app signs a new request.
 - To come back they need an invite. If they are already out, they join like anyone else. If not, their app drops the request and asks to be added back with new keys. The app that made the invite does not take them out for the 5 minutes after that.
+- If another admin's app takes them out at that same moment, because it has only heard that they left, they still get back in by themselves. If that admin removed them with the button, they stay out.
 - If someone puts back a copy of their profile from before they left, and they are not out yet, it asks to be added back like any old copy. That undoes the leaving. A copy from while they were leaving goes on leaving.
 - The owner cannot leave, since nobody could choose admins any more. Handing the group over [comes later](decisions/0008-named-successor.md).
-- An older app ignores the request. It goes on sending to them until they are out.
+- An older app ignores the request, and goes on sending to them. Once they are taken out, it says that it needs an update, as with [any newer change](#changes-from-a-newer-version), and can only read until then.
 
 ## Invites and contacts
 - An invite starts with its version, so an older app can say that it needs an update instead of calling it damaged.
@@ -317,7 +318,7 @@ There are no accounts: a person is their identity key. Each person chooses what 
 
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
-- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, the window opens and says so.
+- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, or takes longer than 5 seconds, the window opens and says so.
 - A notification names the channel, and clicking it opens that one. What comes in another channel than the one on the screen also counts as unseen.
 - If a message mentions or answers the person, the notification says so, and keeps saying it while more messages come. In a muted channel, only those messages have a notification and count on the taskbar.
 - At first they show who wrote and where, or how many messages there are if several are unread. A person can choose to show less, or the message too. An invite is never shown.

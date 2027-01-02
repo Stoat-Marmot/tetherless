@@ -5546,7 +5546,7 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let mut b = Peer::new(2);
     a.engine.create_community().unwrap();
     let mut invite = a.engine.create_invite().unwrap();
-    let header = [&[3, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
+    let header = [&[4, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
     let signed = [b"tetherless/header/0\0", &header[..]].concat();
     invite.community = HeaderId(sha2::Sha256::digest(&signed).into());
     let signature = a.signer().sign(&signed).unwrap();

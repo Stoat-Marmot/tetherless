@@ -54,7 +54,7 @@ impl Community {
         let mut folders = Vec::new();
         let mut owner = open(&mut folders);
         owner.create_community().unwrap();
-        let mut others = [0; 3].map(|_| open(&mut folders));
+        let mut others = [0; 4].map(|_| open(&mut folders));
         let (mut packages, mut invites, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
         for joiner in &mut others {
             let invite = owner.create_invite().unwrap();
@@ -69,12 +69,20 @@ impl Community {
         }
         owner.admit(waiting).unwrap();
         let mut frames = vec![variant(2, &([7u8; 32], &packages[0]))];
-        let [mut member, admin, gone] = others;
+        let [mut member, admin, gone, mut leaves] = others;
         give(&owner, &mut member);
         owner.set_admins(vec![admin.me()]).unwrap();
         owner.send("before").unwrap();
         owner.remove(gone.me()).unwrap();
         owner.send("after").unwrap();
+        // A step that takes out someone who asked for it.
+        give(&owner, &mut leaves);
+        leaves.leave(true).unwrap();
+        for leave in leaves.leaves_missing_from(&Default::default()) {
+            owner.receive(leave).unwrap();
+        }
+        owner.repair().unwrap();
+        assert!(!owner.is_member(leaves.me()));
         // One channel that is there, and one that was deleted.
         let [plans, old] = ["plans", "old"].map(|name| owner.make_channel(name).unwrap());
         owner.rename_channel(plans, "games").unwrap();

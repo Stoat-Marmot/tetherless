@@ -74,6 +74,18 @@ Added on 2026-12-31. The list of text channels is part of the log too, so that e
 
 Steps about channels need version 2 of the header. An app from before that keeps them, and says that an update is needed.
 
+### Leaving
+
+Added on 2027-01-02. Someone who leaves signs a request, which is not part of the log. An admin's app then takes them out with a step that says so, which is not the same as removing them.
+
+- Both take the person out and change the keys. Only someone who could remove them may do either.
+- A removal on any version beats letting the person in on another, so nobody gets around it. Taking out someone who asked for it does not: if another admin let them in again at the same time, they had changed their mind. An admin's app then lets them in once more by itself.
+- If they left again after that, they stay out.
+- It is not made again after a split, as a removal is. The request still counts if they have not come back, so an admin's app acts on it again.
+- An admin who wrongly says that someone asked for it gains nothing, since a removal would have been stronger.
+
+This step needs version 3 of the header. An app from before that keeps it, and says that an update is needed.
+
 ## Attacks considered
 
 | Attack | Result |
