@@ -11,11 +11,12 @@ fn is_waiting(p: &Peer, text: &str) -> bool {
 }
 
 /// Time passes for these people, and their apps clean up each day as they do when they are open. They
-/// stay in touch, so nobody thinks that their clock is wrong.
+/// stay in touch, so nobody thinks that their clock is wrong. That happens if it jumps by more than a
+/// day, and real seconds pass here too.
 fn days_pass(group: &mut [&mut Peer], days: u64) {
-    for _ in 0..days {
+    for _ in 0..2 * days {
         for p in group.iter_mut() {
-            p.engine.clock_offset += DAY;
+            p.engine.clock_offset += DAY / 2;
             p.engine.expire().unwrap();
         }
     }
@@ -105,8 +106,7 @@ fn a_message_that_others_can_still_get_is_not_encrypted_again() {
         a.engine.clock_offset += DAY - MINUTE;
         a.engine.expire().unwrap();
     }
-    a.engine.clock_offset += DAY;
-    a.engine.expire().unwrap();
+    days_pass(&mut [&mut a], 1);
     for _ in 0..3 {
         a.engine.send_waiting().unwrap();
         assert_eq!(copies(&a).len(), 1, "one new copy");

@@ -408,3 +408,4 @@ Fix it, add a test, and add a line here.
 | A second time away hid what was said about the first | Runs twice |
 | The random group test took a channel that was made and deleted on a losing side for one that was lost | Two things at once |
 | The random group test did not expect that deleting a chat is refused while the removal could not be saved | Stops halfway |
+| Tests of waiting messages moved the clock by exactly a day, so they failed if a real second passed as well | Has the wrong time |
