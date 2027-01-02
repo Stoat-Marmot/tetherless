@@ -811,8 +811,14 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
             (current, old, back, engine.stopped().is_some())
         };
         // Kept until it works, since it comes only once in a while.
-        go_back = back.or(go_back);
+        go_back = back.or(go_back).filter(|_| !stopped);
         let now = Instant::now();
+        // The PC that they moved to may go back to an address from before as well.
+        if stopped {
+            for listening in &mut listening {
+                listening.until = listening.until.min(now + OLD_ADDRESS_WAIT);
+            }
+        }
         for (secret, stay) in [
             (old, OLD_ADDRESS_WAIT),
             (Some(current), OLD_ADDRESS_WAIT),

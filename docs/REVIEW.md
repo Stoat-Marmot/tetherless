@@ -461,6 +461,10 @@ Fix it, add a test, and add a line here.
 | A PC that someone had moved away from could go on answering at the address of the new one while the relay was slow (found before it was merged) | Arrives late |
 | Which copy of the app runs was taken from the time in a folder's name, so one from when the clock was ahead counted as the latest (found before it was merged) | Has the wrong time |
 | If Windows refused to uncover the window, nothing noticed (found before it was merged) | Fails quietly |
+| A copy of the app that was still opening had not noted yet that it runs, so a second one let an older program come to the front (found before it was merged) | Two things at once |
+| A PC that someone had moved away from could stay at an address from before a removal for 2 minutes | Arrives late |
+| A test for how soon a message shows compared it with a fixed time, and failed on a busy machine (found before it was merged) | Compared with a fixed time |
+| A damaged profile was said to have another passphrase or Windows account, and nothing said that it may be damaged | Try the window in the real app too |
 | The small window for a new profile had two scrollbars at a scaling of 125%, because the page rounded its height down | Try the window in the real app too |
 | Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
 | Someone whose group had been deleted by its owner could not make or join another | Arrives late |

@@ -345,6 +345,33 @@ async fn two_halves_that_both_moved_find_each_other() {
     assert_eq!(endpoint_id(&secret), alice.address());
 }
 
+/// Carol is away and has not heard of Bob's new address, so his app goes back to the old one now and then.
+/// The PC that he moves to does that too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_was_moved_does_not_stay_at_an_address_from_before() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let [alice, bob, mut carol, dave] = group(&relays).await;
+    let old = dave.knows(&bob)[0].clone();
+    carol.close().await;
+    alice.with(|e| e.remove(dave.me)).unwrap();
+    until("he moved", || bob.address() != old.endpoint).await;
+    let net = Net::start([77; 32], Relays::Test(relays.clone()))
+        .await
+        .unwrap();
+    net.address(None).await;
+    until_silent(&net, &old).await;
+    bob.with(|e| e.clock_offset = HOUR);
+    let started = Instant::now();
+    while !answers(&net, &old).await {
+        assert!(started.elapsed() < Duration::from_secs(40), "never back");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bob.backup");
+    bob.with(|e| e.move_away(&file, "a long passphrase for this test"))
+        .unwrap();
+    until_silent(&net, &old).await;
+}
+
 /// A way to the relay on this port, where each new connection first waits for `slow` seconds.
 async fn slow_relay(port: u16, slow: Arc<AtomicU64>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

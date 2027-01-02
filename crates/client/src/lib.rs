@@ -118,7 +118,8 @@ impl Error {
         matches!(self, Self::Store(tetherless_store::Error::InUse))
     }
 
-    /// True if the passphrase is wrong, or the profile belongs to another Windows account.
+    /// True if the passphrase is wrong, or the profile is damaged or belongs to another Windows account.
+    /// Nothing can tell these apart.
     pub fn is_locked(&self) -> bool {
         matches!(self, Self::Store(tetherless_store::Error::Locked))
     }

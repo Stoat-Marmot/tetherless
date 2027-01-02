@@ -1497,6 +1497,17 @@ fn reveal(app: &AppHandle) -> bool {
     cover(app, false)
 }
 
+/// Tries again until it works. Windows should never refuse to show the window, but nobody could see it
+/// then.
+async fn insist(works: impl Fn() -> bool, every: Duration) {
+    for _ in 0..60 {
+        if works() {
+            return;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 #[cfg(windows)]
 fn cover(app: &AppHandle, is: bool) -> bool {
     match app.get_webview_window("main").map(|w| w.hwnd()) {
@@ -1847,6 +1858,8 @@ fn main() {
         let waits = (!quietly).then_some((again::PATIENCE, again::CLOSES));
         again::open(folder, waits, || {
             let profile = Profile::claim(folder)?;
+            // Before it takes its time to open, since another copy may ask by then.
+            again::runs(folder);
             let needs = profile.needs()?;
             let access = Access::new(profile, Marks::system()?, Relays::Public);
             Ok(match needs {
@@ -1870,9 +1883,6 @@ fn main() {
         _ => None,
     };
     let ours = folder.filter(|_| access.is_some());
-    if let Some(profile) = &ours {
-        again::runs(profile);
-    }
     let notices = Notices::default();
     // So that the window has its colours from the start.
     if let Some(settings) = engine.as_ref().and_then(|e| Settings::of(e).ok()) {
@@ -2005,13 +2015,7 @@ fn main() {
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
                 tokio::time::sleep(DRAWN).await;
-                // Windows should never refuse, but nobody could see the window then.
-                for _ in 0..60 {
-                    if reveal(&handle) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                insist(|| reveal(&handle), Duration::from_secs(1)).await;
             });
             if let Some(engine) = engine {
                 async_runtime::spawn(start(app.handle().clone(), engine));

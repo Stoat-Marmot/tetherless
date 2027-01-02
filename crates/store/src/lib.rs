@@ -42,7 +42,9 @@ pub enum Error {
     Upgrade,
     #[error("the database could not be prepared")]
     Migration,
-    #[error("the passphrase is wrong, or this profile belongs to another Windows account")]
+    #[error(
+        "the passphrase is wrong, or this profile is damaged or belongs to another Windows account"
+    )]
     Locked,
     #[error("this profile needs a passphrase")]
     PassphraseNeeded,

@@ -3168,7 +3168,25 @@ fn a_second_copy_knows_which_one_runs() {
     std::fs::write(at.join("tetherless-runs"), "x").unwrap();
     assert_eq!(again::runs_with(at), None);
     let code: String = include_str!("main.rs").split_whitespace().collect();
-    assert!(code.contains("ifletSome(profile)=&ours{again::runs(profile);}"));
+    // At once, or another copy opened meanwhile would find an older number.
+    let claims = "letprofile=Profile::claim(folder)?;";
+    let (_, then) = code.split_once(claims).unwrap();
+    let (comment, _) = then.split_once("again::runs(folder);").unwrap();
+    assert!(comment.starts_with("//") && !comment.contains(';'));
+}
+
+/// Nobody could see the window if Windows refused once and nothing tried again.
+#[tokio::test]
+async fn it_tries_again_to_show_the_window() {
+    let tries = Cell::new(0);
+    let works = || {
+        tries.set(tries.get() + 1);
+        tries.get() == 3
+    };
+    crate::insist(works, Duration::from_millis(1)).await;
+    assert_eq!(tries.get(), 3, "until it works, and no more");
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    assert!(code.contains("sleep(DRAWN).await;insist(||reveal(&handle),"));
 }
 
 /// Tauri presses Alt if Windows does not let the window come to the front, and its menus press keys for
