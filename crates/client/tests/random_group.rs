@@ -581,7 +581,12 @@ impl World {
         leaves.retain(|_| lose_one_in == 0 || !next(&mut state).is_multiple_of(lose_one_in.into()));
         for item in leaves {
             assert!(self.see(from).may_send(me, &item));
-            self.at(to).receive(item).unwrap();
+            match self.at(to).receive(item) {
+                Ok(_) => {}
+                // The latest step they knew was lost on the way. It is asked for again.
+                Err(Error::OutOfOrder) if lose_one_in > 0 => {}
+                Err(e) => panic!("{e}"),
+            }
         }
         let have = self.see(from).leaves();
         self.at(to).others_have_leaves(&have).unwrap();
@@ -772,16 +777,22 @@ impl World {
                 // Hardly anyone was removed, so take the next one who was.
                 let gone = (0..self.people.len()).map(|n| self.person(p.wrapping_add(n as u8)));
                 let gone = gone.collect::<Vec<_>>().into_iter();
-                let out = |p: &usize| self.see(*p).is_removed() || self.see(*p).has_left();
-                let mut gone = gone.filter(out);
+                let out = |w: &Self, p: usize| w.see(p).is_removed() || w.see(p).has_left();
+                let mut gone = gone.filter(|p| out(self, *p));
                 if let Some(p) = gone.next() {
                     let texts = everything(self.see(p));
-                    match self.see(p).has_left() {
-                        true => self.at(p).delete_kept_chat().unwrap(),
-                        false => self.at(p).delete_group().unwrap(),
-                    }
+                    let result = match self.see(p).has_left() {
+                        true => self.at(p).delete_kept_chat(),
+                        false => self.at(p).delete_group(),
+                    };
                     self.at(p).take_events();
-                    self.note_deleted(p, texts);
+                    match result {
+                        Ok(()) => self.note_deleted(p, texts),
+                        // Their removal could not be saved, and undoing that had failed too. So it
+                        // first finds out that it does not know of one yet, and keeps the chat.
+                        Err(Error::Behind) => assert!(!out(self, p), "it should be deleted"),
+                        Err(e) => panic!("{e}"),
+                    }
                 }
             }
             Action::Leave(p, keep) => {
@@ -2060,4 +2071,43 @@ fn a_channel_that_was_deleted_before_others_heard_of_it_stays_hidden() {
     world.check();
     assert_eq!(world.see(0).messages_in(made).unwrap().len(), 1);
     assert!(world.see(0).deleted_channels().unwrap().is_empty());
+}
+
+/// The step is lost on the way, and only the request to leave, which names it, arrives.
+#[test]
+fn a_request_to_leave_can_come_before_the_step_that_it_names() {
+    for seed in 1..20 {
+        let mut world = World::new();
+        world.act(Action::SetAdmins(vec![1]));
+        world.settle();
+        world.act(Action::Channel(1, 0, Make::New));
+        world.act(Action::Leave(1, false));
+        let trouble = Trouble {
+            lose_one_in: 2,
+            shuffle: false,
+            seed,
+        };
+        world.act(Action::Meet(2, 1, trouble));
+        world.settle();
+        world.check();
+        let id = world.see(1).me();
+        assert!(!world.see(0).is_member(id));
+        assert_eq!(world.see(0).channels().len(), 2);
+    }
+}
+
+/// Nor does a removal that could not be saved count, so the chat must not be deleted because of it.
+#[test]
+fn a_chat_is_not_deleted_for_a_removal_that_could_not_be_saved() {
+    let mut world = World::new();
+    world.act(Action::Meet(1, 2, CALM));
+    world.act(Action::Remove(0, 2));
+    // Too little room for the step, and undoing it fails as well.
+    world.act(Action::NoSpace(2, 0, 3));
+    assert!(world.see(2).is_removed(), "it thinks so until then");
+    world.act(Action::Delete(2));
+    assert!(!world.see(2).is_removed() && world.see(2).community().is_some());
+    world.settle();
+    world.check();
+    assert!(world.see(2).is_removed());
 }
