@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type Channel, type Deleted, deleteChannel, type Home, makeChannel, renameChannel, restoreChannel } from "./api";
+import { type Channel, type Company, type Deleted, deleteChannel, type Home, makeChannel, renameChannel, restoreChannel } from "./api";
 import { Ask } from "./Ask";
+import { Heard } from "./Heard";
 import { Menu } from "./Menu";
 import { NameAsk } from "./Names";
 import { dayAndTime, newBelow } from "./words";
@@ -109,11 +110,12 @@ export function ChannelPopup({ wanted, home, made, went, done }: {
   done: () => void;
 }) {
   const channel = "id" in wanted ? home.channels.find((one) => one.id === wanted.id) : undefined;
+  const { company } = home;
   switch (wanted.what) {
     case "make":
-      return <Name title="Make a channel" yes="Make channel" go={async (name) => made(await makeChannel(name))} done={done} />;
+      return <Name company={company} title="Make a channel" yes="Make channel" go={async (name) => made(await makeChannel(name))} done={done} />;
     case "rename":
-      return channel && <Rename channel={channel} done={done} />;
+      return channel && <Rename company={company} channel={channel} done={done} />;
     case "delete":
       return (
         channel && (
@@ -121,6 +123,7 @@ export function ChannelPopup({ wanted, home, made, went, done }: {
             title={`Delete # ${channel.name}?`}
             yes="Delete channel"
             deletes
+            ready={company !== "nobody"}
             go={() => {
               went(channel.id);
               return deleteChannel(channel.id);
@@ -131,30 +134,32 @@ export function ChannelPopup({ wanted, home, made, went, done }: {
               <li>It disappears for everyone, with all its messages.</li>
               <li>For 7 days, the owner or an admin can bring it back. After that, its messages are gone for good.</li>
             </ul>
+            <Heard company={company} />
           </Ask>
         )
       );
     case "deleted":
-      return <DeletedPopup deleted={home.deleted} done={done} />;
+      return <DeletedPopup company={company} deleted={home.deleted} done={done} />;
   }
 }
 
-function Rename({ channel, done }: { channel: Channel; done: () => void }) {
+function Rename({ channel, company, done }: { channel: Channel; company: Company; done: () => void }) {
   // As it was when they opened this, whatever someone else calls it meanwhile.
   const [{ id, name }] = useState(channel);
-  return <Name title={`Rename # ${name}`} yes="Rename" first={name} go={(name) => renameChannel(id, name)} done={done} />;
+  return <Name company={company} title={`Rename # ${name}`} yes="Rename" first={name} go={(name) => renameChannel(id, name)} done={done} />;
 }
 
-function Name({ first, ...rest }: Omit<Parameters<typeof NameAsk>[0], "children">) {
+function Name({ first, company, ...rest }: Omit<Parameters<typeof NameAsk>[0], "children" | "can"> & { company: Company }) {
   return (
-    <NameAsk first={first} {...rest}>
+    <NameAsk first={first} can={company !== "nobody"} {...rest}>
       {!first && <p>Everyone in the group can read and write in it.</p>}
       <p>Old names stay in the group&rsquo;s permanent record, so do not put anything private in a name.</p>
+      <Heard company={company} />
     </NameAsk>
   );
 }
 
-function DeletedPopup({ deleted, done }: { deleted: Deleted[]; done: () => void }) {
+function DeletedPopup({ deleted, company, done }: { deleted: Deleted[]; company: Company; done: () => void }) {
   const box = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -189,12 +194,13 @@ function DeletedPopup({ deleted, done }: { deleted: Deleted[]; done: () => void 
               </span>
               <span className="role">Until {dayAndTime(until)}</span>
             </span>
-            <button className="plain" disabled={busy} aria-label={`Bring back # ${name}`} onClick={() => void restore(id)}>
+            <button className="plain" disabled={busy || company === "nobody"} aria-label={`Bring back # ${name}`} onClick={() => void restore(id)}>
               Bring back
             </button>
           </li>
         ))}
       </ul>
+      <Heard company={company} />
       <p className="error" role="alert">
         {error}
       </p>

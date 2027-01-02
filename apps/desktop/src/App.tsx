@@ -22,6 +22,7 @@ import {
   setUsing,
 } from "./api";
 import { ALREADY_IN, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
+import { CheckButton, CheckPopup, CodesPopup, others } from "./Check";
 import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
 import { Dunes } from "./Dunes";
 import { front } from "./front";
@@ -139,6 +140,8 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [naming, setNaming] = useState<{ id?: string }>();
   /** They do not want to choose a name now. */
   const [unnamed, setUnnamed] = useState(false);
+  /** Whose safety number they want to see. Without an ID, they still have to pick someone. */
+  const [checking, setChecking] = useState<{ id?: string }>();
   /** The same about channels. */
   const [wanted, setWanted] = useState<Wanted>();
   const [load] = useState(() =>
@@ -271,6 +274,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setMade(undefined);
       setChosen(undefined);
       setNaming(undefined);
+      setChecking(undefined);
       setWanted(undefined);
       setKeeping(true);
     }).catch(() => undefined);
@@ -303,6 +307,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   useEffect(() => {
     if (naming && home && !canName) setNaming(undefined);
   }, [naming, home, canName]);
+  const compared = checking?.id === undefined ? undefined : others(people).find((person) => person.id === checking.id);
+  const canCheck = !!checking && !away && (checking.id === undefined ? others(people).length > 0 : !!compared);
+  useEffect(() => {
+    if (checking && home && !canCheck) setChecking(undefined);
+  }, [checking, home, canCheck]);
   const change = wanted && home && possible(wanted, home) ? wanted : undefined;
   useEffect(() => {
     if (wanted && home && !change) setWanted(undefined);
@@ -366,6 +375,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setMade(undefined);
       setChosen(undefined);
       setNaming(undefined);
+      setChecking(undefined);
       setWanted(undefined);
       const lost = latest.current.lost;
       if (lost) setPicked(lost);
@@ -474,11 +484,14 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         />
       )}
       {keeping && <KeepRunning done={() => setKeeping(false)} />}
-      {about && chosen && (
+      {about && chosen && home && (
         <MemberPopup
           key={`${chosen.id} ${chosen.change}`}
           person={about}
           change={chosen.change}
+          company={home.company}
+          only={!people.some((one) => one.role && !one.you && one.id !== about.id)}
+          say={(note) => setNotes((notes) => [...notes, note].slice(-3))}
           done={() => {
             setChosen(undefined);
             void load(false);
@@ -495,6 +508,25 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             void load(true);
           }}
         />
+      )}
+      {checking && canCheck && (
+        compared ? (
+          <CheckPopup
+            key={compared.id}
+            person={compared}
+            done={() => {
+              setChecking(undefined);
+              void load(false);
+            }}
+          />
+        ) : (
+          <CodesPopup
+            people={people}
+            pick={(id) => setChecking({ id })}
+            // Picking someone closes this one too.
+            done={() => setChecking((now) => (now?.id === undefined ? undefined : now))}
+          />
+        )
       )}
       {change && home && (
         <ChannelPopup
@@ -567,6 +599,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
             <h2 dir="auto"># {channel?.name ?? "general"}</h2>
+            {home?.group === "in" && <CheckButton people={people} open={(id) => setChecking({ id })} />}
             <button className="toggle" aria-pressed={members} onClick={() => setMembers(!members)}>
               Members
             </button>
@@ -693,7 +726,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             <h2>Members, {people.length}</h2>
             <ul>
               {people.map((person) => (
-                <Member key={person.id} person={person} ask={(change) => setChosen({ id: person.id, change })} name={() => setNaming({ id: person.id })} />
+                <Member
+                  key={person.id}
+                  person={person}
+                  ask={(change) => setChosen({ id: person.id, change })}
+                  name={() => setNaming({ id: person.id })}
+                  check={() => setChecking({ id: person.id })}
+                />
               ))}
             </ul>
             {left.length > 0 && (

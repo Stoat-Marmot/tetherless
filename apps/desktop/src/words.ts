@@ -53,6 +53,21 @@ export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_dif
   return line.late ? `${when(line.sent)}, arrived late: ${when(line.arrived)}` : when(line.sent);
 }
 
+/** How many people still have a safety number to compare, as the button above the chat says it. */
+export const toCheck = (count: number) =>
+  count === 0 ? "All codes checked" : count === 1 ? "1 code to check" : `${count} codes to check`;
+
+/** After someone is out or no longer an admin. Whom they let in may be someone else than it seems. */
+export function letIn(name: string, invited: string[], maybe: string[]) {
+  const said = [
+    invited.length > 0 && `${name} had invited ${invited.join(", ")}.`,
+    maybe.length > 0 && `${name} may have let in ${maybe.join(", ")}, but the app cannot tell for certain.`,
+  ].filter(Boolean);
+  if (!said.length) return "";
+  const who = invited.length + maybe.length === 1 ? "who that is" : "who each of them is";
+  return `${said.join(" ")} Make sure that you know ${who}.`;
+}
+
 export const sending = (count: number) => (count === 1 ? "Sending a message…" : `Sending ${count} messages…`);
 
 export const newBelow = (count: number) => (count === 1 ? "1 new message" : `${count} new messages`);
