@@ -504,3 +504,4 @@ Fix it, add a test, and add a line here.
 | The random group test called it needless when a message that nobody had confirmed went to someone new, though nobody it was for was left | Run it many times |
 | The random group test did not expect an app to hear, just before it sends, that the person a message names is not in the group | Run it many times |
 | The random group test did not expect a request to leave to come first when what it names arrives in another order | Run it many times |
+| The app waited for an admin who had asked to leave, and whose app does nothing for the group any more (found before it was merged) | Leave and come back |

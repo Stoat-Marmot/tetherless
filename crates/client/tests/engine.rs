@@ -9576,7 +9576,7 @@ fn a_profile_that_moved_after_a_repair_does_not_say_that_its_keys_are_wrong() {
 
 #[test]
 fn a_copy_that_is_used_again_looks_at_its_keys_first() {
-    let [_a, _b, _c, mut d] = with_one_admin();
+    let [mut a, _b, _c, mut d] = with_one_admin();
     let stranger = Peer::new(5);
     let package = stranger.package(0, 1, 0);
     let file = d.dir.path().join("moved.tetherless");
@@ -9585,15 +9585,47 @@ fn a_copy_that_is_used_again_looks_at_its_keys_first() {
     let mut d = d.restart();
     assert!(!d.engine.has_wrong_keys());
     d.engine.use_this_copy().unwrap();
-    assert!(d.engine.has_wrong_keys());
+    assert!(d.engine.has_wrong_keys() && !d.engine.may_start_over());
+    d.engine.set_address([4; 32], RELAY.into()).unwrap();
+    for _ in 0..3 {
+        later(&mut [&mut a, &mut d], 4000);
+        a.engine.repair().unwrap();
+    }
+    sync(&mut [&mut a, &mut d]);
+    assert!(d.engine.is_current() && !d.engine.has_wrong_keys());
+}
+
+/// The admin's app does nothing for the group any more, and only the owner's could take them out.
+#[test]
+fn an_owner_with_the_wrong_keys_does_not_wait_for_an_admin_who_left() {
+    let [mut a, mut b, ..] = with_wrong_keys();
+    assert!(a.engine.may_start_over() && !a.engine.is_stuck());
+    b.engine.leave(true).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(a.engine.is_leaving(b.id()) && a.engine.is_stuck());
+    a.engine.delete_group().unwrap();
+    a.engine.create_community().unwrap();
+}
+
+/// They may have lost their PC, and the app cannot know.
+#[test]
+fn an_owner_with_the_wrong_keys_may_give_up_waiting_but_not_once_they_are_repaired() {
+    let [mut a, ..] = with_wrong_keys();
+    a.engine.delete_group().unwrap();
+    a.engine.create_community().unwrap();
+    assert!(a.engine.is_current());
+
+    let [mut a, mut b, ..] = with_wrong_keys();
+    sync(&mut [&mut a, &mut b]);
+    b.engine.repair().unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert!(!a.engine.may_start_over());
+    assert!(matches!(a.engine.delete_group(), Err(Error::Behind)));
 }
 
 /// Without this there would be no way out at all.
 #[test]
 fn an_owner_with_the_wrong_keys_can_start_over_if_nobody_can_help() {
-    let [mut stays, ..] = with_wrong_keys();
-    assert!(!stays.engine.is_stuck());
-    assert!(matches!(stays.engine.delete_group(), Err(Error::Behind)));
     for friend in [false, true] {
         let [mut a, mut b] = [1, 2].map(Peer::new);
         let stranger = Peer::new(5);

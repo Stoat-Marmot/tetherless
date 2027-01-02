@@ -107,6 +107,9 @@ export type Home = {
   parting: Parting | null;
   /** They are the only one in the group, so they can delete it. */
   is_alone: boolean;
+  /** They own the group, but this PC has the wrong keys for it, so they can delete it too. */
+  may_start_over: boolean;
+  /** Then nobody can give it the right ones either. */
   is_stuck: boolean;
   /** Null until the settings are known. */
   look: Look | null;

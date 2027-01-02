@@ -1908,7 +1908,7 @@ impl Engine {
     /// that. Everyone checks each change, so the others have the right ones, and nobody can read what
     /// we send. So we only read until an admin's app adds us back with fresh keys, like an old copy.
     pub fn has_wrong_keys(&self) -> bool {
-        self.is_old_copy() && self.wrong_keys
+        self.is_old_copy() && self.wrong_keys && self.stopped().is_none()
     }
 
     /// Call before `settle`, which then asks for them. Returns whether it has just found that they are
@@ -5118,13 +5118,19 @@ impl Engine {
         self.has_wrong_keys() && self.nobody_could_add_us_back()
     }
 
+    /// Whether we are the owner and have the wrong keys. An admin's app may still help, but perhaps none
+    /// will ever be there again. The app cannot know, and the owner cannot leave.
+    pub fn may_start_over(&self) -> bool {
+        self.has_wrong_keys() && self.my_rank() == Rank::OWNER
+    }
+
     /// Deletes everything from a group that we were removed from or left, that only we are in, or that
-    /// we can never use again: its messages, members and keys. We stay the same person, so we can be invited back, and are free to
+    /// we may never be able to use again: its messages, members and keys. We stay the same person, so we can be invited back, and are free to
     /// join or make another group.
     pub fn delete_group(&mut self) -> Result<(), Error> {
         self.together(|engine| {
             // They may have been let back in while they were asked.
-            let may_go = engine.is_alone() || engine.is_stuck();
+            let may_go = engine.is_alone() || engine.may_start_over();
             if !engine.is_removed() && !engine.has_left() && !may_go {
                 return Err(Error::Behind);
             }
@@ -5147,8 +5153,9 @@ impl Engine {
             Ok(tx.commit()?)
         })?;
         if self.has_wrong_keys() {
-            (self.old_copy, self.wrong_keys) = (None, false);
+            self.old_copy = None;
         }
+        self.wrong_keys = false;
         (self.log, self.group, self.position) = (None, None, None);
         (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();

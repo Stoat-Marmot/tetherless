@@ -105,7 +105,9 @@ pub struct Home {
     pub parting: Option<Parting>,
     /// They are the only one in the group, so they can delete it.
     pub is_alone: bool,
-    /// They own the group, but can never use it again, so they can delete it too.
+    /// They own the group, but have the wrong keys for it, so they can delete it too.
+    pub may_start_over: bool,
+    /// Then nobody can give them the right ones either.
     pub is_stuck: bool,
     /// How the window looks. Nothing until the settings could be read.
     pub look: Option<Look>,
@@ -600,8 +602,15 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             Some(
                 "Because of a fault in Tetherless, this PC does not have the right keys for your \
                  group. You can read, but not send. Only an admin's app could give you new keys, and \
-                 your group has none, so you need to make a new group. First delete this one at the \
-                 end of Settings. Please report this.",
+                 your group has no admin who is staying, so you need to make a new group. First \
+                 delete this one at the end of Settings. Please report this.",
+            )
+        } else if e.may_start_over() {
+            Some(
+                "Because of a fault in Tetherless, this PC does not have the right keys for your \
+                 group. You can read, but not send until the app of an admin who is online gives you \
+                 new ones. That happens by itself. If no admin will ever be online again, you can \
+                 delete this group at the end of Settings and make a new one. Please report this.",
             )
         } else if e.has_wrong_keys() {
             Some(
@@ -856,6 +865,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 by_owner: e.my_rank() != Rank::NONE,
             }),
             is_alone: e.is_alone(),
+            may_start_over: e.may_start_over(),
             is_stuck: e.is_stuck(),
             look: None,
         })

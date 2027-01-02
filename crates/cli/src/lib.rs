@@ -34,7 +34,7 @@ const HEARD_NOBODY: &str = "Nobody in the community has answered for over a week
 const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
 
 const WRONG_KEYS: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send until the app of an admin who is online gives you new keys. That happens by itself.";
-const STUCK: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send. Only an admin's app could give you new keys, and your group has no admin. The desktop app can delete this group, so that you can make a new one.";
+const STUCK: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send. Only an admin's app could give you new keys, and your group has no admin who is staying. The desktop app can delete this group, so that you can make a new one.";
 
 /// Runs until `/quit` or the input ends.
 pub async fn run(

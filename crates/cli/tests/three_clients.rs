@@ -524,3 +524,29 @@ async fn ten_people_join_at_once() {
         person.see("welcome everyone").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_keys_are_explained_once_at_every_start() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&relays).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    a.stop().await;
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let wrong = "INSERT INTO meta SELECT 'old_copy', value FROM meta WHERE name = 'encrypted';
+                 INSERT INTO meta VALUES ('wrong_keys', x'01')";
+    db.execute_batch(wrong).unwrap();
+    drop(db);
+    for _ in 0..2 {
+        a.open().await;
+        a.type_in("/help").await;
+        let mut said = 0;
+        let screen = &mut a.running.as_mut().unwrap().screen;
+        while let Ok(Ok(Some(line))) = timeout(Duration::from_secs(2), screen.next_line()).await {
+            said += usize::from(line.contains("keys do not match the member list"));
+            assert!(!line.contains("older copy"));
+        }
+        assert_eq!(said, 1);
+        a.stop().await;
+    }
+}

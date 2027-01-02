@@ -277,6 +277,8 @@ impl Engine {
         tx.commit()?;
         (self.old_copy, self.wrong_keys) = (Some(marked), false);
         self.copy = Copy::read(&self.db)?;
+        // It may not have been counted outside the profile, and nobody waits for it from here.
+        self.outbox.clear();
         Ok(())
     }
 
@@ -364,7 +366,8 @@ impl Engine {
 
     /// Only someone else can add us back. An owner without an admin would be stuck.
     pub fn nobody_could_add_us_back(&self) -> bool {
-        let alone = |r: &tetherless_core::Roster| r.admins().is_empty();
+        // The app of someone who left does nothing for the group any more.
+        let alone = |r: &tetherless_core::Roster| r.admins().iter().all(|a| self.is_leaving(*a));
         self.my_rank() == Rank::OWNER && self.roster().is_some_and(alone)
     }
 
