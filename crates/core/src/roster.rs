@@ -152,9 +152,9 @@ impl Roster {
             if change.member().is_some_and(|id| !named.insert(id)) {
                 return Err(Denied::Conflict);
             }
-            if let Change::Remove(id) = change
-                && next.members.contains(id)
-                && !may_remove(&next, rank, *id)
+            if let Some(id) = change.taken_out()
+                && next.members.contains(&id)
+                && !may_remove(&next, rank, id)
             {
                 return Err(Denied::NotRemovable);
             }
@@ -171,7 +171,7 @@ impl Roster {
                 ensure(self.members.insert(*id), Denied::Conflict)?;
                 ensure(self.members.len() <= MAX_MEMBERS, Denied::Full)
             }
-            Change::Remove(id) => {
+            Change::Remove(id) | Change::Depart(id) => {
                 ensure(self.members.remove(id), Denied::Conflict)?;
                 self.admins.retain(|a| a != id);
                 Ok(())

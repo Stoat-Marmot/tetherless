@@ -20,7 +20,7 @@ pub const MAX_CHANGES: usize = 256;
 ///
 /// Every version starts with the version, parent and author, and ends with the commit. Apps that do
 /// not know the version rely on that. See `Later`.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MEMBER_DOMAIN: &[u8] = b"tetherless/member-id/0\0";
 const HEADER_DOMAIN: &[u8] = b"tetherless/header/0\0";
 const REQUEST_DOMAIN: &[u8] = b"tetherless/rejoin/1\0";
@@ -80,14 +80,25 @@ pub enum Change {
     SetChannel(Channel),
     /// Its messages stay on each device for a while, so `SetChannel` can bring it back. Needs version 2.
     DeleteChannel(ChannelId),
+    /// Takes out someone who asked for it. If another version let them in again at the same time, they
+    /// changed their mind, and that counts. A `Remove` beats it instead. Needs version 3.
+    Depart(MemberId),
 }
 
 impl Change {
     /// Whose group keys this changes.
     pub fn member(&self) -> Option<MemberId> {
         match self {
-            Self::Add(id) | Self::Remove(id) => Some(*id),
+            Self::Add(id) | Self::Remove(id) | Self::Depart(id) => Some(*id),
             _ => self.added_back(),
+        }
+    }
+
+    /// Who is out of the group after this, whether they asked for it or not.
+    pub fn taken_out(&self) -> Option<MemberId> {
+        match self {
+            Self::Remove(id) | Self::Depart(id) => Some(*id),
+            _ => None,
         }
     }
 
@@ -119,6 +130,7 @@ impl Change {
 
     fn version(&self) -> u8 {
         match self {
+            Self::Depart(_) => 3,
             Self::SetChannel(_) | Self::DeleteChannel(_) => 2,
             Self::AddBack(_) => 1,
             _ => 0,

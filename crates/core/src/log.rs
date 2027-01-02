@@ -182,10 +182,11 @@ impl Log {
     ///
     /// Those are any that were added while they belonged, including their own removal, but
     /// nothing after it. If their version lost, they also see as far as the header that beat it,
-    /// or they would never know.
-    pub fn visible_to(&self, peer: MemberId) -> BTreeSet<HeaderId> {
-        // Someone added on a losing version needs the winning one before they can ask to be kept.
-        if self.carry_over().add.contains(&peer) {
+    /// or they would never know. `will_be_back` is whether they were added on a losing version, and
+    /// still want to be in the group.
+    pub fn visible_to(&self, peer: MemberId, will_be_back: bool) -> BTreeSet<HeaderId> {
+        // They need the winning version before they can ask to be kept.
+        if will_be_back {
             return self.nodes.keys().copied().collect();
         }
         let belongs = |id: &HeaderId| self.nodes[id].roster.members().contains(&peer);
@@ -878,20 +879,24 @@ impl Log {
         let winning: BTreeSet<_> = path.iter().copied().collect();
         let roster = &self.nodes[path.last().unwrap_or(&self.first)].roster;
         let mut out = CarryOver::default();
-        // A removal in any version beats an addition in another. They can be invited again.
+        // A removal in any version beats an addition in another. They can be invited again. But not
+        // one that they asked for: then they have changed their mind.
         let mut gone = BTreeSet::new();
         // Removals the winning version has made since. Anyone back after that was invited
         // again, and anyone still gone should stay gone.
         let mut settled = BTreeSet::new();
+        let mut departed = BTreeSet::new();
         // Whom the owner has made or kept an admin since. If they take that away later, an admin's
         // old removal must not come back.
         let mut kept = BTreeSet::new();
         let mut lost: BTreeMap<ChannelId, (Rank, &Change)> = BTreeMap::new();
         let note = |id: &HeaderId,
                     settled: &mut BTreeSet<_>,
+                    departed: &mut BTreeSet<_>,
                     kept: &mut BTreeSet<_>,
                     decided: &mut BTreeSet<_>| {
             settled.extend(removals(&self.nodes[id]));
+            departed.extend(departures(&self.nodes[id]));
             decided.extend(
                 self.nodes[id]
                     .signed
@@ -913,13 +918,14 @@ impl Log {
         for id in path.iter().rev() {
             let children = &self.nodes[id].children;
             if children.len() < 2 {
-                note(id, &mut settled, &mut kept, &mut decided);
+                note(id, &mut settled, &mut departed, &mut kept, &mut decided);
                 continue;
             }
             let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
             let mut counts = false;
             for child in children.iter().filter(|c| !winning.contains(c)) {
-                for (_, node) in self.subtree(*child) {
+                let back_out = self.left_again(*child, &winning, roster);
+                for (at, node) in self.subtree(*child) {
                     let rank = roster.rank(node.signed.header.author);
                     if rank == Rank::NONE {
                         continue;
@@ -928,10 +934,13 @@ impl Log {
                     removed.extend(removals(node).filter(|m| {
                         roster.may_remove(rank, *m) && (rank == Rank::OWNER || !kept.contains(m))
                     }));
-                    added.extend(node.signed.header.changes.iter().filter_map(|c| match c {
+                    let all = node.signed.header.changes.iter().filter_map(|c| match c {
                         Change::Add(m) => Some(*m),
+                        // They were still in the group there, and had asked for new keys.
+                        Change::AddBack(request) => Some(request.member()),
                         _ => None,
-                    }));
+                    });
+                    added.extend(all.filter(|m| !back_out.contains(&(at, *m))));
                 }
                 for (rank, change) in self.channel_changes(*child, roster) {
                     let channel = change.channel().filter(|c| !decided.contains(c));
@@ -949,7 +958,7 @@ impl Log {
             }
             // Some devices lack steps by people without authority, so those must change nothing.
             if !counts {
-                note(id, &mut settled, &mut kept, &mut decided);
+                note(id, &mut settled, &mut departed, &mut kept, &mut decided);
                 continue;
             }
             let absent = |m: &MemberId| !roster.members().contains(m);
@@ -958,9 +967,9 @@ impl Log {
             out.remove.extend(
                 removed
                     .into_iter()
-                    .filter(|m| !absent(m) && !settled.contains(m)),
+                    .filter(|m| !absent(m) && !settled.contains(m) && !departed.contains(m)),
             );
-            note(id, &mut settled, &mut kept, &mut decided);
+            note(id, &mut settled, &mut departed, &mut kept, &mut decided);
         }
         out.add.retain(|m| !gone.contains(m));
         let mut room = MAX_CHANNELS - roster.channels().len();
@@ -981,6 +990,26 @@ impl Log {
             })
             .cloned()
             .collect();
+        out
+    }
+
+    /// Which of the steps from here on let someone in who left again later on the same version.
+    fn left_again(
+        &self,
+        root: HeaderId,
+        winning: &BTreeSet<HeaderId>,
+        roster: &Roster,
+    ) -> BTreeSet<(HeaderId, MemberId)> {
+        let mut out = BTreeSet::new();
+        for (id, node) in self.subtree(root) {
+            if roster.rank(node.signed.header.author) == Rank::NONE {
+                continue;
+            }
+            for member in departures(node) {
+                let before = self.ancestors(id).take_while(|at| !winning.contains(at));
+                out.extend(before.map(|at| (at, member)));
+            }
+        }
         out
     }
 
@@ -1064,6 +1093,14 @@ pub fn takes_power_from(who: MemberId, changes: &[Change]) -> bool {
     })
 }
 
+fn departures(node: &Node) -> impl Iterator<Item = MemberId> {
+    node.signed.header.changes.iter().filter_map(|c| match c {
+        Change::Depart(m) => Some(*m),
+        _ => None,
+    })
+}
+
+/// Without those who asked for it.
 fn removals(node: &Node) -> impl Iterator<Item = MemberId> {
     node.signed.header.changes.iter().filter_map(|c| match c {
         Change::Remove(m) => Some(*m),

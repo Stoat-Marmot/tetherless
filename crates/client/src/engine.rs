@@ -1962,7 +1962,7 @@ impl Engine {
         }
         let members = log.roster().members().clone();
         // We also connect to those who are only out because of a split, and will be back.
-        let back = log.carry_over().add.clone();
+        let back = self.will_be_back();
         let mut welcome = members.clone();
         welcome.extend(&back);
         let secret = self.endpoint_secret()?;
@@ -2230,7 +2230,7 @@ impl Engine {
             return Ok(Vec::new());
         }
         let mut members = log.roster().members().clone();
-        members.extend(&log.carry_over().add);
+        members.extend(self.will_be_back());
         members.remove(&self.me());
         let all = members.into_iter().map(|member| self.addresses_of(member));
         let mut all = all.collect::<Result<Vec<_>, _>>()?;
@@ -3133,11 +3133,11 @@ impl Engine {
         }
         forget_old_keys(&tx, group, trusted)?;
         save_position(&tx, id, group)?;
-        if changes.iter().any(|c| matches!(c, Change::Remove(_))) {
+        if changes.iter().any(|c| c.taken_out().is_some()) {
             cancel_invites(&tx, now)?;
         }
         for change in &changes {
-            if let Change::Remove(who) = change {
+            if let Some(who) = change.taken_out() {
                 tx.execute(
                     "INSERT OR REPLACE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
                     params![who.0, date as i64, (now + FIRST_KNOCK) as i64],
@@ -3338,8 +3338,7 @@ impl Engine {
     /// An admin's app adds us back by itself, and a new invite would not work.
     pub fn will_be_added_back(&self) -> bool {
         let me = self.me();
-        let waits = |log: &Log| log.carry_over().add.contains(&me);
-        !self.is_member(me) && self.log.as_ref().is_some_and(waits)
+        !self.is_member(me) && self.will_be_back().contains(&me)
     }
 
     /// Trying again only helps if we are still in the group, or an admin's app will add us back.
@@ -4196,11 +4195,10 @@ impl Engine {
 
     /// Whether we take messages from a peer. Stops removed members filling our disk.
     pub fn may_post(&self, peer: MemberId) -> bool {
-        let lost = |l: &Log| l.carry_over().add.contains(&peer);
         if self.has_left() || self.is_leaving(peer) && !self.comes_back(peer) {
             return false;
         }
-        self.is_member(peer) || self.log.as_ref().is_some_and(lost)
+        self.is_member(peer) || self.will_be_back().contains(&peer) || self.changed_their_mind(peer)
     }
 
     /// Whether a peer may receive an item. For anyone who is not a member now, see
@@ -4229,7 +4227,7 @@ impl Engine {
         }
         let theirs = visible.1.entry(peer);
         theirs
-            .or_insert_with(|| log.visible_to(peer))
+            .or_insert_with(|| log.visible_to(peer, self.will_be_back().contains(&peer)))
             .contains(&step)
     }
 
@@ -4749,7 +4747,7 @@ impl Engine {
 
     /// Whether we are the owner, and the only one in the group. Then nobody loses anything if it goes.
     pub fn is_alone(&self) -> bool {
-        let alone = |l: &Log| l.roster().members().len() == 1 && l.carry_over().add.is_empty();
+        let alone = |l: &Log| l.roster().members().len() == 1 && self.will_be_back().is_empty();
         self.is_current() && self.my_rank() == Rank::OWNER && self.log.as_ref().is_some_and(alone)
     }
 
@@ -4862,10 +4860,7 @@ impl Engine {
             // Someone who is no longer an admin has invites that cannot work.
             let cancels = joins
                 || roster.rank(me) == Rank::NONE
-                || header
-                    .changes
-                    .iter()
-                    .any(|c| matches!(c, Change::Remove(_)));
+                || header.changes.iter().any(|c| c.taken_out().is_some());
             let back = brings_back(log, &header);
             let was_member = self.is_in_group();
             let listed = |id| matches!(log.roster_at(id), Some(r) if r.members().contains(&me));
@@ -5577,7 +5572,7 @@ impl Engine {
         if self.is_current() || self.next_move()?.is_some() || !could_have {
             return Ok(false);
         }
-        Ok(self.is_member(self.me()) || log.carry_over().add.contains(&self.me()))
+        Ok(self.is_member(self.me()) || self.will_be_added_back())
     }
 
     fn ask_to_rejoin(&mut self) -> Result<(), Error> {
@@ -5613,7 +5608,10 @@ impl Engine {
         };
         let member = request.member();
         let answered = path[index + 1..].iter().any(|id| log.adds(*id, member));
-        !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
+        !answered
+            && (self.is_member(member)
+                || self.will_be_back().contains(&member)
+                || self.changed_their_mind(member))
     }
 
     /// One of them may have used a copy of our keys, which then no longer work for us.

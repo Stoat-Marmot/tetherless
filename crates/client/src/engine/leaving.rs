@@ -96,6 +96,21 @@ fn counts(log: &Log, signed: &SignedLeave) -> bool {
         })
 }
 
+/// The same for someone who is out already, but was let in or added back on a version that lost. They
+/// may have left before they heard of that, or it was for what they had asked before they left.
+fn is_over(log: &Log, signed: &SignedLeave) -> bool {
+    let (member, leave) = (signed.member(), &signed.leave);
+    let since = log.iter().filter(|(id, step, _)| {
+        !leave.added.contains(id) && log.roster().rank(step.header.author) != Rank::NONE
+    });
+    let mut changes = since.flat_map(|(_, step, _)| &step.header.changes);
+    log.community() == leave.community
+        && !changes.any(|change| match change {
+            Change::AddBack(r) => r.member() == member && Some(r.keys) != leave.request,
+            _ => change.added() == Some(member),
+        })
+}
+
 impl Engine {
     /// Whether we left the group, and what is left of it here.
     pub fn parting(&self) -> Result<Option<Parting>, Error> {
@@ -250,6 +265,29 @@ impl Engine {
         used.is_some_and(|at| at.elapsed() < JOINING)
     }
 
+    /// Whether someone with more say took them out because they had left, just as they used an invite
+    /// from us. Then we let them in with the keys that they asked with.
+    pub(super) fn changed_their_mind(&self, member: MemberId) -> bool {
+        let Some(log) = &self.log else { return false };
+        let mut path = log.winning_path().iter().rev();
+        let about = |id: &HeaderId| {
+            let changes = log.get(*id)?.header.changes.iter();
+            changes.rev().find(|c| c.member() == Some(member)).cloned()
+        };
+        self.comes_back(member) && matches!(path.find_map(about), Some(Change::Depart(_)))
+    }
+
+    /// Whom we let in on a version of the log that lost, and who still want to be in the group. An
+    /// admin's app adds them again by itself.
+    pub(super) fn will_be_back(&self) -> BTreeSet<MemberId> {
+        let Some(log) = &self.log else {
+            return BTreeSet::new();
+        };
+        let all = log.carry_over().add.iter().copied();
+        all.filter(|id| !self.leaving.all.get(id).is_some_and(|l| is_over(log, l)))
+            .collect()
+    }
+
     /// We are in the group again. What was left out of our lists meanwhile is compared again.
     pub(super) fn is_back(&mut self) {
         if self.has_left() || self.leaving.coming_back {
@@ -283,7 +321,7 @@ impl Engine {
                 && roster.may_remove(rank, **id)
                 && !stays(id)
         });
-        all.map(|id| Change::Remove(*id)).collect()
+        all.map(|id| Change::Depart(*id)).collect()
     }
 
     pub(super) fn receive_leave(&mut self, signed: SignedLeave) -> Result<(), Error> {

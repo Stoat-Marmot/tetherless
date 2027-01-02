@@ -1935,6 +1935,74 @@ fn someone_can_come_back_before_anyone_took_them_out() {
     }
 }
 
+/// One admin has only heard that Dave leaves, and takes him out while another lets him come back. He
+/// stays, whoever is more senior and whatever arrives first.
+#[test]
+fn someone_who_came_back_is_not_taken_out_by_another_admin() {
+    for senior_takes_them_out in [true, false] {
+        for hears_first in [true, false] {
+            let [mut a, mut b, mut c, mut d] = four();
+            d.engine.leave(true).unwrap();
+            let (taker, inviter) = match senior_takes_them_out {
+                true => (&mut b, &mut c),
+                false => (&mut c, &mut b),
+            };
+            taker.engine.receive(leave_of(&d)).unwrap();
+            taker.engine.repair().unwrap();
+            assert!(!taker.engine.is_member(d.id()));
+            let invite = inviter.engine.create_invite().unwrap();
+            d.engine.start_join(&invite).unwrap();
+            d.engine.come_back().unwrap();
+            inviter.engine.expect_back(d.id());
+            for item in d.engine.rejoin_requests() {
+                inviter.engine.receive(item).unwrap();
+            }
+            if hears_first {
+                give_steps(taker, inviter);
+                assert!(!inviter.engine.is_member(d.id()));
+            }
+            inviter.engine.repair().unwrap();
+            assert!(inviter.engine.is_member(d.id()));
+            give(inviter, &mut d);
+            assert!(d.engine.is_current() && !d.engine.has_left());
+            settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert_together(&[&a, &b, &c, &d]);
+            assert!(a.engine.is_member(d.id()) && !a.engine.is_leaving(d.id()));
+            d.say("back");
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert_eq!(a.texts(), ["back"]);
+            // It counted once. The next time they leave, they are out.
+            d.engine.leave(false).unwrap();
+            settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert!(!a.engine.is_member(d.id()) && d.engine.parting().unwrap().unwrap().done);
+        }
+    }
+}
+
+/// An admin who removes them means it, also if they had left and are coming back.
+#[test]
+fn coming_back_does_not_undo_a_removal() {
+    for hears_first in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        d.engine.leave(true).unwrap();
+        b.engine.remove(d.id()).unwrap();
+        let invite = c.engine.create_invite().unwrap();
+        d.engine.start_join(&invite).unwrap();
+        d.engine.come_back().unwrap();
+        c.engine.expect_back(d.id());
+        for item in d.engine.rejoin_requests() {
+            c.engine.receive(item).unwrap();
+        }
+        if hears_first {
+            give_steps(&b, &mut c);
+        }
+        let _ = c.engine.repair();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!([&a, &b, &c].iter().all(|p| !p.engine.is_member(d.id())));
+        assert!(d.engine.is_removed());
+    }
+}
+
 /// A group that only its owner was ever in, or is in now, was made by mistake or is over.
 #[test]
 fn an_owner_can_delete_a_group_that_only_they_are_in() {
@@ -5173,7 +5241,7 @@ fn step_from_a_newer_app(by: &Peer, parent: HeaderId, payload: &[u8]) -> (Header
     let known = Header::child(parent, by.id(), vec![], Payload::hash(payload));
     let known = postcard::to_allocvec(&known).unwrap();
     let header = [
-        &[3],
+        &[4],
         &known[1..known.len() - 33],
         &[1, 99, 5],
         &known[known.len() - 32..],

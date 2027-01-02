@@ -199,6 +199,66 @@ fn removal_on_the_losing_side_is_carried_over_once() {
     assert_eq!(*w.log.carry_over(), Default::default());
 }
 
+/// Someone left, and came back before everyone knew. One admin takes them out while another gives them
+/// new keys, and it must not matter who is more senior.
+#[test]
+fn whoever_changed_their_mind_stays() {
+    for (by, other) in [(1, 2), (2, 1)] {
+        let (mut w, base) = World::new();
+        let gone = w.by(by, base, vec![Change::Depart(id(5))]).unwrap();
+        let back = w.by(other, base, vec![add_back(5, base)]).unwrap();
+        w.assert_order_does_not_matter();
+        assert_eq!(w.log.tip(), if by == 1 { gone } else { back });
+        let todo = w.log.carry_over().clone();
+        assert!(todo.remove.is_empty());
+        if by == 1 {
+            assert_eq!(todo.add, [id(5)].into());
+            let again = w.by(1, gone, vec![Change::Add(id(5))]).unwrap();
+            assert_eq!(*w.log.carry_over(), Default::default());
+            // Another time, nobody undoes it.
+            w.by(1, again, vec![Change::Depart(id(5))]).unwrap();
+            assert_eq!(w.log.carry_over().add, [id(5)].into());
+        } else {
+            assert!(todo.add.is_empty() && w.log.roster().members().contains(&id(5)));
+        }
+    }
+}
+
+/// Removing someone is not the same, even if they had asked to leave as well.
+#[test]
+fn someone_who_was_removed_does_not_stay() {
+    for (by, other) in [(1, 2), (2, 1)] {
+        let (mut w, base) = World::new();
+        w.by(by, base, vec![Change::Remove(id(5))]).unwrap();
+        w.by(other, base, vec![add_back(5, base)]).unwrap();
+        w.assert_order_does_not_matter();
+        let todo = w.log.carry_over();
+        assert!(todo.add.is_empty());
+        assert_eq!(todo.remove.contains(&id(5)), other == 1);
+    }
+}
+
+/// On the version that lost, they came back and left again.
+#[test]
+fn someone_who_left_again_stays_out() {
+    let (mut w, base) = World::new();
+    w.by(1, base, vec![Change::Depart(id(5))]).unwrap();
+    let back = w.by(2, base, vec![add_back(5, base)]).unwrap();
+    assert_eq!(w.log.carry_over().add, [id(5)].into());
+    w.by(2, back, vec![Change::Depart(id(5))]).unwrap();
+    assert_eq!(*w.log.carry_over(), Default::default());
+    w.assert_order_does_not_matter();
+}
+
+#[test]
+fn only_who_may_remove_someone_takes_them_out_when_they_leave() {
+    let (mut w, base) = World::new();
+    for (by, who) in [(1, 2), (1, OWNER), (3, 4), (2, 1)] {
+        assert!(w.by(by, base, vec![Change::Depart(id(who))]).is_err());
+    }
+    w.by(OWNER, base, vec![Change::Depart(id(1))]).unwrap();
+}
+
 /// Signs steps on every old header the attacker once had power over, and tries many hashes.
 fn attack_everywhere(w: &mut World, attacker: u8, changes: &[Vec<Change>]) {
     let start = w.log.community();
@@ -381,7 +441,7 @@ fn steps_from_a_newer_version_or_with_too_many_changes_are_refused() {
 
     let mut encoded = sign(1, Header::child(base, id(1), vec![], [9; 32])).encode();
     assert_eq!(encoded[1], 0, "the version comes after the length");
-    encoded[1] = 3;
+    encoded[1] = 4;
     assert_eq!(SignedHeader::decode(&encoded), None);
     assert!(matches!(Step::read(&encoded), Some(Step::Later(_))));
 }
@@ -607,12 +667,17 @@ fn someone_added_back_before_requests_were_kept_is_only_accepted_from_our_own_pr
 
 /// An app from before must be able to tell that it cannot follow this step, and only this one.
 #[test]
-fn only_a_step_that_adds_someone_back_needs_the_newer_version() {
+fn only_a_step_with_a_newer_change_needs_the_newer_version() {
     let (mut w, base) = World::new();
     let plain = Header::child(base, id(1), vec![Change::Add(id(9))], [1; 32]);
     let adds_back = Header::child(base, id(1), vec![add_back(3, base)], [1; 32]);
     for (header, newer) in [(plain.clone(), false), (adds_back, true)] {
         let seen = Step::read_as(&sign(1, header).encode(), 0).unwrap();
+        assert_eq!(matches!(seen, Step::Later(_)), newer);
+    }
+    let departs = Header::child(base, id(1), vec![Change::Depart(id(3))], [1; 32]);
+    for (newest, newer) in [(2, true), (3, false)] {
+        let seen = Step::read_as(&sign(1, departs.clone()).encode(), newest).unwrap();
         assert_eq!(matches!(seen, Step::Later(_)), newer);
     }
     // One step must not have two names.
@@ -628,6 +693,7 @@ fn change() -> impl Strategy<Value = Change> {
     prop_oneof![
         3 => who.clone().prop_map(Change::Add),
         4 => who.clone().prop_map(Change::Remove),
+        3 => who.clone().prop_map(Change::Depart),
         // The step it names is filled in later.
         2 => (1u8..7).prop_map(|n| add_back(n, HeaderId([0; 32]))),
         2 => prop::collection::vec(who, 0..4).prop_map(Change::SetAdmins),
@@ -675,7 +741,13 @@ proptest! {
             let before = w.log.roster_at(parent).unwrap();
             // It might have come from a newer version.
             let newer = header.changes.iter().any(|c| {
-                matches!(c, Change::AddBack(_) | Change::SetChannel(_) | Change::DeleteChannel(_))
+                matches!(
+                    c,
+                    Change::AddBack(_)
+                        | Change::SetChannel(_)
+                        | Change::DeleteChannel(_)
+                        | Change::Depart(_)
+                )
             });
             let unasked = w.log.check_requests(parent, &header.changes, &Fake).is_err();
             // Or it was allowed in an older one.
@@ -759,7 +831,7 @@ proptest! {
 
 /// A step with a kind of change that we have never heard of. The rest is as the format promises.
 fn from_a_newer_version(n: u8, parent: HeaderId, salt: u8) -> Later {
-    let mut header = vec![3];
+    let mut header = vec![4];
     header.extend(postcard::to_allocvec(&(Some(parent), id(n))).unwrap());
     header.extend([1, 200, 7, 7, 7]);
     header.extend([salt; 32]);
@@ -965,7 +1037,7 @@ fn a_step_from_a_newer_version_on_the_losing_side_may_still_lose() {
 fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     let (mut w, base) = World::new();
     // From here on it is as if we had been updated.
-    let mut header = vec![3];
+    let mut header = vec![4];
     header.extend(postcard::to_allocvec(&(Some(base), id(1))).unwrap());
     header.extend([1, 200, 7, 7, 7]);
     header.extend([5; 32]);
@@ -973,7 +1045,7 @@ fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     let sealed = (header, key(1), [key(1), signed].concat());
     let bytes = postcard::to_allocvec(&sealed).unwrap();
     assert!(matches!(Step::read(&bytes), Some(Step::Later(_))));
-    let Some(Step::Wrong(junk)) = Step::read_as(&bytes, 3) else {
+    let Some(Step::Wrong(junk)) = Step::read_as(&bytes, 4) else {
         panic!("not wrong");
     };
     assert_eq!(w.log.refuse(&junk, &Fake), InsertError::Ignored);
@@ -985,7 +1057,7 @@ fn wrong_steps_that_an_older_app_kept_are_ignored_for_good() {
     // Readable, but not allowed.
     let theft = Header::child(base, id(1), vec![Change::Remove(id(OWNER))], [6; 32]);
     let theft = sign(1, theft.newer());
-    let known = Step::read_as(&theft.encode(), 3);
+    let known = Step::read_as(&theft.encode(), 4);
     assert_eq!(known, Some(Step::Known(theft.clone())));
     assert_eq!(w.log.insert(theft, &Fake), Err(InsertError::Ignored));
     assert_eq!(w.log.tip(), base);
