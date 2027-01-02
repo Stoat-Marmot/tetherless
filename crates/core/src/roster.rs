@@ -1,10 +1,13 @@
 //! Who belongs to a community, and who may change that.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::{
     channel::{Channel, ChannelId, MAX_CHANNELS, is_allowed_name},
-    header::{Change, Header, Leave, MemberId},
+    header::{Change, Header, Leave, MemberId, Moved},
 };
 
 /// Most people allowed in one community.
@@ -37,6 +40,8 @@ pub enum Denied {
     NotRemovable,
     #[error("nobody can be added back without a new request from them")]
     NotAsked,
+    #[error("another copy of this profile was faster")]
+    AlreadyMoved,
     #[error("the change does not fit the current member list")]
     Conflict,
     #[error("the community is full")]
@@ -55,6 +60,9 @@ pub struct Roster {
     bots: BTreeSet<MemberId>,
     /// Shared, since the log keeps a list for every step.
     channels: Arc<Vec<Channel>>,
+    /// Which copy of each profile counts, for those that moved. Also of people who left, since an old
+    /// copy may still be somewhere if they come back. Shared for the same reason.
+    moves: Arc<BTreeMap<MemberId, Moved>>,
 }
 
 impl Roster {
@@ -65,6 +73,7 @@ impl Roster {
             members: BTreeSet::from([owner]),
             bots: BTreeSet::new(),
             channels: Arc::new(vec![Channel::general()]),
+            moves: Arc::default(),
         }
     }
 
@@ -92,6 +101,21 @@ impl Roster {
 
     pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
         self.channels.iter().find(|c| c.id == id)
+    }
+
+    /// Which copy of this person's profile counts. Nothing if it never moved.
+    pub fn moved(&self, id: MemberId) -> Option<Moved> {
+        self.moves.get(&id).copied()
+    }
+
+    /// Everyone whose profile moved, also if they left since.
+    pub fn moves(&self) -> &BTreeMap<MemberId, Moved> {
+        &self.moves
+    }
+
+    /// The number of their next move. Only the first copy that the group accepts can have it.
+    pub fn next_move(&self, id: MemberId) -> u64 {
+        self.moved(id).map_or(0, |m| m.number).saturating_add(1)
     }
 
     pub fn rank(&self, id: MemberId) -> Rank {
@@ -187,11 +211,17 @@ impl Roster {
                 self.admins.retain(|a| Some(*a) != id);
                 Ok(())
             }
-            Change::Readd(_) | Change::AddBack(_) => {
+            Change::Readd(_) | Change::AddBack(_) | Change::Move(..) => {
                 // Nobody can replace their own state in a commit they write themselves.
-                let id = change.added_back().filter(|id| *id != author);
-                let fits = id.is_some_and(|id| self.members.contains(&id));
-                ensure(fits, Denied::Conflict)
+                let own = change.added_back() == Some(author);
+                let id = change.member().filter(|_| !own);
+                let id = id.filter(|id| self.members.contains(id));
+                let id = id.ok_or(Denied::Conflict)?;
+                if let Change::Move(_, moved) = change {
+                    ensure(moved.number == self.next_move(id), Denied::AlreadyMoved)?;
+                    Arc::make_mut(&mut self.moves).insert(id, *moved);
+                }
+                Ok(())
             }
             Change::SetAdmins(admins) => {
                 ensure(rank == Rank::OWNER, Denied::NotOwner)?;

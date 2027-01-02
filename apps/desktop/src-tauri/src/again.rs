@@ -41,7 +41,9 @@ pub fn open<T>(
     let file = profile.join(ASK);
     // Before it can answer, or Windows would keep its window behind the others.
     #[cfg(windows)]
-    tetherless_front::let_another_in_front();
+    if let Some(program) = crate::runs_with(profile) {
+        tetherless_front::let_in_front(program);
+    }
     let asks = fs::write(&file, "").is_ok();
     let started = Instant::now();
     loop {

@@ -51,6 +51,14 @@ fuzz_target!(|data: &[u8]| {
                 request.key_package = damage(rest, &[request.key_package]);
                 Item::Rejoin(request)
             }
+            Item::Move(mut request, mut moved) => {
+                if half % 2 == 0 {
+                    request.key_package = damage(rest, &[request.key_package]);
+                } else {
+                    moved.number = moved.number.wrapping_add(rest.len() as u64 + 1);
+                }
+                Item::Move(request, moved)
+            }
             Item::Address(signed) => {
                 let bytes = postcard::to_allocvec(&signed).unwrap();
                 match postcard::from_bytes(&damage(rest, &[bytes])) {

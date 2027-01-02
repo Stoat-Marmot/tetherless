@@ -158,6 +158,10 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
                 .into(),
         ),
         Event::Deleted => Some("The messages of the community you were in are deleted.".into()),
+        Event::Stopped => Some(
+            "This profile moved to another PC. You can read here, but nothing is sent or received."
+                .into(),
+        ),
         Event::MembersChanged | Event::StatusChanged => None,
         Event::CleanupFailed => {
             Some("Old messages and keys could not be deleted. Is the disk full?".into())

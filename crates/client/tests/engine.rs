@@ -2421,7 +2421,7 @@ fn settings_survive_a_deleted_chat() {
             .prepare(
                 "SELECT name, value FROM meta WHERE name NOT IN
                  ('position', 'group', 'joined', 'joining', 'invited', 'removed', 'resend',
-                  'endpoint', 'told_at', 'emoji')
+                  'endpoint', 'told_at', 'emoji', 'moves_noted')
                  ORDER BY name",
             )
             .unwrap();
@@ -5580,7 +5580,7 @@ fn step_from_a_newer_app(by: &Peer, parent: HeaderId, payload: &[u8]) -> (Header
     let known = Header::child(parent, by.id(), vec![], Payload::hash(payload));
     let known = postcard::to_allocvec(&known).unwrap();
     let header = [
-        &[4],
+        &[5],
         &known[1..known.len() - 33],
         &[1, 99, 5],
         &known[known.len() - 32..],
@@ -5735,7 +5735,11 @@ fn what_came_before_an_update_is_read_after_it() {
                 db.execute(insert, params![id.unwrap().0, step.0, body, now])
                     .unwrap();
             }
-            Item::Rejoin(_) | Item::Address(_) | Item::Name(_) | Item::Leave(_) => unreachable!(),
+            Item::Rejoin(_)
+            | Item::Move(..)
+            | Item::Address(_)
+            | Item::Name(_)
+            | Item::Leave(_) => unreachable!(),
         }
     }
     drop(db);
@@ -5885,7 +5889,7 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let mut b = Peer::new(2);
     a.engine.create_community().unwrap();
     let mut invite = a.engine.create_invite().unwrap();
-    let header = [&[4, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
+    let header = [&[5, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
     let signed = [b"tetherless/header/0\0", &header[..]].concat();
     invite.community = HeaderId(sha2::Sha256::digest(&signed).into());
     let signature = a.signer().sign(&signed).unwrap();
@@ -8532,6 +8536,20 @@ fn a_channel_deleted_by_someone_demoted_then_is_the_same_for_everyone() {
             for p in [&a, &b, &c, &d] {
                 assert_eq!(p.texts(), shown, "{returns} {late}");
             }
+            if returns {
+                continue;
+            }
+            // The owner never followed the version on which it was made and deleted. They can bring it
+            // back all the same, by its name.
+            assert_eq!(words_in(&a, plans), ["secret"]);
+            let deleted = a.engine.deleted_channels().unwrap();
+            let names: Vec<_> = deleted.iter().map(|c| (c.id, &*c.name)).collect();
+            assert_eq!(names, [(plans, "plans")], "{late}");
+            a.engine.restore_channel(plans).unwrap();
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            for p in [&a, &b, &c, &d] {
+                assert_eq!(words_in(p, plans), ["secret"], "{late}");
+            }
         }
     }
 }
@@ -8871,3 +8889,6 @@ fn a_request_to_leave_counts_if_only_a_lost_step_has_it() {
     settle(&mut [&mut a, &mut c]);
     assert!(!a.engine.is_member(d.id()) && !c.engine.is_member(d.id()));
 }
+
+#[path = "engine/moving.rs"]
+mod moving;

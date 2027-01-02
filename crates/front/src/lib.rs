@@ -40,14 +40,18 @@ pub fn bring_to_front(window: isize) -> bool {
     unsafe { SetForegroundWindow(HWND(window as *mut _)) }.as_bool()
 }
 
-/// Lets another program come to the front, until they press or click something. They just opened this copy
-/// of the app, and the one that already runs should show its window instead. It works for every program,
-/// since we do not know which one that is.
+/// Lets this program come to the front, until they press or click something. They just opened this copy of
+/// the app, and the one that already runs should show its window instead.
 #[allow(unsafe_code)]
-pub fn let_another_in_front() {
+pub fn let_in_front(program: u32) {
     use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
-    // SAFETY: it only takes a number. If we may not allow it, it fails, and the window only flashes.
-    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    // That would be every program.
+    if program == ASFW_ANY {
+        return;
+    }
+    // SAFETY: it only takes a number. If we may not allow it, or that names no program, it fails, and the
+    // window only flashes.
+    let _ = unsafe { AllowSetForegroundWindow(program) };
 }
 
 /// What a window goes back to when it is no longer maximised.

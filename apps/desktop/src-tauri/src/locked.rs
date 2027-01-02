@@ -1,7 +1,10 @@
 //! Opening a profile, and the optional passphrase for it. While it is locked, nothing arrives, and
 //! the app knows nothing about whose it is.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 use serde::Serialize;
 use tetherless_client::{Engine, Error, Event, Marks, Needs, Node, Profile};
@@ -19,7 +22,8 @@ pub const ALWAYS: bool = cfg!(not(windows));
 const SHORTEST: usize = 8;
 const TOO_SHORT: &str = "Use at least 8 characters.";
 const WRONG: &str = "That passphrase isn't right.";
-const NOT_OPEN: &str = "Your profile is not open.";
+pub const NOT_OPEN: &str = "Your profile is not open.";
+const KEPT: &str = "This profile is in a group already, so it was kept.";
 const NOT_ASKED: &str = "This was already done.";
 
 /// What they have to type before their profile is deleted.
@@ -116,14 +120,32 @@ impl App {
     }
 
     /// Opens the profile with what they typed, if that is what they were asked.
+    #[cfg(test)]
     pub async fn enter(
         &self,
         asks: Asks,
         passphrase: Option<&str>,
     ) -> Result<Receiver<Event>, String> {
+        self.enter_with(asks, passphrase, None).await
+    }
+
+    /// The same, but makes a new profile from a backup, if there is one. It comes with its passphrase.
+    /// A profile that was never in a group makes way for it, once the file was found good.
+    pub async fn enter_with(
+        &self,
+        asks: Asks,
+        passphrase: Option<&str>,
+        backup: Option<(&Path, &str)>,
+    ) -> Result<Receiver<Event>, String> {
         let access = self.access.as_ref().ok_or(NOT_OPEN)?;
         // A second click waits here, and is then too late. The window can still be closed.
         let _one = access.one.lock().await;
+        if let Some((from, its)) = backup {
+            self.can_restore().await?;
+            block_in_place(|| access.profile.check_backup(from, its))
+                .map_err(|e| crate::backup::why(&e.into()))?;
+            self.make_way(access).await?;
+        }
         let asked = |stage: &Stage| matches!(stage, Stage::Asks(asked) if *asked == asks);
         if !asked(&*self.stage.read().await) {
             return Err(NOT_ASKED.into());
@@ -135,6 +157,10 @@ impl App {
                 self.ask_instead(Stage::Asks(Asks::Choice), asked).await;
                 return Err("That profile was deleted. You can start again now.".into());
             }
+        }
+        if let Some((from, its)) = backup {
+            block_in_place(|| access.profile.restore(from, its, passphrase))
+                .map_err(|e| crate::backup::why(&e.into()))?;
         }
         match access.open(passphrase).await {
             Ok(node) => self.show(node, asked).await.ok_or(NOT_OPEN.into()),
@@ -178,6 +204,54 @@ impl App {
         let _ = self.notices.load(&node);
         *stage = Stage::Open(node);
         events
+    }
+
+    /// Whether this passphrase opens the backup, and a profile can be made from it here. Changes nothing.
+    pub async fn can_open(&self, from: &Path, passphrase: &str) -> Result<(), String> {
+        let access = self.access.as_ref().ok_or(NOT_OPEN)?;
+        let _one = access.one.lock().await;
+        self.can_restore().await?;
+        block_in_place(|| access.profile.check_backup(from, passphrase))
+            .map_err(|e| crate::backup::why(&e.into()))
+    }
+
+    /// Only if there is no profile here, or one that was never in a group.
+    async fn can_restore(&self) -> Result<(), String> {
+        match &*self.stage.read().await {
+            Stage::Asks(Asks::Choice) => Ok(()),
+            Stage::Open(node) if node.with(|e| e.is_unused()) => Ok(()),
+            Stage::Open(_) => Err(KEPT.into()),
+            _ => Err(NOT_ASKED.into()),
+        }
+    }
+
+    /// Deletes the open profile, if it was never in a group.
+    async fn make_way(&self, access: &Access) -> Result<(), String> {
+        self.joining.stop.notify_waiters();
+        let mut stage = self.stage.write().await;
+        let Stage::Open(node) = &*stage else {
+            return Ok(());
+        };
+        // They may have joined one just now.
+        if !node.with(|e| e.is_unused()) {
+            return Err(KEPT.into());
+        }
+        if let Stage::Open(node) = std::mem::replace(&mut *stage, Stage::Starting) {
+            node.stop().await;
+        }
+        match block_in_place(|| access.profile.wipe()) {
+            Ok(()) => {
+                *stage = Stage::Asks(Asks::Choice);
+                Ok(())
+            }
+            Err(e) => {
+                let why = format!(
+                    "Not everything could be deleted yet: {e}. Close Tetherless and open it again."
+                );
+                *stage = Stage::Failed(why.clone());
+                Err(why)
+            }
+        }
     }
 
     /// Deletes a profile whose passphrase was forgotten.

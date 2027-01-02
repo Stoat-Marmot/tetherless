@@ -12,8 +12,8 @@ use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
 pub use engine::{
-    Answered, Contact, Deleted, Engine, Event, ForMe, Item, Late, Message, News, Page, Parting,
-    PostId, Unused,
+    Answered, Backup, Contact, Deleted, Engine, Event, ForMe, Item, Late, Message, Move, News,
+    Page, Parting, PostId, Stopped, Unused,
 };
 pub use node::Node;
 pub use stats::Stats;
@@ -75,6 +75,12 @@ pub enum Error {
         "this profile was replaced with an older copy, so an admin's app must add you back before you can send"
     )]
     OldCopy,
+    #[error("this copy of your profile is not in use, because it moved to another PC")]
+    Stopped,
+    #[error(
+        "only the owner or an admin can add you back, and your group has no admin. Make someone an admin first"
+    )]
+    NoAdmin,
     #[error("not connected to a relay yet")]
     Offline,
     #[error("not connected to anyone in the group, so nobody would hear of the change")]

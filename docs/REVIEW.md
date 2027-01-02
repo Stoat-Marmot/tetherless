@@ -395,7 +395,24 @@ Fix it, add a test, and add a line here.
 | A demoted admin could make "Invited by" disappear for others | Is hostile |
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
+| An older copy of a profile folder was not noticed if only a backup had what was written after it, so a key could be used twice | Is old |
+| A test failed now and then, because its clock went exactly a day ahead and a second more is too much to believe | Has the wrong time |
+| A profile that was never in a group counted as used, so a backup could not take its place. Only a test of the real app side noticed | Try changes in the real app |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
+| A speed test failed once while other tests ran, because it measured the small job and the large one at different moments | Run it many times |
+| What a copy asked for before "Use this PC again" could be used later, so a hostile admin could have taken the owner's own app out | Is hostile |
+| "I have a backup" deleted the profile on this PC before the file was checked | Fails quietly |
+| The pages promised that messages written after a backup come back, though one's own may not | Read the words as a new user |
+| After a split, an older copy of a profile took over from a newer one without being asked | Two things at once |
+| If the disk was full at the moment a copy had to stop, it forgot to say so and to disconnect | Fails quietly |
+| A connection made at the moment a copy had to stop stayed open | Two things at once |
+| A PC that had stopped could not show its old messages, though the documents said so | Compare the documents with the app |
+| Someone who was removed and invited back on their old PC was told that their profile had moved or was stolen | Leave and come back |
+| An owner without an admin was told to wait for an admin after using a backup | Read the words as a new user |
+| The whole app waited while a backup was written to a slow USB stick | Is huge |
+| Junk behind a backup file was copied until the disk was full, and only then refused | Is hostile |
+| A message that could not be sent was lost without a question if the app closed after this PC had stopped | Fails quietly |
+| A channel that was made and deleted while the group was split could not be brought back by whoever had not followed that version. What was written in it was hidden, and they never knew | Two things at once |
 | A friend whose clock was between two others counted for both, so a right clock was called wrong | Has the wrong time |
 | An admin could add someone on two versions of the group, and was then not named as the one who let them in | Is hostile |
 | After the PC slept, people on dead connections counted as there, so the group could be changed on old knowledge | Is old |
@@ -465,3 +482,9 @@ Fix it, add a test, and add a line here.
 | The check with damaged data called it a fault when a step that it had not damaged changed the group | Run it many times |
 | The random group test did not expect a request to leave to arrive before the step that it names | Run it many times |
 | The random group test did not expect the app to keep a chat when the removal behind it could not be saved | Run it many times |
+| Once leaving and moving were put together, someone who had given up a move could not leave while the group still had to note that | Two things at once |
+| Once they were put together, a copy that had left and was then replaced could not be used again | Two things at once |
+| The random group test did not expect a copy to forget that it was replaced when that could not be saved | Run it many times |
+| The random group test expected someone who uses an invite on a new PC to be in at once, but the group first has to note which PC counts | Run it many times |
+| Someone who was let in on a new PC, removed and invited again within a minute was told that the invite had failed, though they were in | Leave and come back |
+| A random group test counted what another test did at the same moment, so it failed on GitHub and passed when run by itself | Runs twice |

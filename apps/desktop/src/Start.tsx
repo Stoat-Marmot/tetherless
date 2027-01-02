@@ -13,11 +13,15 @@ const whoKnows = (parting: Parting) =>
 type Step = "start" | "sure" | "delete" | "join" | "joining";
 
 /** What someone sees while they are in no group, also after they were removed from one or left it. */
-export function Start({ home, failed, again, enters, done }: {
+export function Start({ home, failed, again, made, backup, enters, done }: {
   home: Home;
   failed: string;
   /** They came from the settings to use an invite to the group that they are in. */
   again: boolean;
+  /** They have just made a group. */
+  made: () => void;
+  /** They have a backup, and are asked for it next. */
+  backup: () => void;
   /** They wait to be let in, or not any more. Until then, this page has to stay. */
   enters: (is: boolean) => void;
   /** They made a group or are in one, or what was left of the old one is gone. Or they went back. */
@@ -144,6 +148,15 @@ export function Start({ home, failed, again, enters, done }: {
             {old ? "Delete what is left of the old one first." : "You become its owner and invite your friends."}
           </span>
         </button>
+        {home.unused && (
+          <button
+            className="pick"
+            onClick={backup}
+          >
+            <b>I have a backup</b>
+            <span className="soft">You used Tetherless before, and want your messages and your place in the group back.</span>
+          </button>
+        )}
         {old && (
           <div className="row">
             <button className="plain" onClick={() => go("delete")}>
@@ -192,6 +205,7 @@ export function Start({ home, failed, again, enters, done }: {
           void run(async () => {
             await setMyName(name);
             await makeGroup();
+            made();
           });
         }}
       >

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod again;
+mod backup;
 mod emoji;
 mod links;
 mod locked;
@@ -92,6 +93,10 @@ struct App {
     joining: Joining,
     notices: Notices,
     places: Places,
+    /// Where the backup goes that they are saving, or the one they are opening.
+    picked: Mutex<Option<PathBuf>>,
+    /// They save one backup at a time.
+    saving: tokio::sync::Mutex<()>,
     /// The profile's folder, if it is ours.
     profile: Option<PathBuf>,
 }
@@ -1116,7 +1121,20 @@ async fn change_passphrase(
 
 /// Opens the profile, now that they said how.
 async fn enter(app: &AppHandle, asks: Asks, passphrase: Option<&str>) -> Result<(), String> {
-    let entered = app.state::<App>().enter(asks, passphrase).await;
+    enter_with(app, asks, passphrase, None).await
+}
+
+/// The same, but a new profile is made from a backup, if there is one. It comes with its passphrase.
+async fn enter_with(
+    app: &AppHandle,
+    asks: Asks,
+    passphrase: Option<&str>,
+    backup: Option<(&Path, &str)>,
+) -> Result<(), String> {
+    let entered = app
+        .state::<App>()
+        .enter_with(asks, passphrase, backup)
+        .await;
     // First, or the chat shows in the small window.
     leave_small(app).await;
     match entered {
@@ -1220,7 +1238,7 @@ const SMALLEST: (f64, f64) = (640.0, 420.0);
 /// About the size for each question. The page says how much it really needs.
 fn small(asks: Asks) -> (f64, f64) {
     match asks {
-        Asks::Choice => (480.0, 311.0),
+        Asks::Choice => (480.0, 362.0),
         Asks::Passphrase => (480.0, 243.0),
     }
 }
@@ -1337,6 +1355,8 @@ async fn follow(app: AppHandle) {
         match &*state.stage.read().await {
             Stage::Starting => continue,
             Stage::Open(node) => save_place(places, node),
+            // A profile that was never used is being replaced with a backup.
+            Stage::Asks(_) => {}
             _ => return,
         }
         places.moved.notified().await;
@@ -1712,19 +1732,32 @@ fn delete(files: &Path) {
     }
 }
 
+/// When the app made a folder with this name, and the number Windows gave to it then.
+fn made_by(folder: &Path) -> Option<(u128, u32)> {
+    let name = folder.file_name()?.to_str()?;
+    let (program, started) = name.strip_prefix(FILES)?.split_once('-')?;
+    let number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    (number(program) && number(started)).then_some(())?;
+    Some((started.parse().ok()?, program.parse().ok()?))
+}
+
+/// The number of the copy of the app that has this profile open. A crash can leave older ones behind.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn runs_with(profile: &Path) -> Option<u32> {
+    let all = std::fs::read_dir(profile).into_iter().flatten().flatten();
+    let latest = all.filter_map(|entry| made_by(&entry.path())).max();
+    latest.map(|(_, program)| program)
+}
+
 /// Whether the app made this folder. `browser_files` gives out names like this, and WebView2 puts
 /// one folder in it and nothing else. A person could have a folder with a name like it, and what is
 /// deleted here is gone for good, so anything else stays.
 fn is_browser_files(folder: &Path) -> bool {
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let name = folder.file_name().and_then(|name| name.to_str());
-    let named = name
-        .and_then(|name| name.strip_prefix(FILES)?.split_once('-'))
-        .is_some_and(|(program, started)| number(program) && number(started));
     let is_theirs = |entry: std::io::Result<std::fs::DirEntry>| {
         entry.is_ok_and(|e| e.file_name() == BROWSER_FOLDER && e.path().is_dir())
     };
-    named && std::fs::read_dir(folder).is_ok_and(|mut inside| inside.all(is_theirs))
+    made_by(folder).is_some()
+        && std::fs::read_dir(folder).is_ok_and(|mut inside| inside.all(is_theirs))
 }
 
 /// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
@@ -1810,6 +1843,8 @@ fn main() {
             joining: Joining::default(),
             notices,
             places: Places::default(),
+            picked: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
             profile: ours.clone(),
         })
         .on_window_event(|window, event| {
@@ -1839,6 +1874,12 @@ fn main() {
             unlock,
             start_again,
             change_passphrase,
+            backup::pick_backup,
+            backup::save_backup,
+            backup::check_backup,
+            backup::restore,
+            backup::use_this_pc,
+            backup::saw_move,
             messages,
             saw_late,
             read_up_to,

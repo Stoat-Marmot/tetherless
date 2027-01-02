@@ -141,7 +141,7 @@ Everyone in the group can read and write in every text channel. All of them use 
 - An emoji is part of the text, like any letter, so every version of the app shows it. Windows draws it, and the list to pick from is part of the app. Which ones someone used last, and their skin tone, are saved in the encrypted profile until the group is deleted. Nobody else is told.
 - Anyone can mute a channel for themselves. This is saved in the encrypted profile and nobody else is told.
 - A name has 1 to 32 characters. Ones that cannot be seen or that turn text around are not allowed, and neither are more than 3 marks on one letter. Every app must agree on that, so it goes by fixed lists. The app also asks for at least one letter or digit. Two channels cannot get the same name from one app, but two people can each make one at the same moment, and then both stay.
-- When a channel is deleted, it disappears for everyone. For 7 days, the owner or an admin can bring it back with its messages. After that, each app deletes them. An app that has not heard from the owner or an admin lately waits 14 days instead, in case the channel is back and it does not know yet. Each app counts from when it heard of the deletion, so one that was away may still have messages that others have deleted.
+- When a channel is deleted, it disappears for everyone. For 7 days, the owner or an admin can bring it back with its messages, also if it was deleted while the group was split and they never saw it. After that, each app deletes them. An app that has not heard from the owner or an admin lately waits 14 days instead, in case the channel is back and it does not know yet. Each app counts from when it heard of the deletion, so one that was away may still have messages that others have deleted.
 - If an admin is demoted just as they make a channel, nobody keeps that channel. What was written in it is shown in the first channel instead, for everyone. If the channel is made after all, its messages go back to it. A channel that an altered app made up is treated the same. But if the last thing anyone did with the channel was to delete it, its messages stay hidden, even if that person was demoted too. Everyone keeps the last steps of a demoted admin for this, [up to 32](decisions/0004-community-log.md#which-headers-are-kept), so they all come to the same answer. Someone who made 32 or more does not count for this.
 - A message in a channel that was deleted, and whose messages are gone, is kept hidden in case the channel comes back, and deleted after the same time. An app keeps up to 50 such channels from each person and ignores more.
 - Every change to a channel sends each member about 17 KB in a group of four, and more in a larger one. Making many in a row can slow the connection down for a minute or two.
@@ -279,6 +279,27 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - A profile that is behind its count was replaced with an older copy. It can still be read, but cannot send or change the group. It discards its unused joining keys and asks an admin to add it back with fresh ones, as after a split. That request is signed and goes into the log with the change, so nobody can be added back who did not ask ([decision](decisions/0004-community-log.md)).
 - The count starts at a random number and its name is a hash made from the secret key, so the registry does not show whose profile it is. Deleting a profile keeps its count, or an older copy could be put back without anyone noticing. Someone who reads it repeatedly could see how often the profile sends.
 
+### Backups and moving to another PC
+A backup is one file. The app writes it where the person chooses, and never sends it anywhere ([decision](decisions/0006-backup-and-recovery.md)).
+
+- It is a copy of the database, encrypted with SQLCipher and a new random key. That key and a hash of the copy are at the start of the file, locked with the passphrase (Argon2id, 64 MiB, and XChaCha20-Poly1305). So it opens on any PC and with no Windows account.
+- It has the identity key, the community log, contacts and who is verified, nicknames, messages, and settings. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
+- A new file first has `.part` behind its name. It gets its real name only after the app has read it back and found it whole, so a failed backup never damages an earlier one. The app makes the copy first and writes the file after that, so messages still arrive while it writes to a slow drive. Only for a move does everything wait.
+- It is refused if the passphrase is wrong, if anything in it was changed or is missing, if anything is behind it, or if it is from a newer version of the app. The app checks all of that before it asks anything else. Restoring makes a new profile with a new key, only where there is none yet. If that is cut off, there still is none. An open profile that was never in a group makes way for a backup, but only after the file was found good.
+- Saving one also saves the count [that notices an old copy](#noticing-an-old-copy), since messages that wait to be sent leave the PC with the file.
+
+**Which copy counts.** Everyone's log says how often each member has moved.
+
+- A restored profile asks an owner or admin to add it back with fresh keys, as [an old copy](#noticing-an-old-copy) does. Its signed request also has a move number, one higher than the log had when the backup was saved, and a random ID for this copy. The backup also names the copies that came before it, so the restored one knows which ones it may take the place of.
+- The step that adds it back says both. Everyone checks that the member signed them and that the number is exactly one higher than before. So of two copies from one backup, the first that is let in counts, and the other stops.
+- A copy that learns that another one counts stops. It disconnects, sends nothing, answers nobody, and says that the profile has moved. Its messages can still be read on that PC. "Use this PC instead" asks for the next number, and then the other one stops. Using a new invite on that PC means the same. It never does that by itself, also not if a split is repaired.
+- "Move to another PC" saves a backup, and then stops this copy before the other one exists. "Use this PC again" undoes that, and this copy goes on at once. It also has the group note, as a step of its own, that this copy stays. That uses up the next number, so whoever has the file can no longer use what it asked for before. An owner or admin writes that step themselves, and for anyone else an admin's app does. Nobody gets new keys for it, and nobody is told that someone moved.
+- A restored profile has a new address, as the other copy may still answer at the old one.
+- A backup also says that someone is [leaving](#leaving) or coming back, and who else has asked to leave. A profile made from it goes on with that. One from before they left undoes the leaving, like any old copy. If they are out of the group by then, it stays out and needs an invite, as they would.
+- A copy that was replaced cannot leave the group, since that is up to the copy that counts. If it had left before that, "Use this PC instead" takes the leaving back.
+- Everyone sees in their window that someone moved, until they click it away. The log says nothing about the PC, and nothing about an IP address. Someone who joins later is not told of earlier moves.
+- An owner who has no admin cannot move, because nobody could let them back in. They can save a backup, with a warning in red. If they use one all the same, the app says that only an admin can let them in, and that the group has none.
+
 ## Desktop app
 
 ### Making and joining a group
@@ -357,6 +378,7 @@ If two people change the group without knowing of each other, it splits and has 
 
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
+- Opening the app while it runs shows that window instead. The new copy lets only the running one come to the front. The app never presses keys for the person. If Windows keeps the window behind others, its button on the taskbar flashes.
 - A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, or takes longer than 5 seconds, the window opens and says so.
 - A notification names the channel, and clicking it opens that one. What comes in another channel than the one on the screen also counts as unseen.
 - If a message mentions or answers the person, the notification says so, and keeps saying it while more messages come. In a muted channel, only those messages have a notification and count on the taskbar.
@@ -390,7 +412,6 @@ If two people change the group without knowing of each other, it splits and has 
 - Received pictures are treated as unsafe: a fixed size limit, and still images only.
 
 ### Profiles and versions
-- Encrypted backups, and moving to another PC ([decision](decisions/0006-backup-and-recovery.md)).
 - The app tells people when a friend's app is older or newer than theirs. Apps already tell each other.
 - Message contents, saved profiles, steps, connections and invites already say which version they are. Everything signed, saved or sent will say which version and encryption it uses, so the group can move to stronger encryption later. It can never move back to weaker.
 

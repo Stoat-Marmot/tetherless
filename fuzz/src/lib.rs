@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Item, Marks, show::mention};
-use tetherless_core::{Change, Header, HeaderId, Leave, SignedHeader};
+use tetherless_core::{Change, Header, HeaderId, Leave, Moved, SignedHeader};
 use tetherless_crypto::Side;
 
 /// Everything a small community has sent, and the engine of one member who has it all.
@@ -138,6 +138,14 @@ impl Community {
         owner.receive(leave.clone()).unwrap();
         assert!(owner.is_leaving(admin.me()));
         items.push(leave);
+        let moved = Moved {
+            number: 1,
+            copy: [7; 16],
+            stays: false,
+        };
+        let tip = member.log_tip().unwrap();
+        let moving = me.sign_move(tip, packages[0].clone(), moved).unwrap();
+        items.push(Item::Move(moving, moved));
         items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
         owner.set_my_name("Owner").unwrap();
         items.extend(owner.names_missing_from(&Default::default()).unwrap());
