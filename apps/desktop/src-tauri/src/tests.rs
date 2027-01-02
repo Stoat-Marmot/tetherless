@@ -3185,7 +3185,11 @@ fn opening_it_twice_does_not_show_an_empty_window() {
     let code: String = code.flat_map(str::split_whitespace).collect();
     let (_, shows) = code.split_once("fnshow_channel(").unwrap();
     let (shows, _) = shows.split_once("fnto_front(").unwrap();
-    assert!(shows.contains("ifapp.state::<App>().drawn.load(SeqCst){reveal(app);}"));
+    // A window that Windows started out of sight was never covered.
+    assert!(shows.contains(
+        "letdrawn=||app.state::<App>().drawn.load(SeqCst);\
+         if!drawn(){cover(app,true);}ifdrawn(){reveal(app);}ifletSome(window)"
+    ));
     assert_eq!(shows.matches("reveal(").count(), 1);
     // Whoever is late has to show it, or nobody would.
     for late in [

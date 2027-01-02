@@ -668,8 +668,13 @@ fn show(app: &AppHandle) {
 
 /// Without a channel, it shows the one they were in.
 fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
-    // Or they would see it empty. Whatever sets this shows it then.
-    if app.state::<App>().drawn.load(SeqCst) {
+    // Or they would see it empty. Whoever sets this shows it then. That can happen between these two, so
+    // this looks again once it is covered.
+    let drawn = || app.state::<App>().drawn.load(SeqCst);
+    if !drawn() {
+        cover(app, true);
+    }
+    if drawn() {
         reveal(app);
     }
     if let Some(window) = app.get_webview_window("main") {
