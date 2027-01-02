@@ -395,4 +395,5 @@ Fix it, add a test, and add a line here.
 | A demoted admin could make "Invited by" disappear for others | Is hostile |
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
+| Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
 | A picture that was cut off halfway counted as a whole one (found while building pictures) | Is hostile |
