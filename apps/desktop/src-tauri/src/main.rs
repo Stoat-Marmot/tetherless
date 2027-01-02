@@ -114,8 +114,6 @@ struct Places {
     blank: Notify,
     /// They want nothing to move on its own.
     still: AtomicBool,
-    /// The window was shown for the first time.
-    shown: AtomicBool,
     track: Mutex<Track>,
 }
 
@@ -589,7 +587,7 @@ fn show(app: &AppHandle) {
 
 /// Without a channel, it shows the one they were in.
 fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
-    app.state::<App>().places.shown.store(true, Relaxed);
+    reveal(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -1152,9 +1150,7 @@ fn back_of(_window: &WebviewWindow) -> Option<Area> {
 
 /// Notes where the window is for now.
 fn note_place(app: &AppHandle) {
-    let places = &app.state::<App>().places;
-    // Windows maximises a window only once it is shown.
-    if !places.whole() || !places.shown.load(Relaxed) {
+    if !app.state::<App>().places.whole() {
         return;
     }
     let Some(window) = app.get_webview_window("main") else {
@@ -1224,11 +1220,12 @@ fn monitors(app: &AppHandle) -> Vec<Monitor> {
     main.iter().chain(&all).map(monitor).collect()
 }
 
-/// How long the page may take to draw the chat before the window is shown without it.
+/// How long the page may take to draw the chat before they see the window without it.
 const DRAWN: Duration = Duration::from_secs(1);
 
-/// Makes the window where they left it, wherever the mouse is. `reveal` shows it. If it has to ask something first, it is
-/// small and in the middle of the main monitor: only an open profile says where it was left.
+/// Opens the window where they left it, wherever the mouse is. If it has to ask something first, it is
+/// small and in the middle of the main monitor: only an open profile says where it was left. Nobody sees
+/// it until `reveal`.
 fn open_window(
     app: &tauri::App,
     files: PathBuf,
@@ -1258,19 +1255,25 @@ fn open_window(
         (Some(_), _, _) => {}
         (None, _, _) => placed(&window, to, saved),
     }
-    Ok(())
+    cover(app.handle(), true);
+    // Never `set_focus`: they may be using another window by now.
+    window.show()
 }
 
-/// Shows the window for the first time. Must run on the main thread, so that nothing moves in between.
+/// The page is there, or takes too long. Nothing happens if they see the window already.
 fn reveal(app: &AppHandle) {
-    if app.state::<App>().places.shown.swap(true, Relaxed) {
-        return;
-    }
-    // Never `set_focus`: they may be using another window by now.
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
+    cover(app, false);
+}
+
+#[cfg(windows)]
+fn cover(app: &AppHandle, is: bool) {
+    if let Some(Ok(window)) = app.get_webview_window("main").map(|w| w.hwnd()) {
+        tetherless_front::cover(window.0 as isize, is);
     }
 }
+
+#[cfg(not(windows))]
+fn cover(_app: &AppHandle, _is: bool) {}
 
 /// The page has drawn the chat, or what it has to ask. Before that, they would see an empty window.
 #[tauri::command]
@@ -1724,8 +1727,7 @@ fn main() {
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
                 tokio::time::sleep(DRAWN).await;
-                let app = handle.clone();
-                let _ = handle.run_on_main_thread(move || reveal(&app));
+                reveal(&handle);
             });
             if let Some(engine) = engine {
                 async_runtime::spawn(start(app.handle().clone(), engine));

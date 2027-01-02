@@ -11,7 +11,11 @@
 //!   trembles.
 //! - It becomes maximised, and learns what to go back to, in one go. Otherwise it has to stop there first.
 //! - Windows does not play its own animation for it meanwhile. That would start again from the small one.
+//!
+//! As the app starts, the page is drawn before anyone sees the window.
 #![cfg(windows)]
+
+use windows::Win32::Graphics::Dwm;
 
 /// Whether this window is the one they are using.
 #[must_use]
@@ -127,23 +131,31 @@ impl Drop for Still {
 }
 
 /// If it fails, the window only looks less smooth.
-#[allow(unsafe_code)]
 fn no_animation(window: isize, off: bool) {
-    use windows::Win32::{
-        Foundation::HWND,
-        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
-    };
-    let off = i32::from(off);
-    // SAFETY: Windows only reads `off`, which has the size that we say and outlives the call. If the
+    let _ = set(window, Dwm::DWMWA_TRANSITIONS_FORCEDISABLED, off);
+}
+
+/// Keeps a window that is shown from being seen, until it is uncovered. Its page is drawn meanwhile, which
+/// does not happen while it is hidden.
+///
+/// If this fails, the window can be seen.
+pub fn cover(window: isize, is: bool) {
+    let _ = set(window, Dwm::DWMWA_CLOAK, is);
+}
+
+#[allow(unsafe_code)]
+fn set(window: isize, what: Dwm::DWMWINDOWATTRIBUTE, on: bool) -> windows::core::Result<()> {
+    let on = i32::from(on);
+    // SAFETY: both of these take a number of this size. Windows only reads `on`, which has the size that we say and outlives the call. If the
     // number names no window, it fails.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            HWND(window as *mut _),
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            (&raw const off).cast(),
+    unsafe {
+        Dwm::DwmSetWindowAttribute(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            what,
+            (&raw const on).cast(),
             size_of::<i32>() as u32,
         )
-    };
+    }
 }
 
 #[cfg(test)]
@@ -170,5 +182,6 @@ mod tests {
         assert!(!super::put(0, to));
         assert!(!super::maximise(0, to));
         drop(super::Still::new(0));
+        super::cover(0, true);
     }
 }

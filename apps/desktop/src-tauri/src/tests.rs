@@ -2615,7 +2615,7 @@ fn the_window_uses_the_saved_place() {
         "None=>saved.and_then(|place|place.fit(&monitors)),};\
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
          window(app,files,&settings(to,asks.is_some()))?;",
-        "(None,_,_)=>placed(&window,to,saved),}Ok(())}",
+        "(None,_,_)=>placed(&window,to,saved),}cover(app.handle(),true);window.show()}",
         ".opened(at.or(saved),saved.is_some(),exact);\
          ifmaximised&&!already{let_=window.maximize();}\
          async_runtime::spawn(follow(app.clone()));}",
@@ -2676,8 +2676,7 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     let code = code.filter(|line| !line.trim_start().starts_with("//"));
     let code: String = code.flat_map(str::split_whitespace).collect();
     for used in [
-        "fnnote_place(app:&AppHandle){letplaces=&app.state::<App>().places;\
-         if!places.whole()||!places.shown.load(Relaxed){return;}",
+        "fnnote_place(app:&AppHandle){if!app.state::<App>().places.whole(){return;}",
         "Some(asks)=>monitors.first().map(|m|m.middle(small(asks),None)),",
         "leave_small(app).await;matchentered{",
         "make_blank(app).await;",

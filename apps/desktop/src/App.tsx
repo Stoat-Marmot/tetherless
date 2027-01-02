@@ -187,9 +187,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
 
   /** There is more to see than an empty window or group. */
   const drawn = failed !== "" || !!home?.asks || (home?.group === "in" ? read : !!home && home.group !== "unknown");
-  // The browser draws nothing new for a hidden window, so this cannot wait for it to do so.
   useEffect(() => {
-    if (drawn) void ready().catch(() => undefined);
+    if (!drawn) return;
+    // By the second one, it is on the screen.
+    const next = requestAnimationFrame(() => requestAnimationFrame(() => void ready().catch(() => undefined)));
+    return () => cancelAnimationFrame(next);
   }, [drawn]);
 
   /** What they may be looking at, and whether they are using the window. */
