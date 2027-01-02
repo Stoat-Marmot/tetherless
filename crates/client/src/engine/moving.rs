@@ -274,7 +274,7 @@ impl Engine {
         tx.execute("DELETE FROM meta WHERE name = ?1", [STAYS])?;
         note_old_copy(&tx, marked)?;
         tx.commit()?;
-        self.old_copy = Some(marked);
+        (self.old_copy, self.wrong_keys) = (Some(marked), false);
         self.copy = Copy::read(&self.db)?;
         Ok(())
     }
@@ -447,6 +447,10 @@ impl Engine {
             }
             engine.address_checked = None;
             engine.events.push(Event::MembersChanged);
+            // Nobody looked while this copy was not in use.
+            if engine.ask_for_right_keys()? {
+                engine.events.push(Event::WrongKeys);
+            }
             engine.settle()
         })?;
         // The owner and admins can tell the group themselves. If that does not work now, it is tried

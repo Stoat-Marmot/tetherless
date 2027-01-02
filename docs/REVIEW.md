@@ -496,3 +496,6 @@ Fix it, add a test, and add a line here.
 | Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |
 | Two builds gave the same name to a style, so once they were put together a warning could not be seen (found before it was merged) | Two things at once |
 | The app checked that other people's changes left exactly the listed members with keys, but not its own. Only the random group test did | Fails quietly |
+| A full disk at the start skipped a check until the next start (found before it was merged) | Stops halfway |
+| Someone was told to make a new group, but the app did not let them (found before it was merged) | Try what a text tells people to do |
+| A notice about one group was still there in the next (found before it was merged) | Is old |

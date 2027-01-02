@@ -1899,8 +1899,9 @@ impl Engine {
         self.is_old_copy() && self.wrong_keys
     }
 
-    /// Call before `settle`, which then asks for them. Returns whether it has something to ask.
-    fn ask_for_right_keys(&mut self) -> Result<bool, Error> {
+    /// Call before `settle`, which then asks for them. Returns whether it has just found that they are
+    /// wrong.
+    pub(crate) fn ask_for_right_keys(&mut self) -> Result<bool, Error> {
         if self.old_copy.is_some()
             || self.stopped().is_some()
             || self.has_left()
@@ -1917,7 +1918,6 @@ impl Engine {
         set_meta(&tx, WRONG_KEYS, &[1])?;
         tx.commit()?;
         (self.old_copy, self.wrong_keys) = (Some(count), true);
-        self.events.push(Event::WrongKeys);
         Ok(true)
     }
 
@@ -1994,7 +1994,8 @@ impl Engine {
         if !self.db.is_autocommit() {
             return Err(Error::Damaged);
         }
-        if self.old_copy.is_some() {
+        // With wrong keys, there may be messages from before we knew, and those count.
+        if self.old_copy.is_some() && !self.wrong_keys {
             return Ok(());
         }
         let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
@@ -2797,7 +2798,10 @@ impl Engine {
     /// After a change was stopped, looks whether our keys were wrong before it.
     fn check_our_keys(&mut self) -> Result<(), Error> {
         self.together(|engine| match engine.ask_for_right_keys()? {
-            true => engine.settle(),
+            true => {
+                engine.events.push(Event::WrongKeys);
+                engine.settle()
+            }
             false => Ok(()),
         })
     }
@@ -2838,7 +2842,7 @@ impl Engine {
         save_position(&tx, id, &group)?;
         save_fresh_keys(&tx, self.old_copy)?;
         tx.commit()?;
-        self.old_copy = None;
+        (self.old_copy, self.wrong_keys) = (None, false);
         (self.log, self.group, self.position) = (Some(log), Some(group), Some(id));
         self.announce()?;
         Ok(id)
@@ -5092,13 +5096,20 @@ impl Engine {
         self.is_current() && self.my_rank() == Rank::OWNER && self.log.as_ref().is_some_and(alone)
     }
 
-    /// Deletes everything from a group that we were removed from or left, or that only we are in: its
-    /// messages, members and keys. We stay the same person, so we can be invited back, and are free to
+    /// Whether our keys are wrong and nobody can give us others, since we are the owner and there is no
+    /// admin. All that is left is to make another group.
+    pub fn is_stuck(&self) -> bool {
+        self.has_wrong_keys() && self.nobody_could_add_us_back()
+    }
+
+    /// Deletes everything from a group that we were removed from or left, that only we are in, or that
+    /// we can never use again: its messages, members and keys. We stay the same person, so we can be invited back, and are free to
     /// join or make another group.
     pub fn delete_group(&mut self) -> Result<(), Error> {
         self.together(|engine| {
             // They may have been let back in while they were asked.
-            if !engine.is_removed() && !engine.has_left() && !engine.is_alone() {
+            let may_go = engine.is_alone() || engine.is_stuck();
+            if !engine.is_removed() && !engine.has_left() && !may_go {
                 return Err(Error::Behind);
             }
             let tx = Nested::begin(&engine.db)?;
@@ -5110,10 +5121,17 @@ impl Engine {
             for name in names.iter().filter(|n| !NOT_GROUP.contains(&n.as_str())) {
                 tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
             }
+            // The keys that were wrong are gone. This never was an older copy.
+            if engine.has_wrong_keys() {
+                tx.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+            }
             // The next group gets another address, since everyone in this one knows the last.
             engine.endpoint_secret()?;
             Ok(tx.commit()?)
         })?;
+        if self.has_wrong_keys() {
+            (self.old_copy, self.wrong_keys) = (None, false);
+        }
         (self.log, self.group, self.position) = (None, None, None);
         (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();
@@ -5160,6 +5178,8 @@ impl Engine {
             self.compare_again = true;
         }
         if self.newer_unread {
+            // That was undone too if something could not be saved when this opened.
+            self.check_our_keys()?;
             self.together(|e| {
                 e.start_counting_new()?;
                 e.note_given_up()?;
@@ -5309,7 +5329,7 @@ impl Engine {
                 self.sort_out_old_posts()?;
             }
             if joins {
-                self.old_copy = None;
+                (self.old_copy, self.wrong_keys) = (None, false);
                 if returns {
                     self.is_back();
                 }

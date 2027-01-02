@@ -3501,6 +3501,7 @@ async fn they_are_told_if_the_wrong_people_have_keys() {
             .contains("you need to make a new group")
     );
     assert!(now.notices.iter().all(|n| !n.contains("did not match")));
+    assert!(now.is_stuck && !now.is_alone);
     node.with(|e| e.make_channel("games")).unwrap_err();
     assert_eq!(home(&node).unwrap().channels.len(), 1);
     node.stop().await;

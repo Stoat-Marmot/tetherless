@@ -105,6 +105,8 @@ pub struct Home {
     pub parting: Option<Parting>,
     /// They are the only one in the group, so they can delete it.
     pub is_alone: bool,
+    /// They own the group, but can never use it again, so they can delete it too.
+    pub is_stuck: bool,
     /// How the window looks. Nothing until the settings could be read.
     pub look: Option<Look>,
 }
@@ -594,11 +596,12 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if stopped.is_some() {
             Some("This profile moved to another PC, so this copy is not used any more.")
-        } else if e.has_wrong_keys() && e.nobody_could_add_us_back() {
+        } else if e.is_stuck() {
             Some(
                 "Because of a fault in Tetherless, this PC does not have the right keys for your \
                  group. You can read, but not send. Only an admin's app could give you new keys, and \
-                 your group has none, so you need to make a new group. Please report this.",
+                 your group has none, so you need to make a new group. First delete this one at the \
+                 end of Settings. Please report this.",
             )
         } else if e.has_wrong_keys() {
             Some(
@@ -853,6 +856,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 by_owner: e.my_rank() != Rank::NONE,
             }),
             is_alone: e.is_alone(),
+            is_stuck: e.is_stuck(),
             look: None,
         })
     })

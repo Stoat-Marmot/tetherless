@@ -1587,6 +1587,16 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`app.group === "none" && ${text(".start")}.includes("Welcome")`);
   });
 
+  page("an owner whose group can never be used again can delete it", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true, role: "owner" }), app.person("Sam")], app.is_stuck = true, app.fire("changed"))`);
+    await p.press("Settings");
+    await p.until(`${text(".settings")}.includes("can never use it again")`);
+    await p.press("Delete group");
+    await p.until(`${text("dialog")}.includes("has to leave it before they can join")`);
+    await yes(p);
+    await p.until(`app.group === "none" && ${text(".start")}.includes("Welcome")`);
+  });
+
   page("the member list says who is leaving", {}, async (p) => {
     await p.get(`(app.people = [app.person("me", { you: true }), app.person("Sam", { leaving: true })], app.fire("changed"))`);
     await p.until(`${text(".members")}.includes("Leaving")`);

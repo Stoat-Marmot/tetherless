@@ -107,6 +107,7 @@ export type Home = {
   parting: Parting | null;
   /** They are the only one in the group, so they can delete it. */
   is_alone: boolean;
+  is_stuck: boolean;
   /** Null until the settings are known. */
   look: Look | null;
 };
