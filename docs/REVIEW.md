@@ -395,3 +395,5 @@ Fix it, add a test, and add a line here.
 | A demoted admin could make "Invited by" disappear for others | Is hostile |
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
+| Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
+| Someone whose group had been deleted by its owner could not make or join another | Arrives late |

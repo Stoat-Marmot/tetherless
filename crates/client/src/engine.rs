@@ -3,6 +3,8 @@
 //! Items arrive from anyone, in any order. The engine checks them, stores them, reads what it
 //! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
 
+mod leaving;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +22,7 @@ use tetherless_core::{
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
-    Payload, Rejoin, SignedAddress, SignedName, Verifier, key_package,
+    Payload, Rejoin, SignedAddress, SignedLeave, SignedName, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -33,6 +35,9 @@ use crate::{
     show::named_in,
     stats::{Confirmations, Timings},
 };
+
+pub use leaving::Parting;
+use leaving::{COMING_BACK, Leaving, forget_parting};
 
 /// How long members carry each other's encrypted messages.
 pub const CARRY_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -132,6 +137,7 @@ pub enum Item {
     Rejoin(Rejoin),
     Address(SignedAddress),
     Name(SignedName),
+    Leave(SignedLeave),
 }
 
 impl Item {
@@ -636,6 +642,7 @@ pub struct Engine {
     had: i64,
     /// Which steps people who are not members may see, for one version of the log.
     visible: RefCell<Visible>,
+    leaving: Leaving,
     /// The version of the log whose channels we last noted.
     channels_noted: Option<HeaderId>,
     /// The same for where messages are shown.
@@ -1569,6 +1576,7 @@ impl Engine {
             asked_to_join: None,
             had: 0,
             visible: RefCell::default(),
+            leaving: Leaving::default(),
             channels_noted: None,
             channels_sorted: None,
             undo_fails: false,
@@ -1647,6 +1655,7 @@ impl Engine {
             Some(id) => Group::load(&mls(&self.db)?, &id)?,
             None => None,
         };
+        self.leaving = Leaving::load(&self.db, std::mem::take(&mut self.leaving))?;
         self.out_of_step = false;
         Ok(())
     }
@@ -2216,6 +2225,10 @@ impl Engine {
         let Some(log) = &self.log else {
             return Ok(Vec::new());
         };
+        // They know, so there is nothing more to say.
+        if self.has_left() && !self.is_member(self.me()) {
+            return Ok(Vec::new());
+        }
         let mut members = log.roster().members().clone();
         members.extend(&log.carry_over().add);
         members.remove(&self.me());
@@ -2443,7 +2456,7 @@ impl Engine {
     /// nobody could tell us.
     pub fn heard_nobody(&self) -> Result<bool, Error> {
         let others = self.roster().is_some_and(|r| r.members().len() > 1);
-        if !others || self.is_removed() || !self.was_let_in() {
+        if !others || self.has_left() || self.is_removed() || !self.was_let_in() {
             return Ok(false);
         }
         let last = meta_number(&self.db, HEARD)?;
@@ -2501,6 +2514,8 @@ impl Engine {
         let Some(log) = &self.log else { return false };
         self.group.is_some()
             && self.old_copy.is_none()
+            && !self.has_left()
+            && !self.leaving.coming_back
             && self.position == Some(log.tip())
             && self.is_member(self.me())
             && log.beyond_us().is_none()
@@ -2508,7 +2523,8 @@ impl Engine {
 
     /// Whether we have been let in. A newer app may have changed the group since.
     pub fn is_in(&self) -> bool {
-        self.is_current() || self.cannot_follow().is_some() && self.is_in_group()
+        self.is_current()
+            || self.cannot_follow().is_some() && self.is_in_group() && !self.has_left()
     }
 
     /// Who changed the group in a way that only a newer version of the app understands. We may not
@@ -3330,6 +3346,7 @@ impl Engine {
     fn why_not_current(&self) -> Error {
         match &self.log {
             None => Error::NotMember,
+            Some(_) if self.has_left() => Error::Left,
             Some(_) if self.cannot_follow().is_some() => Error::NeedsUpdate,
             Some(_) if self.is_member(self.me()) || self.will_be_added_back() => Error::Behind,
             Some(_) => Error::Removed,
@@ -4180,14 +4197,21 @@ impl Engine {
     /// Whether we take messages from a peer. Stops removed members filling our disk.
     pub fn may_post(&self, peer: MemberId) -> bool {
         let lost = |l: &Log| l.carry_over().add.contains(&peer);
+        if self.has_left() || self.is_leaving(peer) && !self.comes_back(peer) {
+            return false;
+        }
         self.is_member(peer) || self.log.as_ref().is_some_and(lost)
     }
 
     /// Whether a peer may receive an item. For anyone who is not a member now, see
     /// `Log::visible_to`.
     pub fn may_send(&self, peer: MemberId, item: &Item) -> bool {
+        let of_the_group = matches!(item, Item::Step { .. } | Item::Leave(_));
+        if self.has_left() && !of_the_group {
+            return false;
+        }
         if self.is_member(peer) {
-            return true;
+            return of_the_group || !self.is_leaving(peer);
         }
         let Item::Step { signed, .. } = item else {
             return false;
@@ -4353,6 +4377,9 @@ impl Engine {
 
     fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {
         match item {
+            // We only go on listening until we hear that we are out.
+            Item::Post { .. } | Item::Rejoin(_) | Item::Name(_) if self.has_left() => Ok(None),
+            Item::Leave(signed) => self.receive_leave(signed).map(|()| None),
             Item::Step { signed, payload } => {
                 if self.receive_step(signed, payload)? {
                     self.settle()?;
@@ -4646,6 +4673,7 @@ impl Engine {
         self.ask_for_missing()?;
         self.send_again()?;
         self.ask_to_rejoin()?;
+        self.leave_again()?;
         self.note_removal()?;
         self.renew_address()
     }
@@ -4683,7 +4711,8 @@ impl Engine {
     /// When everything from the group we were removed from may be deleted, in seconds since 1970. It
     /// happens once we have heard from the others since. See `delete_when_due`.
     pub fn deletes_at(&self) -> Result<Option<u64>, Error> {
-        if !self.is_removed() {
+        // Whoever left keeps the chat for as long as they like, or has deleted it already.
+        if !self.is_removed() || self.has_left() {
             return Ok(None);
         }
         let since = meta_number(&self.db, REMOVED)?.unwrap_or(self.date()?);
@@ -4695,6 +4724,13 @@ impl Engine {
     /// cannot understand it, we may have been let back in, or a channel brought back, so it waits for
     /// longer. Not for ever, since it has to go some day.
     pub fn delete_when_due(&mut self, heard: bool) -> Result<(), Error> {
+        // The last of it, such as who was in the group.
+        if self.leaving.keep == Some(false) && !self.is_member(self.me()) {
+            return match self.is_joining() {
+                true => Ok(()),
+                false => self.delete_group(),
+            };
+        }
         let Some(mut at) = self.deletes_at()? else {
             let mut keep = KEEP_DELETED;
             if !heard || self.cannot_follow().is_some() {
@@ -4711,12 +4747,19 @@ impl Engine {
         self.delete_group()
     }
 
-    /// Deletes everything from the group we were removed from: its messages, members and keys. We stay
-    /// the same person, so we can be invited back, and are free to join or make another group.
+    /// Whether we are the owner, and the only one in the group. Then nobody loses anything if it goes.
+    pub fn is_alone(&self) -> bool {
+        let alone = |l: &Log| l.roster().members().len() == 1 && l.carry_over().add.is_empty();
+        self.is_current() && self.my_rank() == Rank::OWNER && self.log.as_ref().is_some_and(alone)
+    }
+
+    /// Deletes everything from a group that we were removed from or left, or that only we are in: its
+    /// messages, members and keys. We stay the same person, so we can be invited back, and are free to
+    /// join or make another group.
     pub fn delete_group(&mut self) -> Result<(), Error> {
         self.together(|engine| {
             // They may have been let back in while they were asked.
-            if !engine.is_removed() {
+            if !engine.is_removed() && !engine.has_left() && !engine.is_alone() {
                 return Err(Error::Behind);
             }
             let tx = Nested::begin(&engine.db)?;
@@ -4753,6 +4796,7 @@ impl Engine {
         }
         (self.answering, self.compare_again) = (false, false);
         self.asked_to_join = None;
+        self.leaving = Leaving::default();
         self.events.push(Event::Deleted);
         Ok(())
     }
@@ -4825,8 +4869,12 @@ impl Engine {
             let back = brings_back(log, &header);
             let was_member = self.is_in_group();
             let listed = |id| matches!(log.roster_at(id), Some(r) if r.members().contains(&me));
-            let starts_over =
-                joins && self.position.is_none() && log.ancestors(next).skip(1).any(listed);
+            // So that what they deleted does not come back.
+            let deleted = self.leaving.keep == Some(false)
+                || meta(&self.db, COMING_BACK)?.is_some_and(|deleted| deleted == [1]);
+            let starts_over = joins
+                && (self.position.is_none() || deleted)
+                && log.ancestors(next).skip(1).any(listed);
             let (now, date, trusted) = (self.now(), self.date()?, self.trusted()?);
             let recent = self.trusted_date()?;
 
@@ -4851,6 +4899,8 @@ impl Engine {
                         set_meta(&tx, BACK_AT, &next.0)?;
                     }
                     set_meta(&tx, RESEND, &[])?;
+                    forget_parting(&tx)?;
+                    tx.execute("DELETE FROM meta WHERE name = ?1", [COMING_BACK])?;
                     // The new group has no past epochs.
                     tx.execute("DELETE FROM epochs", [])?;
                     // Whoever we asked before may have ignored the version we asked on.
@@ -4897,6 +4947,7 @@ impl Engine {
             }
             if joins {
                 self.old_copy = None;
+                self.is_back();
                 self.events.push(Event::Joined);
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
@@ -4946,6 +4997,9 @@ impl Engine {
         let (Some(log), Some(position)) = (&self.log, self.position) else {
             return Ok(());
         };
+        if self.has_left() {
+            return Ok(());
+        }
         // On a losing version we still read what was sent on the way to our own position.
         let reach: BTreeSet<HeaderId> = log.ancestors(position).collect();
         // There can be thousands we cannot reach, so do not even look at those one by one.
@@ -5511,7 +5565,7 @@ impl Engine {
             return Ok(false);
         };
         // Perhaps we were added back in a step that we cannot read.
-        if self.cannot_follow().is_some() {
+        if self.has_left() || self.cannot_follow().is_some() {
             return Ok(false);
         }
         // Without keys, what let us in may still have to arrive. If it did and does not work, that is
@@ -5620,6 +5674,9 @@ impl Engine {
         {
             changes.push(Change::Remove(*id));
         }
+        let departures = self.departures().into_iter();
+        changes
+            .extend(departures.filter(|c| !lost.remove.iter().any(|id| c.member() == Some(*id))));
         // By now, others may have made too many for all of them.
         let fits = |change: &&Change| {
             let again = Header::child(log.tip(), self.me(), vec![(*change).clone()], [0; 32]);
@@ -5633,6 +5690,7 @@ impl Engine {
                 || too_soon
                 || lost.remove.contains(id)
                 || !self.rejoin_still_applies(request)
+                || self.is_void(request)
             {
                 continue;
             }

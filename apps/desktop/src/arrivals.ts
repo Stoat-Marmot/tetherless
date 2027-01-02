@@ -44,7 +44,7 @@ export function arrivals() {
     const [were, wasHere] = [new Set(last?.people.map((person) => person.id)), new Set(known)];
     for (const person of home.people) known.add(person.id);
     if (!last || home.group !== "in") return [];
-    if (last.group === "removed") {
+    if (last.group === "removed" || last.group === "left") {
       return [BACK];
     }
     if (last.group === "none") {

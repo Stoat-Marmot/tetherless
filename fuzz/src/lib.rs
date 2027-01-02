@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Item, Marks, show::mention};
-use tetherless_crypto::Side;
+use tetherless_core::SignedHeader;
+use tetherless_crypto::{Leave, Side};
 
 /// Everything a small community has sent, and the engine of one member who has it all.
 pub struct Community {
@@ -112,6 +113,20 @@ impl Community {
             .sign_rejoin(member.log_tip().unwrap(), packages[0].clone())
             .unwrap();
         items.push(Item::Rejoin(rejoin));
+        // Someone who wants to leave.
+        let adds = |step: &Vec<u8>| {
+            let header = SignedHeader::decode(step)?.header;
+            header.adds(admin.me()).then(|| header.id())
+        };
+        let leave = Leave {
+            community: owner.community().unwrap(),
+            added: steps.iter().filter_map(adds).collect(),
+            request: Some([7; 32]),
+        };
+        let leave = Item::Leave(admin.identity().sign_leave(leave).unwrap());
+        owner.receive(leave.clone()).unwrap();
+        assert!(owner.is_leaving(admin.me()));
+        items.push(leave);
         items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
         owner.set_my_name("Owner").unwrap();
         items.extend(owner.names_missing_from(&Default::default()).unwrap());
@@ -131,6 +146,7 @@ impl Community {
             variant(5, &member.post_ids().unwrap()),
             variant(8, &owner.address_dates().unwrap()),
             variant(9, &owner.name_dates().unwrap()),
+            variant(10, &owner.leaves()),
             variant(7, &member.post_ids().unwrap().first().unwrap()),
         ]);
         frames.extend(items.iter().map(|item| variant(6, item)));

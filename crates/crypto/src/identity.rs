@@ -15,6 +15,7 @@ const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
 const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
 const ADDRESS_DOMAIN: &[u8] = b"tetherless/address/0\0";
 const NAME_DOMAIN: &[u8] = b"tetherless/name/0\0";
+const LEAVE_DOMAIN: &[u8] = b"tetherless/leave/0\0";
 const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
 
 /// A person's or bot's private identity. Never printed or logged.
@@ -104,6 +105,15 @@ impl Identity {
         let signature = self.sign(&name.signing_bytes())?;
         Ok(SignedName {
             name,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
+    pub fn sign_leave(&self, leave: Leave) -> Result<SignedLeave, Error> {
+        let signature = self.sign(&leave.signing_bytes())?;
+        Ok(SignedLeave {
+            leave,
             public_key: self.public_key().to_vec(),
             signature,
         })
@@ -228,6 +238,39 @@ impl SignedName {
     }
 }
 
+/// A member's wish to be taken out of the group. Nobody can take themselves out, since MLS does not let
+/// them make the new keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leave {
+    pub community: HeaderId,
+    /// Every step they know of that let them in or added them back. Once there is another, they came
+    /// back after this, so it does not count any more.
+    pub added: Vec<HeaderId>,
+    /// The keys they had asked to be added back with before they left. That request is void.
+    pub request: Option<[u8; 32]>,
+}
+
+impl Leave {
+    fn signing_bytes(&self) -> Vec<u8> {
+        let leave = postcard::to_allocvec(self).expect("leaves always encode");
+        [LEAVE_DOMAIN, &leave].concat()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedLeave {
+    pub leave: Leave,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl SignedLeave {
+    /// Whose it claims to be. Proven only by `Verifier::check_leave`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+}
+
 /// Checks ML-DSA-44 signatures.
 pub struct Verifier(CryptoProvider);
 
@@ -246,6 +289,10 @@ impl Verifier {
 
     pub fn check_name(&self, n: &SignedName) -> bool {
         self.verify(&n.public_key, &n.name.signing_bytes(), &n.signature)
+    }
+
+    pub fn check_leave(&self, l: &SignedLeave) -> bool {
+        self.verify(&l.public_key, &l.leave.signing_bytes(), &l.signature)
     }
 
     /// Returns who is at the other end. `side` is the end the proof should speak for.

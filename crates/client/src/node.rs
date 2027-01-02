@@ -147,16 +147,18 @@ enum Frame {
     HaveAddresses(BTreeMap<MemberId, u64>),
     /// How new the name is that we have of each member.
     HaveNames(BTreeMap<MemberId, u64>),
+    /// Who is leaving, and the hash of what they signed.
+    HaveLeaves(BTreeMap<MemberId, [u8; 32]>),
 }
 
 fn encode(frame: &Frame) -> Vec<u8> {
     postcard::to_allocvec(frame).expect("frames always encode")
 }
 
-const FRAMES: u8 = 10;
+const FRAMES: u8 = 11;
 /// Where `Frame::Item` is in the list, and how many kinds of `Item` there are.
 const ITEM: u8 = 6;
-const ITEMS: u8 = 5;
+const ITEMS: u8 = 6;
 
 /// Nothing if it is of a kind that only a newer version of the app knows.
 fn decode_frame(bytes: &[u8]) -> Result<Option<Frame>, Error> {
@@ -190,6 +192,7 @@ struct Asked {
     posts: Option<BTreeSet<PostId>>,
     addresses: Option<BTreeMap<MemberId, u64>>,
     names: Option<BTreeMap<MemberId, u64>>,
+    leaves: Option<BTreeMap<MemberId, [u8; 32]>>,
 }
 
 /// How far we are in telling someone that they were removed. They answer each list of steps once they
@@ -407,7 +410,10 @@ impl Node {
                 tetherless_net::Error::OtherVersion => Error::OtherVersion,
                 other => other.into(),
             })?;
-        self.with(|e| e.save_contact(&contact))?;
+        self.with(|e| {
+            e.save_contact(&contact)?;
+            e.come_back()
+        })?;
         let monitor = link.monitor.clone();
         let join = Some((invite.secret.clone(), package));
         let run = dialled(self.inner.clone(), link, contact.member, join);
@@ -1000,8 +1006,15 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             posts,
             addresses,
             names,
+            leaves,
         } = std::mem::take(&mut *lock(&peer.asked));
-        if steps.is_none() && !list && posts.is_none() && addresses.is_none() && names.is_none() {
+        let nothing = steps.is_none()
+            && !list
+            && posts.is_none()
+            && addresses.is_none()
+            && names.is_none()
+            && leaves.is_none();
+        if nothing {
             peer.wake.notified().await;
             continue;
         }
@@ -1028,9 +1041,20 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             if engine.may_post(peer.member) {
                 peer.send(&Frame::HavePosts(engine.post_ids()?));
             }
-            if engine.is_member(peer.member) {
+            if engine.shares_with(peer.member) {
                 peer.send(&Frame::HaveAddresses(engine.address_dates()?));
                 peer.send(&Frame::HaveNames(engine.name_dates()?));
+            }
+            if engine.is_member(peer.member) {
+                peer.send(&Frame::HaveLeaves(engine.leaves()));
+            }
+        }
+        if let Some(have) = leaves {
+            let engine = lock_engine(engine);
+            for item in engine.leaves_missing_from(&have) {
+                if engine.may_send(peer.member, &item) {
+                    peer.send(&Frame::Item(item));
+                }
             }
         }
         if let Some(have) = addresses {
@@ -1109,6 +1133,7 @@ async fn read_all(
                     peer.refuse(Refusal::NotNow);
                 }
                 used?;
+                lock_engine(&inner.engine).expect_back(peer.member);
                 peer.ask(|a| a.steps = Some(BTreeSet::new()));
             }
             Frame::Join { secret, package } => {
@@ -1152,11 +1177,27 @@ async fn read_all(
                     peer.ask(|a| a.names = Some(have));
                 }
             }
+            Frame::HaveLeaves(have) => {
+                let mut engine = lock_engine(&inner.engine);
+                if engine.is_member(peer.member) {
+                    engine.others_have_leaves(&have)?;
+                    peer.ask(|a| a.leaves = Some(have));
+                }
+                drop(engine);
+                inner.pump(None);
+            }
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
             Frame::Item(item) => {
                 let result = lock_engine(&inner.engine).receive(item.clone());
                 inner.pump(Some((link, &item)));
+                if let (Item::Leave(_), Ok(_)) = (&item, &result) {
+                    // So that whoever leaves knows that we have it.
+                    let engine = lock_engine(&inner.engine);
+                    if engine.is_member(peer.member) {
+                        peer.send(&Frame::HaveLeaves(engine.leaves()));
+                    }
+                }
                 match result {
                     Ok(Some(id)) => peer.send(&Frame::Stored(id)),
                     Ok(None) => {}

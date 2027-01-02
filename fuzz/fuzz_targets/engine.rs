@@ -65,6 +65,13 @@ fuzz_target!(|data: &[u8]| {
                     Err(_) => return,
                 }
             }
+            Item::Leave(signed) => {
+                let bytes = postcard::to_allocvec(&signed).unwrap();
+                match postcard::from_bytes(&damage(rest, &[bytes])) {
+                    Ok(damaged) => Item::Leave(damaged),
+                    Err(_) => return,
+                }
+            }
         };
         let member = &mut community.member;
         let (tip, texts) = (member.log_tip(), member.messages().unwrap().len());

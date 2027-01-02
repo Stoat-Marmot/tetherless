@@ -1,3 +1,5 @@
+import type { Look } from "./api";
+
 // Our own drawing. Its colours are in style.css, one set for light and one for dark.
 function wave(y: number, height: number, width: number, shift: number) {
   let path = "M-10 490";
@@ -18,7 +20,13 @@ const sand = [
   wave(435, 16, 120, 2),
 ];
 
-export function Dunes() {
+/** What is behind the chat. Nothing until it is known, since the window already has the colour of the sky. */
+export function Backdrop({ look }: { look: Look | null }) {
+  if (!look) return null;
+  return look.background === "plain" ? <div className="background plain" /> : <Dunes dim={look.dim} />;
+}
+
+function Dunes({ dim }: { dim: number }) {
   return (
     <svg className="background" viewBox="0 0 680 480" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <rect width="680" height="480" fill="var(--sky-0)" />
@@ -31,6 +39,7 @@ export function Dunes() {
           <path key={i} d={d} fill={`var(--sand-${i + 1})`} />
         ))}
       </g>
+      {dim > 0 && <rect className="dim" width="680" height="480" fill="#000" opacity={dim / 100} />}
     </svg>
   );
 }

@@ -9,6 +9,7 @@ mod notify;
 mod place;
 #[cfg(windows)]
 mod popup;
+mod startup;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -46,7 +47,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     locked::{Access, Asks},
-    notify::{Change, Closes, Popups, Settings, Watch},
+    notify::{Change, Closes, Colours, Popups, Settings, Watch},
     place::{Area, Monitor, Place, Screen, Track},
 };
 
@@ -90,6 +91,8 @@ struct App {
     joining: Joining,
     notices: Notices,
     places: Places,
+    /// The profile's folder, if it is ours.
+    profile: Option<PathBuf>,
 }
 
 /// How large the window is.
@@ -99,6 +102,9 @@ enum Size {
     Small,
     /// It should grow, to this place if it was saved, but it is minimised.
     Grows(Option<Place>),
+    /// Windows started the app, so it is only by the clock. It goes here once they open it, and was left
+    /// there.
+    Hidden(Option<Place>, Option<Place>),
     #[default]
     Whole,
 }
@@ -320,8 +326,13 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
         problem: Some(text.into()),
         ..Default::default()
     };
+    let loaded = app.notices.loaded.load(Relaxed);
+    let look = loaded.then(|| app.notices.settings().into());
     Ok(match &*app.stage.read().await {
-        Stage::Starting => problem("Opening your profile…"),
+        Stage::Starting => view::Home {
+            look,
+            ..problem("Opening your profile…")
+        },
         Stage::Asks(asks) => view::Home {
             asks: Some(*asks),
             passphrase: view::Passphrase {
@@ -334,6 +345,7 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
         Stage::Failed(why) => problem(&format!("Tetherless could not start: {why}")),
         Stage::Open(node) => {
             let mut home = view::home(node).map_err(|e| e.to_string())?;
+            home.look = look;
             view::add_counts(&mut home, &lock(&app.notices.unread));
             home.passphrase = view::Passphrase {
                 on: app.access.as_ref().is_some_and(Access::has_passphrase),
@@ -510,17 +522,62 @@ impl App {
     }
 }
 
+#[derive(serde::Serialize)]
+struct Saved {
+    #[serde(flatten)]
+    settings: Settings,
+    /// Whether Windows starts the app. It knows that itself, so this is not in the profile. Nothing on
+    /// another system.
+    starts: Option<bool>,
+}
+
 /// `None` until the profile is open and they could be read.
 #[tauri::command]
-async fn saved_settings(app: State<'_, App>) -> Result<Option<Settings>, String> {
+async fn saved_settings(app: State<'_, App>) -> Result<Option<Saved>, String> {
     let open = matches!(*app.stage.read().await, Stage::Open(_));
     let known = open && app.notices.loaded.load(Relaxed);
-    Ok(known.then(|| app.notices.settings()))
+    #[cfg(windows)]
+    let starts = app.profile.as_deref().map(startup::starts);
+    #[cfg(not(windows))]
+    let starts = None;
+    Ok(known.then(|| Saved {
+        settings: app.notices.settings(),
+        starts,
+    }))
 }
 
 #[tauri::command]
-async fn change_settings(app: State<'_, App>, change: Change) -> Result<(), String> {
-    app.change(|settings| change.make(settings)).await
+async fn change_settings(
+    app: State<'_, App>,
+    window: WebviewWindow,
+    change: Change,
+) -> Result<(), String> {
+    app.change(|settings| change.make(settings)).await?;
+    if change.colours.is_some() {
+        colour(&window, app.notices.settings().colours, false);
+    }
+    Ok(())
+}
+
+/// Has Windows start the app once they sign in, or not.
+#[tauri::command]
+async fn start_with_windows(app: State<'_, App>, on: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(profile) = &app.profile {
+        return startup::set(profile, on);
+    }
+    let _ = (&app.profile, on);
+    Err("This only works on Windows.".into())
+}
+
+/// The title bar and the page both go by this. `small` is whether it is the small window.
+fn colour(window: &WebviewWindow, colours: Colours, small: bool) {
+    let _ = window.set_theme(match colours {
+        Colours::Windows => None,
+        Colours::Light => Some(Theme::Light),
+        Colours::Dark => Some(Theme::Dark),
+    });
+    let _ = window.set_background_color(background(window, small));
 }
 
 /// Saves the emoji they just used or the skin tone they picked, if any, and returns what is saved then.
@@ -582,6 +639,7 @@ fn show(app: &AppHandle) {
 /// Without a channel, it shows the one they were in.
 fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
     if let Some(window) = app.get_webview_window("main") {
+        appear(&window);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -589,6 +647,24 @@ fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
     let _ = app.emit("shown", channel.map(view::channel_id));
     // The taskbar forgot the count.
     app.state::<App>().notices.look.notify_one();
+}
+
+/// Puts the window in its place, if Windows started the app and it was never shown.
+fn appear(window: &WebviewWindow) {
+    let places = &window.state::<App>().places;
+    let waits = {
+        let mut size = lock(&places.size);
+        match *size {
+            Size::Hidden(to, saved) => {
+                *size = Size::Whole;
+                Some((to, saved))
+            }
+            _ => None,
+        }
+    };
+    if let Some((to, saved)) = waits {
+        placed(window, to, saved);
+    }
 }
 
 /// They opened the app again, and expect to see it.
@@ -810,7 +886,21 @@ async fn make_group(app: State<'_, App>) -> Result<(), String> {
     Ok(())
 }
 
-/// Deletes what is left of the group they were removed from.
+/// Leaves the group, after they said yes to it.
+#[tauri::command]
+async fn leave_group(app: State<'_, App>, keep: bool) -> Result<(), String> {
+    app.with(|node| node.with(|e| e.leave(keep))).await?;
+    app.notices.look.notify_one();
+    Ok(())
+}
+
+/// Deletes the chat that they kept when they left.
+#[tauri::command]
+async fn delete_kept_chat(app: State<'_, App>) -> Result<(), String> {
+    app.with(|node| node.with(|e| e.delete_kept_chat())).await
+}
+
+/// Deletes what is left of a group that they were removed from or left, or one that only they are in.
 #[tauri::command]
 async fn delete_group(app: State<'_, App>) -> Result<(), String> {
     app.with(|node| node.with(|e| e.delete_group())).await
@@ -898,11 +988,16 @@ fn stop_joining(app: State<'_, App>) {
 /// The usual profile is left alone until this app is ready for real use, so there is no default.
 ///
 /// The browser part would take a relative folder to be beside the program, not where we are.
-fn profile(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
-    match (args.next()?.to_str()?, args.next(), args.next()) {
-        ("--profile", Some(folder), None) => std::path::absolute(folder).ok(),
-        _ => None,
+///
+/// Also says whether Windows started it by itself.
+fn profile(mut args: impl Iterator<Item = OsString>) -> Option<(PathBuf, bool)> {
+    let first = args.next()?;
+    let (folder, more) = (args.next()?, args.next());
+    let quietly = more.as_deref().is_some_and(startup::is_quietly);
+    if first != "--profile" || more.is_some() && !quietly || args.next().is_some() {
+        return None;
     }
+    Some((std::path::absolute(folder).ok()?, quietly))
 }
 
 /// They chose whether a new profile gets a passphrase.
@@ -963,6 +1058,10 @@ async fn enter(app: &AppHandle, asks: Asks, passphrase: Option<&str>) -> Result<
 
 /// The profile is open now, so the window can show it.
 fn opened(app: &AppHandle, events: Receiver<Event>) {
+    #[cfg(windows)]
+    if let Some(profile) = &app.state::<App>().profile {
+        startup::refresh(profile);
+    }
     let _ = app.emit("changed", ());
     async_runtime::spawn(listen(app.clone(), events));
     let teller = app.clone();
@@ -1179,12 +1278,14 @@ fn monitors(app: &AppHandle) -> Vec<Monitor> {
 }
 
 /// Opens the window where they left it, wherever the mouse is. If it has to ask something first, it is
-/// small and in the middle of the main monitor: only an open profile says where it was left.
+/// small and in the middle of the main monitor: only an open profile says where it was left. With
+/// `quietly`, it stays hidden.
 fn open_window(
     app: &tauri::App,
     files: PathBuf,
     saved: Option<Place>,
     asks: Option<Asks>,
+    quietly: bool,
 ) -> tauri::Result<()> {
     let monitors = monitors(app.handle());
     let to = match asks {
@@ -1198,7 +1299,12 @@ fn open_window(
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
-    let _ = window.set_background_color(background(&window, asks.is_some()));
+    let notices = &app.state::<App>().notices;
+    if notices.loaded.load(Relaxed) {
+        colour(&window, notices.settings().colours, asks.is_some());
+    } else {
+        let _ = window.set_background_color(background(&window, asks.is_some()));
+    }
     if let Some(to) = to {
         put(&window, to);
     }
@@ -1207,6 +1313,11 @@ fn open_window(
             put(&window, main.middle(small(asks), Some(now.frame)));
         }
         (Some(_), _, _) => {}
+        (None, _, _) if quietly => {
+            // Windows tells us too little about a hidden window to follow it.
+            *lock(&app.state::<App>().places.size) = Size::Hidden(to, saved);
+            return Ok(());
+        }
         (None, _, _) => placed(&window, to, saved),
     }
     // Never `set_focus`: they may be using another window by now.
@@ -1290,7 +1401,15 @@ async fn leave_small(app: &AppHandle) {
     let state = app.state::<App>();
     let saved = match &*state.stage.read().await {
         Stage::Asks(_) | Stage::Closed => return,
-        Stage::Open(node) => node.with(|e| Place::load(e)),
+        Stage::Open(node) => {
+            // Before it grows, or it would change its colours after that.
+            if state.notices.load(node).is_ok()
+                && let Some(window) = app.get_webview_window("main")
+            {
+                colour(&window, state.notices.settings().colours, true);
+            }
+            node.with(|e| Place::load(e))
+        }
         _ => None,
     };
     make_blank(app).await;
@@ -1526,7 +1645,8 @@ fn stop(app: &AppHandle, files: &Path) {
 }
 
 fn main() {
-    let folder = profile(std::env::args_os().skip(1));
+    let (folder, quietly) = profile(std::env::args_os().skip(1)).unzip();
+    let quietly = quietly.unwrap_or_default();
     let claim = |folder: &PathBuf| {
         again::open(folder, again::PATIENCE, || {
             let profile = Profile::claim(folder)?;
@@ -1553,6 +1673,12 @@ fn main() {
         _ => None,
     };
     let ours = folder.filter(|_| access.is_some());
+    let notices = Notices::default();
+    // So that the window has its colours from the start.
+    if let Some(settings) = engine.as_ref().and_then(|e| Settings::of(e).ok()) {
+        *lock(&notices.settings) = settings;
+        notices.loaded.store(true, Relaxed);
+    }
     let files = browser_files(ours.as_deref());
     let window_files = files.clone();
     tauri::Builder::default()
@@ -1562,8 +1688,9 @@ fn main() {
             closing: Closing::default(),
             shown: Mutex::default(),
             joining: Joining::default(),
-            notices: Notices::default(),
+            notices,
             places: Places::default(),
+            profile: ours.clone(),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Moved(_) | WindowEvent::Resized(_) = event {
@@ -1605,6 +1732,8 @@ fn main() {
             close,
             set_my_name,
             set_nickname,
+            leave_group,
+            delete_kept_chat,
             delete_group,
             make_group,
             invite,
@@ -1617,6 +1746,7 @@ fn main() {
             stop_joining,
             saved_settings,
             change_settings,
+            start_with_windows,
             saved_emoji,
             open_link,
             copy_link,
@@ -1628,15 +1758,21 @@ fn main() {
         ])
         .setup(move |app| {
             let place = engine.as_ref().and_then(Place::load);
-            open_window(app, window_files.clone(), place, asks)?;
+            let quietly = quietly && engine.is_some();
+            open_window(app, window_files.clone(), place, asks, quietly)?;
             let notices = &app.state::<App>().notices;
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = notices.window.set(window.hwnd()?.0 as isize);
             }
             // Without the icon, closing the window ends the app.
-            if let Ok(icon) = clock(app) {
-                let _ = notices.clock.set(icon);
+            match clock(app) {
+                Ok(icon) => {
+                    let _ = notices.clock.set(icon);
+                }
+                // There would be no other way to reach it.
+                Err(_) if quietly => show(app.handle()),
+                Err(_) => {}
             }
             #[cfg(windows)]
             if let Some(profile) = &ours {

@@ -32,7 +32,7 @@ export function Member({ person, ask, name }: {
   /** They want to give them a nickname. */
   name: () => void;
 }) {
-  const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
+  const about = [person.role, person.leaving && "leaving", !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
   const by = person.invited_by;
   return (
     <li>

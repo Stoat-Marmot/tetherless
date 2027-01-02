@@ -214,6 +214,20 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way.
 - Someone who was never told still thinks that they are a member, and finds nobody. Once their app has been without anyone for a week, and was online for 10 minutes on at least three days of it, it says that the others may be offline or that they may have been removed. If the app is not opened every day, that can take a few days longer, until it [believes the clock](#clocks). A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
+### Leaving
+Only the owner and admins can change who is in the group, so someone who leaves asks for it. An admin's app then takes them out by itself, with an ordinary removal.
+
+- The request is signed. It names the group and every step that ever added this person. So it counts only for that stay: once they are let in again, nobody can use it a second time. It is not a step in the log.
+- From then on their app sends no messages and takes none. The others send them no messages, names or addresses, and only help them to finish leaving. The list of members shows them as leaving.
+- Apps pass the request on like everything else, and each says which ones it has when it connects. So it also gets there if they were offline, or if no admin was. Nobody takes them out until an admin's app hears of it. If an admin leaves, only the owner's app can do it.
+- Taking them out changes the group's keys and [everyone's address](#new-addresses-after-a-removal), as with any removal.
+- Their app keeps their place in the group until it hears that they are out. Until then it answers its old friends, but no longer invites anyone.
+- If a split puts them back in the group, their app signs a new request.
+- To come back they need an invite. If they are already out, they join like anyone else. If not, their app drops the request and asks to be added back with new keys. The app that made the invite does not take them out for the 5 minutes after that.
+- If someone puts back a copy of their profile from before they left, and they are not out yet, it asks to be added back like any old copy. That undoes the leaving. A copy from while they were leaving goes on leaving.
+- The owner cannot leave, since nobody could choose admins any more. Handing the group over [comes later](decisions/0008-named-successor.md).
+- An older app ignores the request. It goes on sending to them until they are out.
+
 ## Invites and contacts
 - An invite starts with its version, so an older app can say that it needs an update instead of calling it damaged.
 - An invite is single-use, expires after 24 hours, and names the inviter's identity, relay-only endpoint and relay. The inviter's app must be open when it is used.
@@ -233,6 +247,7 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - A profile from any version of the format since messages have the same order for everyone (28 December 2026) is brought up to date when it opens, one version at a time. Each is one transaction, so if it is cut off or the disk is full, the profile is still a whole one of the version it had reached, and the next start goes on. Once it is done, older apps cannot use it. A profile from a newer version, or from before that, is left unchanged.
 - Turning the passphrase on or off, or changing it, also changes the database key. The app closes the profile, copies the database page by page under the new key, reads the copy back to check it, and saves the new key file. From then on only the new passphrase works. The next time the profile opens, which is at once, the copy takes the place of the old database. If the app is stopped before the key file is saved, nothing has changed. If it is stopped after, the next start finishes the job.
 - A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
+- Requests to leave are saved, one for each person. What someone chose about their own copy of the chat is saved with them.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
@@ -258,6 +273,13 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - Everyone sees who joined and who invited them. If a split was repaired by adding someone back, the app cannot tell for certain, and names nobody.
 - Someone who was removed no longer sees the chat or the members. They get the page for joining or making a group, which says between which two dates the chat will be deleted, with a button to delete it now. To make or join another group, they have to delete it first.
 
+### Leaving or deleting a group
+- At the end of the settings, everyone but the owner can leave the group. It asks first, says that coming back takes a new invite, and lets them keep the chat or delete it.
+- Afterwards they get the page for joining or making a group. It says whether anyone has heard yet that they left, and whether they are out.
+- A chat they kept can be read there, but nothing can be written. It stays until they delete it, or join or make a different group. If they come back to the same group, it goes on. If they chose to delete it, the messages are gone at once, and the rest once they are out.
+- The owner is told that handing the group over comes later. While they are alone in the group, as when it was made by mistake, they can delete it instead. That asks first and cannot be undone.
+- Someone who leaves a group whose owner has deleted it can never be taken out. They can delete what is left at any time, and are warned if nobody has heard yet.
+
 ### Channels in the window
 - The channels are on the left, each with how many messages are unread. The owner and admins also get a button to make one, and a menu beside each to rename or delete it. Deleting asks first.
 - What someone was writing stays in its channel while they are in another. If a message could not be sent, its channel says "Not sent", and closing the window asks first and goes there.
@@ -282,6 +304,16 @@ There are no accounts: a person is their identity key. Each person chooses what 
 - If that monitor is gone, the window opens fully in sight on another one, at the size it seemed to have. What was saved stays until the person moves the window, so it goes back once the monitor does. A move that Windows makes because a monitor was turned off is not saved.
 - A minimised window counts as being where it was last seen.
 - Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
+
+### How it looks
+- The colours follow Windows, or are always light or always dark. Behind the chat are the dunes, which can be made dimmer, or a plain colour. The list of members can be hidden.
+- These choices are saved in the encrypted profile. So the small window that asks for a passphrase always follows Windows.
+
+### Starting with Windows
+- A setting starts the app when the person signs in to Windows. It is off at first. The app then starts by the clock, without a window. If the profile has a passphrase, the small window asks for it first.
+- Windows keeps this in the registry, in its own list of programs to start (`Software\Microsoft\Windows\CurrentVersion\Run`). The entry holds where the app and the profile folder are, and each profile has its own. If the app was moved, the entry is corrected the next time the profile opens.
+- If someone turned it off in Windows' own settings, the app shows it as off and leaves it that way.
+- Turning it off removes the entry. Deleting the profile folder by hand does not.
 
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.

@@ -1314,6 +1314,114 @@ describe("the window", { concurrency: 4 }, () => {
 
   const set = (text: string) => `document.querySelector(".settings").innerText.includes(${JSON.stringify(text)})`;
   const settle = `!document.querySelector("dialog")`;
+  const PAIR = `(app.people = [app.person("me", { you: true }), app.person("Sam", { role: "owner" })], app.fire("changed"))`;
+  const text = (what: string) => `(document.querySelector("${what}")?.innerText ?? "")`;
+  const yes = (p: Page) => p.click(`document.querySelector("dialog button.main")`);
+
+  page("they can leave, keep the chat, and delete it later", {}, async (p) => {
+    await p.get(PAIR);
+    await p.until(AT_END);
+    await p.press("Settings");
+    await p.press("Leave group");
+    await p.until(`${text("dialog")}.includes("new invite")`);
+    await p.press("Cancel");
+    await p.until(`!document.querySelector("dialog")`);
+    assert.equal(await p.get("app.group"), "in", "nothing happens before they say yes");
+    await p.press("Leave group");
+    await p.until(`document.querySelector("dialog")`);
+    await yes(p);
+    await p.until(`app.group === "left" && app.parting.keep && !document.querySelector("dialog")`);
+    await p.press("Back to chat");
+    await p.until(notice("You left this group"));
+    await p.until(on(300));
+    assert.equal(await p.get(`document.querySelector("main textarea")`), null, "nobody can write");
+    assert.equal(await p.get(`document.querySelector(".members")`), null);
+    // They look at what else they could do, and go back.
+    await p.press("Join or make a group");
+    await p.until(`${text(".start")}.includes("another group")`);
+    await p.press("Back to chat");
+    await p.until(`!document.querySelector(".start")`);
+    await p.press("Delete this chat");
+    await p.until(`document.querySelector("dialog")`);
+    await yes(p);
+    await p.until(`${text(".start")}.includes("Nobody's app has heard it yet")`);
+    assert.equal(await p.get(`app.lines.length`), 0);
+    await p.get(`(app.parting = { ...app.parting, told: true }, app.fire("changed"))`);
+    await p.until(`${text(".start")}.includes("Your friends' apps know")`);
+    // The app deletes the rest once the others are done.
+    await p.get(`(Object.assign(app, { group: "none", parting: null }), app.fire("changed"))`);
+    await p.until(`${text(".start")}.includes("Welcome")`);
+  });
+
+  page("they can delete the chat as they leave, and are warned if nobody knows", {}, async (p) => {
+    await p.get(PAIR);
+    await p.press("Settings");
+    await p.press("Leave group");
+    await p.until(`document.querySelectorAll("dialog input").length === 2`);
+    await p.click(`document.querySelectorAll("dialog input")[1]`);
+    await yes(p);
+    await p.until(`${text(".start")}.includes("You left the group")`);
+    await p.press("Make a group");
+    await p.until(`${text(".start .danger")}.includes("Nobody has heard")`);
+    await p.press("Delete now");
+    await p.until(`app.group === "none" && ${text(".start")}.includes("Welcome")`);
+  });
+
+  page("someone who left can come back with an invite", { group: "left", my_name: "Robin" }, async (p) => {
+    await p.until(notice("You left this group"));
+    await p.press("Join or make a group");
+    await p.press("Join a group");
+    await p.until(`document.querySelector("#invite")`);
+    await p.click(`document.querySelector("#invite")`);
+    await p.type("an invite");
+    await p.click(`document.querySelector(".start button.main")`);
+    await p.until(notice("You are back in the group"));
+    assert.ok(await p.get(`document.querySelector("main textarea") !== null`));
+  });
+
+  page("the owner is told why they cannot leave, and can delete a group that only they are in", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true, role: "owner" }), app.person("Sam")], app.fire("changed"))`);
+    await p.press("Settings");
+    await p.press("Leave group");
+    await p.until(`${text(".settings")}.includes("cannot leave it yet")`);
+    assert.equal(await p.get(`document.querySelector("dialog")`), null);
+    await p.get(`(app.people = app.people.slice(0, 1), app.fire("changed"))`);
+    await p.press("Delete group");
+    await p.until(`${text("dialog")}.includes("cannot be undone")`);
+    await yes(p);
+    await p.until(`app.group === "none" && ${text(".start")}.includes("Welcome")`);
+  });
+
+  page("the member list says who is leaving", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true }), app.person("Sam", { leaving: true })], app.fire("changed"))`);
+    await p.until(`${text(".members")}.includes("Leaving")`);
+  });
+
+  page("the window looks as they chose, and the app remembers it", {}, async (p) => {
+    const input = (n: string) => `document.querySelector('.settings input${n}')`;
+    await p.until(`document.querySelector("svg.background")`);
+    await p.press("Members");
+    await p.until(`!document.querySelector(".members") && app.settings.members === false`);
+    await p.press("Settings");
+    await p.until(input('[type="range"]'));
+    await p.click(input('[type="range"]'));
+    await p.until("app.settings.dim === 40");
+    assert.equal(await p.get(`document.querySelector(".background .dim").getAttribute("opacity")`), "0.4");
+    await p.click(`document.querySelectorAll('.settings input[name="background"]')[1]`);
+    await p.until(`app.settings.background === "plain" && document.querySelector("div.background.plain")`);
+    await p.click(`document.querySelectorAll('.settings input[name="colours"]')[2]`);
+    await p.until(`app.settings.colours === "dark"`);
+    await p.click(`document.querySelectorAll('.settings input[type="checkbox"]')[2]`);
+    await p.until("app.settings.starts === true");
+    // What cannot be saved goes back.
+    await p.get(`(app.fail.add("change_settings"), 0)`);
+    await p.click(`document.querySelectorAll('.settings input[name="background"]')[0]`);
+    await p.until(`document.querySelector("svg.background")`);
+    await p.until(`document.querySelector("div.background.plain")`);
+    await p.press("Back to chat");
+    await p.until(notice("This could not be saved"));
+  });
+
   page("the owner is warned first when turning it on or changing it", {}, async (p) => {
     await p.get(`(app.people = [app.person("me", { you: true, role: "owner" }), app.person("Sam")], app.fire("changed"))`);
     await p.press("Settings");
