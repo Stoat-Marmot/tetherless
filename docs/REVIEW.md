@@ -438,3 +438,12 @@ Fix it, add a test, and add a line here.
 | Someone who had left and deleted the chat was told to delete the rest, with no button for it | Try changes in the real app |
 | Someone who came back and left again at once stayed on the list for five minutes, since the inviter's app was still waiting for them | Leave and come back |
 | Someone who deleted the chat as they left and then changed their mind was sent it again before they were let in, and their app tried to read it with used keys | Leave and come back |
+| Someone could sign two requests to leave that each listed something else, and every app swapped them without end | Is hostile |
+| A cancelled invite still undid the leaving if its maker was connected already and took a moment to answer, since the app looked at the older connection | Two things at once |
+| The chat that someone had deleted on leaving came back if they changed their mind, left again and chose to keep it | Leave and come back |
+| Someone who was removed just as they left was removed again as soon as an admin invited them back | Two things at once |
+| If the app closed before the step that let someone back in came, it took them out again and their invite was wasted | Stops halfway |
+| An admin could stop someone from leaving by letting them in many times on old versions of the group | Is hostile |
+| A request to leave that only a losing step had was not used, so the person was on the list again | Two things at once |
+| The check with damaged data called it a fault when a step that it had not damaged changed the group | Run it many times |
+| The random group test called a message lost if its channel was made and deleted before the others heard of it | Run it many times |

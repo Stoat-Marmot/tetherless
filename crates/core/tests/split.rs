@@ -1610,3 +1610,50 @@ fn many_who_left_on_a_losing_version_cost_no_more_than_many_who_were_removed() {
     let (removed, left) = (time(false), time(true));
     assert!(left < 10 * removed, "{left:?} and {removed:?}");
 }
+
+/// An admin can add someone again and again on a step from before they joined. None of that is a change of
+/// mind, however many there are.
+#[test]
+fn an_admin_cannot_keep_someone_from_leaving() {
+    let (mut w, base) = World::new();
+    let seven = w.by(OWNER, base, vec![Change::Add(id(7))]).unwrap();
+    for _ in 0..=Leave::MAX_LISTED {
+        w.by(2, base, vec![Change::Add(id(7))]).unwrap();
+    }
+    assert_eq!(w.log.tip(), seven);
+    let left = leave(7, w.log.community(), seven, w.log.let_in_by(id(7)), &[]);
+    assert!(left.is_authentic(&Fake));
+    assert!(w.log.still_leaves(&left));
+    w.by(2, base, vec![Change::Add(id(7))]).unwrap();
+    assert!(w.log.still_leaves(&left), "nor one that comes later");
+}
+
+#[test]
+fn only_a_removal_that_was_known_is_forgiven() {
+    let (mut w, base) = World::new();
+    let first = w.by(OWNER, base, vec![Change::Add(id(7))]).unwrap();
+    let removed = w.by(2, first, vec![Change::Remove(id(7))]).unwrap();
+    let out = w.by(OWNER, first, vec![w.depart(7, first)]).unwrap();
+    let forgive = w.log.forgives(id(7)).unwrap();
+    assert_eq!(forgive, Change::Forgive(id(7), vec![removed]));
+    for wrong in [
+        vec![forgive.clone()],
+        vec![forgive.clone(), Change::Add(id(8))],
+        vec![forgive.clone(), forgive.clone(), Change::Add(id(7))],
+        vec![Change::Forgive(id(7), vec![]), Change::Add(id(7))],
+        vec![
+            Change::Forgive(id(7), vec![removed; 33]),
+            Change::Add(id(7)),
+        ],
+    ] {
+        assert!(w.by(OWNER, out, wrong).is_err());
+    }
+    w.by(OWNER, out, vec![Change::Add(id(7)), forgive]).unwrap();
+    assert!(w.log.roster().members().contains(&id(7)));
+    assert!(w.log.carry_over().remove.is_empty());
+    assert!(w.log.forgives(id(7)).is_none());
+    // Another one from that moment, which nobody knew of.
+    w.by(2, first, vec![Change::Remove(id(7)), set(1, "x")])
+        .unwrap();
+    assert!(w.log.carry_over().remove.contains(&id(7)));
+}

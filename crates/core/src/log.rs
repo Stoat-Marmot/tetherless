@@ -57,6 +57,7 @@ struct Outcome {
     path: Vec<HeaderId>,
     carry_over: CarryOver,
     let_in: LetIn,
+    not_made: Removals,
     real_channels: BTreeSet<ChannelId>,
     beyond_us: Vec<Beyond>,
 }
@@ -64,6 +65,9 @@ struct Outcome {
 /// The steps on losing versions that let each person in or added them back, and have not been undone by
 /// a removal or by leaving after that. With the keys they asked with, if they had to ask.
 type LetIn = BTreeMap<MemberId, Vec<(HeaderId, Option<[u8; 32]>)>>;
+
+/// The steps on losing versions that removed each person, where that has not been made again since.
+type Removals = BTreeMap<MemberId, Vec<HeaderId>>;
 
 /// Steps that count, but that only a newer version of the app understands.
 struct Beyond {
@@ -754,6 +758,14 @@ impl Log {
         path.take(max).chain(lost.take(max)).collect()
     }
 
+    /// What lets someone in although they were removed on a losing version, as when they also left at that
+    /// moment. Without it, an admin's app would remove them again at once.
+    pub fn forgives(&self, member: MemberId) -> Option<Change> {
+        let steps = self.outcome().not_made.get(&member)?;
+        let listed = steps.iter().copied().take(Leave::MAX_LISTED).collect();
+        Some(Change::Forgive(member, listed))
+    }
+
     /// Whether the group's version has a step that was only allowed before 2026-12-31. We have it from
     /// then, but a new member's app would refuse it, and everything after it.
     pub fn shuts_out_newcomers(&self) -> bool {
@@ -798,13 +810,14 @@ impl Log {
     fn outcome(&self) -> &Outcome {
         self.outcome.get_or_init(|| {
             let path = self.find_path();
-            let (carry_over, let_in) = self.find_carry_over(&path);
+            let (carry_over, let_in, not_made) = self.find_carry_over(&path);
             let real_channels = self.find_real_channels(&path, &carry_over);
             let beyond_us = self.find_beyond(&path);
             Outcome {
                 path,
                 carry_over,
                 let_in,
+                not_made,
                 real_channels,
                 beyond_us,
             }
@@ -918,31 +931,52 @@ impl Log {
         }
     }
 
-    fn find_carry_over(&self, path: &[HeaderId]) -> (CarryOver, LetIn) {
+    fn find_carry_over(&self, path: &[HeaderId]) -> (CarryOver, LetIn, Removals) {
         let winning: BTreeSet<_> = path.iter().copied().collect();
         let roster = &self.nodes[path.last().unwrap_or(&self.first)].roster;
         let mut out = CarryOver::default();
         let mut let_in = LetIn::new();
+        let mut not_made = Removals::new();
+        // Some devices lack steps by people without authority, so those never count.
+        let counts = |id: &HeaderId, node: &Node| {
+            winning.contains(id) || roster.rank(node.signed.header.author) != Rank::NONE
+        };
+        let counted = || self.nodes.iter().filter(|(id, node)| counts(id, node));
+        // Removals that someone knew of when they let the person in again.
+        let forgiven: BTreeSet<(MemberId, HeaderId)> = counted()
+            .flat_map(|(_, node)| &node.signed.header.changes)
+            .filter_map(|change| match change {
+                Change::Forgive(member, steps) => Some(steps.iter().map(|id| (*member, *id))),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         // A removal in any version beats an addition in another. They can be invited again. But not if
         // they had asked for it: then they have changed their mind.
         let mut gone = BTreeSet::new();
         // Removals the winning version has made since. Anyone back after that was invited
         // again, and anyone still gone should stay gone.
         let mut settled = BTreeSet::new();
-        // The same for those who asked for it. A lost removal still has to be made again, since it may
-        // have been made for another reason.
-        let mut departed = BTreeSet::new();
+        // Whom it has let in since.
+        let mut arrived = BTreeSet::new();
         // Whom the owner has made or kept an admin since. If they take that away later, an admin's
         // old removal must not come back.
         let mut kept = BTreeSet::new();
         let mut lost: BTreeMap<ChannelId, (Rank, &Change)> = BTreeMap::new();
         let note = |id: &HeaderId,
                     settled: &mut BTreeSet<_>,
-                    departed: &mut BTreeSet<_>,
+                    arrived: &mut BTreeSet<_>,
                     kept: &mut BTreeSet<_>,
                     decided: &mut BTreeSet<_>| {
             settled.extend(removals(&self.nodes[id]));
-            departed.extend(departures(&self.nodes[id]).map(Leave::member));
+            arrived.extend(
+                self.nodes[id]
+                    .signed
+                    .header
+                    .changes
+                    .iter()
+                    .filter_map(Change::added),
+            );
             decided.extend(
                 self.nodes[id]
                     .signed
@@ -964,7 +998,7 @@ impl Log {
         for id in path.iter().rev() {
             let children = &self.nodes[id].children;
             if children.len() < 2 {
-                note(id, &mut settled, &mut departed, &mut kept, &mut decided);
+                note(id, &mut settled, &mut arrived, &mut kept, &mut decided);
                 continue;
             }
             let mut removed = BTreeSet::new();
@@ -977,17 +1011,26 @@ impl Log {
                         continue;
                     }
                     counts = true;
-                    removed.extend(removals(node).filter(|m| {
-                        roster.may_remove(rank, *m) && (rank == Rank::OWNER || !kept.contains(m))
-                    }));
+                    for member in removals(node) {
+                        if roster.may_remove(rank, member)
+                            && (rank == Rank::OWNER || !kept.contains(&member))
+                            && !forgiven.contains(&(member, at))
+                        {
+                            removed.insert(member);
+                            if !settled.contains(&member) {
+                                not_made.entry(member).or_default().push(at);
+                            }
+                        }
+                    }
                     for change in &node.signed.header.changes {
                         let Some(member) = change.added() else {
                             continue;
                         };
                         let keys = change.asked_with();
-                        // Someone who was in the group already had left on this version too, or had
-                        // asked for new keys. For anyone else, it was before they left.
-                        if keys.is_some() || was_in(&member) || !departed.contains(&member) {
+                        // Whoever was let in after this on the winning version can only have left
+                        // later than that, so this is no change of mind. An admin could otherwise make
+                        // more of these than a request to leave can list.
+                        if keys.is_some() || was_in(&member) || !arrived.contains(&member) {
                             let_in.entry(member).or_default().push((at, keys));
                         }
                     }
@@ -1008,7 +1051,7 @@ impl Log {
             }
             // Some devices lack steps by people without authority, so those must change nothing.
             if !counts {
-                note(id, &mut settled, &mut departed, &mut kept, &mut decided);
+                note(id, &mut settled, &mut arrived, &mut kept, &mut decided);
                 continue;
             }
             let absent = |m: &MemberId| !roster.members().contains(m);
@@ -1018,19 +1061,14 @@ impl Log {
                     .into_iter()
                     .filter(|m| !absent(m) && !settled.contains(m)),
             );
-            note(id, &mut settled, &mut departed, &mut kept, &mut decided);
+            note(id, &mut settled, &mut arrived, &mut kept, &mut decided);
         }
         // What they had asked for, or been let in by, before they left.
         let (mut steps, mut keys) = (BTreeSet::new(), BTreeSet::new());
-        for (id, node) in &self.nodes {
-            // Some devices lack the other steps.
-            if winning.contains(id) || roster.rank(node.signed.header.author) != Rank::NONE {
-                for leave in departures(node) {
-                    let member = leave.member();
-                    steps.extend(leave.added.iter().map(|id| (member, *id)));
-                    keys.extend(leave.requests.iter().map(|keys| (member, *keys)));
-                }
-            }
+        for leave in counted().flat_map(|(_, node)| departures(node)) {
+            let member = leave.member();
+            steps.extend(leave.added.iter().map(|id| (member, *id)));
+            keys.extend(leave.requests.iter().map(|keys| (member, *keys)));
         }
         let_in.retain(|member, all| {
             all.retain(|(step, asked)| {
@@ -1059,7 +1097,7 @@ impl Log {
             })
             .cloned()
             .collect();
-        (out, let_in)
+        (out, let_in, not_made)
     }
 
     /// The last change to each channel on a losing version, by someone who may still make it. If the

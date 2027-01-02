@@ -447,11 +447,10 @@ impl Node {
             e.start_join(invite).map(|package| (is_in, package))
         })?;
         // They may think that they are in only because nobody could tell them otherwise. After the
-        // inviter has said what happened, it is true.
-        let is_told = || {
-            let mut links = lock(&self.inner.links).clone().into_values();
-            links.any(|p| p.member == invite.inviter && p.told_steps.load(Ordering::Relaxed))
-        };
+        // inviter has said what happened, it is true. Only on this connection, where they have looked at
+        // the invite first. There may be an older one.
+        let told = Arc::new(AtomicBool::new(false));
+        let is_told = || told.load(Ordering::Relaxed);
         let is_in = || (!thought_so || is_told()) && self.with(|e| e.is_in());
         let contact = Contact {
             member: invite.inviter,
@@ -470,7 +469,11 @@ impl Node {
             })?;
         self.with(|e| e.save_contact(&contact))?;
         let monitor = link.monitor.clone();
-        let join = Some((invite.secret.clone(), package));
+        let join = Some(Joining {
+            secret: invite.secret.clone(),
+            package,
+            told: told.clone(),
+        });
         let run = dialled(self.inner.clone(), link, contact.member, join);
         tokio::pin!(run);
         let started = Instant::now();
@@ -700,6 +703,7 @@ impl Inner {
             invited,
             version: about.version(),
             clock: about.clock(),
+            told: Arc::default(),
         };
         Ok((greeted, ready))
     }
@@ -712,6 +716,8 @@ struct Greeted {
     invited: bool,
     version: Option<u32>,
     clock: Option<Clock>,
+    /// See `Peer::told_steps`.
+    told: Arc<AtomicBool>,
 }
 
 /// Only the item that arrived is left out for whoever sent it. There may be others waiting, such as
@@ -965,15 +971,19 @@ async fn accept_loop(inner: Arc<Inner>, net: Net) {
     }
 }
 
+/// What someone who uses an invite sends first.
+struct Joining {
+    secret: InviteSecret,
+    package: Vec<u8>,
+    /// Set once the inviter has accepted it, and sent every step that we lacked.
+    told: Arc<AtomicBool>,
+}
+
 /// Greets a peer we dialled, checks they are who we expected, then exchanges items.
-async fn dialled(
-    inner: Arc<Inner>,
-    mut link: Link,
-    expected: MemberId,
-    join: Option<(InviteSecret, Vec<u8>)>,
-) {
+async fn dialled(inner: Arc<Inner>, mut link: Link, expected: MemberId, join: Option<Joining>) {
+    let told = join.as_ref().map(|j| j.told.clone()).unwrap_or_default();
     let greeting = async {
-        let hello = inner.channel_hello(&link, join.as_ref().map(|(s, _)| s.fingerprint()))?;
+        let hello = inner.channel_hello(&link, join.as_ref().map(|j| j.secret.fingerprint()))?;
         link.writer.write(&encode(&hello)).await?;
         let Frame::Ready { proof, about } = decode(&link.reader.read(MAX_HELLO).await?)? else {
             return Err(Error::BadItem);
@@ -986,7 +996,10 @@ async fn dialled(
         if member != expected {
             return Err(Error::BadItem);
         }
-        if let Some((secret, package)) = join {
+        if let Some(Joining {
+            secret, package, ..
+        }) = join
+        {
             // So that they know whether a used invite is a second try, or a person who left.
             let left = lock_engine(&inner.engine).our_leave();
             if let Some(left) = left {
@@ -1004,6 +1017,7 @@ async fn dialled(
             invited: false,
             version,
             clock,
+            told,
         };
         run_link(inner, link, who).await;
     }
@@ -1039,12 +1053,14 @@ async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
         invited,
         version,
         clock,
+        told,
     } = who;
     let (queue, outgoing) = mpsc::unbounded_channel();
     let peer = Peer {
         monitor: Some(link.monitor),
         version,
         clock,
+        told_steps: told,
         ..Peer::new(member, queue)
     };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;

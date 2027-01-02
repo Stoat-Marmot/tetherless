@@ -84,6 +84,9 @@ pub enum Change {
     /// Takes out someone who asked for it. If another version let them in again at the same time, they
     /// changed their mind, and that counts. A `Remove` beats both. Needs version 3.
     Depart(Leave),
+    /// Lets someone in although these steps on losing versions removed them, so that the removals are not
+    /// made again. Goes with an `Add`. One that its author has not heard of still counts. Needs version 3.
+    Forgive(MemberId, Vec<HeaderId>),
 }
 
 impl Change {
@@ -140,7 +143,7 @@ impl Change {
 
     fn version(&self) -> u8 {
         match self {
-            Self::Depart(_) => 3,
+            Self::Depart(_) | Self::Forgive(..) => 3,
             Self::SetChannel(_) | Self::DeleteChannel(_) => 2,
             Self::AddBack(_) => 1,
             _ => 0,

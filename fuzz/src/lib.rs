@@ -4,8 +4,7 @@ use std::time::Instant;
 
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Item, Marks, show::mention};
-use tetherless_core::Leave;
-use tetherless_core::SignedHeader;
+use tetherless_core::{Change, Header, HeaderId, Leave, SignedHeader};
 use tetherless_crypto::Side;
 
 /// Everything a small community has sent, and the engine of one member who has it all.
@@ -147,6 +146,14 @@ impl Community {
         owner.repair().unwrap();
         assert!(!owner.is_member(admin.me()));
         items.extend(owner.steps_missing_from(&before).unwrap());
+        // One that lets them in again, though another step had removed them.
+        let forgives = vec![
+            Change::Forgive(admin.me(), vec![HeaderId([7; 32])]),
+            Change::Add(admin.me()),
+        ];
+        let header = Header::child(owner.log_tip().unwrap(), owner.me(), forgives, [7; 32]);
+        let signed = owner.identity().sign_header(header).unwrap();
+        steps.push(signed.encode());
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
             variant(

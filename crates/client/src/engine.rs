@@ -2804,6 +2804,9 @@ impl Engine {
         set_meta(&tx, "joining", &invite.community.0)?;
         let invited = invite.expires.saturating_sub(INVITE_SECONDS);
         set_meta(&tx, INVITED, &invited.to_le_bytes())?;
+        if self.has_left() {
+            set_meta(&tx, leaving::CHOSE, &self.now().to_le_bytes())?;
+        }
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
         self.asked_to_join = Some(Instant::now());
@@ -3144,6 +3147,13 @@ impl Engine {
             let author = log.get(*next).ok_or(Error::Damaged)?.header.author;
             if !self.broken.contains(next) || roster.rank(self.me.id()) >= roster.rank(author) {
                 return Err(Error::Behind);
+            }
+        }
+        // Someone we let in may have been removed on a version that lost, before this.
+        let mut changes = changes;
+        for n in 0..changes.len() {
+            if let Change::Add(id) = changes[n] {
+                changes.extend(log.forgives(id));
             }
         }
         // Check permission before touching any keys.
@@ -4426,8 +4436,17 @@ impl Engine {
     fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {
         // They deleted the chat and then changed their mind. What they had must not come back, and its keys
         // are used. Once they are let in, they start afresh.
-        if matches!(item, Item::Post { .. }) && self.leaving.coming_back && self.had_deleted()? {
-            return Ok(None);
+        if let Item::Post { step, .. } = &item
+            && self.leaving.coming_back
+            && self.had_deleted()?
+        {
+            // It may be from after that, and the step that lets them in still on its way.
+            return match self.is_for_us(*step)? {
+                None if !self.log.as_ref().is_some_and(|l| l.has_later(*step)) => {
+                    Err(Error::OutOfOrder)
+                }
+                _ => Ok(None),
+            };
         }
         match item {
             // We only go on listening until we hear that we are out.
@@ -4525,6 +4544,7 @@ impl Engine {
                 payload = None;
             }
             save_step(&self.db, id, &bytes, payload.as_deref())?;
+            self.keep_departures(id)?;
             self.events.push(Event::MembersChanged);
             // Someone senior may have built on a step whose other half we had no use for.
             let winning = self.log.as_ref().map(|l| l.winning_path());
@@ -4780,7 +4800,7 @@ impl Engine {
         self.stay_out()?;
         // The last of it, such as who was in the group.
         if self.leaving.keep == Some(false) && self.is_out()? {
-            return match self.is_joining() {
+            return match self.is_joining() || self.chose_lately()? {
                 true => Ok(()),
                 false => self.delete_group(),
             };
@@ -4928,7 +4948,7 @@ impl Engine {
                 && (self.position.is_none() || deleted)
                 && log.ancestors(next).skip(1).any(listed);
             // Someone who left and did not ask for this still wants to go. See `leave_again`.
-            let returns = joins && self.comes_by_choice(&header);
+            let returns = joins && self.comes_by_choice(&header)?;
             let (now, date, trusted) = (self.now(), self.date()?, self.trusted()?);
             let recent = self.trusted_date()?;
 
@@ -4955,7 +4975,10 @@ impl Engine {
                     set_meta(&tx, RESEND, &[])?;
                     if returns {
                         forget_parting(&tx)?;
-                        tx.execute("DELETE FROM meta WHERE name = ?1", [COMING_BACK])?;
+                        tx.execute(
+                            "DELETE FROM meta WHERE name IN (?1, ?2)",
+                            [COMING_BACK, leaving::CHOSE],
+                        )?;
                     }
                     // The new group has no past epochs.
                     tx.execute("DELETE FROM epochs", [])?;

@@ -82,12 +82,13 @@ Added on 2027-01-02. Someone who leaves signs a request. An admin's app then tak
 - A removal on any version beats letting the person in on another, so nobody gets around it, also not by leaving at the same moment. Taking out someone who asked for it does not: if another admin let them in again at the same time, they had changed their mind. An admin's app then lets them in once more by itself.
 - The request names the steps that let them in and the keys they had asked to be added back with. Letting them in counts as a change of mind only if it is none of those. So if they left again after that, they stay out, and an old request to be added back does not count, whoever still has it.
 - It also names the latest step they knew, and apps wait for that one first. Otherwise an admin who removes someone and then leaves could lose that removal: once they are out, what they did on a losing version no longer counts.
-- A removal that loses is made again even if the winning version took the person out for leaving. If it arrives very late, after they came back with a new invite, they are removed once more and need another.
+- Letting someone in on a losing version counts for nothing here if the winning version let them in after the split. They can only have left later than that. Otherwise an admin could make more of these than a request can list, and nobody would take the person out.
+- A removal that loses is made again even if the winning version took the person out for leaving. But whoever lets them in later may know of it. The step that does so then names those removals, up to 32, and they are not made again. One that it does not name still counts. So if a removal reaches the inviter only after they came back with a new invite, they are removed once more and need another.
 - It is not made again after a split, as a removal is. The request still counts if they have not come back, so an admin's app acts on it again.
 - No admin can say that someone asked for it without their signature.
 - A request is at most 7 KB, and an app puts at most 8 of these, or requests to be added back, in one step.
 
-This step needs version 3 of the header. An app from before that keeps it, and says that an update is needed.
+Both this step and one that names old removals need version 3 of the header. An app from before that keeps it, and says that an update is needed.
 
 ## Attacks considered
 
@@ -100,6 +101,8 @@ This step needs version 3 of the header. An app from before that keeps it, and s
 | Ordinary member signs a header | Rejected as unauthorised |
 | An admin removes the other admins | Impossible. Only the owner can remove an admin |
 | An admin adds someone back with keys that they no longer have, to lock them out | Ignored, because the person did not sign a request for it |
+| A member signs two requests to leave, so that apps swap them without end | Every app prefers the same one |
+| An admin lets someone in many times on old versions, so that they cannot leave | Counts for nothing, because they were let in since |
 | An admin uses someone's request a second time | Ignored, because they were added since |
 
 ## Accepted weaknesses

@@ -597,7 +597,8 @@ fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
             | Change::AddBot(_)
             | Change::RemoveBot(_)
             | Change::SetChannel(_)
-            | Change::DeleteChannel(_) => {}
+            | Change::DeleteChannel(_)
+            | Change::Forgive(..) => {}
         }
     }
     (adds, removes)

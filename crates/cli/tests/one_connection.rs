@@ -667,3 +667,40 @@ async fn whoever_left_and_deleted_the_chat_need_not_be_told_again() {
         assert!(!alice.with(|e| e.is_to_be_told(id)).unwrap());
     }
 }
+
+/// The inviter is a friend who is connected already, and takes a moment to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_invite_from_a_friend_who_is_connected_does_not_undo_leaving() {
+    for wait in [0, 400] {
+        let (relays, _url, _server) = run_relay_server().await.unwrap();
+        let mut all = group(&relays, 3).await;
+        let (_d_dir, dave) = all.pop().unwrap();
+        let (_c_dir, carol) = all.pop().unwrap();
+        let (_a_dir, alice) = all.pop().unwrap();
+        let carol = std::sync::Arc::new(carol);
+        let id = dave.with(|e| e.me());
+        // Carol may invite, but only the owner can take out an admin.
+        let (c, d) = (carol.with(|e| e.me()), id);
+        alice.with(|e| e.set_admins(vec![d, c])).unwrap();
+        until("admins", || {
+            carol.with(|e| e.my_rank()) != tetherless_core::Rank::NONE
+                && dave.with(|e| e.my_rank()) != tetherless_core::Rank::NONE
+        })
+        .await;
+        let invite = carol.with(|e| e.create_invite()).unwrap();
+        let mark = invite.secret.fingerprint();
+        carol.with(|e| e.cancel_invite(&mark)).unwrap();
+        alice.stop().await;
+        dave.with(|e| e.leave(true)).unwrap();
+        until("Carol knows", || carol.with(|e| e.is_leaving(id))).await;
+        let busy = carol.clone();
+        let slow = std::thread::spawn(move || {
+            busy.with(|_| std::thread::sleep(Duration::from_millis(wait)))
+        });
+        sleep(Duration::from_millis(20)).await;
+        let answer = dave.join(&invite).await;
+        slow.join().unwrap();
+        assert!(matches!(answer, Err(Error::Refused)), "{wait}: {answer:?}");
+        assert!(dave.with(|e| e.has_left()), "wait {wait}");
+    }
+}
