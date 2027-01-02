@@ -63,6 +63,12 @@ pub fn from_5(db: &mut Connection) -> Result<(), Error> {
     Ok(tx.commit()?)
 }
 
+/// Format 7 may say that the person left the group. Nothing else is different, but the older version
+/// would go on as if they had not.
+pub fn from_6(db: &Connection) -> Result<(), Error> {
+    Ok(db.pragma_update(None, "user_version", 7)?)
+}
+
 /// The older version may have been cut off at its very first start, before it made its tables.
 fn has_table(tx: &Connection, table: &str) -> Result<bool, Error> {
     let count = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
@@ -138,8 +144,15 @@ mod tests {
         .unwrap();
     }
 
+    /// Makes a profile what version 6 of the format had.
+    fn undo_leaves(db: &Connection) {
+        db.execute_batch("DROP TABLE leaves; PRAGMA user_version = 6;")
+            .unwrap();
+    }
+
     /// Makes a profile what version 5 of the format had.
     fn undo_for_me(db: &Connection) {
+        undo_leaves(db);
         db.execute_batch(
             "DROP INDEX messages_for_me; ALTER TABLE messages DROP COLUMN for_me;
              PRAGMA user_version = 5;",
@@ -250,6 +263,21 @@ mod tests {
     #[test]
     fn an_older_profile_is_brought_up_to_date() {
         assert_up_to_date(old_profile(&old_step()).path(), "p");
+    }
+
+    #[test]
+    fn a_profile_of_format_6_has_room_for_those_who_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        undo_leaves(&open(dir.path(), Some("p")).unwrap());
+        for _ in 0..2 {
+            let db = open(dir.path(), Some("p")).unwrap();
+            let both =
+                "SELECT user_version, (SELECT count(*) FROM leaves) FROM pragma_user_version";
+            let found: (i64, i64) = db
+                .query_row(both, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(found, (FORMAT, 0));
+        }
     }
 
     #[test]

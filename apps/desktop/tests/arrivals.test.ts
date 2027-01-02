@@ -5,7 +5,7 @@ import { arrivals, isOver, wasDeleted, withNames } from "../src/arrivals.ts";
 import { until } from "../src/words.ts";
 
 const person = (id: string, invited_by: string | null = null) => ({ id, name: id, you: id === "me", invited_by }) as Person;
-const home = (group: Home["group"], ...people: Person[]) => ({ group, people }) as Home;
+const home = (group: Home["group"], ...people: Person[]) => ({ group, people, can_write: group === "in" }) as Home;
 const [me, sam, ann] = [person("me"), person("sam", "You"), person("ann", "sam")];
 
 test("what was so when the window opened is not news", () => {
@@ -45,6 +45,17 @@ test("it says what happened to us, and not that everyone else joined", () => {
   assert.match(told[0]!, /from now on/);
   assert.deepEqual(joined(home("removed", sam, ann)), []);
   assert.match(joined(home("in", me, sam, ann))[0]!, /back in the group/);
+});
+
+test("someone who changed their mind is back once they can write", () => {
+  const news = arrivals();
+  news(home("left"));
+  const waits = { ...home("in", me, sam), can_write: false };
+  assert.deepEqual(news(waits), []);
+  assert.deepEqual(news(waits), []);
+  assert.match(news(home("in", me, sam))[0]!, /back in the group/);
+  assert.deepEqual(news(waits), []);
+  assert.deepEqual(news(home("in", me, sam)), [], "only the first time");
 });
 
 test("earlier notes go once they are no longer true", () => {

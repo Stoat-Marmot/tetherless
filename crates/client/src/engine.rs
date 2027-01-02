@@ -3,6 +3,8 @@
 //! Items arrive from anyone, in any order. The engine checks them, stores them, reads what it
 //! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
 
+mod leaving;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -15,8 +17,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
-    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank,
-    Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
+    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Leave, Log, MemberId,
+    Rank, Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
@@ -33,6 +35,9 @@ use crate::{
     show::named_in,
     stats::{Confirmations, Timings},
 };
+
+pub use leaving::Parting;
+use leaving::{COMING_BACK, Leaving, forget_parting};
 
 /// How long members carry each other's encrypted messages.
 pub const CARRY_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -112,8 +117,8 @@ const ASKING: Backoff = Backoff::new(10, 60 * 60);
 const LOOKING_FAR: Backoff = Backoff::new(30, 60 * 60);
 /// How often one person can be added back. Each time is a permanent step in the log.
 const ADDING_BACK: Backoff = Backoff::new(60, 24 * 60 * 60);
-/// Most repairs in one step. Each may carry a request of almost 4 KB, and a step has a size limit.
-const MAX_REPAIRS: usize = 16;
+/// Most repairs in one step. Each may carry a request of almost 7 KB, and a step has a size limit.
+const MAX_REPAIRS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PostId(pub [u8; 32]);
@@ -132,6 +137,7 @@ pub enum Item {
     Rejoin(Rejoin),
     Address(SignedAddress),
     Name(SignedName),
+    Leave(Leave),
 }
 
 impl Item {
@@ -638,6 +644,7 @@ pub struct Engine {
     had: i64,
     /// Which steps people who are not members may see, for one version of the log.
     visible: RefCell<Visible>,
+    leaving: Leaving,
     /// The version of the log whose channels we last noted.
     channels_noted: Option<HeaderId>,
     /// The same for where messages are shown.
@@ -1574,6 +1581,7 @@ impl Engine {
             asked_to_join: None,
             had: 0,
             visible: RefCell::default(),
+            leaving: Leaving::default(),
             channels_noted: None,
             channels_sorted: None,
             undo_fails: false,
@@ -1652,6 +1660,7 @@ impl Engine {
             Some(id) => Group::load(&mls(&self.db)?, &id)?,
             None => None,
         };
+        self.leaving = Leaving::load(&self.db, std::mem::take(&mut self.leaving))?;
         self.out_of_step = false;
         Ok(())
     }
@@ -1958,7 +1967,7 @@ impl Engine {
         }
         let members = log.roster().members().clone();
         // We also connect to those who are only out because of a split, and will be back.
-        let back = log.carry_over().add.clone();
+        let back = self.will_be_back();
         let mut welcome = members.clone();
         welcome.extend(&back);
         let secret = self.endpoint_secret()?;
@@ -2221,8 +2230,12 @@ impl Engine {
         let Some(log) = &self.log else {
             return Ok(Vec::new());
         };
+        // They know, so there is nothing more to say.
+        if self.is_out()? {
+            return Ok(Vec::new());
+        }
         let mut members = log.roster().members().clone();
-        members.extend(&log.carry_over().add);
+        members.extend(self.will_be_back());
         members.remove(&self.me());
         let all = members.into_iter().map(|member| self.addresses_of(member));
         let mut all = all.collect::<Result<Vec<_>, _>>()?;
@@ -2448,7 +2461,7 @@ impl Engine {
     /// nobody could tell us.
     pub fn heard_nobody(&self) -> Result<bool, Error> {
         let others = self.roster().is_some_and(|r| r.members().len() > 1);
-        if !others || self.is_removed() || !self.was_let_in() {
+        if !others || self.has_left() || self.is_removed() || !self.was_let_in() {
             return Ok(false);
         }
         let last = meta_number(&self.db, HEARD)?;
@@ -2506,6 +2519,8 @@ impl Engine {
         let Some(log) = &self.log else { return false };
         self.group.is_some()
             && self.old_copy.is_none()
+            && !self.has_left()
+            && !self.leaving.coming_back
             && self.position == Some(log.tip())
             && self.is_member(self.me())
             && log.beyond_us().is_none()
@@ -2513,7 +2528,8 @@ impl Engine {
 
     /// Whether we have been let in. A newer app may have changed the group since.
     pub fn is_in(&self) -> bool {
-        self.is_current() || self.cannot_follow().is_some() && self.is_in_group()
+        self.is_current()
+            || self.cannot_follow().is_some() && self.is_in_group() && !self.has_left()
     }
 
     /// Who changed the group in a way that only a newer version of the app understands. We may not
@@ -2788,6 +2804,9 @@ impl Engine {
         set_meta(&tx, "joining", &invite.community.0)?;
         let invited = invite.expires.saturating_sub(INVITE_SECONDS);
         set_meta(&tx, INVITED, &invited.to_le_bytes())?;
+        if self.has_left() {
+            set_meta(&tx, leaving::CHOSE, &self.now().to_le_bytes())?;
+        }
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
         self.asked_to_join = Some(Instant::now());
@@ -3130,6 +3149,13 @@ impl Engine {
                 return Err(Error::Behind);
             }
         }
+        // Someone we let in may have been removed on a version that lost, before this.
+        let mut changes = changes;
+        for n in 0..changes.len() {
+            if let Change::Add(id) = changes[n] {
+                changes.extend(log.forgives(id));
+            }
+        }
         // Check permission before touching any keys.
         roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
         log.check_requests(at, &changes, &self.check)?;
@@ -3156,11 +3182,11 @@ impl Engine {
         }
         forget_old_keys(&tx, group, trusted)?;
         save_position(&tx, id, group)?;
-        if changes.iter().any(|c| matches!(c, Change::Remove(_))) {
+        if changes.iter().any(|c| c.taken_out().is_some()) {
             cancel_invites(&tx, now)?;
         }
         for change in &changes {
-            if let Change::Remove(who) = change {
+            if let Some(who) = change.taken_out() {
                 tx.execute(
                     "INSERT OR REPLACE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
                     params![who.0, date as i64, (now + FIRST_KNOCK) as i64],
@@ -3361,14 +3387,14 @@ impl Engine {
     /// An admin's app adds us back by itself, and a new invite would not work.
     pub fn will_be_added_back(&self) -> bool {
         let me = self.me();
-        let waits = |log: &Log| log.carry_over().add.contains(&me);
-        !self.is_member(me) && self.log.as_ref().is_some_and(waits)
+        !self.is_member(me) && self.will_be_back().contains(&me)
     }
 
     /// Trying again only helps if we are still in the group, or an admin's app will add us back.
     fn why_not_current(&self) -> Error {
         match &self.log {
             None => Error::NotMember,
+            Some(_) if self.has_left() => Error::Left,
             Some(_) if self.cannot_follow().is_some() => Error::NeedsUpdate,
             Some(_) if self.is_member(self.me()) || self.will_be_added_back() => Error::Behind,
             Some(_) => Error::Removed,
@@ -4218,15 +4244,24 @@ impl Engine {
 
     /// Whether we take messages from a peer. Stops removed members filling our disk.
     pub fn may_post(&self, peer: MemberId) -> bool {
-        let lost = |l: &Log| l.carry_over().add.contains(&peer);
-        self.is_member(peer) || self.log.as_ref().is_some_and(lost)
+        if self.has_left() || self.is_leaving(peer) && !self.comes_back(peer) {
+            return false;
+        }
+        self.is_member(peer) || self.will_be_back().contains(&peer) || self.changed_their_mind(peer)
     }
 
     /// Whether a peer may receive an item. For anyone who is not a member now, see
     /// `Log::visible_to`.
     pub fn may_send(&self, peer: MemberId, item: &Item) -> bool {
+        let of_the_group = matches!(item, Item::Step { .. } | Item::Leave(_));
+        if self.has_left() && !of_the_group {
+            return false;
+        }
         if self.is_member(peer) {
-            return true;
+            return of_the_group || !self.is_leaving(peer);
+        }
+        if matches!(item, Item::Leave(_)) {
+            return self.hears_of_leaving(peer);
         }
         let Item::Step { signed, .. } = item else {
             return false;
@@ -4244,7 +4279,7 @@ impl Engine {
         }
         let theirs = visible.1.entry(peer);
         theirs
-            .or_insert_with(|| log.visible_to(peer))
+            .or_insert_with(|| log.visible_to(peer, self.will_be_back().contains(&peer)))
             .contains(&step)
     }
 
@@ -4399,7 +4434,24 @@ impl Engine {
     }
 
     fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {
+        // They deleted the chat and then changed their mind. What they had must not come back, and its keys
+        // are used. Once they are let in, they start afresh.
+        if let Item::Post { step, .. } = &item
+            && self.leaving.coming_back
+            && self.had_deleted()?
+        {
+            // It may be from after that, and the step that lets them in still on its way.
+            return match self.is_for_us(*step)? {
+                None if !self.log.as_ref().is_some_and(|l| l.has_later(*step)) => {
+                    Err(Error::OutOfOrder)
+                }
+                _ => Ok(None),
+            };
+        }
         match item {
+            // We only go on listening until we hear that we are out.
+            Item::Post { .. } | Item::Rejoin(_) | Item::Name(_) if self.has_left() => Ok(None),
+            Item::Leave(signed) => self.receive_leave(signed).map(|()| None),
             Item::Step { signed, payload } => {
                 if self.receive_step(signed, payload)? {
                     self.settle()?;
@@ -4492,6 +4544,7 @@ impl Engine {
                 payload = None;
             }
             save_step(&self.db, id, &bytes, payload.as_deref())?;
+            self.keep_departures(id)?;
             self.events.push(Event::MembersChanged);
             // Someone senior may have built on a step whose other half we had no use for.
             let winning = self.log.as_ref().map(|l| l.winning_path());
@@ -4693,6 +4746,7 @@ impl Engine {
         self.ask_for_missing()?;
         self.send_again()?;
         self.ask_to_rejoin()?;
+        self.leave_again()?;
         self.note_removal()?;
         self.renew_address()
     }
@@ -4730,7 +4784,8 @@ impl Engine {
     /// When everything from the group we were removed from may be deleted, in seconds since 1970. It
     /// happens once we have heard from the others since. See `delete_when_due`.
     pub fn deletes_at(&self) -> Result<Option<u64>, Error> {
-        if !self.is_removed() {
+        // Whoever left keeps the chat for as long as they like, or has deleted it already.
+        if !self.is_removed() || self.has_left() {
             return Ok(None);
         }
         let since = meta_number(&self.db, REMOVED)?.unwrap_or(self.date()?);
@@ -4742,6 +4797,14 @@ impl Engine {
     /// cannot understand it, we may have been let back in, or a channel brought back, so it waits for
     /// longer. Not for ever, since it has to go some day.
     pub fn delete_when_due(&mut self, heard: bool) -> Result<(), Error> {
+        self.stay_out()?;
+        // The last of it, such as who was in the group.
+        if self.leaving.keep == Some(false) && self.is_out()? {
+            return match self.is_joining() || self.chose_lately()? {
+                true => Ok(()),
+                false => self.delete_group(),
+            };
+        }
         let Some(mut at) = self.deletes_at()? else {
             let mut keep = KEEP_DELETED;
             if !heard || self.cannot_follow().is_some() {
@@ -4758,12 +4821,19 @@ impl Engine {
         self.delete_group()
     }
 
-    /// Deletes everything from the group we were removed from: its messages, members and keys. We stay
-    /// the same person, so we can be invited back, and are free to join or make another group.
+    /// Whether we are the owner, and the only one in the group. Then nobody loses anything if it goes.
+    pub fn is_alone(&self) -> bool {
+        let alone = |l: &Log| l.roster().members().len() == 1 && self.will_be_back().is_empty();
+        self.is_current() && self.my_rank() == Rank::OWNER && self.log.as_ref().is_some_and(alone)
+    }
+
+    /// Deletes everything from a group that we were removed from or left, or that only we are in: its
+    /// messages, members and keys. We stay the same person, so we can be invited back, and are free to
+    /// join or make another group.
     pub fn delete_group(&mut self) -> Result<(), Error> {
         self.together(|engine| {
             // They may have been let back in while they were asked.
-            if !engine.is_removed() {
+            if !engine.is_removed() && !engine.has_left() && !engine.is_alone() {
                 return Err(Error::Behind);
             }
             let tx = Nested::begin(&engine.db)?;
@@ -4800,12 +4870,14 @@ impl Engine {
         }
         (self.answering, self.compare_again) = (false, false);
         self.asked_to_join = None;
+        self.leaving = Leaving::default();
         self.events.push(Event::Deleted);
         Ok(())
     }
 
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
+        self.stay_out()?;
         if self.newer_unread {
             self.together(|e| {
                 e.start_counting_new()?;
@@ -4865,15 +4937,18 @@ impl Engine {
             // Someone who is no longer an admin has invites that cannot work.
             let cancels = joins
                 || roster.rank(me) == Rank::NONE
-                || header
-                    .changes
-                    .iter()
-                    .any(|c| matches!(c, Change::Remove(_)));
+                || header.changes.iter().any(|c| c.taken_out().is_some());
             let back = brings_back(log, &header);
             let was_member = self.is_in_group();
             let listed = |id| matches!(log.roster_at(id), Some(r) if r.members().contains(&me));
-            let starts_over =
-                joins && self.position.is_none() && log.ancestors(next).skip(1).any(listed);
+            // So that what they deleted does not come back.
+            let deleted = self.leaving.keep == Some(false)
+                || meta(&self.db, COMING_BACK)?.is_some_and(|deleted| deleted == [1]);
+            let starts_over = joins
+                && (self.position.is_none() || deleted)
+                && log.ancestors(next).skip(1).any(listed);
+            // Someone who left and did not ask for this still wants to go. See `leave_again`.
+            let returns = joins && self.comes_by_choice(&header)?;
             let (now, date, trusted) = (self.now(), self.date()?, self.trusted()?);
             let recent = self.trusted_date()?;
 
@@ -4898,6 +4973,13 @@ impl Engine {
                         set_meta(&tx, BACK_AT, &next.0)?;
                     }
                     set_meta(&tx, RESEND, &[])?;
+                    if returns {
+                        forget_parting(&tx)?;
+                        tx.execute(
+                            "DELETE FROM meta WHERE name IN (?1, ?2)",
+                            [COMING_BACK, leaving::CHOSE],
+                        )?;
+                    }
                     // The new group has no past epochs.
                     tx.execute("DELETE FROM epochs", [])?;
                     // Whoever we asked before may have ignored the version we asked on.
@@ -4944,6 +5026,9 @@ impl Engine {
             }
             if joins {
                 self.old_copy = None;
+                if returns {
+                    self.is_back();
+                }
                 self.events.push(Event::Joined);
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
@@ -4993,6 +5078,9 @@ impl Engine {
         let (Some(log), Some(position)) = (&self.log, self.position) else {
             return Ok(());
         };
+        if self.has_left() {
+            return Ok(());
+        }
         // On a losing version we still read what was sent on the way to our own position.
         let reach: BTreeSet<HeaderId> = log.ancestors(position).collect();
         // There can be thousands we cannot reach, so do not even look at those one by one.
@@ -5558,7 +5646,7 @@ impl Engine {
             return Ok(false);
         };
         // Perhaps we were added back in a step that we cannot read.
-        if self.cannot_follow().is_some() {
+        if self.has_left() || self.cannot_follow().is_some() {
             return Ok(false);
         }
         // Without keys, what let us in may still have to arrive. If it did and does not work, that is
@@ -5570,7 +5658,7 @@ impl Engine {
         if self.is_current() || self.next_move()?.is_some() || !could_have {
             return Ok(false);
         }
-        Ok(self.is_member(self.me()) || log.carry_over().add.contains(&self.me()))
+        Ok(self.is_member(self.me()) || self.will_be_added_back())
     }
 
     fn ask_to_rejoin(&mut self) -> Result<(), Error> {
@@ -5592,6 +5680,11 @@ impl Engine {
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
         let request = self.me.sign_rejoin(tip, package)?;
+        // Leaving makes it void, also after a restart.
+        let mut asked = leaving::asked_with(&self.db)?;
+        asked.insert(0, request.request.keys);
+        asked.truncate(Leave::MAX_LISTED);
+        set_meta(&self.db, leaving::ASKED_WITH, &encode(&asked))?;
         self.rejoins.insert(me, request.clone());
         self.outbox.push(Item::Rejoin(request));
         Ok(())
@@ -5606,7 +5699,10 @@ impl Engine {
         };
         let member = request.member();
         let answered = path[index + 1..].iter().any(|id| log.adds(*id, member));
-        !answered && (self.is_member(member) || log.carry_over().add.contains(&member))
+        !answered
+            && (self.is_member(member)
+                || self.will_be_back().contains(&member)
+                || self.changed_their_mind(member))
     }
 
     /// One of them may have used a copy of our keys, which then no longer work for us.
@@ -5628,9 +5724,11 @@ impl Engine {
 
     fn rejoin_is_useful(&self, request: &Rejoin) -> bool {
         let known = self.rejoins.get(&request.member()).is_some_and(|old| {
-            old == request || self.rejoin_still_applies(old) && !self.is_newer(request, old)
+            let counts = self.rejoin_still_applies(old) && !self.is_void(old);
+            old == request || counts && !self.is_newer(request, old)
         });
         !known
+            && !self.is_void(request)
             && self.rejoin_still_applies(request)
             && self.check.check_rejoin(request)
             && self.rejoin_is_usable(request).unwrap_or(false)
@@ -5667,6 +5765,9 @@ impl Engine {
         {
             changes.push(Change::Remove(*id));
         }
+        let departures = self.departures().into_iter();
+        changes
+            .extend(departures.filter(|c| !lost.remove.iter().any(|id| c.member() == Some(*id))));
         // By now, others may have made too many for all of them.
         let fits = |change: &&Change| {
             let again = Header::child(log.tip(), self.me(), vec![(*change).clone()], [0; 32]);
@@ -5680,6 +5781,7 @@ impl Engine {
                 || too_soon
                 || lost.remove.contains(id)
                 || !self.rejoin_still_applies(request)
+                || self.is_void(request)
             {
                 continue;
             }

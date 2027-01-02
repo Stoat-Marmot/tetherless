@@ -322,9 +322,13 @@ fn deleting_it_goes_on_after_the_power_went() {
 #[test]
 fn it_says_what_opening_needs() {
     let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("not here");
+    assert!(!Profile::is_in(&missing) && !missing.exists());
     let profile = Profile::claim(dir.path()).unwrap();
     assert_eq!(profile.needs().unwrap(), Needs::Choice);
+    assert!(!Profile::is_in(dir.path()));
     drop(profile.open(OLD).unwrap());
+    assert!(Profile::is_in(dir.path()));
     assert_eq!(profile.needs().unwrap(), Needs::Passphrase);
     fs::remove_file(dir.path().join(KEY)).unwrap();
     assert!(matches!(profile.needs(), Err(Error::BadKey)), "not new");
