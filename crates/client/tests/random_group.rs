@@ -1422,9 +1422,7 @@ impl World {
                 if deleted.is_some_and(|d| d.texts.contains(text)) {
                     // To its author's app, they may be the first who can read it.
                     let waited = self.said.iter().any(|s| s.text == *text && s.sent_later);
-                    let sent_again = waited
-                        || self.was_on_a_losing_side(who, text)
-                        || self.others_came_back(who, text);
+                    let sent_again = waited || self.was_on_a_losing_side(who, text);
                     assert!(sent_again, "{who} got {text:?} back after deleting it");
                     theirs_again.push(text.clone());
                 }
@@ -1463,25 +1461,6 @@ impl World {
                 std::iter::successors(Some(version), |id| headers.get(id).and_then(|h| h.parent));
             path.all(|id| id != said.step)
         })
-    }
-
-    /// Whether someone else who was meant to get this message was let in again since. They may have missed
-    /// it and ask for it, and then it goes to everyone who is in the group by now.
-    fn others_came_back(&self, who: usize, text: &str) -> bool {
-        let Some(said) = self.said.iter().find(|said| said.text == text) else {
-            return false;
-        };
-        let (me, headers) = (self.see(who).me(), self.headers());
-        let path = std::iter::successors(self.see(who).log_tip(), |id| {
-            headers.get(id).and_then(|h| h.parent)
-        });
-        path.take_while(|id| *id != said.step)
-            .filter_map(|id| headers.get(&id))
-            .flat_map(|header| &header.changes)
-            .any(|change| match change {
-                Change::Add(id) => *id != me && said.audience.contains(id),
-                _ => false,
-            })
     }
 
     /// Nobody can go on after a step that no app understands or can use, until the owner does.
@@ -2228,29 +2207,6 @@ fn a_deleted_message_comes_back_only_if_it_has_to_be_sent_again() {
     world.check();
     assert!(has(&world, 0, &after) && has(&world, 1, &after));
     assert!(has(&world, 0, &before) && !has(&world, 1, &before));
-}
-
-/// Bob was out before he got the message, and asks for it once he is back. By then Carol is back too.
-#[test]
-fn a_deleted_message_comes_back_if_someone_else_still_needs_it() {
-    let mut world = World::new();
-    for action in [
-        Action::Say(0),
-        Action::Meet(0, 2, CALM),
-        Action::Remove(0, 1),
-        Action::Settle,
-        Action::InviteBack(0, 0),
-        Action::Remove(0, 2),
-        Action::Meet(0, 2, CALM),
-        Action::Delete(2),
-        Action::InviteBack(0, 0),
-    ] {
-        world.act(action);
-    }
-    assert!((1..3).all(|p| everything(world.see(p)).is_empty()));
-    world.settle();
-    world.check();
-    assert!((1..3).all(|p| everything(world.see(p)).len() == 1));
 }
 
 /// The owner and an admin both remove someone, and the admin invites them back before hearing from
