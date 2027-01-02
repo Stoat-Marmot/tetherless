@@ -3,6 +3,7 @@
 //! Items arrive from anyone, in any order. The engine checks them, stores them, reads what it
 //! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
 
+mod away;
 mod leaving;
 mod pictures;
 
@@ -455,7 +456,7 @@ pub struct Message {
     pub text: String,
     /// For our own messages: someone else's app says it stored a copy, so we can go offline.
     pub held: bool,
-    /// For our own messages: we still have a copy to pass on.
+    /// For our own messages: nobody has stored a copy yet, and we go on sending it.
     pub carried: bool,
     /// There is more to it, which only a newer version of the app can show.
     pub partly: bool,
@@ -660,6 +661,12 @@ pub struct Engine {
     channels_noted: Option<HeaderId>,
     /// The same for where messages are shown.
     channels_sorted: Option<(usize, HeaderId)>,
+    /// What is missing from when we were away. See `missed`.
+    missed: RefCell<away::Missed>,
+    /// Who has not been online for months.
+    quiet: Vec<MemberId>,
+    /// Our messages up to this number were looked at by `send_waiting` in this round.
+    waiting_from: i64,
     /// Tests set this so that undoing a failed change fails too.
     #[doc(hidden)]
     pub undo_fails: bool,
@@ -835,7 +842,8 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 18] = [
+const NOT_GROUP: [&str; 19] = [
+    away::GAVE_UP,
     "identity",
     ENCRYPTED,
     OLD_COPY,
@@ -1645,6 +1653,9 @@ impl Engine {
             leaving: Leaving::default(),
             channels_noted: None,
             channels_sorted: None,
+            missed: RefCell::default(),
+            quiet: Vec::new(),
+            waiting_from: 0,
             undo_fails: false,
             copy: moving::Copy::default(),
             said_stopped: false,
@@ -1655,6 +1666,7 @@ impl Engine {
         // Finishes anything left over, such as a step whose keys turned out to be missing.
         let start = |engine: &mut Self| {
             engine.start_counting_new()?;
+            engine.note_given_up()?;
             engine.sort_out_old_posts()?;
             engine.sort_by_channel()?;
             engine.read_later()?;
@@ -1781,6 +1793,7 @@ impl Engine {
         self.address_checked = None;
         (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();
+        *self.missed.borrow_mut() = None;
         if self.undo_fails {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
@@ -2524,8 +2537,10 @@ impl Engine {
         let now = self.trusted_date()?;
         let last = meta_number(&self.db, HEARD)?;
         self.forget_meta(&[QUIET])?;
+        self.note_return(last, now)?;
         if last.is_none_or(|last| now.abs_diff(last) >= HEARD_AGAIN) {
             set_meta(&self.db, HEARD, &now.to_le_bytes())?;
+            self.note_channels_then()?;
         }
         Ok(())
     }
@@ -3536,18 +3551,21 @@ impl Engine {
         let Some(part) = order::part(&self.db, channel, around, before, after)? else {
             return Ok(Page::default());
         };
+        const SENT_ONCE: i64 = 1;
+        const CARRIED: i64 = 2;
+        let given_up = self.given_up()?;
         let start = part.first;
         let limit = i64::try_from(part.length).unwrap_or(i64::MAX);
         let found: Vec<(Message, Option<Tag>)> = self
             .db
             .prepare_cached(
                 "SELECT author, sent, text, held, seq, arrived, late,
-                     author = ?5 AND held = 0 AND EXISTS (
-                         SELECT 1 FROM sent JOIN posts ON posts.id = sent.post
+                     iif(author = ?5 AND held = 0, (
+                         SELECT max(iif(body IS NULL, ?8, ?9))
+                         FROM sent JOIN posts ON posts.id = sent.post
                          WHERE substr(message, 1, 18) IN (
                              CAST(x'0100' || messages.id AS BLOB),
-                             substr(CAST(x'010601' || messages.id AS BLOB), 1, 18))
-                         AND body IS NOT NULL),
+                             substr(CAST(x'010601' || messages.id AS BLOB), 1, 18))), NULL),
                      partly, more, for_me
                  FROM messages
                  WHERE channel = ?7 AND (at, turn, sent, tag) >= (?1, ?2, ?3, ?4)
@@ -3562,12 +3580,16 @@ impl Engine {
                     start.tag.0,
                     self.me().0,
                     limit.saturating_add(1),
-                    channel.0
+                    channel.0,
+                    SENT_ONCE,
+                    CARRIED
                 ],
                 |r| {
+                    let number = r.get(4)?;
+                    let copy: Option<i64> = r.get(7)?;
                     let (answers, mentions) = read_more(r.get(9)?);
                     let message = Message {
-                        number: r.get(4)?,
+                        number,
                         channel,
                         author: MemberId(r.get(0)?),
                         sent: r.get::<_, i64>(1)? as u64,
@@ -3575,7 +3597,9 @@ impl Engine {
                         late: r.get::<_, i64>(6)? != 0,
                         text: r.get(2)?,
                         held: r.get(3)?,
-                        carried: r.get(7)?,
+                        // What was given up may still be sent again to someone who asks for it.
+                        carried: copy == Some(CARRIED)
+                            || copy == Some(SENT_ONCE) && !given_up.covers(number),
                         partly: r.get(8)?,
                         mentions,
                         answers: None,
@@ -4978,6 +5002,8 @@ impl Engine {
         (self.log, self.group, self.position) = (None, None, None);
         (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();
+        *self.missed.borrow_mut() = None;
+        self.quiet.clear();
         self.broken.clear();
         self.rejoins.clear();
         self.adding_back.clear();
@@ -5017,6 +5043,7 @@ impl Engine {
         if self.newer_unread {
             self.together(|e| {
                 e.start_counting_new()?;
+                e.note_given_up()?;
                 e.read_later()?;
                 e.read_newer()?;
                 e.settle()
@@ -5644,10 +5671,14 @@ impl Engine {
                 if copies.iter().any(|s| ours.contains(&HeaderId(*s))) {
                     continue;
                 }
-                changed += self.db.execute(
+                let lost = self.db.execute(
                     "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
                     params![self.me().0, id],
                 )?;
+                if lost > 0 {
+                    self.wait_again(id)?;
+                }
+                changed += lost;
                 self.timings.waiting_again(*id);
             }
         }
@@ -6016,6 +6047,7 @@ impl Engine {
             self.heard_someone()?;
         }
         self.note_removal()?;
+        self.stop_looking_back()?;
         // Until the clock is believed, nothing gets any older.
         let now = self.trusted()?;
         let limit = now.saturating_sub(CARRY_SECONDS) as i64;

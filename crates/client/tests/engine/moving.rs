@@ -343,6 +343,8 @@ fn every_note_is_known_to_be_in_a_backup_or_not() {
     d.say("hello");
     d.engine.expire().unwrap();
     d.engine.endpoint_secret().unwrap();
+    d.engine.heard_someone().unwrap();
+    d.engine.note_presence(&[a.id()].into()).unwrap();
     back_up(&mut d);
     let mut left: BTreeSet<String> = BTreeSet::new();
     for p in [&a, &b, &c, &d] {
@@ -356,12 +358,12 @@ fn every_note_is_known_to_be_in_a_backup_or_not() {
         "clock_wait",
         "encrypted",
         "group",
-        "heard",
         "joining",
         "old_copy",
         "place",
         "quiet",
         "retired",
+        "signed",
         "stays",
         "told_at",
     ];
@@ -761,4 +763,83 @@ fn an_invite_works_at_once_for_someone_who_moved_lately() {
         give(&a, &mut again);
         assert!(again.engine.is_current());
     }
+}
+
+/// Days on which this person's app is open.
+fn open_for(p: &mut Peer, days: u64) {
+    for _ in 0..2 * days {
+        p.engine.clock_offset += DAY / 2;
+        p.engine.expire().unwrap();
+    }
+}
+
+/// Nobody carries it any more by then, so only the new PC can send it.
+#[test]
+fn what_waits_for_a_friend_goes_on_waiting_on_another_pc() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("nobody was there");
+    open_for(&mut d, 9);
+    let mut new = restore(&back_up(&mut d), 9);
+    for p in [&mut a, &mut b, &mut c, &mut new] {
+        p.engine.clock_offset = d.engine.clock_offset;
+        p.engine.compare_clocks(&[d.engine.now()]).unwrap();
+    }
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert!(new.engine.is_current() && a.texts().is_empty());
+    new.engine.send_waiting().unwrap();
+    meet(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_eq!(a.texts(), ["nobody was there"]);
+}
+
+/// What friends wrote after the backup usually comes back, but not after weeks.
+#[test]
+fn an_old_backup_says_from_when_messages_are_missing() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.heard_someone().unwrap();
+    let backup = back_up(&mut d);
+    a.say("after the backup");
+    sync(&mut [&mut a, &mut b, &mut c]);
+    for post in a.engine.unconfirmed_posts().unwrap() {
+        a.confirmed(post);
+    }
+    for p in [&mut a, &mut b, &mut c] {
+        open_for(p, 20);
+    }
+    c.say("lately");
+    sync(&mut [&mut a, &mut b, &mut c]);
+    let mut new = restore(&backup, 9);
+    new.engine.clock_offset = a.engine.clock_offset;
+    new.engine.compare_clocks(&[a.engine.now()]).unwrap();
+    new.engine.heard_someone().unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_eq!(new.texts(), ["before", "lately"]);
+    let missed = new.engine.missed().unwrap();
+    assert_eq!(missed.len(), 1);
+    assert_eq!(missed[0].0, ChannelId::GENERAL);
+}
+
+/// Its date would say that the other copy's PC was on.
+#[test]
+fn a_copy_that_has_stopped_does_not_say_that_it_is_here_or_ask_about_others() {
+    let [mut a, mut b, _c, d] = with_one_admin();
+    for _ in 0..92 {
+        for p in [&mut a, &mut b] {
+            open_for(p, 1);
+            p.engine.heard_someone().unwrap();
+        }
+        meet(&mut [&mut a, &mut b]);
+        a.engine.note_presence(&[b.id()].into()).unwrap();
+        b.engine.note_presence(&[a.id()].into()).unwrap();
+    }
+    assert!(a.engine.quiet_members().contains(&d.id()));
+    a.engine.move_away(&file(&a), PHRASE).unwrap();
+    assert!(a.engine.quiet_members().is_empty());
+    assert!(matches!(a.engine.still_here(d.id()), Err(Error::Stopped)));
+    a.engine.take_outbox();
+    open_for(&mut a, 9);
+    a.engine.send_waiting().unwrap();
+    a.engine.note_presence(&BTreeSet::new()).unwrap();
+    assert!(a.engine.take_outbox().is_empty());
 }

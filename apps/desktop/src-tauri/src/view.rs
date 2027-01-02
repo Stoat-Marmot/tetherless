@@ -93,6 +93,8 @@ pub struct Home {
     pub can_change_channels: bool,
     /// Channels that they can bring back.
     pub deleted: Vec<Deleted>,
+    /// Who has not been online for months, for those who could remove them.
+    pub quiet: Vec<Quiet>,
     /// When the chat of the group they were removed from is deleted, in seconds since 1970.
     pub deletes_at: Option<u64>,
     /// What is left of a group that they left.
@@ -172,6 +174,15 @@ pub struct Channel {
     pub for_you: u64,
     /// They only want to be told about those.
     pub muted: bool,
+    /// Messages from when they were away are missing. This is the time of the first one after those.
+    pub missed: Option<u64>,
+}
+
+/// Someone to ask about. The app never removes anyone by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Quiet {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -744,6 +755,14 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             Group::Left if parting.is_some_and(|p| p.keep) => e.channels(),
             _ => &[],
         };
+        let missed = match group {
+            Group::In if stopped.is_none() => e.missed()?,
+            _ => Vec::new(),
+        };
+        let quiet = match problem {
+            None => e.quiet_members(),
+            Some(_) => Vec::new(),
+        };
         let deleted = match can_invite {
             true => e.deleted_channels()?,
             false => Vec::new(),
@@ -786,10 +805,18 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                         unread: 0,
                         for_you: 0,
                         muted: e.is_muted(c.id)?,
+                        missed: missed.iter().find(|(id, _)| *id == c.id).map(|(_, at)| *at),
                     })
                 })
                 .collect::<Result<_, Error>>()?,
             can_change_channels: can_invite,
+            quiet: quiet
+                .iter()
+                .map(|id| Quiet {
+                    id: short(*id),
+                    name: name(*id),
+                })
+                .collect(),
             deleted: deleted
                 .iter()
                 .map(|c| Deleted {
@@ -1057,6 +1084,20 @@ pub fn add_counts(home: &mut Home, counts: &BTreeMap<ChannelId, Count>) {
 /// `answers` is the number of a message in the same channel.
 pub fn send(node: &Node, id: &str, text: &str, answers: Option<i64>) -> Result<(), Error> {
     node.answer(channel(id)?, text, answers)
+}
+
+/// They know that messages from when they were away are missing there.
+pub fn saw_missed(node: &Node, id: &str) -> Result<(), Error> {
+    let id = channel(id)?;
+    node.with(|e| e.saw_missed(id))
+}
+
+/// They say that someone who was away for months is still part of the group. Nobody else is told.
+pub fn still_here(node: &Node, id: &str) -> Result<(), Error> {
+    node.with(|e| match member(e, id)? {
+        Some(who) => e.still_here(who),
+        None => Ok(()),
+    })
 }
 
 /// Nobody else is told.

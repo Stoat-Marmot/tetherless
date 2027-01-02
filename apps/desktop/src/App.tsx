@@ -18,10 +18,12 @@ import {
   onUnswitched,
   readUpTo,
   sawCancelled,
+  sawMissed,
   sawMove,
   send,
   setUnsent,
   setUsing,
+  stillHere,
 } from "./api";
 import { ALREADY_IN, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
 import { CheckButton, CheckPopup, CodesPopup, others } from "./Check";
@@ -30,7 +32,7 @@ import { Backdrop } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
 import { canLeave, DeleteKept, LeavePopup } from "./Leave";
-import { type Asked, Former, Member, MemberPopup } from "./Members";
+import { type Asked, Former, Member, MemberPopup, openMenu } from "./Members";
 import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
 import { forgetPictures, Picture, Pictured, pictured } from "./Picture";
@@ -40,7 +42,7 @@ import { type Kind, Moved, SaveBackup } from "./Backup";
 import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
-import { cancelledNotice, movedNotice } from "./words";
+import { cancelledNotice, missedNotice, movedNotice, quietNotice } from "./words";
 import { Write } from "./WriteBox";
 import { type Draft, isUnsent, writer } from "./write";
 
@@ -503,6 +505,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     return () => document.removeEventListener("contextmenu", menu);
   }, []);
 
+  const quiet = home?.quiet[0];
+  const saving = (work: Promise<void>) =>
+    void work.then(
+      () => load(false),
+      (why) => setNotes((notes) => [...notes, `This could not be saved: ${why}`].slice(-3)),
+    );
   const problem = failed || (stopped ? null : home?.problem);
   const backs = restoring && !!home?.unused;
   return (
@@ -766,6 +774,28 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             <p className="notice cancelled">
               {cancelledNotice(home.cancelled, home.can_invite)}{" "}
               <button onClick={() => void sawCancelled().then(() => load(false), setFailed)}>OK</button>
+            </p>
+          )}
+          {channel && channel.missed !== null && (
+            <p className="notice missed">
+              {missedNotice(channel.missed)}{" "}
+              <button onClick={() => saving(sawMissed(channel.id))}>OK</button>
+            </p>
+          )}
+          {quiet && (
+            <p className="notice unnamed quiet" key={quiet.id}>
+              {quietNotice(quiet.name)}
+              <span>
+                <button onClick={() => saving(stillHere(quiet.id))}>Still here</button>
+                <button
+                  onClick={() => {
+                    if (!members) restyle({ members: true });
+                    openMenu(quiet.id);
+                  }}
+                >
+                  Manage
+                </button>
+              </span>
             </p>
           )}
           <Messages

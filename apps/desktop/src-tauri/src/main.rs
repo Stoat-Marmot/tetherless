@@ -428,6 +428,18 @@ async fn mute_channel(app: State<'_, App>, id: String, muted: bool) -> Result<()
     Ok(())
 }
 
+/// They know that messages from when they were away are missing in a channel.
+#[tauri::command]
+async fn saw_missed(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.with(|node| view::saw_missed(node, &id)).await
+}
+
+/// Nobody else is told.
+#[tauri::command]
+async fn still_here(app: State<'_, App>, id: String) -> Result<(), String> {
+    app.with(|node| view::still_here(node, &id)).await
+}
+
 /// Returns how the page calls it.
 #[tauri::command]
 async fn make_channel(app: State<'_, App>, name: String) -> Result<String, String> {
@@ -1864,6 +1876,8 @@ fn main() {
             delete_channel,
             restore_channel,
             mute_channel,
+            saw_missed,
+            still_here,
             unsent,
             close,
             set_my_name,

@@ -1607,12 +1607,26 @@ impl CatchUp {
     }
 }
 
+/// The other members we are connected to.
+fn others_there(engine: &Engine, links: &Links) -> BTreeSet<MemberId> {
+    let me = engine.me();
+    let members = links.values().map(|p| p.member);
+    members
+        .filter(|m| *m != me && engine.is_member(*m))
+        .collect()
+}
+
+/// Whether another member who has told us what they know takes messages. Someone who is leaving does not.
+fn someone_gets_messages(engine: &Engine, links: &Links) -> bool {
+    let told = CatchUp::told(links);
+    let mut others = told.iter().filter(|m| **m != engine.me());
+    others.any(|m| engine.shares_with(*m))
+}
+
 /// Notes that we are connected to another member, or whether that was too long ago. Returns whether we
 /// may have been removed.
 fn note_heard(engine: &mut Engine, links: &Links, catch_up: &CatchUp) -> bool {
-    let me = engine.me();
-    let is_other = |p: &Peer| p.member != me && engine.is_member(p.member);
-    if links.values().any(is_other) {
+    if !others_there(engine, links).is_empty() {
         // If it cannot be saved, it tries again in a second.
         let _ = engine.heard_someone();
         return false;
@@ -1673,6 +1687,9 @@ fn clocks(engine: &Engine, links: &Links, since: Option<Instant>) -> BTreeMap<Me
     newest.iter().map(|(id, c)| (*id, c.now())).collect()
 }
 
+/// How often to look after those who are away, in quarters of a second.
+const LOOK_AFTER: u64 = 20;
+
 /// Admits people, repairs splits, and deletes old data.
 async fn chores(inner: Arc<Inner>, clean: bool) {
     let mut cleaning = Cleaning::new(clean);
@@ -1680,6 +1697,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
     let mut tick = interval(Duration::from_millis(250));
     let mut count = 0u64;
     let mut broken_since: Option<Instant> = None;
+    let mut missed = Vec::new();
     loop {
         tick.tick().await;
         count += 1;
@@ -1783,6 +1801,21 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                     let _ = inner.events.send(Event::HeardNobody);
                 }
                 inner.heard_nobody.store(nobody, Ordering::Relaxed);
+                // Whatever fails here is tried again soon.
+                if count.is_multiple_of(LOOK_AFTER) {
+                    let others = others_there(&engine, &links);
+                    // Before we know who was removed, we might encrypt it for them too.
+                    if ready && someone_gets_messages(&engine, &links) {
+                        let _ = engine.send_waiting();
+                    }
+                    let _ = engine.note_presence(&others);
+                    // It only shows after a moment, and then nothing else may have changed.
+                    let found = engine.missed().unwrap_or_default();
+                    if found != missed {
+                        missed = found;
+                        let _ = inner.events.send(Event::StatusChanged);
+                    }
+                }
                 if count.is_multiple_of(KEEP_AGAIN) {
                     // If this fails, the warning stays.
                     let _ = engine.try_to_keep();
@@ -2205,6 +2238,22 @@ mod tests {
         );
         let awake = Some(start + Duration::from_secs(3600));
         assert!(clocks(&a, &links, awake).is_empty(), "the PC slept since");
+
+        assert!(!someone_gets_messages(&a, &links), "nobody told us yet");
+        for peer in links.values() {
+            peer.told_steps.store(true, Ordering::Relaxed);
+        }
+        assert!(someone_gets_messages(&a, &links));
+        let only_strangers = Links::from([1, 2].map(|link| (link, links[&link].clone())));
+        assert!(!someone_gets_messages(&a, &only_strangers));
+        for step in a.steps_missing_from(&BTreeSet::new()).unwrap() {
+            b.receive(step).unwrap();
+        }
+        b.leave(true).unwrap();
+        for item in b.leaves_missing_from(&BTreeMap::new()) {
+            a.receive(item).unwrap();
+        }
+        assert!(a.is_member(b.me()) && !someone_gets_messages(&a, &links));
 
         let online = |seconds| CatchUp {
             online_since: Some(start),
