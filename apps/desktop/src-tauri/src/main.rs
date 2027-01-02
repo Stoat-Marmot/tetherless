@@ -20,6 +20,7 @@ use std::{
     sync::{
         Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -488,12 +489,17 @@ impl App {
         Ok(())
     }
 
-    /// Turns notifications on or off. If that could not be saved, says what did not work.
-    async fn switch(&self) -> Result<(), String> {
-        let what = match self.notices.settings().on {
+    /// What the menu by the clock does now, as it says itself.
+    fn switches_to(&self) -> &'static str {
+        match self.notices.settings().on {
             true => "off",
             false => "on",
-        };
+        }
+    }
+
+    /// Turns notifications on or off. If that could not be saved, says what did not work.
+    async fn switch(&self) -> Result<(), String> {
+        let what = self.switches_to();
         let changed = self.change(|settings| settings.on = !settings.on).await;
         changed.map_err(|why| format!("Notifications could not be turned {what}: {why}"))
     }
@@ -617,8 +623,31 @@ fn leave(app: &AppHandle) {
     }
 }
 
+/// How long something that they clicked may take before we say that we are still at it.
+const LONG: Duration = Duration::from_secs(5);
+
+/// Does `late` if what this returns is still there after `limit`.
+///
+/// On a thread of its own. Whatever waits for a busy profile holds up the others, also timers.
+fn unless_done_in(limit: Duration, late: impl FnOnce() + Send + 'static) -> mpsc::Sender<()> {
+    let (working, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        if done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            late();
+        }
+    });
+    working
+}
+
 const TURN_OFF: &str = "Turn notifications off";
 const TURN_ON: &str = "Turn notifications on";
+
+fn slow(what: &str) -> String {
+    format!(
+        "Turning notifications {what} takes longer than usual, because the app is busy. \
+         Settings shows whether it worked."
+    )
+}
 
 /// Puts our icon by the clock.
 fn clock(app: &tauri::App) -> tauri::Result<Clock> {
@@ -640,8 +669,15 @@ fn clock(app: &tauri::App) -> tauri::Result<Clock> {
             "quit" => leave(app),
             _ => {
                 let app = app.clone();
+                let what = app.state::<App>().switches_to();
+                let stuck = app.clone();
+                let working = unless_done_in(LONG, move || {
+                    show(&stuck);
+                    let _ = stuck.emit("unswitched", slow(what));
+                });
                 async_runtime::spawn(async move {
                     let failed = app.state::<App>().switch().await.err();
+                    drop(working);
                     // The page may be showing them.
                     let _ = app.emit("changed", ());
                     if let Some(why) = failed {
