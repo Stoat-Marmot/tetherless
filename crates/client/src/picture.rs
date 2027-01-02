@@ -9,6 +9,7 @@ use image::{
     imageops::{self, FilterType},
     metadata::Orientation,
 };
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -24,6 +25,7 @@ pub const MAX_BYTES: usize = 64 * 1024;
 pub const MAX_FILE: usize = 25 * 1024 * 1024;
 /// How many dots that file can have. A small file can claim to have far too many to fit in memory.
 const MAX_DOTS: u64 = 110_000_000;
+/// How wide or high it can be.
 const MAX_EDGE: u32 = 30_000;
 const MAX_MEMORY: u64 = 1024 * 1024 * 1024;
 /// The shorter side of what they choose the part from. It can be made four times as large.
@@ -44,10 +46,14 @@ pub fn open(file: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::LargePicture);
     }
     let bad = |_| Error::BadPicture;
-    let (mut picture, turned) = match image::guess_format(file).map_err(bad)? {
+    let (mut picture, turned, colours) = match image::guess_format(file).map_err(bad)? {
         ImageFormat::Jpeg => {
-            let (picture, turned) = read_jpeg(file, false)?;
-            (DynamicImage::ImageRgb8(picture), turned)
+            let Photo {
+                dots,
+                turned,
+                colours,
+            } = read_jpeg(file, false)?;
+            (DynamicImage::ImageRgb8(dots), turned, colours)
         }
         ImageFormat::Png => decode(PngDecoder::new(Cursor::new(file)).map_err(bad)?)?,
         ImageFormat::WebP => decode(WebPDecoder::new(Cursor::new(file)).map_err(bad)?)?,
@@ -64,12 +70,36 @@ pub fn open(file: &[u8]) -> Result<Vec<u8>, Error> {
         picture = picture.thumbnail_exact(smaller(width), smaller(height));
     }
     picture.apply_orientation(turned);
-    write_jpeg(&on_white(picture), 95)
+    let mut picture = on_white(picture);
+    if let Some(colours) = colours {
+        use_usual_colours(&mut picture, &colours);
+    }
+    write_jpeg(&picture, 95)
+}
+
+/// Many phones say what they mean by each colour. Our copy does not, so without this it would look
+/// dull. If that part of the file is damaged, the colours stay as they are.
+fn use_usual_colours(picture: &mut RgbImage, colours: &[u8]) {
+    let Ok(theirs) = ColorProfile::new_from_slice(colours) else {
+        return;
+    };
+    if theirs.color_space != DataColorSpace::Rgb {
+        return;
+    }
+    let usual = ColorProfile::new_srgb();
+    let options = TransformOptions::default();
+    let Ok(change) = theirs.create_transform_8bit(Layout::Rgb, &usual, Layout::Rgb, options) else {
+        return;
+    };
+    let mut changed = vec![0; picture.len()];
+    if change.transform(picture, &mut changed).is_ok() {
+        picture.copy_from_slice(&changed);
+    }
 }
 
 /// Makes someone's picture from a part of what `open` returned.
 pub fn make(preview: &[u8], part: Part) -> Result<Vec<u8>, Error> {
-    let (picture, _) = read_jpeg(preview, false)?;
+    let picture = read_jpeg(preview, false)?.dots;
     let side = part.side.clamp(1, picture.width().min(picture.height()));
     let x = part.x.min(picture.width() - side);
     let y = part.y.min(picture.height() - side);
@@ -98,17 +128,55 @@ fn read(sent: &[u8]) -> Result<RgbImage, Error> {
     if sent.len() > MAX_BYTES {
         return Err(Error::LargePicture);
     }
-    let (picture, _) = read_jpeg(sent, true)?;
+    if !is_plain(sent) {
+        return Err(Error::BadPicture);
+    }
+    let picture = read_jpeg(sent, true)?.dots;
     (picture.dimensions() == (SIDE, SIDE))
         .then_some(picture)
         .ok_or(Error::BadPicture)
 }
 
-/// Uses none of the unsafe code in the library. Also returns how a photo has to be turned. `sent` is
-/// whether someone else sent it: then it has to be small and whole. People's own files often have
+/// Whether it has only the parts that our own app writes, and ends where the picture does. So nothing
+/// else can be hidden in it, and the less common parts of the library are never used on it.
+fn is_plain(sent: &[u8]) -> bool {
+    let Some(mut rest) = sent.strip_prefix(b"\xff\xd8") else {
+        return false;
+    };
+    loop {
+        let [0xff, kind, high, low, ..] = *rest else {
+            return false;
+        };
+        let size = usize::from(u16::from_be_bytes([high, low]));
+        let Some(after) = rest.get(2 + size..) else {
+            return false;
+        };
+        rest = after;
+        match kind {
+            0xda => break,
+            0xe0 if size == 16 => {}
+            0xc0 | 0xc4 | 0xdb => {}
+            _ => return false,
+        }
+    }
+    // Among the dots, this byte is always followed by a zero.
+    let end = rest.windows(2).position(|w| w[0] == 0xff && w[1] != 0);
+    end.is_some_and(|at| rest[at..] == *b"\xff\xd9")
+}
+
+struct Photo {
+    dots: RgbImage,
+    /// How it has to be turned.
+    turned: Orientation,
+    /// What the file says about its colours.
+    colours: Option<Vec<u8>>,
+}
+
+/// Uses none of the unsafe code in the library. `sent` is whether someone else sent it: then it has to be small and whole. People's own files often have
 /// small faults that every other program ignores.
-fn read_jpeg(bytes: &[u8], sent: bool) -> Result<(RgbImage, Orientation), Error> {
-    let edge = if sent { SIDE } else { MAX_EDGE } as usize;
+fn read_jpeg(bytes: &[u8], sent: bool) -> Result<Photo, Error> {
+    // The library would not say that this is what was wrong with someone's own file.
+    let edge = if sent { SIDE as usize } else { 65_535 };
     let options = DecoderOptions::new_safe()
         .set_strict_mode(sent)
         .set_use_unsafe(false)
@@ -119,19 +187,28 @@ fn read_jpeg(bytes: &[u8], sent: bool) -> Result<(RgbImage, Orientation), Error>
     let bad = |_| Error::BadPicture;
     decoder.decode_headers().map_err(bad)?;
     let (width, height) = decoder.dimensions().ok_or(Error::BadPicture)?;
-    if (width as u64).saturating_mul(height as u64) > MAX_DOTS {
+    if (width as u64).saturating_mul(height as u64) > MAX_DOTS
+        || width.max(height) > MAX_EDGE as usize
+    {
         return Err(Error::LargePicture);
     }
     let turned = decoder
         .exif()
         .and_then(|exif| Orientation::from_exif_chunk(exif))
         .unwrap_or(Orientation::NoTransforms);
+    let colours = decoder.icc_profile();
     let dots = decoder.decode().map_err(bad)?;
-    let picture = RgbImage::from_raw(width as u32, height as u32, dots);
-    Ok((picture.ok_or(Error::BadPicture)?, turned))
+    let dots = RgbImage::from_raw(width as u32, height as u32, dots).ok_or(Error::BadPicture)?;
+    Ok(Photo {
+        dots,
+        turned,
+        colours,
+    })
 }
 
-fn decode(mut decoder: impl ImageDecoder) -> Result<(DynamicImage, Orientation), Error> {
+type Decoded = (DynamicImage, Orientation, Option<Vec<u8>>);
+
+fn decode(mut decoder: impl ImageDecoder) -> Result<Decoded, Error> {
     let bad = |_| Error::BadPicture;
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_DOTS || width.max(height) > MAX_EDGE {
@@ -141,7 +218,9 @@ fn decode(mut decoder: impl ImageDecoder) -> Result<(DynamicImage, Orientation),
     limits.max_alloc = Some(MAX_MEMORY);
     decoder.set_limits(limits).map_err(bad)?;
     let turned = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    Ok((DynamicImage::from_decoder(decoder).map_err(bad)?, turned))
+    let colours = decoder.icc_profile().unwrap_or(None);
+    let picture = DynamicImage::from_decoder(decoder).map_err(bad)?;
+    Ok((picture, turned, colours))
 }
 
 /// A JPEG has no see-through parts.
@@ -170,6 +249,8 @@ fn write_jpeg(picture: &RgbImage, quality: u8) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
+    use image::{ImageEncoder, codecs::png::PngEncoder};
+
     use super::*;
 
     const WHOLE: Part = Part {
@@ -193,7 +274,7 @@ mod tests {
     }
 
     fn colour(made: &[u8], x: u32, y: u32) -> &'static str {
-        let (picture, _) = read_jpeg(made, false).unwrap();
+        let picture = read_jpeg(made, false).unwrap().dots;
         match picture.get_pixel(x, y).0 {
             [200..=255, ..60, ..60] => "red",
             [..60, ..60, 200..=255] => "blue",
@@ -218,7 +299,7 @@ mod tests {
         for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
             for (width, height) in [(3000, 2000), (40, 90), (1, 1)] {
                 let preview = open(&file(halves(width, height), format)).unwrap();
-                let (shown, _) = read_jpeg(&preview, false).unwrap();
+                let shown = read_jpeg(&preview, false).unwrap().dots;
                 assert!(shown.width().min(shown.height()) <= PREVIEW);
                 let made = make(&preview, WHOLE).unwrap();
                 assert!(made.len() <= MAX_BYTES && is_sound(&made), "{format:?}");
@@ -286,7 +367,7 @@ mod tests {
         let length = (note.len() as u16 + 2).to_be_bytes();
         let photo = [&plain[..2], &[0xff, 0xe1], &length, &note, &plain[2..]].concat();
         let preview = open(&photo).unwrap();
-        let (shown, _) = read_jpeg(&preview, false).unwrap();
+        let shown = read_jpeg(&preview, false).unwrap().dots;
         assert_eq!(shown.dimensions(), (400, 600));
         // The left side is at the top now.
         assert_eq!(
@@ -345,9 +426,61 @@ mod tests {
         ] {
             assert!(!is_sound(&bad) && redraw(&bad).is_err());
         }
-        // Whatever else is in theirs does not reach the window.
-        let odd = [&good[..2], b"\xff\xfe\0\x08SECRET", &good[2..]].concat();
-        let shown = redraw(&odd).unwrap();
-        assert!(!shown.windows(6).any(|w| w == b"SECRET"));
+        // Nothing else can be in it, or behind it.
+        for odd in [
+            [&good[..2], b"\xff\xfe\0\x08SECRET", &good[2..]].concat(),
+            [&good[..], b"SECRET"].concat(),
+            [&good[..], b"SECRET\xff\xd9"].concat(),
+            [&good[..], &good[..]].concat(),
+        ] {
+            assert!(read_jpeg(&odd, true).is_ok(), "only `is_plain` stops it");
+            assert!(!is_sound(&odd) && redraw(&odd).is_err());
+        }
+    }
+
+    /// From other programs: in several passes, for printing, grey, and in pieces.
+    #[test]
+    fn other_kinds_of_jpeg_can_be_chosen_but_not_sent() {
+        for (what, other) in [
+            (
+                "passes",
+                &include_bytes!("../tests/pictures/passes.jpg")[..],
+            ),
+            ("print", include_bytes!("../tests/pictures/print.jpg")),
+            ("pieces", include_bytes!("../tests/pictures/pieces.jpg")),
+        ] {
+            let made = make(&open(other).expect(what), WHOLE).unwrap();
+            assert!(is_sound(&made), "{what}");
+            assert!(!is_sound(other), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_long_picture_says_that_it_is_too_large() {
+        for format in [ImageFormat::Jpeg, ImageFormat::Png] {
+            let long = open(&file(halves(MAX_EDGE + 1, 2), format));
+            assert!(matches!(long, Err(Error::LargePicture)), "{format:?}");
+            assert!(open(&file(halves(MAX_EDGE, 2), format)).is_ok());
+        }
+    }
+
+    /// The same red, as a newer phone writes it.
+    #[test]
+    fn colours_look_as_they_did() {
+        let red = RgbImage::from_pixel(40, 40, Rgb([234, 51, 35]));
+        let colours = ColorProfile::new_display_p3().encode().unwrap();
+        let mut photo = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut photo, 100);
+        encoder.set_icc_profile(colours.clone()).unwrap();
+        encoder.encode_image(&red).unwrap();
+        let mut png = Vec::new();
+        let mut encoder = PngEncoder::new(&mut png);
+        encoder.set_icc_profile(colours).unwrap();
+        red.write_with_encoder(encoder).unwrap();
+        for file in [photo, png] {
+            let made = make(&open(&file).unwrap(), WHOLE).unwrap();
+            let dot = read_jpeg(&made, true).unwrap().dots.get_pixel(99, 99).0;
+            assert!(matches!(dot, [250..=255, ..8, ..8]), "{dot:?}");
+        }
     }
 }

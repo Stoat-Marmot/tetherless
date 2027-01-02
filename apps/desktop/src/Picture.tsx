@@ -10,29 +10,28 @@ export const Pictured = createContext<ReadonlyMap<string, string>>(new Map());
 export const pictured = (people: (Person | Left)[]) =>
   new Map(people.flatMap(({ id, picture }) => (picture === null ? [] : [[id, picture] as const])));
 
+const forget = (url: Promise<string | null>) => void url.then((url) => url && URL.revokeObjectURL(url), () => {});
+
 /** The latest picture we loaded of each person. It stays, since they can be on the screen many times. */
 const loaded = new Map<string, { picture: string; url: Promise<string | null> }>();
+/** How long to wait before a picture that did not load is tried again. */
+const WAIT = 1000;
+const LONGEST_WAIT = 5 * 60 * 1000;
 
 function load(id: string, picture: string) {
   const known = loaded.get(id);
   if (known?.picture === picture) return known.url;
   // What still shows the older one has drawn it already.
-  void known?.url.then((url) => url && URL.revokeObjectURL(url));
-  const url = getPicture(id).then(
-    (image) => (image.byteLength ? asUrl(image) : null),
-    () => {
-      // So it is tried again the next time.
-      if (loaded.get(id)?.url === url) loaded.delete(id);
-      return null;
-    },
-  );
+  if (known) forget(known.url);
+  const url = getPicture(id).then((image) => (image.byteLength ? asUrl(image) : null));
+  url.catch(() => loaded.get(id)?.url === url && loaded.delete(id));
   loaded.set(id, { picture, url });
   return url;
 }
 
 /** The group was deleted. */
 export function forgetPictures() {
-  for (const { url } of loaded.values()) void url.then((url) => url && URL.revokeObjectURL(url));
+  for (const { url } of loaded.values()) forget(url);
   loaded.clear();
 }
 
@@ -44,9 +43,23 @@ export function Picture({ id, name, small }: { id?: string; name: string; small?
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let over = false;
+    let timer: ReturnType<typeof setTimeout>;
+    function show(id: string, picture: string, wait: number) {
+      load(id, picture).then(
+        (url) => over || setUrl(url),
+        () => {
+          if (over) return;
+          setUrl(null);
+          timer = setTimeout(() => show(id, picture, Math.min(wait * 2, LONGEST_WAIT)), wait);
+        },
+      );
+    }
     if (id === undefined || picture === undefined) setUrl(null);
-    else void load(id, picture).then((url) => over || setUrl(url));
-    return () => void (over = true);
+    else show(id, picture, WAIT);
+    return () => {
+      over = true;
+      clearTimeout(timer);
+    };
   }, [id, picture]);
   return (
     <span className={small ? "picture small" : "picture"} aria-hidden="true">
@@ -62,6 +75,8 @@ type Chosen = { bytes: Uint8Array; url: string };
 /** In the settings. */
 export function PictureSetting({ me }: { me?: Person }) {
   const input = useRef<HTMLInputElement>(null);
+  const choose = useRef<HTMLButtonElement>(null);
+  const removed = useRef(false);
   const [chosen, setChosen] = useState<Chosen>();
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -87,14 +102,15 @@ export function PictureSetting({ me }: { me?: Person }) {
       <div className="line">
         <div className="mine">
           <Picture id={me?.id} name={me?.chosen ?? "You"} />
-          <p>{busy ? "Opening the picture…" : me?.picture ? "Everyone in your group sees it." : "Your friends see a letter."}</p>
+          <p role="status">{busy ? "Opening the picture…" : me?.picture ? "Everyone in your group sees it." : "Your friends see a letter."}</p>
         </div>
         <div className="row">
-          <button className="plain" disabled={busy} onClick={() => input.current?.click()}>
+          {/* Not turned off while a file opens, which would leave the keyboard nowhere. */}
+          <button ref={choose} className="plain" onClick={() => busy || input.current?.click()}>
             {me?.picture ? "Change picture" : "Choose picture"}
           </button>
           {me?.picture && (
-            <button className="plain" disabled={busy} onClick={() => setRemoving(true)}>
+            <button className="plain" onClick={() => busy || setRemoving(true)}>
               Remove picture
             </button>
           )}
@@ -117,7 +133,20 @@ export function PictureSetting({ me }: { me?: Person }) {
       />
       {chosen && <PartPopup chosen={chosen} done={() => setChosen(undefined)} />}
       {removing && (
-        <Ask title="Remove your picture?" yes="Yes, remove it" go={removeMyPicture} done={() => setRemoving(false)}>
+        <Ask
+          title="Remove your picture?"
+          yes="Yes, remove it"
+          go={async () => {
+            await removeMyPicture();
+            removed.current = true;
+          }}
+          done={() => {
+            setRemoving(false);
+            // The button that had the keyboard goes away with the picture.
+            if (removed.current) choose.current?.focus();
+            removed.current = false;
+          }}
+        >
           <p>Your friends see the first letter of your name again.</p>
         </Ask>
       )}
@@ -128,6 +157,7 @@ export function PictureSetting({ me }: { me?: Person }) {
 /** How wide the circle is that they choose the part in. */
 const ROUND = 240;
 const STEP = 8;
+const percent = (part: number) => `${Math.round(part * 100)}%`;
 
 function PartPopup({ chosen, done }: { chosen: Chosen; done: () => void }) {
   const [size, setSize] = useState<{ width: number; height: number }>();
@@ -156,9 +186,11 @@ function PartPopup({ chosen, done }: { chosen: Chosen; done: () => void }) {
       <p>Drag the picture to move it. Everyone in your group will see it.</p>
       <div
         className="part"
-        role="group"
+        // A screen reader would otherwise keep the arrow keys for itself.
+        role="application"
         tabIndex={0}
-        aria-label="Your picture. The arrow keys move it."
+        aria-label="The part to show. The arrow keys move the picture."
+        aria-describedby="part-place"
         onPointerDown={(event) => {
           event.currentTarget.setPointerCapture(event.pointerId);
           from.current = { x: event.clientX, y: event.clientY };
@@ -181,6 +213,9 @@ function PartPopup({ chosen, done }: { chosen: Chosen; done: () => void }) {
           onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
         />
       </div>
+      <p id="part-place" className="heard" role="status">
+        {`The middle of the circle is ${percent(place.x)} from the left and ${percent(place.y)} from the top.`}
+      </p>
       <label className="zoom">
         Zoom
         <input
@@ -189,6 +224,7 @@ function PartPopup({ chosen, done }: { chosen: Chosen; done: () => void }) {
           max={4}
           step={0.05}
           value={place.zoom}
+          aria-valuetext={`${percent(place.zoom)} of the smallest size`}
           onChange={(event) => {
             const zoom = Number(event.target.value);
             if (size) setPlace((now) => moved(size, { ...now, zoom }, 0, 0, ROUND));

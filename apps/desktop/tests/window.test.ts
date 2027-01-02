@@ -1495,6 +1495,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.choose(PHOTO);
     await p.until(`${PART}?.querySelector("img").naturalWidth === 512 && ${PART}.querySelector("img").style.width`);
   }
+  const KEYBOARD = (words: string) => `document.activeElement.innerText === "${words}"`;
 
   page("someone chooses a part of a picture, and it shows wherever their letter was", {}, async (p) => {
     await p.get(`app.lines.at(-1).author = "me"`);
@@ -1523,6 +1524,52 @@ describe("the window", { concurrency: 4 }, () => {
     await p.press("Remove picture");
     await p.press("Yes, remove it");
     await p.until(`${PICTURES("main")} === 0 && document.querySelector(".me .picture").innerText === "R"`);
+  });
+
+  page("the keyboard stays where it was around choosing a picture", { fail: [] }, async (p) => {
+    await p.get(`app.fail.add("open_picture")`);
+    await p.get(`app.people = [app.person("me", { you: true, chosen: "Robin" }), app.person("sam")], app.fire("changed")`);
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings").innerText.includes("Your friends see a letter.")`);
+    const focus = (words: string) =>
+      p.get(`[...document.querySelectorAll(".settings button")].find((b) => b.innerText === "${words}").focus()`);
+    await focus("Choose picture");
+    await p.choose(PHOTO);
+    await p.until(`[...document.querySelectorAll(".settings .error")].some((e) => e.innerText.includes("the disk is full"))`);
+    assert.ok(await p.get(KEYBOARD("Choose picture")), "after a file that did not open");
+
+    await p.get(`app.fail.delete("open_picture")`);
+    await p.choose(PHOTO);
+    await p.until(`${PART}?.querySelector("img").style.width`);
+    // Enter alone must not show it to everyone.
+    assert.ok(await p.get(KEYBOARD("Cancel")));
+    await p.key("Enter", 13);
+    await p.until(`!document.querySelector("dialog")`);
+    assert.deepEqual(await p.get("app.parts"), []);
+    assert.ok(await p.get(KEYBOARD("Choose picture")), "after Cancel");
+
+    await p.choose(PHOTO);
+    await p.until(`${PART}?.querySelector("img").style.width`);
+    await p.press("Save");
+    await p.until(`!document.querySelector("dialog") && ${KEYBOARD("Change picture")}`);
+
+    await focus("Remove picture");
+    await p.press("Remove picture");
+    await p.press("Cancel");
+    await p.until(`!document.querySelector("dialog") && ${KEYBOARD("Remove picture")}`);
+    await p.press("Remove picture");
+    await p.press("Yes, remove it");
+    await p.until(`!document.querySelector("dialog") && ${KEYBOARD("Choose picture")}`);
+  });
+
+  page("a picture that did not load is tried again", {}, async (p) => {
+    await choosing(p);
+    await p.get(`app.fail.add("picture")`);
+    await p.press("Save");
+    await p.until(`app.asked.includes("picture")`);
+    assert.equal(await p.get(PICTURES("main")), 0);
+    await p.get(`app.fail.delete("picture")`);
+    await p.until(`${PICTURES(".me")} === 1 && ${PICTURES(".settings")} === 1 && ${PICTURES(".members")} === 1`);
   });
 
   page("a friend's new picture takes the place of the old one", {}, async (p) => {

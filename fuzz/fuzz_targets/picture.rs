@@ -15,7 +15,16 @@ static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     // Small ones, so that more can be tried.
     let webp = include_bytes!("../../crates/client/tests/pictures/moving.webp");
     let png = include_bytes!("../../crates/client/tests/pictures/moving.png");
-    vec![sent, webp.to_vec(), png.to_vec()]
+    // Other programs make these, and they use other parts of the library.
+    let passes = include_bytes!("../../crates/client/tests/pictures/passes.jpg");
+    let print = include_bytes!("../../crates/client/tests/pictures/print.jpg");
+    let grey = include_bytes!("../../crates/client/tests/pictures/grey.jpg");
+    let pieces = include_bytes!("../../crates/client/tests/pictures/pieces.jpg");
+    let others = [&webp[..], png, passes, print, grey, pieces];
+    [sent]
+        .into_iter()
+        .chain(others.map(<[u8]>::to_vec))
+        .collect()
 });
 
 fuzz_target!(init: LazyLock::force(&REAL), |data: &[u8]| {

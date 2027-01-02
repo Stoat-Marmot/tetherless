@@ -592,6 +592,8 @@ pub struct Engine {
     renames: BTreeMap<MemberId, (u64, u32)>,
     /// The same for pictures.
     new_pictures: BTreeMap<MemberId, (u64, u32)>,
+    /// When to ask again for names and pictures that came too fast.
+    left_out_until: Option<u64>,
     /// How often we corrected our own, and when we last did.
     corrected: (u32, u64),
     /// Steps whose encrypted half did not work. Not retried until restart.
@@ -1566,6 +1568,7 @@ impl Engine {
             moves: BTreeMap::new(),
             renames: BTreeMap::new(),
             new_pictures: BTreeMap::new(),
+            left_out_until: None,
             corrected: (0, 0),
             old_copy,
             clock_offset: 0,
@@ -4044,9 +4047,9 @@ impl Engine {
         if known.is_some_and(|since| since >= name.since) || !self.check.check_name(&signed) {
             return Ok(());
         }
-        // Whatever we leave out now is offered again when we next connect.
         let now = self.now();
         if !is_within(&mut self.renames, member, now, MAX_RENAMES) {
+            self.ask_in_an_hour(now);
             return Ok(());
         }
         if member == self.me()
@@ -4074,6 +4077,11 @@ impl Engine {
         self.outbox.push(Item::Name(signed));
         self.events.push(Event::MembersChanged);
         Ok(())
+    }
+
+    /// We left out a name or picture since its owner sent too many, and it may be their last one.
+    fn ask_in_an_hour(&mut self, now: u64) {
+        self.left_out_until.get_or_insert(now + 60 * 60);
     }
 
     /// How new the name is that we have of each member.
@@ -4759,6 +4767,7 @@ impl Engine {
         self.moves.clear();
         self.renames.clear();
         self.new_pictures.clear();
+        self.left_out_until = None;
         self.corrected = (0, 0);
         let new = tetherless_net::endpoint_id(&self.endpoint_secret()?);
         if let Some((endpoint, _)) = &mut self.address {
@@ -4772,6 +4781,14 @@ impl Engine {
 
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
+        let now = self.now();
+        // A clock that went back must not make this wait longer.
+        if let Some(until) = self.left_out_until
+            && (now >= until || until - now > 60 * 60)
+        {
+            self.left_out_until = None;
+            self.compare_again = true;
+        }
         if self.newer_unread {
             self.together(|e| {
                 e.start_counting_new()?;

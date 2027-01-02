@@ -7176,7 +7176,9 @@ fn pictures_are_passed_on_by_others() {
     assert_eq!(seen(&c, &b).as_ref(), Some(&dark), "he was away");
 
     b.engine.take_outbox();
+    b.engine.take_events();
     b.engine.set_my_picture(Some(light.clone())).unwrap();
+    assert!(b.engine.take_events().contains(&Event::MembersChanged));
     b.engine.set_my_picture(Some(light.clone())).unwrap();
     let sent = b.engine.take_outbox();
     let [item @ Item::Picture(_)] = &sent[..] else {
@@ -7278,8 +7280,20 @@ fn one_member_cannot_change_their_picture_without_end() {
         a.engine.take_outbox().len()
     };
     assert_eq!(change(&mut a, 15), 10);
+    // His last one is not lost, also if they stay connected.
+    b.engine.set_my_picture(None).unwrap();
+    give_pictures(&b, &mut a);
+    a.engine.take_ask_again();
+    a.engine.clock_offset = 3000;
+    a.engine.catch_up().unwrap();
+    assert!(seen(&a, &b).is_some() && !a.engine.take_ask_again());
     a.engine.clock_offset = 3700;
-    assert_eq!(change(&mut a, 2), 2);
+    a.engine.catch_up().unwrap();
+    assert!(a.engine.take_ask_again());
+    give_pictures(&b, &mut a);
+    assert_eq!(seen(&a, &b), None);
+    a.engine.catch_up().unwrap();
+    assert!(!a.engine.take_ask_again(), "only once");
 }
 
 /// Carol does not know yet that Dave is out, and would pass it on to him.
@@ -7302,6 +7316,9 @@ fn a_picture_from_a_version_that_lost_is_signed_again() {
     let [mut a, mut b, mut c, mut d] = four();
     b.engine.remove(d.id()).unwrap();
     b.engine.set_my_picture(Some(drawn(0))).unwrap();
+    give_steps(&b, &mut c);
+    give_pictures(&b, &mut c);
+    assert!(seen(&c, &b).is_some());
     a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
     give_pictures(&b, &mut a);
     assert_eq!(seen(&a, &b), None);
@@ -7312,7 +7329,9 @@ fn a_picture_from_a_version_that_lost_is_signed_again() {
         }
     }
     assert!(b.engine.is_current());
-    give_pictures(&b, &mut a);
+    // Carol had the first one already, and has to take the new one to pass it on.
+    give_pictures(&b, &mut c);
+    give_pictures(&c, &mut a);
     assert!(seen(&a, &b).is_some());
 }
 
@@ -8068,6 +8087,12 @@ fn a_picture_outlives_an_old_copy_and_the_group() {
         give_pictures(&b, &mut a);
         assert_eq!(seen(&a, &b).as_ref(), expected);
 
+        // He chose another one on a second PC after all that, so this one takes it.
+        let since = b.engine.now() + 1000 * DAY;
+        let later = their_picture(&a, &b, drawn(50), since);
+        b.engine.receive(later).unwrap();
+        assert_eq!(b.engine.my_picture().unwrap(), Some(drawn(50)));
+        let expected = Some(&drawn(50));
         a.engine.remove(b.id()).unwrap();
         give_steps(&a, &mut b);
         b.engine.delete_group().unwrap();
@@ -8078,6 +8103,76 @@ fn a_picture_outlives_an_old_copy_and_the_group() {
         give_pictures(&b, &mut other);
         assert_eq!(seen(&other, &b).as_ref(), expected);
     }
+}
+
+/// What another copy of Bob's profile would send.
+fn their_picture(a: &Peer, b: &Peer, image: Vec<u8>, since: u64) -> Item {
+    let picture = Picture {
+        community: a.engine.community().unwrap(),
+        image,
+        since,
+        step: b.engine.log_tip().unwrap(),
+    };
+    Item::Picture(b.engine.identity().sign_picture(picture).unwrap())
+}
+
+/// Also if the one he chose has not been signed for this group yet.
+#[test]
+fn an_older_picture_of_our_own_changes_nothing() {
+    let [a, mut b, ..] = four();
+    b.engine.set_my_picture(Some(drawn(0))).unwrap();
+    let older = their_picture(&a, &b, drawn(200), 1);
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    db.execute("DELETE FROM signed_pictures", []).unwrap();
+    drop(db);
+    b.engine.receive(older).unwrap();
+    assert_eq!(b.engine.my_picture().unwrap(), Some(drawn(0)));
+}
+
+/// Like the names below.
+#[test]
+fn two_copies_of_one_profile_agree_on_a_picture_in_the_end() {
+    let [mut a, mut b, ..] = four();
+    b = reopen(b, "profile.db", "old.db");
+    b.engine.send("hello").unwrap();
+    b.engine.take_outbox();
+    b = reopen(b, "old.db", "profile.db");
+    let (ours, theirs) = (drawn(0), drawn(200));
+    b.engine.set_my_picture(Some(ours.clone())).unwrap();
+    let mut kept = 0;
+    for n in 1..10 {
+        let since = b.engine.now() + n * 500 * DAY;
+        let item = their_picture(&a, &b, theirs.clone(), since);
+        b.engine.receive(item).unwrap();
+        kept += u32::from(b.engine.my_picture().unwrap().as_ref() == Some(&ours));
+    }
+    assert_eq!(kept, 3);
+    give_pictures(&b, &mut a);
+    assert_eq!(seen(&a, &b), Some(theirs));
+}
+
+/// This copy does not know of the picture he wants to take away.
+#[test]
+fn a_picture_can_be_taken_away_from_an_old_copy() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b = reopen(b, "profile.db", "old.db");
+    // His clock was ahead then.
+    b.engine.clock_offset = 400 * DAY;
+    b.engine.set_my_picture(Some(drawn(0))).unwrap();
+    b.engine.send("hello").unwrap();
+    b.engine.take_outbox();
+    give_pictures(&b, &mut a);
+    b = reopen(b, "old.db", "profile.db");
+    assert!(b.engine.is_old_copy());
+    b.engine.set_my_picture(None).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        a.engine.repair().unwrap();
+    }
+    give_pictures(&a, &mut b);
+    give_pictures(&b, &mut a);
+    assert_eq!(b.engine.my_picture().unwrap(), None);
+    assert_eq!(seen(&a, &b), None);
 }
 
 /// Both would otherwise answer each other for ever.

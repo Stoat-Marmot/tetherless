@@ -713,7 +713,9 @@ pub fn why_not(error: &Error) -> String {
                 .into()
         }
         Error::LargePicture => {
-            "This picture is too large. It can be up to 25 MB and about 110 million dots.".into()
+            "This picture is too large. It can be up to 25 MB, 30,000 dots wide or high, and about 110 \
+             million dots in all."
+                .into()
         }
         Error::NameTaken => "There is already a channel with this name.".into(),
         Error::NoChannel => "This channel was deleted.".into(),

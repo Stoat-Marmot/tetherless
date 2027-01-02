@@ -398,3 +398,10 @@ Fix it, add a test, and add a line here.
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
 | A picture that was cut off halfway counted as a whole one (found while building pictures) | Is hostile |
 | A test failed now and then on a busy PC, since its clock jumped by a day and a second, which the app rightly did not believe (found while building pictures) | Compared with a fixed time |
+| Someone who changed their picture or name too often and then took it back was never heard, as long as the others stayed connected | Is hostile |
+| The keyboard was left nowhere after choosing or removing a picture | Fails quietly |
+| A picture that could not be loaded once was not tried again | Fails quietly |
+| A very long picture was refused with the wrong reason | Is huge |
+| Enter alone showed a picture to everyone, since the first thing in the question was a slider | Runs twice |
+| Other data could be hidden in or behind a picture | Is hostile |
+| Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |

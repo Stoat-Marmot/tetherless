@@ -113,9 +113,9 @@ impl Engine {
         if known.is_some_and(|since| since >= picture.since) || !self.check.check_picture(&signed) {
             return Ok(());
         }
-        // Whatever we leave out now is offered again when we next connect.
         let now = self.now();
         if !is_within(&mut self.new_pictures, member, now, MAX_NEW) {
+            self.ask_in_an_hour(now);
             return Ok(());
         }
         if !picture.image.is_empty() && !picture::is_sound(&picture.image) {

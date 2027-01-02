@@ -16,6 +16,7 @@ test-disk = ["tetherless-store/test-disk"]
 getrandom = "0.4"
 # For people's pictures. Those from others are only read by zune-jpeg, without its unsafe code.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+moxcms = "0.8"
 postcard.workspace = true
 serde.workspace = true
 sha2.workspace = true
