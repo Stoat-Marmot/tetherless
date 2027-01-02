@@ -389,3 +389,9 @@ Fix it, add a test, and add a line here.
 | Messages of a channel that was brought back stayed hidden, and were deleted, for whoever never heard that it was back | Two things at once |
 | A demoted admin could send the two halves of an old step apart, to get round the limit on its size (found while fixing the two above) | Is hostile |
 | The passphrase test failed now and then, since one person wrote before they had the other's message from the same second | Two things at once |
+| A demoted admin could make everyone send each other 16 MB of old steps each time they connected | Is hostile |
+| A demoted admin could send each person other old steps, so that they disagreed about a lost channel | Is hostile |
+| Messages that were hidden late were only deleted after a restart or the next change to the group | Arrives late |
+| A demoted admin could make "Invited by" disappear for others | Is hostile |
+| A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
+| A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |

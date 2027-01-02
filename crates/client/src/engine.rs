@@ -2448,7 +2448,7 @@ impl Engine {
         }
         let last = meta_number(&self.db, HEARD)?;
         let long = match last {
-            Some(last) => self.now() >= last.saturating_add(NOBODY_FOR),
+            Some(last) => self.trusted()? >= last.saturating_add(NOBODY_FOR),
             None => false,
         };
         Ok(long && self.days(QUIET)?.1 >= QUIET_DAYS)
@@ -2716,7 +2716,12 @@ impl Engine {
             });
             added.collect()
         };
-        let lost = log.iter().filter(|(id, ..)| !path.contains(id));
+        // One whose other half we did not keep came after its author lost their authority. They may have
+        // made it up since then.
+        let late = self.steps_without_half().unwrap_or_default();
+        let lost = log
+            .iter()
+            .filter(|(id, ..)| !path.contains(id) && !late.contains(id));
         let lost: BTreeSet<_> = lost.flat_map(|(_, s, _)| added(&s.header)).collect();
         // The latest counts, since they may have been removed and invited back.
         let steps = log.winning_path().iter().filter_map(|id| log.get(*id));
@@ -2967,6 +2972,8 @@ impl Engine {
         tx.commit()?;
         self.channels_sorted = Some(version);
         if moved {
+            // One that they went back to may be gone since.
+            self.channels_noted = None;
             self.events.push(Event::MembersChanged);
         }
         Ok(())
@@ -4119,7 +4126,15 @@ impl Engine {
         std::mem::take(&mut self.compare_again) || steps
     }
 
-    /// Steps we hold in full.
+    fn steps_without_half(&self) -> Result<Vec<HeaderId>, Error> {
+        let mut find = self
+            .db
+            .prepare_cached("SELECT id FROM steps WHERE payload IS NULL AND seq != 1")?;
+        let ids = find.query_map([], |r| r.get(0).map(HeaderId))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// Steps we hold, as far as we have any use for them.
     pub fn step_ids(&self) -> Result<BTreeSet<HeaderId>, Error> {
         let ids: Vec<[u8; 32]> = self
             .db
@@ -4129,12 +4144,19 @@ impl Engine {
             )?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        Ok(ids.into_iter().map(HeaderId).collect())
+        let mut ids: BTreeSet<_> = ids.into_iter().map(HeaderId).collect();
+        if let Some(log) = &self.log {
+            let without = self.steps_without_half()?.into_iter();
+            ids.extend(without.filter(|id| !log.wants_half(*id)));
+        }
+        Ok(ids)
     }
 
-    /// The steps we hold, limited to those this peer may know about.
+    /// The steps not to send us: those we hold, and those we chose not to keep. Limited to those this
+    /// peer may know about.
     pub fn step_ids_for(&self, peer: MemberId) -> Result<BTreeSet<HeaderId>, Error> {
         let mut ids = self.step_ids()?;
+        ids.extend(self.log.iter().flat_map(Log::ignored));
         if !self.is_member(peer) {
             ids.retain(|id| self.may_see_step(peer, *id));
         }
@@ -4383,7 +4405,7 @@ impl Engine {
             }
         };
         let id = signed.header.id();
-        let size = payload.as_ref().map_or(0, Vec::len);
+        let mut payload = payload;
         let could_follow = self.cannot_follow().is_none();
         if let Some(p) = &payload {
             Payload::decode(p)?;
@@ -4393,11 +4415,7 @@ impl Engine {
         }
         if self.log.as_ref().is_some_and(|l| l.get(id).is_some()) {
             let Some(p) = &payload else { return Ok(false) };
-            if !self
-                .log
-                .as_ref()
-                .is_some_and(|l| l.has_room_for_half(id, size))
-            {
+            if !self.log.as_ref().is_some_and(|l| l.wants_half(id)) {
                 return Ok(false);
             }
             let filled = self.db.execute(
@@ -4409,7 +4427,7 @@ impl Engine {
             }
         } else {
             match &mut self.log {
-                Some(log) => match log.insert_sized(signed, size, &self.check) {
+                Some(log) => match log.insert(signed, &self.check) {
                     Ok(_) => {}
                     Err(InsertError::Ignored) => return Ok(false),
                     Err(InsertError::MissingParent(_)) => return Err(Error::OutOfOrder),
@@ -4423,8 +4441,17 @@ impl Engine {
                     self.log = Some(Log::new(signed, &self.check)?);
                 }
             }
+            if !self.log.as_ref().is_some_and(|l| l.wants_half(id)) {
+                payload = None;
+            }
             save_step(&self.db, id, &bytes, payload.as_deref())?;
             self.events.push(Event::MembersChanged);
+            // Someone senior may have built on a step whose other half we had no use for.
+            let winning = self.log.as_ref().map(|l| l.winning_path());
+            let without = self.steps_without_half()?;
+            self.compare_again |= without
+                .iter()
+                .any(|id| winning.is_some_and(|w| w.contains(id)));
             // What we could not read may only count now.
             if could_follow {
                 self.events
@@ -5733,17 +5760,26 @@ impl Engine {
         let removed = meta_number(&self.db, REMOVED)?.unwrap_or(0);
         let heard = meta_number(&self.db, HEARD)?.unwrap_or(0);
         let later = later || self.date()? > now || removed.max(heard) > now;
+        // It can go back from one wrong time to another.
+        let still_ahead = self.trusted()? < now;
+        let days = match still_ahead {
+            true => CLOCK_DAYS,
+            false => CLOCK_BACK_DAYS,
+        };
         match meta(&self.db, CLOCK_BACK)? {
             Some(_) if !later => {
                 self.forget_meta(&[CLOCK_BACK, CLOCK_WAIT, CLOCK_DENIED])?;
                 Ok(false)
             }
-            Some(_) => self.has_settled(CLOCK_BACK_DAYS),
+            Some(_) => self.has_settled(days),
             None if later => {
-                // What was counted while it was ahead says nothing about this.
-                self.forget_meta(&[CLOCK_WAIT, CLOCK_DENIED])?;
+                // What was counted while it was further ahead says nothing about this.
+                self.forget_meta(&[CLOCK_WAIT])?;
+                if !still_ahead {
+                    self.forget_meta(&[CLOCK_DENIED])?;
+                }
                 set_meta(&self.db, CLOCK_BACK, &[])?;
-                self.has_settled(CLOCK_BACK_DAYS)
+                self.has_settled(days)
             }
             None => Ok(false),
         }

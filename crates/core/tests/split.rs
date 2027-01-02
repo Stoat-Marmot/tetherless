@@ -53,9 +53,6 @@ fn add_back(n: u8, tip: HeaderId) -> Change {
 
 const OWNER: u8 = 0;
 
-/// Too large to keep from someone who has lost their authority.
-const HUGE: usize = 1024 * 1024;
-
 /// Number 0 is the one that every group has.
 fn channel(n: u8) -> ChannelId {
     ChannelId([n; 16])
@@ -397,9 +394,10 @@ fn ignored_work_is_asked_for_when_its_author_is_an_admin_again() {
         .by(OWNER, base, vec![Change::SetAdmins(vec![id(1)])])
         .unwrap();
     assert!(!w.log.take_ask_again(), "nothing was ignored");
-    let old = sign(2, Header::child(base, id(2), vec![], [99; 32]));
-    let old = w.log.insert_sized(old, HUGE, &Fake);
-    assert_eq!(old, Err(InsertError::Ignored));
+    for _ in 0..MAX_LOST_EACH {
+        w.by(2, base, vec![]).unwrap();
+    }
+    assert_eq!(w.by(2, base, vec![]), Err(InsertError::Ignored));
     let next = w.by(OWNER, demoted, vec![Change::Add(id(10))]).unwrap();
     assert!(!w.log.take_ask_again(), "it still does not count");
     let back = vec![Change::SetAdmins(vec![id(1), id(2)])];
@@ -509,13 +507,17 @@ fn ignored_work_is_accepted_once_someone_senior_builds_on_it() {
     let mut other = Log::new(w.all[0].clone(), &Fake).unwrap();
     other.insert(w.all[1].clone(), &Fake).unwrap();
     other.insert(removal, &Fake).unwrap();
+    for n in 0..MAX_LOST_EACH as u8 {
+        let old = sign(2, Header::child(base, id(2), vec![], [100 + n; 32]));
+        other.insert(old, &Fake).unwrap();
+    }
     assert!(
-        other.insert_sized(w.all[2].clone(), HUGE, &Fake).is_err(),
+        other.insert(w.all[2].clone(), &Fake).is_err(),
         "Bob was removed"
     );
     for _ in 0..3 {
         for step in &w.all[2..] {
-            let _ = other.insert_sized(step.clone(), HUGE, &Fake);
+            let _ = other.insert(step.clone(), &Fake);
         }
     }
     assert_eq!(other.tip(), owner);
@@ -1306,6 +1308,53 @@ fn what_demoted_admins_last_did_with_a_channel_counts_for_everyone() {
             assert_eq!(log.real_channels().contains(&channel(1)), real);
             assert!(!log.real_channels().contains(&channel(2)));
             assert_eq!(log.carry_over(), &Default::default());
+        }
+    }
+}
+
+/// An altered app gives each person other steps, with more than anyone keeps in all. One of them has the
+/// one that deletes a channel, the other does not.
+#[test]
+fn a_demoted_admin_cannot_make_others_disagree_about_a_channel() {
+    for before in [false, true] {
+        let (mut w, base) = World::new();
+        let made = w.by(1, base, vec![set(1, "a")]).unwrap();
+        let demoted = sign(
+            OWNER,
+            Header::child(base, id(OWNER), vec![Change::SetAdmins(vec![])], [99; 32]),
+        );
+        let mut logs = [0, 1].map(|_| {
+            let mut log = Log::new(w.all[0].clone(), &Fake).unwrap();
+            for step in &w.all[1..] {
+                log.insert(step.clone(), &Fake).unwrap();
+            }
+            log
+        });
+        let delete = vec![Change::DeleteChannel(channel(1))];
+        let delete = sign(2, Header::child(made, id(2), delete, [98; 32]));
+        if before {
+            logs[0].insert(delete.clone(), &Fake).unwrap();
+        }
+        for (i, log) in logs.iter_mut().enumerate() {
+            log.insert(demoted.clone(), &Fake).unwrap();
+            if i == 0 && !before {
+                log.insert(delete.clone(), &Fake).unwrap();
+            }
+            assert_eq!(log.real_channels().contains(&channel(1)), i == 0);
+        }
+        // A step of their own on top of each. What was built on theirs counts no more than that.
+        let theirs = |i: u8, n: u8| {
+            sign(
+                2,
+                Header::child(made, id(2), vec![], [n, i].repeat(16).try_into().unwrap()),
+            )
+        };
+        for (i, log) in logs.iter_mut().enumerate() {
+            for n in 0..40 {
+                let _ = log.insert(theirs(i as u8, n), &Fake);
+            }
+            assert!(log.ignored().count() >= 8);
+            assert!(!log.real_channels().contains(&channel(1)), "{before} {i}");
         }
     }
 }

@@ -36,9 +36,9 @@ The answer never depends on the order headers arrived in.
 
 A former admin keeps their signing key, so they could sign old-dated headers forever. To stop them filling the log:
 
-- From anyone without authority in the winning version, a device keeps at most 32 headers on losing versions, with at most 512 KB of data each. It ignores the rest. None of these can change the winner: whoever removed or demoted the author was more senior, and that work already counts for more. They are also skipped when deciding what to redo.
+- From anyone without authority in the winning version, a device keeps at most 32 headers on losing versions, without their encrypted halves, which nobody needs unless someone senior built on them. It ignores the rest, and tells its peers not to send those again. None of these can change the winner: whoever removed or demoted the author was more senior, and that work already counts for more. They are also skipped when deciding what to redo.
 - Headers that arrived while their author still had authority are kept, so devices may hold different sets. They still agree on the winner and on what to redo, except at the limit below.
-- The 32 are there for what an honest admin did just before they heard that they were demoted. They say whether a lost channel had been deleted, and who was let in. Until 2027-01-01, whoever heard of the demotion first ignored them, so apps disagreed about where messages belong. They still can if someone made more than 32.
+- The 32 are there for what an honest admin did just before they heard that they were demoted. They say whether a lost channel had been deleted, and who was let in. Until 2027-01-01, whoever heard of the demotion first ignored them, so apps disagreed about where messages belong. Someone who reaches 32 no longer counts for that at all, since each app may have others of theirs.
 - If someone who outranks the author built on an ignored header, it is accepted the next time it arrives. Otherwise a device could never follow that person's version.
 - When the admin list changes, a device asks its peers again for anything it ignored.
 - A header may add, remove or re-add each person only once. The encryption makes all of a header's changes together, so two about one person could leave them with keys after the log says they are gone.
@@ -112,7 +112,9 @@ Steps about channels need version 2 of the header. An app from before that keeps
 - An owner who signs an unusable step blocks the community, because nobody outranks them.
 - An admin list set in a losing version must be set again by the owner.
 - A channel made by an admin who is demoted at that same moment is not carried over. What was written in it is shown in the first channel, unless the channel had been deleted. Until 2027-01-01, it was hidden and then deleted.
-- Someone without authority can use their 32 headers to say that such a channel had been deleted, or brought back.
+- Someone without authority can use those headers to say that such a channel had been deleted, or brought back.
+- They can also use them to add a stranger on a losing version. That person is not in the group, but apps then answer their calls, as they do for anyone who was let in and has to be told that it did not count. So a stranger who knows an address can see who is online, and the steps up to there.
+- Someone who was added twice, since the first time was on a version that lost, has no "Invited by". If whoever invited them lost their authority later, people who join after that see who added them the second time.
 - While the owner is away, a bad admin can delete every channel but the first. Another admin or the owner can bring them back for 7 days. After that, the messages are gone.
 - An admin can use up their 2,000 steps by changing channels.
 

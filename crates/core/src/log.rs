@@ -21,10 +21,8 @@ const MAX_IGNORED: usize = 10_000;
 /// comes from other members.
 const MAX_LATER_EACH: usize = 200;
 /// How many steps on losing versions we keep from someone who has lost their authority, if we get them
-/// only after that.
+/// only after that. Once there are this many, none of theirs says anything about channels any more.
 pub const MAX_LOST_EACH: usize = 32;
-/// The largest encrypted half of one of those.
-const MAX_LOST_BYTES: usize = 512 * 1024;
 /// Most bytes of such steps from one person, or an admin could fill everyone's disk.
 const MAX_LATER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -253,16 +251,6 @@ impl Log {
         signed: SignedHeader,
         check: &impl SignatureCheck,
     ) -> Result<HeaderId, InsertError> {
-        self.insert_sized(signed, 0, check)
-    }
-
-    /// The same for a header whose encrypted half has this many bytes.
-    pub fn insert_sized(
-        &mut self,
-        signed: SignedHeader,
-        size: usize,
-        check: &impl SignatureCheck,
-    ) -> Result<HeaderId, InsertError> {
         let (id, author) = (signed.header.id(), signed.header.author);
         if self.nodes.contains_key(&id) {
             return Ok(id);
@@ -288,7 +276,7 @@ impl Log {
                 Err(self.refuse(&signed.into(), check))
             }
             Err(e) => Err(e),
-            Ok((parent, _)) if !wanted && !self.has_room_for_lost(author, size) => {
+            Ok((parent, _)) if !wanted && !self.has_room_for_lost(author) => {
                 Err(self.ignore(id, parent, author))
             }
             Ok((parent, roster)) => {
@@ -577,22 +565,31 @@ impl Log {
     /// Whether to keep another step that someone made while they still had authority, which they have
     /// lost since. It cannot win, and nothing in it is done again. But it says what they did with a
     /// channel, and who they let in. A few, since they can go on signing such steps for ever.
-    fn has_room_for_lost(&self, author: MemberId, size: usize) -> bool {
-        if self.roster().rank(author) != Rank::NONE || size > MAX_LOST_BYTES {
-            return false;
-        }
-        let all = self.written.get(&author).copied().unwrap_or(0);
-        let won = self.winning_path().iter();
-        let won = won.filter(|id| self.nodes[id].signed.header.author == author);
-        all.saturating_sub(won.count()) < MAX_LOST_EACH
+    fn has_room_for_lost(&self, author: MemberId) -> bool {
+        self.roster().rank(author) == Rank::NONE
+            && self.lost_by(author, self.winning_path()) < MAX_LOST_EACH
     }
 
-    /// Whether an encrypted half of this size may be added to a header that came without one. Otherwise
-    /// someone without authority could send the two apart, and get round `MAX_LOST_BYTES`.
-    pub fn has_room_for_half(&self, id: HeaderId, size: usize) -> bool {
+    /// How many steps by this person we have that are not on this path.
+    fn lost_by(&self, author: MemberId, path: &[HeaderId]) -> usize {
+        let all = self.written.get(&author).copied().unwrap_or(0);
+        let won = path.iter();
+        let won = won.filter(|id| self.nodes[id].signed.header.author == author);
+        all.saturating_sub(won.count())
+    }
+
+    /// Whether we have any use for the encrypted half of this step. Not if its author has lost their
+    /// authority and it did not win. Otherwise they could fill everyone's disk with those.
+    pub fn wants_half(&self, id: HeaderId) -> bool {
         let author = self.get(id).map(|s| s.header.author);
         let trusted = author.is_some_and(|a| self.roster().rank(a) != Rank::NONE);
-        trusted || size <= MAX_LOST_BYTES || self.winning_path().contains(&id)
+        trusted || self.winning_path().contains(&id)
+    }
+
+    /// The headers that we chose not to keep, so that nobody sends them again and again. Not all of
+    /// them if there are very many.
+    pub fn ignored(&self) -> impl Iterator<Item = HeaderId> {
+        self.ignored.keys().copied().take(MAX_PER_ADMIN)
     }
 
     /// Whether we were given this header and chose not to keep it.
@@ -808,7 +805,8 @@ impl Log {
     /// on a losing version, and will not be back.
     ///
     /// This goes by what people did, not by whether they still may. Devices agree on it once they have
-    /// the same steps, see `has_room_for_lost`.
+    /// the same steps. Someone without authority who made `MAX_LOST_EACH` of them does not count, since
+    /// each device may have others of theirs.
     pub fn real_channels(&self) -> &BTreeSet<ChannelId> {
         &self.outcome().real_channels
     }
@@ -817,27 +815,47 @@ impl Log {
         let winning: BTreeSet<_> = path.iter().copied().collect();
         let mut real = BTreeSet::from([ChannelId::GENERAL]);
         real.extend(again.channels.iter().filter_map(Change::channel));
+        let roster = &self.nodes[path.last().unwrap_or(&self.first)].roster;
+        let authors = self.written.keys().copied();
+        let too_many = authors
+            .filter(|a| roster.rank(*a) == Rank::NONE && self.lost_by(*a, path) >= MAX_LOST_EACH)
+            .collect();
         for id in path {
             let node = &self.nodes[id];
             let changes = &node.signed.header.changes;
             real.extend(changes.iter().filter_map(Change::channel));
             for child in node.children.iter().filter(|c| !winning.contains(c)) {
-                self.find_deleted(*child, &mut real);
+                self.find_deleted(*child, &too_many, &mut real);
             }
         }
         real
     }
 
-    /// Adds the channels that were deleted from here on and not brought back after that.
-    fn find_deleted(&self, root: HeaderId, deleted: &mut BTreeSet<ChannelId>) {
+    /// Adds the channels that were deleted from here on and not brought back after that. Leaves out what
+    /// these people did, and all that was built on it.
+    fn find_deleted(
+        &self,
+        root: HeaderId,
+        without: &BTreeSet<MemberId>,
+        deleted: &mut BTreeSet<ChannelId>,
+    ) {
         // From the last steps up. For each, what is there in the end on any version that follows it.
         let mut there: BTreeMap<HeaderId, BTreeSet<ChannelId>> = BTreeMap::new();
-        let all: Vec<_> = self.subtree(root).collect();
-        for (id, node) in all.into_iter().rev() {
-            let mut after = there.remove(&id).unwrap_or_default();
-            if node.children.is_empty() {
-                after = node.roster.channels().iter().map(|c| c.id).collect();
+        let mut left_out = BTreeSet::new();
+        let mut all = Vec::new();
+        for (id, node) in self.subtree(root) {
+            let header = &node.signed.header;
+            if without.contains(&header.author)
+                || header.parent.is_some_and(|p| left_out.contains(&p))
+            {
+                left_out.insert(id);
+            } else {
+                all.push((id, node));
             }
+        }
+        for (id, node) in all.into_iter().rev() {
+            let in_the_end = || node.roster.channels().iter().map(|c| c.id).collect();
+            let mut after = there.remove(&id).unwrap_or_else(in_the_end);
             for change in &node.signed.header.changes {
                 if let Change::DeleteChannel(id) = change
                     && !after.contains(id)

@@ -509,7 +509,7 @@ impl World {
                 let have = self.see(to).post_ids().unwrap();
                 self.see(from).posts_missing_from(&have).unwrap()
             } else {
-                let have = self.see(to).step_ids().unwrap();
+                let have = self.see(to).step_ids_for(them).unwrap();
                 self.see(from).steps_missing_from(&have).unwrap()
             };
             items.retain(|item| self.see(from).may_send(me, item));
@@ -1073,14 +1073,15 @@ impl World {
                 .roster()
                 .is_none_or(|r| r.rank(signed.header.author) == Rank::NONE);
             let had = engine.step_ids().unwrap().len();
-            let before = (engine.log_tip(), engine.roster().cloned());
+            let state = |e: &Engine| (e.log_tip(), e.roster().cloned(), e.needs_repair().unwrap());
+            let before = state(engine);
             if powerless {
                 let _ = engine.receive(Item::Step {
                     signed: signed.encode(),
                     payload: Some(payload.clone()),
                 });
                 let has = engine.step_ids().unwrap().len();
-                let after = (engine.log_tip(), engine.roster().cloned());
+                let after = state(engine);
                 assert_eq!(
                     after, before,
                     "a step from someone without authority counted"

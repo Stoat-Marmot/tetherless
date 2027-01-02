@@ -138,7 +138,7 @@ fn give(from: &Peer, to: &mut Peer) -> Vec<Item> {
                 .posts_missing_from(&to.engine.post_ids().unwrap())
         } else {
             from.engine
-                .steps_missing_from(&to.engine.step_ids().unwrap())
+                .steps_missing_from(&to.engine.step_ids_for(from.id()).unwrap())
         };
         for item in items.unwrap() {
             if from.engine.may_send(to.id(), &item) {
@@ -154,7 +154,7 @@ fn give(from: &Peer, to: &mut Peer) -> Vec<Item> {
 }
 
 fn give_steps(from: &Peer, to: &mut Peer) {
-    let have = to.engine.step_ids().unwrap();
+    let have = to.engine.step_ids_for(from.id()).unwrap();
     for step in from.engine.steps_missing_from(&have).unwrap() {
         to.engine.receive(step).unwrap();
     }
@@ -7259,7 +7259,16 @@ fn someone_who_opens_the_app_briefly_or_seldom_still_has_old_things_deleted() {
         }
         assert!(a.engine.messages_in(plans).unwrap().is_empty(), "{days}");
         assert!(is_empty(&d), "{days}");
-        assert_eq!(told, Some((3 * days).max(7).next_multiple_of(days)));
+        // A week by a clock that is believed, which takes every third time. Once a day, that is each
+        // time, unless it is a second too far ahead for that.
+        let week = match days {
+            1 => 7..=9,
+            _ => {
+                let day = 7u64.next_multiple_of(3 * days);
+                day..=day
+            }
+        };
+        assert!(week.contains(&told.unwrap()), "{days}: {told:?}");
     }
 }
 
@@ -7297,6 +7306,31 @@ fn a_clock_that_jumps_again_has_to_wait_again() {
     a.engine.clock_offset = 2 * 60 * 60;
     tidy(&mut a);
     assert_eq!(what_is_left(&mut a, &mut d, plans, late), [true; 3]);
+}
+
+/// From one wrong time to another that is still far ahead. That is no sign of being right now.
+#[test]
+fn a_clock_that_goes_back_but_is_still_ahead_has_to_wait_as_long() {
+    for disputed in [false, true] {
+        let ([mut a, _b, _c, mut d], plans, late) = with_things_to_lose();
+        a.engine.clock_offset = 400 * DAY;
+        if disputed {
+            let right = a.engine.now() - a.engine.clock_offset;
+            assert!(!a.engine.compare_clocks(&[right; 3]).unwrap());
+        }
+        a.say("from the future");
+        a.engine.clock_offset = 390 * DAY;
+        for _ in 0..if disputed { 6 } else { 2 } {
+            tidy(&mut a);
+            a.engine.clock_offset += DAY;
+        }
+        let left = a.engine.messages_in(plans).unwrap().len();
+        assert!(left > 0, "{disputed}");
+        if !disputed {
+            a.engine.clock_offset = 0;
+            assert_eq!(what_is_left(&mut a, &mut d, plans, late), [true; 3]);
+        }
+    }
 }
 
 /// It was open for a minute yesterday, and has just started. Nobody had the time to say that the
@@ -7384,6 +7418,21 @@ fn a_clock_that_others_say_is_behind_changes_no_dates() {
     tidy(&mut a);
     give(&a, &mut d);
     assert_eq!(d.texts(), ["nobody has this"]);
+}
+
+/// Three quiet days are usual, for example while friends are on holiday. A week has to be a real one.
+#[test]
+fn a_clock_that_jumps_does_not_say_that_someone_was_removed() {
+    let [mut a, ..] = four();
+    a.engine.heard_someone().unwrap();
+    for _ in 0..3 {
+        a.engine.clock_offset += DAY;
+        tidy(&mut a);
+        a.engine.heard_nothing().unwrap();
+    }
+    a.engine.clock_offset += 365 * DAY;
+    a.engine.compare_clocks(&[]).unwrap();
+    assert!(!a.engine.heard_nobody().unwrap());
 }
 
 /// Dave was removed, and whoever did it never reached him.
@@ -7537,26 +7586,130 @@ fn what_moves_is_new_only_if_it_was_and_still_says_whom_it_answers() {
     assert_eq!(three.for_me, Some(ForMe::Answers));
 }
 
-/// Sending the two halves of a step apart does not get round the limit on its size.
+/// A step that Bob signed on top of an old one, with an encrypted half of about this size.
+fn old_dated(by: &Peer, old: HeaderId, changes: Vec<Change>, size: usize) -> Item {
+    // That many bytes, and no welcome.
+    let payload = postcard::to_allocvec(&(vec![0u8; size], 0u8)).unwrap();
+    let header = Header::child(old, by.id(), changes, Payload::hash(&payload));
+    Item::Step {
+        signed: by.engine.identity().sign_header(header).unwrap().encode(),
+        payload: Some(payload),
+    }
+}
+
+fn bytes_of(items: &[Item]) -> usize {
+    let size = |i: &Item| match i {
+        Item::Step { signed, payload } => signed.len() + payload.as_ref().map_or(0, Vec::len),
+        _ => 0,
+    };
+    items.iter().map(size).sum()
+}
+
+/// A removed admin sends each person other old-dated steps. Those must not fill anyone's disk, nor go
+/// back and forth each time two people compare what they have.
 #[test]
-fn a_removed_admin_cannot_add_large_halves_to_old_steps() {
-    let [mut a, b, ..] = four();
+fn old_steps_of_a_removed_admin_are_small_and_not_sent_again_and_again() {
+    let [mut a, b, mut c, _d] = four();
     let old = a.engine.log_tip().unwrap();
     a.engine.remove(b.id()).unwrap();
-    for (size, kept) in [(1000, true), (600 * 1024, false)] {
-        // That many bytes, and no welcome.
-        let payload = postcard::to_allocvec(&(vec![0u8; size], 0u8)).unwrap();
-        let header = Header::child(old, b.id(), vec![], Payload::hash(&payload));
-        let signed = b.engine.identity().sign_header(header).unwrap().encode();
-        let step = |payload| Item::Step {
-            signed: signed.clone(),
-            payload,
+    give_steps(&a, &mut c);
+    for p in [&mut a, &mut c] {
+        for n in 0..40 {
+            // Another size makes another step.
+            let size = 1000 + n + p.id().0[0] as usize * 50;
+            let item = old_dated(&b, old, vec![], size);
+            p.engine.receive(item.clone()).unwrap();
+            // Nor if the other half comes later.
+            p.engine.receive(item).unwrap();
+        }
+        let kept = p.engine.steps_missing_from(&BTreeSet::from([old])).unwrap();
+        let half = |i: &&Item| {
+            matches!(i, Item::Step { signed, payload: Some(_) }
+            if SignedHeader::decode(signed).unwrap().header.author == b.id())
         };
-        a.engine.receive(step(None)).unwrap();
-        a.engine.take_outbox();
-        a.engine.receive(step(Some(payload))).unwrap();
-        assert_eq!(!a.engine.take_outbox().is_empty(), kept, "{size}");
+        assert_eq!(kept.iter().filter(half).count(), 0);
     }
+    for round in 0..3 {
+        let sent = bytes_of(&give(&a, &mut c)) + bytes_of(&give(&c, &mut a));
+        assert!(round == 0 || sent == 0, "{round}: {sent}");
+    }
+    let (a, c) = (a.restart(), c.restart());
+    assert!(a.engine.is_current() && c.engine.is_current());
+}
+
+/// The owner removed Bob, and on another version built on his work, as after putting back an old copy
+/// of their profile. If that version wins, the other half of his step is needed after all.
+#[test]
+fn the_other_half_is_asked_for_once_it_is_needed() {
+    let [mut a, b, mut c, _d] = four();
+    let old = a.engine.log_tip().unwrap();
+    a.engine.remove(b.id()).unwrap();
+    give_steps(&a, &mut c);
+    let removed = c.engine.log_tip().unwrap();
+    // Between two versions by the same person, the one with the lower ID wins.
+    let by_bob = (0..500).map(|n| old_dated(&b, old, vec![], 1000 + n));
+    let id_of = |i: &Item| match i {
+        Item::Step { signed, .. } => SignedHeader::decode(signed).unwrap().header.id(),
+        _ => unreachable!(),
+    };
+    let by_bob = by_bob.into_iter().find(|i| id_of(i) < removed).unwrap();
+    c.engine.receive(by_bob.clone()).unwrap();
+    assert_eq!(c.engine.log_tip(), Some(removed));
+    assert!(c.engine.step_ids().unwrap().contains(&id_of(&by_bob)));
+    c.engine.take_ask_again();
+
+    let on_top = old_dated(&a, id_of(&by_bob), vec![], 10);
+    c.engine.receive(on_top.clone()).unwrap();
+    assert_eq!(c.engine.log_tip(), Some(id_of(&on_top)));
+    assert!(c.engine.take_ask_again());
+    assert!(!c.engine.step_ids().unwrap().contains(&id_of(&by_bob)));
+    c.engine.receive(by_bob.clone()).unwrap();
+    assert!(c.engine.step_ids().unwrap().contains(&id_of(&by_bob)));
+}
+
+/// Carol hears late that a lost channel had been deleted. Its messages go back into hiding, and have to
+/// be deleted in time although nothing else changes in the group.
+#[test]
+fn what_is_hidden_late_is_deleted_too() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    let plans = b.engine.make_channel("plans").unwrap();
+    let made = b.engine.log_tip().unwrap();
+    b.engine.send_to(plans, "secret", Instant::now()).unwrap();
+    a.engine.set_admins(vec![]).unwrap();
+    give_steps(&a, &mut c);
+    for _ in 0..3 {
+        heal(&mut [&mut a, &mut b, &mut c, &mut d], 4000);
+    }
+    let tip = c.engine.log_tip();
+    assert_eq!(c.texts(), ["secret"]);
+    let delete = old_dated(&b, made, vec![Change::DeleteChannel(plans)], 10);
+    c.engine.receive(delete).unwrap();
+    assert_eq!((c.engine.log_tip(), c.texts()), (tip, vec![]));
+    assert!(c.engine.has_something_to_delete());
+    for _ in 0..16 {
+        c.engine.clock_offset += DAY;
+        tidy(&mut c);
+    }
+    assert!(c.engine.messages_in(plans).unwrap().is_empty());
+}
+
+/// Bob signs an old-dated step that adds Dave, who has been there since.
+#[test]
+fn a_demoted_admin_cannot_hide_who_invited_someone() {
+    let [mut a, mut b] = [1, 2].map(Peer::new);
+    a.engine.create_community().unwrap();
+    admit(&mut a, &mut [&mut b]);
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    give_steps(&a, &mut b);
+    let old = a.engine.log_tip().unwrap();
+    let mut d = Peer::new(4);
+    admit(&mut a, &mut [&mut d]);
+    a.engine.set_admins(vec![]).unwrap();
+    let item = old_dated(&b, old, vec![Change::Add(d.id())], 10);
+    let had = a.engine.step_ids().unwrap().len();
+    a.engine.receive(item).unwrap();
+    assert_eq!(a.engine.step_ids().unwrap().len(), had + 1, "it is kept");
+    assert_eq!(a.engine.inviters().get(&d.id()), Some(&a.id()));
 }
 
 /// Carol deleted Bob's channel just before the owner demotes both, and may have brought it back. Dave
