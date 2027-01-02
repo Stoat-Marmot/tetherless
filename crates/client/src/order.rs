@@ -911,11 +911,14 @@ mod tests {
             assert_eq!(added.moved.len(), length as usize);
             started.elapsed()
         };
-        let fastest = |length| (0..3).map(|_| correct(length)).min().unwrap();
-        let (small, large) = (fastest(300), fastest(6_000));
-        println!("correcting a chain of 300: {small:?}, of 6000: {large:?}");
-        // Twenty times as many. Reading the chain for each of them takes well over a hundred times.
-        assert!(large < small * 60, "{small:?} became {large:?}");
+        // Twenty times as many. Reading the chain for each of them takes well over a hundred times. Both are
+        // measured right after each other, since other programs can keep the PC busy for only one.
+        let is_fine = |_| {
+            let (small, large) = (correct(300), correct(6_000));
+            println!("correcting a chain of 300: {small:?}, of 6000: {large:?}");
+            large < small * 60
+        };
+        assert!((0..5).any(is_fine), "it is never fast");
     }
 
     /// Checking what is late reads whatever is below, so many messages that come backwards are slower.

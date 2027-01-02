@@ -7,11 +7,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use common::Profile;
-use tetherless_client::{Engine, Error, Item, Marks};
+use tetherless_client::{Engine, Error, Item, Marks, Needs, Stopped};
 
 const FOLDER: &str = "TETHERLESS_CRASH_TEST";
 
@@ -410,4 +410,158 @@ fn a_copy_does_not_open_beside_the_original() {
         twin,
         Err(Error::Store(tetherless_store::Error::InUse))
     ));
+}
+
+/// A message that was only in the backup when it was saved is sent from there later.
+#[test]
+fn an_old_copy_is_noticed_if_only_a_backup_has_what_came_after() {
+    let (_a_dir, mut a, b_dir, b) = pair();
+    drop(b);
+    b_dir.copy("profile", "old");
+    let mut b = b_dir.open().unwrap();
+    b.send("in the backup").unwrap();
+    b.save_backup(&b_dir.folder("backup"), "correct horse")
+        .unwrap();
+    drop(b);
+
+    b_dir.copy("old", "profile");
+    let mut b = b_dir.open().unwrap();
+    assert!(b.is_old_copy());
+    assert!(matches!(b.send("with the same key"), Err(Error::OldCopy)));
+    drop(b);
+
+    b_dir.restore_on_new_pc("backup", "correct horse");
+    let mut b = b_dir.open().unwrap();
+    for item in b.rejoin_requests() {
+        a.receive(item).unwrap();
+    }
+    assert!(a.needs_repair().unwrap());
+    a.repair().unwrap();
+    meet(&mut a, &mut b);
+    assert!(b.is_current());
+    assert_eq!(texts(&a), ["in the backup"]);
+    assert!(a.reused_keys.is_empty());
+}
+
+const BACKUP: &str = "TETHERLESS_CRASH_TEST_BACKUP";
+
+/// Not a test by itself. The two below run it as a separate process.
+#[test]
+fn child_that_moves_until_killed() {
+    let Some(backup) = std::env::var_os(BACKUP) else {
+        return;
+    };
+    let folder = std::env::var_os(FOLDER).unwrap();
+    let (folder, backup) = (Path::new(&folder), Path::new(&backup));
+    if backup.exists() && !folder.exists() {
+        let new = tetherless_client::Profile::claim(folder).unwrap();
+        println!("READY");
+        new.restore(backup, "correct horse", None).unwrap();
+    } else {
+        let marks = Marks::Folder(folder.with_file_name("marks"));
+        let mut engine = Engine::open_with(folder, None, marks).unwrap();
+        println!("READY");
+        engine.move_away(backup, "correct horse").unwrap();
+    }
+    println!("DONE");
+}
+
+/// Returns how long it took from being ready, and whether it got to the end.
+fn run_for(time: Duration, folder: &Path, backup: &Path) -> (Duration, bool) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["child_that_moves_until_killed", "--exact", "--nocapture"])
+        .env(FOLDER, folder)
+        .env(BACKUP, backup)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (tell, told) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            let _ = tell.send(line);
+        }
+    });
+    let wait = |word: &str, time: Duration| {
+        let until = Instant::now() + time;
+        while let Ok(line) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if line.contains(word) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(wait("READY", Duration::from_secs(60)));
+    let start = Instant::now();
+    let done = wait("DONE", time);
+    let took = start.elapsed();
+    let _ = child.kill();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    (took, done)
+}
+
+/// Otherwise someone could be locked out on both PCs.
+#[test]
+fn a_move_that_is_cut_off_leaves_one_that_works() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    a.send("kept").unwrap();
+    give(&a, &mut b);
+    drop(b);
+    let (folder, backup) = (b_dir.path(), b_dir.folder("backup"));
+    let (whole, done) = run_for(Duration::from_secs(60), &folder, &backup);
+    assert!(done);
+    let mut cut_off = 0;
+    for part in 0..10u32 {
+        let mut b = b_dir.open().unwrap();
+        if b.stopped().is_some() {
+            b.use_this_copy().unwrap();
+        }
+        drop(b);
+        let _ = std::fs::remove_file(&backup);
+        let (_, done) = run_for(whole * part / 9, &folder, &backup);
+        cut_off += u32::from(!done);
+        let b = b_dir.open().unwrap();
+        assert_eq!(texts(&b), ["kept"]);
+        match b.stopped() {
+            Some(stopped) => assert_eq!(stopped, Stopped::Retired),
+            None => assert!(!done),
+        }
+        // It has its name only once it is whole, and it has that before the old copy stops.
+        if b.stopped().is_some() || backup.exists() {
+            let new = Profile::new();
+            let profile = tetherless_client::Profile::claim(&new.path()).unwrap();
+            profile.check_backup(&backup, "correct horse").unwrap();
+        }
+    }
+    assert!(cut_off > 0, "none was cut off");
+}
+
+#[test]
+fn a_restore_that_is_cut_off_leaves_all_of_it_or_nothing() {
+    let (_a_dir, mut a, b_dir, mut b) = pair();
+    a.send("kept").unwrap();
+    give(&a, &mut b);
+    let backup = b_dir.folder("backup");
+    b.save_backup(&backup, "correct horse").unwrap();
+    drop(b);
+    let new = Profile::new();
+    let (whole, done) = run_for(Duration::from_secs(60), &new.path(), &backup);
+    assert!(done);
+    let mut cut_off = 0;
+    for part in 0..10u32 {
+        let new = Profile::new();
+        let (_, done) = run_for(whole * part / 9, &new.path(), &backup);
+        cut_off += u32::from(!done);
+        let profile = tetherless_client::Profile::claim(&new.path()).unwrap();
+        if profile.needs().unwrap() == Needs::Choice {
+            assert!(!done);
+            profile.restore(&backup, "correct horse", None).unwrap();
+        }
+        drop(profile);
+        let c = new.open().unwrap();
+        assert_eq!(texts(&c), ["kept"]);
+        assert!(c.is_moving());
+    }
+    assert!(cut_off > 0, "none was cut off");
 }

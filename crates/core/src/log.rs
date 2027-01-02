@@ -717,13 +717,13 @@ impl Log {
                     return Err(Denied::NotAsked);
                 }
             }
-            let Change::AddBack(request) = change else {
+            let Some((request, moved)) = change.request() else {
                 continue;
             };
             let member = request.member();
             let mut before = self.ancestors(parent);
             let reached = before.find(|at| *at == request.tip || self.adds(*at, member));
-            if reached != Some(request.tip) || !request.is_authentic(check) {
+            if reached != Some(request.tip) || !request.is_authentic(moved, check) {
                 return Err(Denied::NotAsked);
             }
         }
@@ -866,6 +866,17 @@ impl Log {
     /// each device may have others of theirs.
     pub fn real_channels(&self) -> &BTreeSet<ChannelId> {
         &self.outcome().real_channels
+    }
+
+    /// What a channel was called when someone deleted it, also if that was on a losing version.
+    pub fn name_when_deleted(&self, id: ChannelId) -> Option<&str> {
+        let deletes = |node: &&Node| {
+            let changes = &node.signed.header.changes;
+            changes.contains(&Change::DeleteChannel(id))
+        };
+        let before = |node: &Node| node.signed.header.parent.and_then(|p| self.nodes.get(&p));
+        let mut names = self.nodes.values().filter(deletes).filter_map(before);
+        names.find_map(|node| Some(node.roster.channel(id)?.name.as_str()))
     }
 
     fn find_real_channels(&self, path: &[HeaderId], again: &CarryOver) -> BTreeSet<ChannelId> {
