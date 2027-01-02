@@ -13,7 +13,7 @@ name = "tetherless"
 path = "src/main.rs"
 
 [dependencies]
-rpassword = "7"
+rpassword = "8"
 tetherless-client = { path = "../client" }
 tetherless-core = { path = "../core" }
 tetherless-crypto = { path = "../crypto" }
