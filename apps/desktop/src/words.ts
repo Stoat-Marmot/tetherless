@@ -53,9 +53,16 @@ export function times(line: Pick<Line, "sent" | "arrived" | "late" | "clocks_dif
 export const toCheck = (count: number) =>
   count === 0 ? "All codes checked" : count === 1 ? "1 code to check" : `${count} codes to check`;
 
-/** After someone is no longer an admin. Whom they let in may be someone else than it seems. */
-export const letIn = (name: string, invited: string[]) =>
-  `${name} had invited ${invited.join(", ")}. Make sure that you know ${invited.length === 1 ? "who that is" : "who each of them is"}.`;
+/** After someone is out or no longer an admin. Whom they let in may be someone else than it seems. */
+export function letIn(name: string, invited: string[], maybe: string[]) {
+  const said = [
+    invited.length > 0 && `${name} had invited ${invited.join(", ")}.`,
+    maybe.length > 0 && `${name} may have let in ${maybe.join(", ")}, but the app cannot tell for certain.`,
+  ].filter(Boolean);
+  if (!said.length) return "";
+  const who = invited.length + maybe.length === 1 ? "who that is" : "who each of them is";
+  return `${said.join(" ")} Make sure that you know ${who}.`;
+}
 
 export const sending = (count: number) => (count === 1 ? "Sending a message…" : `Sending ${count} messages…`);
 

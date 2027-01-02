@@ -124,6 +124,7 @@
       checked: false,
       number: more?.you ? null : Array.from({ length: 12 }, (_, i) => `${id.charCodeAt(0)}${i}`.padStart(5, "0")).join(" "),
       invited: [],
+      maybe_invited: [],
       invited_by: null,
       link: "off",
       ping: null,

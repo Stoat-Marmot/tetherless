@@ -19,6 +19,8 @@ export type Person = {
   number: string | null;
   /** What those in the group whom this person let in are called, without ourselves. */
   invited: string[];
+  /** The same for those whom they may have let in. The app cannot tell. */
+  maybe_invited: string[];
   /** Who let them in, if the app knows for certain. */
   invited_by: string | null;
   link: "off" | "relay" | "direct";
@@ -34,9 +36,10 @@ export type Left = Pick<Person, "id" | "name" | "unclear" | "nicknamed" | "chose
 
 /**
  * Whom the app has heard from, before this person changes the group. With "nobody", the app refuses, and
- * with "no_admin", no other admin nor the owner has been there since it started.
+ * with "no_admin", no other admin nor the owner has been there since it started or the PC slept. With
+ * "nobody_for_long", nobody has for over a week, so it lets them.
  */
-export type Company = "enough" | "no_admin" | "nobody";
+export type Company = "enough" | "no_admin" | "nobody" | "nobody_for_long";
 
 export type MemberChange = "promote" | "demote" | "remove";
 

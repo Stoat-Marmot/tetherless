@@ -842,9 +842,27 @@ fn a_full_disk_while_receiving_is_told_until_something_fits() {
         give(&b, &mut a);
     }
     assert!(a.engine.cannot_keep());
+    assert!(a.engine.try_to_keep().is_err());
+    assert!(a.engine.cannot_keep());
+    a.engine.limit_space(None).unwrap();
+    // Even if nobody sends anything.
+    a.engine.try_to_keep().unwrap();
+    assert!(!a.engine.cannot_keep(), "the warning goes away");
+    a.engine.limit_space(Some(0)).unwrap();
+    while a.engine.receive(post.clone()).is_ok() {
+        b.say(&"x".repeat(4000));
+        let have = a.engine.post_ids().unwrap();
+        for post in b.engine.posts_missing_from(&have).unwrap() {
+            let _ = a.engine.receive(post);
+        }
+        if a.engine.cannot_keep() {
+            break;
+        }
+    }
+    assert!(a.engine.cannot_keep());
     a.engine.limit_space(None).unwrap();
     give(&b, &mut a);
-    assert!(!a.engine.cannot_keep(), "the warning goes away");
+    assert!(!a.engine.cannot_keep(), "or once something comes");
     assert_eq!(a.texts(), b.texts());
 }
 
@@ -4876,6 +4894,10 @@ fn everyone_can_see_who_invited_someone() {
     sync(&mut [&mut a, &mut b, &mut f]);
     assert!(a.engine.is_member(f.id()));
     assert_eq!(a.engine.inviters().get(&f.id()), None);
+    // That could also be on purpose, so it has to show.
+    let maybe = a.engine.maybe_invited();
+    assert_eq!(maybe.get(&b.id()), Some(&BTreeSet::from([f.id()])));
+    assert!(maybe.values().flatten().all(|id| *id == f.id()));
 }
 
 #[test]

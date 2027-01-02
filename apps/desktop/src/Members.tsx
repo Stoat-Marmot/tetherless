@@ -142,10 +142,12 @@ function words(person: Person, change: MemberChange) {
 }
 
 /** Nothing happens to anyone before they say yes here. */
-export function MemberPopup({ person, change, company, say, done }: {
+export function MemberPopup({ person, change, company, only, say, done }: {
   person: Person;
   change: MemberChange;
   company: Company;
+  /** Nobody else, apart from themselves, can change the group. */
+  only: boolean;
   /** Something they should know once it worked. */
   say: (note: string) => void;
   done: () => void;
@@ -159,7 +161,8 @@ export function MemberPopup({ person, change, company, say, done }: {
       ready={company !== "nobody"}
       go={async () => {
         await changeMember(person.id, change, person.undoes);
-        if (change !== "promote" && person.invited.length) say(letIn(called(person), person.invited));
+        const note = letIn(called(person), person.invited, person.maybe_invited);
+        if (change !== "promote" && note) say(note);
       }}
       done={done}
     >
@@ -168,7 +171,7 @@ export function MemberPopup({ person, change, company, say, done }: {
           <li key={fact}>{fact}</li>
         ))}
       </ul>
-      <Heard company={company} />
+      <Heard company={company} later={!only} />
     </Ask>
   );
 }

@@ -403,6 +403,34 @@ async fn a_wrong_clock_is_noticed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_full_disk_is_said_until_there_is_space() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 2].map(|()| TempDir::new().unwrap());
+    let a = open(&dirs[0], &relays).await;
+    let b = open(&dirs[1], &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    let (_, text) = view::invite(&a).unwrap();
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("a friend", || home(&a).unwrap().company == Company::Enough).await;
+    assert!(home(&a).unwrap().notices.is_empty());
+    a.with(|e| e.limit_space(Some(0))).unwrap();
+    for _ in 0..20 {
+        b.send(&"x".repeat(4000)).unwrap();
+    }
+    let said = || {
+        let notices = home(&a).unwrap().notices;
+        notices.iter().any(|n| n.contains("Is the disk full?"))
+    };
+    until("a warning", said).await;
+    // It goes although nobody sends anything any more.
+    b.stop().await;
+    a.with(|e| e.limit_space(None)).unwrap();
+    until("no warning", || !said()).await;
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn comparing_safety_numbers() {
     let dirs = [(); 3].map(|()| TempDir::new().unwrap());
     let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {

@@ -217,8 +217,8 @@ struct Peer {
     behind: Arc<AtomicBool>,
     /// They have sent every step that we lacked when they connected.
     told_steps: Arc<AtomicBool>,
-    /// The same, but never taken back while this connection lasts.
-    compared: Arc<AtomicBool>,
+    /// When they last did. Unlike `told_steps`, it stays when we lose the relay for a moment.
+    compared: Arc<Mutex<Option<Instant>>>,
     asking: Arc<Mutex<Backoff>>,
     asked: Arc<Mutex<Asked>>,
     telling: Arc<Mutex<Telling>>,
@@ -321,8 +321,8 @@ struct Inner {
     /// Those whose app connects in another way than ours, since we last tried.
     other_version: Mutex<BTreeSet<MemberId>>,
     heard_nobody: AtomicBool,
-    /// Everyone who has told us what happened in the group since we started.
-    reached: Mutex<BTreeSet<MemberId>>,
+    /// When each person last told us what happened in the group, since we started.
+    reached: Mutex<BTreeMap<MemberId, Instant>>,
     /// Since when the PC has been awake with this app open. See `CatchUp`.
     awake_since: Mutex<Option<Instant>>,
 }
@@ -333,11 +333,16 @@ struct Inner {
 pub enum Company {
     /// Nobody knows something that we should have heard first, as far as we can tell.
     Enough,
-    /// Of the owner and the admins, we have reached no other since we started.
+    /// Of the owner and the admins, we have reached no other since we started or the PC slept.
     NoAdmin,
+    /// We have not been connected to any other member for over a week, and they may never come back.
+    NobodyForLong,
     /// We are not connected to any other member, or have not heard yet what they know.
     Nobody,
 }
+
+/// How many quarters of a second to wait before trying again whether anything can be saved.
+const KEEP_AGAIN: u64 = 20;
 
 /// How far the clocks of two PCs may be apart, in seconds, before we say so.
 const CLOCKS_APART: u64 = 10 * 60;
@@ -520,13 +525,22 @@ impl Node {
     /// Whom we have heard from, before a person changes the group. Someone who is not a member yet does
     /// not count.
     pub fn company(&self) -> Company {
-        let links = lock(&self.inner.links);
-        let compared = links.values();
-        let compared = compared.filter(|p| p.compared.load(Ordering::Relaxed));
-        let compared: BTreeSet<_> = compared.map(|p| p.member).collect();
-        drop(links);
-        let reached = lock(&self.inner.reached).clone();
-        company(&lock_engine(&self.inner.engine), &compared, &reached)
+        let awake = *lock(&self.inner.awake_since);
+        // While the PC slept, the group may have changed, and connections from before may be dead.
+        let fresh = |at: Instant| awake.is_none_or(|since| at >= since);
+        let mut compared = BTreeSet::new();
+        // Every connection goes through a relay for now, so without one they are all gone.
+        if self.on_relay() {
+            let links = lock(&self.inner.links);
+            let told = links.values();
+            let told = told.filter(|p| lock(&p.compared).is_some_and(fresh));
+            compared.extend(told.map(|p| p.member));
+        }
+        let mut reached = lock(&self.inner.reached).clone();
+        reached.retain(|_, at| fresh(*at));
+        let reached = reached.into_keys().collect();
+        let long = self.heard_nobody();
+        company(&lock_engine(&self.inner.engine), &compared, &reached, long)
     }
 
     /// Whose clock seems to be wrong, going by everyone we are connected to.
@@ -1202,8 +1216,9 @@ async fn read_all(
             Frame::HaveSteps(have) => peer.ask(|a| a.steps = Some(have)),
             Frame::StepsDone => {
                 peer.told_steps.store(true, Ordering::Relaxed);
-                peer.compared.store(true, Ordering::Relaxed);
-                lock(&inner.reached).insert(peer.member);
+                let now = Instant::now();
+                *lock(&peer.compared) = Some(now);
+                lock(&inner.reached).insert(peer.member, now);
                 lock(&peer.telling).answers += 1;
                 peer.ask(|a| a.list = true);
             }
@@ -1450,11 +1465,12 @@ fn note_heard(engine: &mut Engine, links: &Links, catch_up: &CatchUp) -> bool {
 }
 
 /// See `Node::company`. `compared` is who is connected and has told us what they know, and `reached` who
-/// has since we started.
+/// has since we started. `long` is whether we have heard from nobody for over a week.
 fn company(
     engine: &Engine,
     compared: &BTreeSet<MemberId>,
     reached: &BTreeSet<MemberId>,
+    long: bool,
 ) -> Company {
     let Some(roster) = engine.roster() else {
         return Company::Enough;
@@ -1468,7 +1484,10 @@ fn company(
     if others.clone().next().is_none() {
         Company::Enough
     } else if !others.clone().any(|m| compared.contains(m)) {
-        Company::Nobody
+        match long {
+            true => Company::NobodyForLong,
+            false => Company::Nobody,
+        }
     } else if admins.peek().is_some() && !admins.any(|m| reached.contains(m)) {
         Company::NoAdmin
     } else {
@@ -1511,7 +1530,13 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
             let engine = lock_engine(&inner.engine);
             let links = lock(&inner.links);
             let ready = catch_up.is_done(Instant::now(), on_relay, &engine, &links);
-            *lock(&inner.awake_since) = catch_up.awake_since;
+            let before = std::mem::replace(&mut *lock(&inner.awake_since), catch_up.awake_since);
+            // What they told us is old now. Some connections survive a short sleep.
+            if before.is_some() && before != catch_up.awake_since {
+                for peer in links.values() {
+                    peer.send_steps(engine.step_ids_for(peer.member).unwrap_or_default());
+                }
+            }
             (ready, catch_up.heard(ready, &engine, &links))
         };
         let waiting = match ready {
@@ -1598,6 +1623,10 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                     let _ = inner.events.send(Event::HeardNobody);
                 }
                 inner.heard_nobody.store(nobody, Ordering::Relaxed);
+                if count.is_multiple_of(KEEP_AGAIN) {
+                    // If this fails, the warning stays.
+                    let _ = engine.try_to_keep();
+                }
             }
             let now = inner.started.elapsed().as_secs();
             cleaning.run(now, heard, &inner.engine, &inner.events);
@@ -2081,16 +2110,24 @@ mod tests {
         });
         let of = |ids: &[MemberId]| -> BTreeSet<_> { ids.iter().copied().collect() };
         let none = of(&[]);
-        assert_eq!(company(&a, &none, &none), Company::Enough, "no group");
+        assert_eq!(
+            company(&a, &none, &none, false),
+            Company::Enough,
+            "no group"
+        );
         a.create_community().unwrap();
-        assert_eq!(company(&a, &none, &none), Company::Enough, "nobody else");
+        assert_eq!(
+            company(&a, &none, &none, false),
+            Company::Enough,
+            "nobody else"
+        );
         for joiner in [&mut b, &mut c] {
             let stranger = of(&[joiner.me()]);
             let expected = match a.roster().unwrap().members().len() {
                 1 => Company::Enough,
                 _ => Company::Nobody,
             };
-            assert_eq!(company(&a, &stranger, &stranger), expected);
+            assert_eq!(company(&a, &stranger, &stranger, false), expected);
             let invite = a.create_invite().unwrap();
             let package = joiner.start_join(&invite).unwrap();
             let asked = a.check_join(joiner.me(), &invite.secret, &package);
@@ -2099,13 +2136,73 @@ mod tests {
         let (bob, cara) = (b.me(), c.me());
         let (only_bob, only_cara) = (of(&[bob]), of(&[cara]));
         let stranger = of(&[MemberId([9; 32]), a.me()]);
-        assert_eq!(company(&a, &none, &only_bob), Company::Nobody, "he left");
-        assert_eq!(company(&a, &stranger, &stranger), Company::Nobody);
-        assert_eq!(company(&a, &only_bob, &only_bob), Company::Enough);
+        assert_eq!(
+            company(&a, &none, &only_bob, false),
+            Company::Nobody,
+            "he left"
+        );
+        assert_eq!(company(&a, &stranger, &stranger, false), Company::Nobody);
+        assert_eq!(company(&a, &only_bob, &only_bob, false), Company::Enough);
         a.set_admins(vec![cara]).unwrap();
-        assert_eq!(company(&a, &only_bob, &only_bob), Company::NoAdmin);
-        assert_eq!(company(&a, &only_bob, &of(&[bob, cara])), Company::Enough);
-        assert_eq!(company(&a, &only_cara, &only_cara), Company::Enough);
+        assert_eq!(company(&a, &only_bob, &only_bob, false), Company::NoAdmin);
+        assert_eq!(
+            company(&a, &only_bob, &of(&[bob, cara]), false),
+            Company::Enough
+        );
+        assert_eq!(company(&a, &only_cara, &only_cara, false), Company::Enough);
+
+        // They may never come back.
+        assert_eq!(company(&a, &none, &none, true), Company::NobodyForLong);
+        assert_eq!(company(&a, &only_cara, &only_cara, true), Company::Enough);
+        assert_eq!(company(&a, &only_bob, &only_bob, true), Company::NoAdmin);
+    }
+
+    /// Connections from before the PC slept may be dead, and those without a relay are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_heard_before_a_sleep_is_old() {
+        let (relays, _url, relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let mut nodes = Vec::new();
+        for dir in &dirs {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+            let relays = Relays::Test(relays.clone());
+            nodes.push(Node::start(engine, relays).await.unwrap());
+        }
+        let (b, a) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(60), "never: {what}");
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        until("an address", || a.with(|e| e.is_online())).await;
+        a.with(|e| e.create_community()).unwrap();
+        let invite = a.with(|e| e.create_invite()).unwrap();
+        b.join(&invite).await.unwrap();
+        until("together", || a.company() == Company::Enough).await;
+        until("a look at the clock", || {
+            lock(&a.inner.awake_since).is_some()
+        })
+        .await;
+
+        // As if it slept until now. The chores then see another time than theirs, and ask again.
+        let last = || lock(&a.inner.reached).get(&b.with(|e| e.me())).copied();
+        let before = last();
+        until("what it heard is old", || {
+            *lock(&a.inner.awake_since) = Some(Instant::now());
+            a.company() == Company::Nobody
+        })
+        .await;
+        until("it asks again", || last() > before).await;
+        until("together again", || a.company() == Company::Enough).await;
+
+        relay.shutdown().await.unwrap();
+        until("no relay", || !a.on_relay()).await;
+        assert_eq!(a.company(), Company::Nobody);
+        a.stop().await;
+        b.stop().await;
     }
 
     /// They may have been let back in while the app was closed or the PC asleep.

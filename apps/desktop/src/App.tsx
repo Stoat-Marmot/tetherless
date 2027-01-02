@@ -433,6 +433,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           person={about}
           change={chosen.change}
           company={home.company}
+          only={!people.some((one) => one.role && !one.you && one.id !== about.id)}
           say={(note) => setNotes((notes) => [...notes, note].slice(-3))}
           done={() => {
             setChosen(undefined);

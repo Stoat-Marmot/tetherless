@@ -701,8 +701,17 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(off), true);
     // Someone comes while they read that.
     await p.get(`(app.company = "no_admin", app.fire("changed"))`);
-    await p.until(shows("Neither the owner nor another admin"));
+    await p.until(shows("Nobody else who can change the group"));
+    assert.ok(await p.get(shows("If this can wait")));
     assert.equal(await p.get(off), false, "it may be urgent");
+    // And goes again just as they are about to press it.
+    await p.get(`document.querySelector("dialog button.main").focus()`);
+    await p.get(`(app.company = "nobody", app.fire("changed"))`);
+    await p.until(shows("You are not connected to anyone"));
+    await p.until(`document.activeElement.innerText === "Cancel"`);
+    await p.get(`(app.company = "nobody_for_long", app.fire("changed"))`);
+    await p.until(shows("Nobody in the group has answered for over a week"));
+    assert.equal(await p.get(off), false, "they may never come back");
     await p.get(`(app.company = "enough", app.fire("changed"))`);
     await p.until(`!document.querySelector("dialog .heard")`);
     await p.press("Cancel");
@@ -727,15 +736,22 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(`document.querySelector('[aria-label="Bring back # old"]').disabled`), true);
   });
 
+  page("nobody is told to wait for the one they want to remove", {}, async (p) => {
+    await p.get(`(Object.assign(app, { people: ${members}, company: "no_admin" }), app.fire("changed"))`);
+    await choose(p, "Bob", "Remove from group");
+    await p.until(shows("Nobody else who can change the group"));
+    assert.ok(!(await p.get(shows("If this can wait"))));
+  });
+
   page("whom a former admin let in is said once they are out", {}, async (p) => {
-    await p.get(`(app.people = ${members}, app.people[1].invited = ["Cara", "Dan"], app.fire("changed"))`);
+    await p.get(`(app.people = ${members}, app.people[1].invited = ["Cara"], app.people[1].maybe_invited = ["Dan"], app.fire("changed"))`);
     await choose(p, "Bob", "Remove from group");
     await p.press("Cancel");
     await p.until(`!document.querySelector("dialog")`);
     assert.ok(!(await p.get(notice("had invited"))), "nothing happened");
     await choose(p, "Bob", "Remove from group");
     await p.press("Remove");
-    await p.until(notice("Bob had invited Cara, Dan. Make sure that you know who each of them is."));
+    await p.until(notice("Bob had invited Cara. Bob may have let in Dan, but the app cannot tell for certain. Make sure that you know who each of them is."));
   });
 
   page("everyone else has the button, and the menu fits", { height: 420 }, async (p) => {

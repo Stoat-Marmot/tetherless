@@ -34,9 +34,8 @@ const OUR_CLOCK: &str = "Your PC\u{2019}s clock looks wrong. Your friends\u{2019
                          time, more than 10 minutes from yours. Check the time, date and time zone \
                          in Windows.";
 
-const ALONE: &str = "You are not connected to anyone in the group, so nothing was changed. Someone \
-                     else may be changing the group too, and then it would split. Try again once a \
-                     friend is connected.";
+const ALONE: &str = "You are not connected to anyone in the group yet, or still hearing what changed. \
+                     So nothing was changed. Try again once a friend is connected.";
 
 /// How many messages the window loads at a time.
 pub const PAGE: usize = 100;
@@ -90,6 +89,7 @@ pub enum Company {
     Enough,
     NoAdmin,
     Nobody,
+    NobodyForLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -168,6 +168,8 @@ pub struct Person {
     pub number: Option<String>,
     /// What those in the group whom this person let in are called, without ourselves.
     pub invited: Vec<String>,
+    /// The same for those whom they may have let in. The app cannot tell, but it might be no accident.
+    pub maybe_invited: Vec<String>,
     /// Who let them in, if we know for certain.
     pub invited_by: Option<String>,
     pub link: Link,
@@ -399,6 +401,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         node::Company::Enough => Company::Enough,
         node::Company::NoAdmin => Company::NoAdmin,
         node::Company::Nobody => Company::Nobody,
+        node::Company::NobodyForLong => Company::NobodyForLong,
     };
     let wrong_clock = node.wrong_clock();
     node.with(|e| {
@@ -509,6 +512,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         let mut people = Vec::new();
         let inviters = e.inviters();
+        let maybe = e.maybe_invited();
         if let Some(roster) = e.roster().filter(|_| !removed) {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
@@ -534,6 +538,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                         .iter()
                         .filter(|(them, by)| **by == id && **them != me)
                         .map(|(them, _)| name(*them))
+                        .collect(),
+                    maybe_invited: maybe
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|them| **them != me && **them != id)
+                        .map(|them| name(*them))
                         .collect(),
                     invited_by: inviters.get(&id).map(|by| name(*by)),
                     link: match (link, quality) {
@@ -666,8 +677,9 @@ fn clocks_apart(who: &[String]) -> String {
              two clocks is wrong. Check the time, date and time zone on both."
         ),
         _ => format!(
-            "Your PC and those of {} all have different times, more than 10 minutes apart. Check the \
-             time, date and time zone on each.",
+            "Nobody who is connected has the same time as your PC, give or take 10 minutes, and they do \
+             not agree with each other either. Check the time, date and time zone on your PC, and on \
+             those of {}.",
             who.join(" and ")
         ),
     }

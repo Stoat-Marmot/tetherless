@@ -191,7 +191,7 @@ A clock that went back is never believed at once. It takes two such days, or sev
 The desktop app also warns if clocks are more than 10 minutes apart. This never changes what is dated or deleted.
 
 - If at least two connected members have the same time, more than half of those connected do, and they outnumber us and those who agree with us, it says that our PC's clock looks wrong.
-- Otherwise, if nobody who is connected has our time, it says that the clocks differ, and whose. With one friend there is no telling who is right.
+- Otherwise, if nobody who is connected has our time, it says so, and names them. With one friend there is no telling who is right.
 - If someone who is connected agrees with us, it says nothing, since it is the others who get a warning.
 - Each app says its time only when it connects. So if a friend puts their clock right, our warning about it stays until they next connect. Once our PC has slept, what others said before that no longer counts.
 
@@ -242,7 +242,7 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
-- If something that arrives cannot be saved, as on a full disk, the connection ends without confirming it, so it is asked for again. The desktop app says so until something can be saved again.
+- If something that arrives cannot be saved, as on a full disk, the connection ends without confirming it, so it is asked for again. The desktop app says so, and tries every few seconds whether it can save again.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
 - 7 to 14 days after an app learns that its person was removed, it deletes the messages, members, contacts and keys of that group. It keeps the identity, the settings, and the counts that stop a key from being used twice. If they are let back in before that, or the removal is undone, nothing is deleted. It waits so that a removal by mistake, or by a bad admin, does not cost anyone their history.
 - The app has to be running for that. It first hears from someone still in the group, in case they were let back in while it was closed or the PC was asleep. If it hears from nobody for 10 minutes, or only a newer version can read what happened, it waits until 14 days have passed. That is usual, since they no longer know where anyone is. Someone who does not open the app every day keeps the chat until the third day on which it was online after that break, since nobody can [confirm their clock](#clocks).
@@ -294,16 +294,17 @@ There are no accounts: a person is their identity key. Each person chooses what 
 ### Before the group is changed
 If two people change the group without knowing of each other, it splits and has to be repaired ([decision](decisions/0004-community-log.md)). To make that rarer, the desktop app looks at who is there first:
 
-| Since the app was opened | Removing people, choosing admins, changing channels |
+| Since the app was opened or the PC slept | Removing people, choosing admins, changing channels |
 |---|---|
 | No other member is connected now, or none of them has sent their list of steps yet | Not possible |
+| The same, and [nobody has answered for over a week](#new-addresses-after-a-removal) | Possible, after a warning. They may never come back |
 | Members are connected, but neither the owner nor another admin has been there | Possible, after a warning |
 | The owner or another admin has been there | Possible |
 
 - Someone who is alone in the group can always change it.
 - This is only for what a person clicks. Letting in someone with an invite, adding someone back after a split and repairs go on as before. So a friend can join while only the inviter is online.
 - It cannot stop every split. Two people can still change the group at the same moment, or while each is connected to different friends. An altered app, or the command-line client, does not ask.
-- Once someone is removed or is no longer an admin, the window lists whom they had let in, if those are still in the group.
+- Once someone is removed or is no longer an admin, the window lists whom they had let in, if those are still in the group. If someone was added on two versions of the group, it cannot tell for certain who let them in, and says so. An admin could do that on purpose.
 
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.

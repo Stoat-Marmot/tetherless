@@ -396,3 +396,9 @@ Fix it, add a test, and add a line here.
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
 | A friend whose clock was between two others counted for both, so a right clock was called wrong | Has the wrong time |
+| An admin could add someone on two versions of the group, and was then not named as the one who let them in | Is hostile |
+| After the PC slept, people on dead connections counted as there, so the group could be changed on old knowledge | Is old |
+| The warning about a full disk stayed until somebody sent something | Fails quietly |
+| Someone whose only friend never came back could not change their group | Arrives late |
+| The keyboard was left nowhere when a button was turned off while it had it | Two things at once |
+| Nothing tested that the warning about a full disk reaches the window | Break the code and see if a test fails |
