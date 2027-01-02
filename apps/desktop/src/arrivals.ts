@@ -46,13 +46,14 @@ export function arrivals() {
     const last = before;
     // Nothing is known while the profile is opening.
     if (home.group === "unknown") return [];
+    // Someone who left and changed their mind is on the list again before they can write.
+    const returning = (last?.group === "removed" || last?.group === "left") && home.group === "in";
+    if (returning && !home.can_write) return [];
     before = home;
     const [were, wasHere] = [new Set(last?.people.map((person) => person.id)), new Set(known)];
     for (const person of home.people) known.add(person.id);
     if (!last || home.group !== "in") return [];
-    if (last.group === "removed") {
-      return [BACK];
-    }
+    if (returning) return [BACK];
     if (last.group === "none") {
       const alone = home.people.length === 1;
       return [

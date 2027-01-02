@@ -1,8 +1,8 @@
 /**
- * How much later the picture is really there, as measured on a PC. It differs, and nothing says when: with this,
- * a plain colour came first in 1 of 10 starts, for 50 ms. Without it, in most.
+ * How much later the picture is really there. It differs, and nothing says when. On a PC it was mostly up to
+ * 285 ms: after 250, a plain colour still came first in half of the starts, for about 20 ms.
  */
-const ARRIVES = 250;
+const ARRIVES = 350;
 
 /**
  * Calls `work` once the first text or picture of the page is on the screen. Until the page is `drawn`, all of

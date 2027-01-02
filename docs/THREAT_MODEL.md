@@ -70,6 +70,8 @@ One group of friends, not a public service. No independent audit has been arrang
 - Members learn which version of the app each other uses, and what time its PC has, when they connect. They do not learn the time zone.
 - A relay can make it look as if a friend's app needs an update to connect. It could also just not connect them.
 - What a removed person's app deletes is only a courtesy. An altered app can ignore it, and an app that stays offline never hears of the removal. Until then the chat is only hidden, so someone technical can still read it.
+- Someone who leaves is still in the group until an admin's app takes them out, or the owner's if they were an admin. Until then honest apps send them nothing, but the group's keys have not changed, so a member with an altered app could still pass messages on to them. Theirs could also keep the chat after they chose to delete it.
+- Starting with Windows leaves an entry in the registry that says where the app and the profile folder are, outside the encrypted profile. That can include the Windows user name. It does not say who the person is in the group.
 - A bad admin who removes ordinary members while the owner is away for more than 7 days can cost them their history. Those members can be invited back, but what their apps deleted is gone.
 - After a removal, everyone else's address changes, so a removed person's altered app cannot go on seeing who is online. Some gaps are left:
   - A member's old address answers until their app has heard of the removal and another member has the new address. If the new one has no connection to a relay yet, it answers for up to 2 minutes more. A member who is on an older version of the app does not change theirs at all.

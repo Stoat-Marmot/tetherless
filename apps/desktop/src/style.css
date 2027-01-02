@@ -1,81 +1,47 @@
 /* Every colour is here, so themes can be added later. */
 :root {
+  /* Goes by Windows, unless they chose one in the settings. Then the app tells the browser part. */
   color-scheme: light dark;
-  --text: #1b1433;
-  --soft: #544b70;
-  --panel: rgb(255 255 255 / 0.95);
-  --solid: #fff;
-  --border: rgb(40 20 80 / 0.16);
-  --hover: rgb(40 20 80 / 0.07);
-  --for-you: rgb(37 99 221 / 0.1);
-  --field: #f1edf9;
+  --text: light-dark(#1b1433, #fff);
+  --soft: light-dark(#544b70, #c3bcdc);
+  --panel: light-dark(rgb(255 255 255 / 0.95), rgb(17 11 38 / 0.95));
+  --solid: light-dark(#fff, #110b26);
+  --border: light-dark(rgb(40 20 80 / 0.16), rgb(255 255 255 / 0.12));
+  --hover: light-dark(rgb(40 20 80 / 0.07), rgb(255 255 255 / 0.08));
+  --for-you: light-dark(rgb(37 99 221 / 0.1), rgb(90 140 255 / 0.18));
+  --field: light-dark(#f1edf9, #241a47);
   --accent: #2563dd;
   --on-accent: #fff;
   --picture: #2459c4;
-  --direct: #17693a;
-  --relay: #1d55b0;
-  --link: #1d55b0;
-  --warn: #8a3b00;
-  --new: #b3261e;
-  --danger: #b3261e;
-  --danger-text: #8c1d18;
-  --danger-back: #fdeceb;
-  --outline: #4a1f5c;
-  --sun: #fff1a8;
-  --sky-0: #2f9be8;
-  --sky-1: #45adf0;
-  --sky-2: #63c1f5;
-  --sky-3: #8ad4f7;
-  --sky-4: #ffd0c2;
-  --sky-5: #ffb59a;
-  --sky-6: #ffc874;
-  --sky-7: #ffe08a;
-  --sand-1: #ff9a4d;
-  --sand-2: #f2673f;
-  --sand-3: #18a5b0;
-  --sand-4: #d94a7a;
-  --sand-5: #8b3fb0;
+  --direct: light-dark(#17693a, #5cf09a);
+  --relay: light-dark(#1d55b0, #7cc4ff);
+  --link: light-dark(#1d55b0, #7cc4ff);
+  --warn: light-dark(#8a3b00, #ffc23d);
+  --new: light-dark(#b3261e, #ff9a76);
+  --danger: light-dark(#b3261e, #ff5a4f);
+  --danger-text: light-dark(#8c1d18, #ffb4ab);
+  --danger-back: light-dark(#fdeceb, #4a1014);
+  --outline: light-dark(#4a1f5c, #140a2e);
+  --sun: light-dark(#fff1a8, #ffd97a);
+  --sky-0: light-dark(#2f9be8, #1b0f4d);
+  --sky-1: light-dark(#45adf0, #2b1a7a);
+  --sky-2: light-dark(#63c1f5, #4b1f9e);
+  --sky-3: light-dark(#8ad4f7, #7c22a8);
+  --sky-4: light-dark(#ffd0c2, #b3246b);
+  --sky-5: light-dark(#ffb59a, #e0463f);
+  --sky-6: light-dark(#ffc874, #ff7a2f);
+  --sky-7: light-dark(#ffe08a, #ffae3b);
+  --sand-1: light-dark(#ff9a4d, #8a2060);
+  --sand-2: light-dark(#f2673f, #5d1a6e);
+  --sand-3: light-dark(#18a5b0, #0d6f8a);
+  --sand-4: light-dark(#d94a7a, #3a1670);
+  --sand-5: light-dark(#8b3fb0, #230d4a);
+  --plain: light-dark(#dcd5ec, #0c0819);
 }
 
 /* Nobody should see an empty group first. `onPainted` counts on this too. */
 :root:not(.drawn) #root {
   visibility: hidden;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #fff;
-    --soft: #c3bcdc;
-    --panel: rgb(17 11 38 / 0.95);
-    --solid: #110b26;
-    --border: rgb(255 255 255 / 0.12);
-    --hover: rgb(255 255 255 / 0.08);
-    --for-you: rgb(90 140 255 / 0.18);
-    --field: #241a47;
-    --direct: #5cf09a;
-    --relay: #7cc4ff;
-    --link: #7cc4ff;
-    --warn: #ffc23d;
-    --new: #ff9a76;
-    --danger: #ff5a4f;
-    --danger-text: #ffb4ab;
-    --danger-back: #4a1014;
-    --outline: #140a2e;
-    --sun: #ffd97a;
-    --sky-0: #1b0f4d;
-    --sky-1: #2b1a7a;
-    --sky-2: #4b1f9e;
-    --sky-3: #7c22a8;
-    --sky-4: #b3246b;
-    --sky-5: #e0463f;
-    --sky-6: #ff7a2f;
-    --sky-7: #ffae3b;
-    --sand-1: #8a2060;
-    --sand-2: #5d1a6e;
-    --sand-3: #0d6f8a;
-    --sand-4: #3a1670;
-    --sand-5: #230d4a;
-  }
 }
 
 * {
@@ -143,6 +109,10 @@ h2 {
   inset: 0;
   width: 100%;
   height: 100%;
+}
+
+.background.plain {
+  background: var(--plain);
 }
 
 main {
@@ -623,6 +593,22 @@ fieldset input {
   height: 16px;
   margin: 2px 0 0;
   accent-color: var(--accent);
+}
+
+fieldset input[type="range"] {
+  flex: 1;
+  max-width: 240px;
+  height: 20px;
+  margin: 0;
+}
+
+fieldset label.slider {
+  align-items: center;
+}
+
+fieldset label.off {
+  color: var(--soft);
+  cursor: default;
 }
 
 .me {

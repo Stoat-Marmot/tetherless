@@ -175,6 +175,13 @@ CREATE TABLE IF NOT EXISTS signed_names (
     record BLOB NOT NULL
 ) STRICT;
 
+-- Who asked to be taken out of the group, as they signed it, to pass on. Our own is among them. It may
+-- be from before they came back. See `Engine::is_leaving`.
+CREATE TABLE IF NOT EXISTS leaves (
+    member BLOB PRIMARY KEY,
+    record BLOB NOT NULL
+) STRICT;
+
 -- Others who may know our own address, besides everyone in the group since we told it. Once one of
 -- them is not a member, we need another.
 CREATE TABLE IF NOT EXISTS knows_address (

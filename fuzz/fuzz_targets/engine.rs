@@ -65,7 +65,26 @@ fuzz_target!(|data: &[u8]| {
                     Err(_) => return,
                 }
             }
+            Item::Leave(signed) => {
+                let bytes = postcard::to_allocvec(&signed).unwrap();
+                match postcard::from_bytes(&damage(rest, &[bytes])) {
+                    Ok(damaged) => Item::Leave(damaged),
+                    Err(_) => return,
+                }
+            }
         };
+        // The last step is new to this member, so untouched it rightly changes the group.
+        if let (
+            Item::Step { signed, payload },
+            Item::Step {
+                signed: s,
+                payload: p,
+            },
+        ) = (&item, real)
+            && (signed, payload) == (s, p)
+        {
+            return;
+        }
         let member = &mut community.member;
         let (tip, texts) = (member.log_tip(), member.messages().unwrap().len());
         let start = Instant::now();

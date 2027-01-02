@@ -26,16 +26,18 @@ pub const PATIENCE: Duration = Duration::from_secs(3);
 pub const CLOSES: Duration = Duration::from_secs(12);
 
 /// Opens the profile, or has the copy that has it open show itself. Then this gives nothing. If that
-/// one is closing, this opens the profile as soon as it is free.
+/// one is closing, this opens the profile as soon as it is free. Without `waits`, that copy is left alone:
+/// Windows started us, and nobody asked to see anything.
 pub fn open<T>(
     profile: &Path,
-    (patience, closes): (Duration, Duration),
+    waits: Option<(Duration, Duration)>,
     open: impl Fn() -> Result<T, Error>,
 ) -> Option<Result<T, Error>> {
     let first = open();
     if !is_busy(&first) {
         return Some(first);
     }
+    let (patience, closes) = waits?;
     let file = profile.join(ASK);
     let asks = fs::write(&file, "").is_ok();
     let started = Instant::now();
