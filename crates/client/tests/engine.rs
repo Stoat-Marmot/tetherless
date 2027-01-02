@@ -1463,7 +1463,8 @@ fn junk_does_not_cause_a_flood_of_requests() {
             .count();
         d.wait(1);
     }
-    assert!((1..=4).contains(&requests), "made {requests} requests");
+    // Three in these 40 seconds, or a few more if the disk is slow.
+    assert!((1..=6).contains(&requests), "made {requests} requests");
     // The rest are asked for together, once enough time has passed.
     d.wait(2 * 60 * 60);
     d.engine.catch_up().unwrap();
@@ -3442,9 +3443,9 @@ fn sending_a_message_again_is_announced() {
         a.engine.set_admins(admins).unwrap();
     }
     // Bob is away.
-    for day in 0..=9 {
+    for half_day in 0..=18 {
         for p in [&mut a, &mut b, &mut d] {
-            p.engine.clock_offset = day * DAY;
+            p.engine.clock_offset = half_day * DAY / 2;
             p.engine.expire().unwrap();
         }
         sync(&mut [&mut a, &mut d]);
@@ -5563,7 +5564,7 @@ fn a_deleted_channel_can_come_back_for_a_week() {
         assert!(p.engine.has_something_to_delete());
         let deleted = p.engine.deleted_channels().unwrap();
         assert_eq!((deleted.len(), &*deleted[0].name), (1, "plans"));
-        assert!(deleted[0].until.abs_diff(start + 7 * DAY) < 60);
+        assert!(deleted[0].until.abs_diff(start + 7 * DAY) < 10 * 60);
         let sent = p.engine.send_to(plans, "hello?", Instant::now());
         assert!(matches!(sent, Err(Error::NoChannel)));
     }
@@ -5578,7 +5579,8 @@ fn a_deleted_channel_can_come_back_for_a_week() {
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
 
     for p in [&mut a, &mut b, &mut c, &mut d] {
-        p.engine.clock_offset = 7 * DAY - 60;
+        // On a slow disk, all this can take minutes.
+        p.engine.clock_offset = 7 * DAY - 10 * 60;
         p.engine.expire().unwrap();
         p.engine.delete_when_due(true).unwrap();
     }

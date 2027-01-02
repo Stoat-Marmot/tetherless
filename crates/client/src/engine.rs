@@ -5806,7 +5806,9 @@ impl Engine {
         )?;
         let removed = meta_number(&self.db, REMOVED)?.unwrap_or(0);
         let heard = meta_number(&self.db, HEARD)?.unwrap_or(0);
-        let later = later || self.date()? > now || removed.max(heard) > now;
+        // Not `date`, which looks at the clock again. Another second may have begun since.
+        let latest = meta_number(&self.db, LATEST)?.unwrap_or(0);
+        let later = later || latest.max(removed).max(heard) > now;
         // It can go back from one wrong time to another.
         let still_ahead = self.trusted()? < now;
         let days = match still_ahead {
@@ -6070,4 +6072,22 @@ fn random_id() -> Result<[u8; 16], Error> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|_| Error::Random)?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// It would start counting the days again on which a wrong clock could have been put right.
+    #[test]
+    fn a_second_that_begins_meanwhile_is_not_a_clock_that_went_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_without_waiting(dir.path(), None, marks).unwrap();
+        engine.expire().unwrap();
+        let just_before = engine.now();
+        engine.clock_offset = 1;
+        assert!(!engine.clock_was_ahead(just_before).unwrap());
+        assert_eq!(meta(&engine.db, CLOCK_BACK).unwrap(), None);
+    }
 }
