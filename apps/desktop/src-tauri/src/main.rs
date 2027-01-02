@@ -488,6 +488,16 @@ impl App {
         Ok(())
     }
 
+    /// Turns notifications on or off. If that could not be saved, says what did not work.
+    async fn switch(&self) -> Result<(), String> {
+        let what = match self.notices.settings().on {
+            true => "off",
+            false => "on",
+        };
+        let changed = self.change(|settings| settings.on = !settings.on).await;
+        changed.map_err(|why| format!("Notifications could not be turned {what}: {why}"))
+    }
+
     fn closes(&self) -> Closes {
         // If it is busy, it is open.
         let open = self.stage.try_read();
@@ -631,10 +641,14 @@ fn clock(app: &tauri::App) -> tauri::Result<Clock> {
             _ => {
                 let app = app.clone();
                 async_runtime::spawn(async move {
-                    let turn = |settings: &mut Settings| settings.on = !settings.on;
-                    let _ = app.state::<App>().change(turn).await;
+                    let failed = app.state::<App>().switch().await.err();
                     // The page may be showing them.
                     let _ = app.emit("changed", ());
+                    if let Some(why) = failed {
+                        // There is no other place to say it, and the menu has closed.
+                        show(&app);
+                        let _ = app.emit("unswitched", why);
+                    }
                 });
             }
         });

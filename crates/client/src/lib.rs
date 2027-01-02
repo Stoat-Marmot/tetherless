@@ -79,6 +79,8 @@ pub enum Error {
         "the group was changed by a newer version of the app. Reading still works, but the rest needs an update"
     )]
     NeedsUpdate,
+    #[error("your app and theirs have versions that cannot connect. One of you needs to update")]
+    OtherVersion,
     #[error("the message is empty or longer than 8 KB (8,192 bytes)")]
     BadLength,
     #[error("received something invalid")]

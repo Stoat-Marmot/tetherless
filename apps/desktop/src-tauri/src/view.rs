@@ -20,6 +20,10 @@ const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the
 const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save it first. Is the \
                            disk full? It keeps trying.";
 
+const HEARD_NOBODY: &str = "Nobody in this group has answered for over a week. They may just be \
+                            offline, or you may have been removed. If you were, you need a new \
+                            invite to come back. You can use one under Settings.";
+
 /// How many messages the window loads at a time.
 pub const PAGE: usize = 100;
 
@@ -359,6 +363,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     let connections = node.stats().connections;
     let on_relay = node.on_relay();
     let cannot_clean = node.cannot_clean();
+    let heard_nobody = node.heard_nobody();
+    let cannot_connect = node.cannot_connect();
     node.with(|e| {
         let me = e.me();
         let names = Names::load(e)?;
@@ -437,6 +443,16 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             true => Vec::new(),
             false => e.needs_update_for()?,
         };
+        if heard_nobody && !removed && belongs {
+            notices.push(HEARD_NOBODY.into());
+        }
+        for who in cannot_connect.iter().filter(|_| !removed) {
+            notices.push(format!(
+                "You and {} have versions of Tetherless that cannot connect. One of you needs to \
+                 update.",
+                name(*who)
+            ));
+        }
         for who in outdated {
             notices.push(format!(
                 "{} sent something that this version cannot show. It will appear once you have a newer \
@@ -676,7 +692,9 @@ pub fn why_not(error: &Error) -> String {
 /// What to do about it is different for each, so they must not be mixed up.
 pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
     let why = match error {
-        Error::NeedsUpdate | Error::Crypto(tetherless_crypto::Error::NewerInvite) => {
+        Error::NeedsUpdate
+        | Error::OtherVersion
+        | Error::Crypto(tetherless_crypto::Error::NewerInvite) => {
             "This group uses a newer version of Tetherless than yours or your friend's. Once you both \
              have the newest version, click Join again. The invite still works until it expires."
         }

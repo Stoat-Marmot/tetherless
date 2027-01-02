@@ -29,6 +29,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2027-01-01 | Mentions, replies and muted channels, and much faster tests on GitHub ([38](https://github.com/Stoat-Marmot/tetherless/pull/38)) |
 | 2027-01-01 | An emoji picker ([40](https://github.com/Stoat-Marmot/tetherless/pull/40)), and links that open in the browser ([41](https://github.com/Stoat-Marmot/tetherless/pull/41)) |
 | 2027-01-01 | People choose a name, and can give others private nicknames ([42](https://github.com/Stoat-Marmot/tetherless/pull/42)) |
+| 2027-01-01 | A wrong PC clock no longer deletes things early, and the app says why it may not reach a friend ([44](https://github.com/Stoat-Marmot/tetherless/pull/44)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 

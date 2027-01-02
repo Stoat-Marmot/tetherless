@@ -20,6 +20,9 @@ const MAX_IGNORED: usize = 10_000;
 /// Most steps from one person that we keep without understanding them. After an update, the rest
 /// comes from other members.
 const MAX_LATER_EACH: usize = 200;
+/// How many steps on losing versions we keep from someone who has lost their authority, if we get them
+/// only after that. Once there are this many, none of theirs says anything about channels any more.
+pub const MAX_LOST_EACH: usize = 32;
 /// Most bytes of such steps from one person, or an admin could fill everyone's disk.
 const MAX_LATER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -53,6 +56,7 @@ struct Node {
 struct Outcome {
     path: Vec<HeaderId>,
     carry_over: CarryOver,
+    real_channels: BTreeSet<ChannelId>,
     beyond_us: Vec<Beyond>,
 }
 
@@ -272,7 +276,9 @@ impl Log {
                 Err(self.refuse(&signed.into(), check))
             }
             Err(e) => Err(e),
-            Ok((parent, _)) if !wanted => Err(self.ignore(id, parent, author)),
+            Ok((parent, _)) if !wanted && !self.has_room_for_lost(author) => {
+                Err(self.ignore(id, parent, author))
+            }
             Ok((parent, roster)) => {
                 let admins = self.roster().admins().to_vec();
                 self.add(id, parent, signed, roster);
@@ -556,6 +562,36 @@ impl Log {
         }
     }
 
+    /// Whether to keep another step that someone made while they still had authority, which they have
+    /// lost since. It cannot win, and nothing in it is done again. But it says what they did with a
+    /// channel, and who they let in. A few, since they can go on signing such steps for ever.
+    fn has_room_for_lost(&self, author: MemberId) -> bool {
+        self.roster().rank(author) == Rank::NONE
+            && self.lost_by(author, self.winning_path()) < MAX_LOST_EACH
+    }
+
+    /// How many steps by this person we have that are not on this path.
+    fn lost_by(&self, author: MemberId, path: &[HeaderId]) -> usize {
+        let all = self.written.get(&author).copied().unwrap_or(0);
+        let won = path.iter();
+        let won = won.filter(|id| self.nodes[id].signed.header.author == author);
+        all.saturating_sub(won.count())
+    }
+
+    /// Whether we have any use for the encrypted half of this step. Not if its author has lost their
+    /// authority and it did not win. Otherwise they could fill everyone's disk with those.
+    pub fn wants_half(&self, id: HeaderId) -> bool {
+        let author = self.get(id).map(|s| s.header.author);
+        let trusted = author.is_some_and(|a| self.roster().rank(a) != Rank::NONE);
+        trusted || self.winning_path().contains(&id)
+    }
+
+    /// The headers that we chose not to keep, so that nobody sends them again and again. Not all of
+    /// them if there are very many.
+    pub fn ignored(&self) -> impl Iterator<Item = HeaderId> {
+        self.ignored.keys().copied().take(MAX_PER_ADMIN)
+    }
+
     /// Whether we were given this header and chose not to keep it.
     pub fn is_ignored(&self, id: HeaderId) -> bool {
         self.ignored.contains_key(&id)
@@ -720,10 +756,12 @@ impl Log {
         self.outcome.get_or_init(|| {
             let path = self.find_path();
             let carry_over = self.find_carry_over(&path);
+            let real_channels = self.find_real_channels(&path, &carry_over);
             let beyond_us = self.find_beyond(&path);
             Outcome {
                 path,
                 carry_over,
+                real_channels,
                 beyond_us,
             }
         })
@@ -760,6 +798,80 @@ impl Log {
     /// version to have honest admins act for them.
     pub fn carry_over(&self) -> &CarryOver {
         &self.outcome().carry_over
+    }
+
+    /// Every channel that the winning version has or had, those that are about to be made again, and
+    /// those whose last change on a losing version was that they were deleted. Any other was only made
+    /// on a losing version, and will not be back.
+    ///
+    /// This goes by what people did, not by whether they still may. Devices agree on it once they have
+    /// the same steps. Someone without authority who made `MAX_LOST_EACH` of them does not count, since
+    /// each device may have others of theirs.
+    pub fn real_channels(&self) -> &BTreeSet<ChannelId> {
+        &self.outcome().real_channels
+    }
+
+    fn find_real_channels(&self, path: &[HeaderId], again: &CarryOver) -> BTreeSet<ChannelId> {
+        let winning: BTreeSet<_> = path.iter().copied().collect();
+        let mut real = BTreeSet::from([ChannelId::GENERAL]);
+        real.extend(again.channels.iter().filter_map(Change::channel));
+        let roster = &self.nodes[path.last().unwrap_or(&self.first)].roster;
+        let authors = self.written.keys().copied();
+        let too_many = authors
+            .filter(|a| roster.rank(*a) == Rank::NONE && self.lost_by(*a, path) >= MAX_LOST_EACH)
+            .collect();
+        for id in path {
+            let node = &self.nodes[id];
+            let changes = &node.signed.header.changes;
+            real.extend(changes.iter().filter_map(Change::channel));
+            for child in node.children.iter().filter(|c| !winning.contains(c)) {
+                self.find_deleted(*child, &too_many, &mut real);
+            }
+        }
+        real
+    }
+
+    /// Adds the channels that were deleted from here on and not brought back after that. Leaves out what
+    /// these people did, and all that was built on it.
+    fn find_deleted(
+        &self,
+        root: HeaderId,
+        without: &BTreeSet<MemberId>,
+        deleted: &mut BTreeSet<ChannelId>,
+    ) {
+        // From the last steps up. For each, what is there in the end on any version that follows it.
+        let mut there: BTreeMap<HeaderId, BTreeSet<ChannelId>> = BTreeMap::new();
+        let mut left_out = BTreeSet::new();
+        let mut all = Vec::new();
+        for (id, node) in self.subtree(root) {
+            let header = &node.signed.header;
+            if without.contains(&header.author)
+                || header.parent.is_some_and(|p| left_out.contains(&p))
+            {
+                left_out.insert(id);
+            } else {
+                all.push((id, node));
+            }
+        }
+        for (id, node) in all.into_iter().rev() {
+            let in_the_end = || node.roster.channels().iter().map(|c| c.id).collect();
+            let mut after = there.remove(&id).unwrap_or_else(in_the_end);
+            for change in &node.signed.header.changes {
+                if let Change::DeleteChannel(id) = change
+                    && !after.contains(id)
+                {
+                    deleted.insert(*id);
+                }
+            }
+            let Some(parent) = node.signed.header.parent else {
+                continue;
+            };
+            let other = there.entry(parent).or_default();
+            if other.len() < after.len() {
+                std::mem::swap(other, &mut after);
+            }
+            other.append(&mut after);
+        }
     }
 
     fn find_carry_over(&self, path: &[HeaderId]) -> CarryOver {

@@ -90,9 +90,21 @@ const AGAIN_AT_ONCE: usize = 200;
 /// How much of a limit must be free before we ask again for what it made us refuse. Peers then
 /// send all of that, so asking for every free place would cost far too much.
 const WORTH_ASKING: u64 = MAX_SHARE / 10;
-/// How long the clock must stay back before we believe that it was ahead earlier. It may be wrong
-/// now instead, and then dates would be right again once it is corrected.
+/// How far the clock may be from the times we know, or from the clocks of others.
 const CLOCK_SETTLES: u64 = 24 * 60 * 60;
+/// On how many days the app has to be online, with a clock that is further off, until we believe it.
+/// Counted like this, a clock that jumps again gains one day at most, and it does not matter how long or
+/// how often the app is open. It may be wrong now, and then dates would be right again once it is
+/// corrected.
+const CLOCK_DAYS: u64 = 3;
+/// The same for a clock that went back. Nothing is deleted at once if that is wrong, only dated anew,
+/// and an invite made while the clock was ahead would work until then.
+const CLOCK_BACK_DAYS: u64 = 2;
+/// The same if the members we are connected to say that it is wrong. Not for ever, or a few of them
+/// could make us keep old keys.
+const CLOCK_DISPUTED: u64 = 7;
+/// How long until it is another day. Less than 24 hours, for someone who is there every evening.
+const ANOTHER_DAY: u64 = 20 * 60 * 60;
 
 /// How often to ask for messages we cannot read. Junk looks the same as a message we missed, and
 /// every member would ask for it.
@@ -258,13 +270,18 @@ fn read_more(saved: Option<Vec<u8>>) -> More {
     more.unwrap_or_default()
 }
 
-/// Whether a message is for `me`.
-fn for_me(db: &Connection, me: MemberId, message: &Shown) -> Result<i64, Error> {
+/// Whether a message is for `me`. `channel` is where it is shown.
+fn for_me(
+    db: &Connection,
+    me: MemberId,
+    message: &Shown,
+    channel: &ChannelId,
+) -> Result<i64, Error> {
     let (answers, mentions) = read_more(message.more.clone());
     if let Some(tag) = answers {
         let ours = "SELECT 1 FROM messages WHERE tag = ?1 AND author = ?2 AND channel = ?3";
         let mut ours = db.prepare_cached(ours)?;
-        if ours.exists(params![tag.0, me.0, message.channel.0])? {
+        if ours.exists(params![tag.0, me.0, channel.0])? {
             return Ok(ANSWERS_ME);
         }
     }
@@ -396,6 +413,12 @@ pub enum Event {
     /// This person changed the group in a way that only a newer version of the app understands. See
     /// `Engine::cannot_follow`.
     CannotFollow(MemberId),
+    /// We cannot connect to this person, because our apps connect in different ways. One of us needs
+    /// an update. Reported once.
+    CannotConnect(MemberId),
+    /// Nobody in the group has answered for so long that we may have been removed from it. Reported
+    /// once.
+    HeardNobody,
     /// Old messages or keys could not be deleted. Reported once, and it keeps trying.
     CleanupFailed,
     /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
@@ -592,6 +615,8 @@ pub struct Engine {
     old_copy: Option<u64>,
     #[doc(hidden)]
     pub clock_offset: u64,
+    /// Whether we have been on a relay for long enough that anyone who is there would have answered.
+    pub listening: bool,
     /// Posts and steps that used a key someone had already used. Tests check it stays empty.
     #[doc(hidden)]
     pub reused_keys: BTreeSet<[u8; 32]>,
@@ -613,6 +638,8 @@ pub struct Engine {
     visible: RefCell<Visible>,
     /// The version of the log whose channels we last noted.
     channels_noted: Option<HeaderId>,
+    /// The same for where messages are shown.
+    channels_sorted: Option<(usize, HeaderId)>,
     /// Tests set this so that undoing a failed change fails too.
     #[doc(hidden)]
     pub undo_fails: bool,
@@ -698,8 +725,22 @@ const GO_BACK_FOR: u64 = 30 * 24 * 60 * 60;
 const ASKED_AGAIN: &str = "asked_again";
 /// When we first noticed dates later than now.
 const CLOCK_BACK: &str = "clock_back";
-/// The latest time we have seen, unless the clock turned out to be ahead.
+/// The latest time we have seen that we trust. See `trusted`.
 const LATEST: &str = "latest";
+/// There while the clocks of others say that ours is wrong.
+const CLOCK_DENIED: &str = "clock_denied";
+/// On how many days we could have heard that our clock is wrong, since it was first far off.
+const CLOCK_WAIT: &str = "clock_wait";
+/// When we were last connected to another member.
+const HEARD: &str = "heard";
+/// On how many days since then we could have heard from someone, and when the last of them was.
+const QUIET: &str = "quiet";
+/// How many that has to be.
+const QUIET_DAYS: u64 = 3;
+/// How long without that until it is likely that we were removed and nobody could tell us.
+const NOBODY_FOR: u64 = 7 * 24 * 60 * 60;
+/// How often that is saved.
+const HEARD_AGAIN: u64 = 60 * 60;
 /// When the invite we last used was made.
 const INVITED: &str = "invited";
 /// What the version that last read what was kept for later could understand.
@@ -735,12 +776,14 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 13] = [
+const NOT_GROUP: [&str; 15] = [
     "identity",
     ENCRYPTED,
     OLD_COPY,
     LATEST,
     CLOCK_BACK,
+    CLOCK_DENIED,
+    CLOCK_WAIT,
     UNDERSTOOD,
     READ_TO,
     SETTINGS,
@@ -1063,15 +1106,12 @@ fn add_message(
     me: MemberId,
     author: MemberId,
     message: &Shown,
+    channel: &ChannelId,
     now: u64,
 ) -> Result<Option<Added>, Error> {
     let tag = message.tag(author);
     let Shown {
-        text,
-        channel,
-        partly,
-        more,
-        ..
+        text, partly, more, ..
     } = message;
     let known = db
         .prepare_cached("SELECT 1 FROM channels WHERE id = ?1")?
@@ -1102,9 +1142,13 @@ fn add_message(
             more,
             match author == me {
                 true => 0,
-                false => for_me(db, me, message)?,
+                false => for_me(db, me, message, channel)?,
             }
         ])?;
+    }
+    if *channel != message.channel {
+        db.prepare_cached("INSERT OR REPLACE INTO moved VALUES (?1, ?2)")?
+            .execute([&tag.0[..], &message.channel.0])?;
     }
     let read = meta_number(db, &read_mark(*channel))?.unwrap_or(0) as i64;
     for number in &added.moved {
@@ -1117,6 +1161,15 @@ fn add_message(
     Ok(Some(added))
 }
 
+/// Where messages in this channel are shown. That is the first one if there is no such channel, because
+/// it was only ever made on a version of the group that lost. See `sort_by_channel`.
+fn shown_in(db: &Connection, channel: ChannelId) -> Result<ChannelId, Error> {
+    let real = db
+        .prepare_cached("SELECT 1 FROM real_channels WHERE id = ?1")?
+        .exists([channel.0])?;
+    Ok(if real { channel } else { ChannelId::GENERAL })
+}
+
 /// Adds a message from someone to the chat. Returns it if it is new to us.
 fn show(
     db: &Connection,
@@ -1125,23 +1178,24 @@ fn show(
     message: Shown,
     now: u64,
 ) -> Result<Option<Message>, Error> {
+    let channel = shown_in(db, message.channel)?;
     if let Some(arrived) = take_out_old(db, author, &message)? {
-        add_message(db, me, author, &message, arrived)?;
+        add_message(db, me, author, &message, &channel, arrived)?;
         return Ok(None);
     }
-    let Some(added) = add_message(db, me, author, &message, now)? else {
+    let Some(added) = add_message(db, me, author, &message, &channel, now)? else {
         complete(db, me, author, &message)?;
         return Ok(None);
     };
     let for_me = match author == me {
         true => None,
-        false => ForMe::read(for_me(db, me, &message)?),
+        false => ForMe::read(for_me(db, me, &message, &channel)?),
     };
     let (answers, mentions) = read_more(message.more);
-    let answers = answers.map(|tag| answered(db, message.channel, tag));
+    let answers = answers.map(|tag| answered(db, channel, tag));
     Ok(Some(Message {
         number: added.number,
-        channel: message.channel,
+        channel,
         author,
         sent: i64::try_from(message.text.sent).unwrap_or(i64::MAX) as u64,
         arrived: now,
@@ -1170,7 +1224,7 @@ fn complete(db: &Connection, me: MemberId, author: MemberId, message: &Shown) ->
             message.more,
             match author == me {
                 true => 0,
-                false => for_me(db, me, message)?,
+                false => for_me(db, me, message, &shown_in(db, message.channel)?)?,
             }
         ],
     )?;
@@ -1338,6 +1392,73 @@ fn naming_copies(db: &Connection, content: &[u8]) -> Result<Vec<u8>, Error> {
     })
 }
 
+/// Shows what was written in channels that were lost in a split in the first one, or it would be hidden
+/// and then deleted. If one of them is made after all, its messages go back to it. So where each
+/// message is shown depends only on the log, and is the same for everyone. Returns whether any moved.
+fn sort_by_channel(db: &Connection, me: MemberId, log: &Log) -> Result<bool, Error> {
+    let list = |sql: &str| -> Result<BTreeSet<ChannelId>, Error> {
+        let mut find = db.prepare_cached(sql)?;
+        let found = find.query_map([], |r| r.get(0).map(ChannelId))?;
+        Ok(found.collect::<Result<_, _>>()?)
+    };
+    let real = log.real_channels();
+    let known = list("SELECT id FROM real_channels")?;
+    for channel in real.difference(&known) {
+        db.execute("INSERT INTO real_channels VALUES (?1)", [channel.0])?;
+    }
+    for channel in known.difference(real) {
+        db.execute("DELETE FROM real_channels WHERE id = ?1", [channel.0])?;
+    }
+    let mut any = false;
+    // Every channel that a message is in is listed here.
+    for channel in list("SELECT id FROM channels")?.difference(real) {
+        let here = "SELECT tag FROM messages WHERE channel = ?1";
+        let here: Vec<Tag> = db
+            .prepare_cached(here)?
+            .query_map([channel.0], |r| r.get(0).map(Tag))?
+            .collect::<Result<_, _>>()?;
+        for tag in &here {
+            let moved = "INSERT OR REPLACE INTO moved VALUES (?1, ?2)";
+            db.prepare_cached(moved)?
+                .execute([&tag.0[..], &channel.0])?;
+        }
+        any |= move_messages(db, me, &here, *channel, ChannelId::GENERAL)?;
+    }
+    for channel in list("SELECT DISTINCT channel FROM moved")?.intersection(real) {
+        let tags: Vec<Tag> = db
+            .prepare_cached("DELETE FROM moved WHERE channel = ?1 RETURNING tag")?
+            .query_map([channel.0], |r| r.get(0).map(Tag))?
+            .collect::<Result<_, _>>()?;
+        // As `add_message` does, since this may be before `note_channels`.
+        db.execute(
+            "INSERT OR IGNORE INTO channels VALUES (?1, '', NULL, NULL)",
+            [channel.0],
+        )?;
+        any |= move_messages(db, me, &tags, ChannelId::GENERAL, *channel)?;
+    }
+    Ok(any)
+}
+
+fn move_messages(
+    db: &Connection,
+    me: MemberId,
+    tags: &[Tag],
+    from: ChannelId,
+    to: ChannelId,
+) -> Result<bool, Error> {
+    // How far they have read differs between the two, so each says for itself whether it is new.
+    let read = meta_number(db, &read_mark(from))?.unwrap_or(0) as i64;
+    for tag in tags {
+        db.prepare_cached(
+            "UPDATE messages SET late = iif(seq > ?2, 1, 2)
+             WHERE tag = ?1 AND late = 0 AND author != ?3",
+        )?
+        .execute(params![tag.0, read, me.0])?;
+    }
+    order::move_all(db, tags, from, to)?;
+    Ok(!tags.is_empty())
+}
+
 /// Encrypts and stores one post of our own.
 fn write_post(
     db: &Connection,
@@ -1439,6 +1560,7 @@ impl Engine {
             corrected: (0, 0),
             old_copy,
             clock_offset: 0,
+            listening: false,
             reused_keys: BTreeSet::new(),
             said_cannot_send: false,
             out_of_step: false,
@@ -1448,6 +1570,7 @@ impl Engine {
             had: 0,
             visible: RefCell::default(),
             channels_noted: None,
+            channels_sorted: None,
             undo_fails: false,
             _held: held,
         };
@@ -1457,6 +1580,7 @@ impl Engine {
         let start = |engine: &mut Self| {
             engine.start_counting_new()?;
             engine.sort_out_old_posts()?;
+            engine.sort_by_channel()?;
             engine.read_later()?;
             engine.read_newer()?;
             engine.settle()
@@ -1575,7 +1699,7 @@ impl Engine {
         self.out_of_step = true;
         self.group = None;
         self.address_checked = None;
-        self.channels_noted = None;
+        (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();
         if self.undo_fails {
             return Err(rusqlite::Error::InvalidQuery.into());
@@ -1863,14 +1987,14 @@ impl Engine {
             for member in members.iter().filter(|m| **m != self.me.id()) {
                 tx.execute(
                     "INSERT OR IGNORE INTO not_heard VALUES (?1, ?2, ?3)",
-                    params![member.0, secret, self.now() as i64],
+                    params![member.0, secret, self.date()? as i64],
                 )?;
             }
-            let now = self.now();
+            let (now, date) = (self.now(), self.date()?);
             for member in self.left_out(log, &welcome) {
                 tx.execute(
                     "INSERT OR IGNORE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
-                    params![member.0, now as i64, (now + FIRST_KNOCK) as i64],
+                    params![member.0, date as i64, (now + FIRST_KNOCK) as i64],
                 )?;
             }
             tx.execute("DELETE FROM knows_address", [])?;
@@ -1945,7 +2069,7 @@ impl Engine {
             return Ok(None);
         }
         self.go_back_at = Some(now + random_in(GO_BACK_AGAIN)?);
-        let oldest = now.saturating_sub(GO_BACK_FOR) as i64;
+        let oldest = self.trusted()?.saturating_sub(GO_BACK_FOR) as i64;
         self.db
             .execute("DELETE FROM not_heard WHERE since < ?1", [oldest])?;
         let members: Vec<([u8; 32], [u8; 32])> = self
@@ -2157,14 +2281,14 @@ impl Engine {
             return Ok(None);
         }
         let now = self.now();
+        self.db.execute(
+            "DELETE FROM to_tell WHERE since < ?1 OR knocks >= ?2",
+            params![self.trusted()?.saturating_sub(TELL_FOR) as i64, MAX_KNOCKS],
+        )?;
         // A clock that was ahead would otherwise put it off for years.
         self.db.execute(
-            "DELETE FROM to_tell WHERE since < ?1 OR since > ?2 OR knocks >= ?3",
-            params![
-                now.saturating_sub(TELL_FOR) as i64,
-                (now + TELL_FOR) as i64,
-                MAX_KNOCKS
-            ],
+            "UPDATE to_tell SET next = ?1 WHERE next > ?2",
+            [now as i64, (now + KNOCK_AGAIN.end) as i64],
         )?;
         let find = "SELECT member, tries FROM to_tell WHERE next <= ?1 ORDER BY next LIMIT 1";
         let due: Option<([u8; 32], i64)> = self
@@ -2202,6 +2326,132 @@ impl Engine {
     /// anything dated by it would be deleted as soon as it is put right.
     fn date(&self) -> Result<u64, Error> {
         Ok(self.now().max(meta_number(&self.db, LATEST)?.unwrap_or(0)))
+    }
+
+    /// The time to delete things by. If the clock is far past the latest time we trust, this is that
+    /// time. Either the app was closed for long, or the clock is wrong, and then everything would be
+    /// deleted weeks too early. See `expire` and `compare_clocks` for when the clock is believed.
+    fn trusted(&self) -> Result<u64, Error> {
+        let now = self.now();
+        let latest = meta_number(&self.db, LATEST)?.unwrap_or(now);
+        Ok(match now > latest.saturating_add(CLOCK_SETTLES) {
+            true => latest,
+            false => now,
+        })
+    }
+
+    /// The date to work out by what still matters. Like `date`, unless that may be far too late.
+    fn trusted_date(&self) -> Result<u64, Error> {
+        Ok(self
+            .trusted()?
+            .max(meta_number(&self.db, LATEST)?.unwrap_or(0)))
+    }
+
+    /// Whether the clock has been far from the times we know for long enough to believe it. Only days on
+    /// which someone could have said that it is wrong count. `days` is how many, if nobody did.
+    fn has_settled(&self, days: u64) -> Result<bool, Error> {
+        let days = match meta(&self.db, CLOCK_DENIED)? {
+            Some(_) => CLOCK_DISPUTED,
+            None => days,
+        };
+        if self.listening {
+            self.count_day(CLOCK_WAIT, CLOCK_DISPUTED)?;
+        }
+        Ok(self.days(CLOCK_WAIT)?.1 >= days)
+    }
+
+    /// Counts today under this name, unless it was already or there are enough.
+    fn count_day(&self, name: &str, enough: u64) -> Result<(), Error> {
+        let now = self.now();
+        let (last, days) = self.days(name)?;
+        if days < enough && (days == 0 || now.abs_diff(last) >= ANOTHER_DAY) {
+            let days = [now.to_le_bytes(), (days + 1).to_le_bytes()];
+            set_meta(&self.db, name, &days.concat())?;
+        }
+        Ok(())
+    }
+
+    /// When a day was last counted under this name, and how many there are.
+    fn days(&self, name: &str) -> Result<(u64, u64), Error> {
+        let saved = meta(&self.db, name)?.unwrap_or_default();
+        let number = |at: usize| {
+            let bytes = saved.get(at..at + 8).and_then(|b| b.try_into().ok());
+            bytes.map_or(0, u64::from_le_bytes)
+        };
+        Ok((number(0), number(8)))
+    }
+
+    /// Believes the clock from now on.
+    fn trust(&self, now: u64) -> Result<(), Error> {
+        set_meta(&self.db, LATEST, &now.to_le_bytes())?;
+        self.forget_meta(&[CLOCK_WAIT, CLOCK_DENIED])
+    }
+
+    fn forget_meta(&self, names: &[&str]) -> Result<(), Error> {
+        for name in names {
+            self.db
+                .prepare_cached("DELETE FROM meta WHERE name = ?1")?
+                .execute([name])?;
+        }
+        Ok(())
+    }
+
+    /// Compares our clock with what those of the members we are connected to say now, one for each. A
+    /// few may be wrong or lie, so most of them have to agree. Call this every second or so, also if
+    /// nobody is there. Returns whether we believe ours from now on, so `expire` has something to do.
+    pub fn compare_clocks(&mut self, theirs: &[u64]) -> Result<bool, Error> {
+        let now = self.now();
+        let ahead = self.trusted()? < now;
+        if !ahead && meta(&self.db, CLOCK_BACK)?.is_none() {
+            return Ok(false);
+        }
+        if !theirs.is_empty() {
+            let agree = theirs.iter().filter(|t| t.abs_diff(now) <= CLOCK_SETTLES);
+            let agree = 2 * agree.count() > theirs.len();
+            if agree && ahead {
+                self.trust(now)?;
+                return Ok(true);
+            }
+            let denied = meta(&self.db, CLOCK_DENIED)?.is_some();
+            if agree && denied {
+                self.forget_meta(&[CLOCK_DENIED])?;
+            } else if !agree && !denied {
+                set_meta(&self.db, CLOCK_DENIED, &[])?;
+            }
+        }
+        self.has_settled(if ahead { CLOCK_DAYS } else { CLOCK_BACK_DAYS })
+    }
+
+    /// We are connected to another member.
+    pub fn heard_someone(&mut self) -> Result<(), Error> {
+        let now = self.trusted_date()?;
+        let last = meta_number(&self.db, HEARD)?;
+        self.forget_meta(&[QUIET])?;
+        if last.is_none_or(|last| now.abs_diff(last) >= HEARD_AGAIN) {
+            set_meta(&self.db, HEARD, &now.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// We have been on a relay for long enough to hear from someone, and did not. Days on which the app
+    /// was closed say nothing.
+    pub fn heard_nothing(&mut self) -> Result<(), Error> {
+        self.count_day(QUIET, QUIET_DAYS)
+    }
+
+    /// Whether we have not been connected to anyone for so long that we may have been removed, and
+    /// nobody could tell us.
+    pub fn heard_nobody(&self) -> Result<bool, Error> {
+        let others = self.roster().is_some_and(|r| r.members().len() > 1);
+        if !others || self.is_removed() || !self.was_let_in() {
+            return Ok(false);
+        }
+        let last = meta_number(&self.db, HEARD)?;
+        let long = match last {
+            Some(last) => self.trusted()? >= last.saturating_add(NOBODY_FOR),
+            None => false,
+        };
+        Ok(long && self.days(QUIET)?.1 >= QUIET_DAYS)
     }
 
     pub fn identity(&self) -> &Identity {
@@ -2466,7 +2716,12 @@ impl Engine {
             });
             added.collect()
         };
-        let lost = log.iter().filter(|(id, ..)| !path.contains(id));
+        // One whose other half we did not keep came after its author lost their authority. They may have
+        // made it up since then.
+        let late = self.steps_without_half().unwrap_or_default();
+        let lost = log
+            .iter()
+            .filter(|(id, ..)| !path.contains(id) && !late.contains(id));
         let lost: BTreeSet<_> = lost.flat_map(|(_, s, _)| added(&s.header)).collect();
         // The latest counts, since they may have been removed and invited back.
         let steps = log.winning_path().iter().filter_map(|id| log.get(*id));
@@ -2705,6 +2960,25 @@ impl Engine {
         Ok(())
     }
 
+    /// Before any message is read, so that each goes to the right channel at once.
+    fn sort_by_channel(&mut self) -> Result<(), Error> {
+        let Some(log) = &self.log else { return Ok(()) };
+        let version = (log.size(), log.tip());
+        if self.channels_sorted == Some(version) {
+            return Ok(());
+        }
+        let tx = Nested::begin(&self.db)?;
+        let moved = sort_by_channel(&tx, self.me.id(), log)?;
+        tx.commit()?;
+        self.channels_sorted = Some(version);
+        if moved {
+            // One that they went back to may be gone since.
+            self.channels_noted = None;
+            self.events.push(Event::MembersChanged);
+        }
+        Ok(())
+    }
+
     /// Whether `delete_when_due` may have something to do some day.
     pub fn has_something_to_delete(&self) -> bool {
         let deleted = "SELECT EXISTS (SELECT 1 FROM channels WHERE deleted IS NOT NULL)";
@@ -2754,7 +3028,11 @@ impl Engine {
             for seq in newer {
                 let find = "SELECT newer FROM posts WHERE seq = ?1";
                 let plain: Vec<u8> = tx.prepare_cached(find)?.query_row([seq], |r| r.get(0))?;
-                if label(&plain).is_some_and(|m| old.contains(&m.channel)) {
+                let Some(Shown { channel, .. }) = label(&plain) else {
+                    continue;
+                };
+                // It may be shown in the first one.
+                if old.contains(&channel) && shown_in(&tx, channel)? == channel {
                     tx.execute("UPDATE posts SET newer = NULL WHERE seq = ?1", [seq])?;
                 }
             }
@@ -2788,7 +3066,8 @@ impl Engine {
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
         self.check_may_encrypt()?;
-        let (now, date) = (self.now(), self.date()?);
+        let (now, date, trusted) = (self.now(), self.date()?, self.trusted()?);
+        let recent = self.trusted_date()?;
         // An admin can sign two steps, so that everyone follows the one that loses. Or one that
         // nobody can use. Neither may keep the owner from acting on them.
         let undoes = self
@@ -2834,9 +3113,9 @@ impl Engine {
         let added = changes.iter().any(|c| matches!(c, Change::Add(_)));
         epoch_ended(&tx, date)?;
         if brings_back(log, &signed.header) {
-            ask_whoever_is_back(&tx, date)?;
+            ask_whoever_is_back(&tx, recent)?;
         }
-        forget_old_keys(&tx, group, now)?;
+        forget_old_keys(&tx, group, trusted)?;
         save_position(&tx, id, group)?;
         if changes.iter().any(|c| matches!(c, Change::Remove(_))) {
             cancel_invites(&tx, now)?;
@@ -2845,7 +3124,7 @@ impl Engine {
             if let Change::Remove(who) = change {
                 tx.execute(
                     "INSERT OR REPLACE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
-                    params![who.0, now as i64, (now + FIRST_KNOCK) as i64],
+                    params![who.0, date as i64, (now + FIRST_KNOCK) as i64],
                 )?;
             }
         }
@@ -2965,7 +3244,8 @@ impl Engine {
         };
         let (me, arrived) = (self.me(), self.date()?);
         self.post(&pack(&content), |tx| {
-            add_message(tx, me, me, &message, arrived)?;
+            let channel = shown_in(tx, message.channel)?;
+            add_message(tx, me, me, &message, &channel, arrived)?;
             Ok(())
         })?;
         Ok(id)
@@ -3846,7 +4126,15 @@ impl Engine {
         std::mem::take(&mut self.compare_again) || steps
     }
 
-    /// Steps we hold in full.
+    fn steps_without_half(&self) -> Result<Vec<HeaderId>, Error> {
+        let mut find = self
+            .db
+            .prepare_cached("SELECT id FROM steps WHERE payload IS NULL AND seq != 1")?;
+        let ids = find.query_map([], |r| r.get(0).map(HeaderId))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// Steps we hold, as far as we have any use for them.
     pub fn step_ids(&self) -> Result<BTreeSet<HeaderId>, Error> {
         let ids: Vec<[u8; 32]> = self
             .db
@@ -3856,12 +4144,19 @@ impl Engine {
             )?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        Ok(ids.into_iter().map(HeaderId).collect())
+        let mut ids: BTreeSet<_> = ids.into_iter().map(HeaderId).collect();
+        if let Some(log) = &self.log {
+            let without = self.steps_without_half()?.into_iter();
+            ids.extend(without.filter(|id| !log.wants_half(*id)));
+        }
+        Ok(ids)
     }
 
-    /// The steps we hold, limited to those this peer may know about.
+    /// The steps not to send us: those we hold, and those we chose not to keep. Limited to those this
+    /// peer may know about.
     pub fn step_ids_for(&self, peer: MemberId) -> Result<BTreeSet<HeaderId>, Error> {
         let mut ids = self.step_ids()?;
+        ids.extend(self.log.iter().flat_map(Log::ignored));
         if !self.is_member(peer) {
             ids.retain(|id| self.may_see_step(peer, *id));
         }
@@ -4110,6 +4405,7 @@ impl Engine {
             }
         };
         let id = signed.header.id();
+        let mut payload = payload;
         let could_follow = self.cannot_follow().is_none();
         if let Some(p) = &payload {
             Payload::decode(p)?;
@@ -4119,6 +4415,9 @@ impl Engine {
         }
         if self.log.as_ref().is_some_and(|l| l.get(id).is_some()) {
             let Some(p) = &payload else { return Ok(false) };
+            if !self.log.as_ref().is_some_and(|l| l.wants_half(id)) {
+                return Ok(false);
+            }
             let filled = self.db.execute(
                 "UPDATE steps SET payload = ?2 WHERE id = ?1 AND payload IS NULL",
                 params![id.0, p],
@@ -4142,8 +4441,17 @@ impl Engine {
                     self.log = Some(Log::new(signed, &self.check)?);
                 }
             }
+            if !self.log.as_ref().is_some_and(|l| l.wants_half(id)) {
+                payload = None;
+            }
             save_step(&self.db, id, &bytes, payload.as_deref())?;
             self.events.push(Event::MembersChanged);
+            // Someone senior may have built on a step whose other half we had no use for.
+            let winning = self.log.as_ref().map(|l| l.winning_path());
+            let without = self.steps_without_half()?;
+            self.compare_again |= without
+                .iter()
+                .any(|id| winning.is_some_and(|w| w.contains(id)));
             // What we could not read may only count now.
             if could_follow {
                 self.events
@@ -4330,6 +4638,7 @@ impl Engine {
 
     /// Moves to the latest step we can reach, reads what we can, and asks for what we cannot.
     fn settle(&mut self) -> Result<(), Error> {
+        self.sort_by_channel()?;
         self.advance()?;
         self.note_channels()?;
         self.read_posts()?;
@@ -4391,12 +4700,12 @@ impl Engine {
             if !heard || self.cannot_follow().is_some() {
                 keep += KEEP_IF_UNSURE;
             }
-            return self.forget_channels(self.now().saturating_sub(keep));
+            return self.forget_channels(self.trusted()?.saturating_sub(keep));
         };
         if !heard || self.cannot_follow().is_some() {
             at = at.saturating_add(KEEP_IF_UNSURE);
         }
-        if self.now() < at || self.is_joining() {
+        if self.trusted()? < at || self.is_joining() {
             return Ok(());
         }
         self.delete_group()
@@ -4424,7 +4733,7 @@ impl Engine {
             Ok(tx.commit()?)
         })?;
         (self.log, self.group, self.position) = (None, None, None);
-        self.channels_noted = None;
+        (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();
         self.broken.clear();
         self.rejoins.clear();
@@ -4518,7 +4827,8 @@ impl Engine {
             let listed = |id| matches!(log.roster_at(id), Some(r) if r.members().contains(&me));
             let starts_over =
                 joins && self.position.is_none() && log.ancestors(next).skip(1).any(listed);
-            let (now, date) = (self.now(), self.date()?);
+            let (now, date, trusted) = (self.now(), self.date()?, self.trusted()?);
+            let recent = self.trusted_date()?;
 
             // Reads first anything sent before this step, while its keys are still current.
             self.read_posts()?;
@@ -4551,14 +4861,14 @@ impl Engine {
                 } else if roster.members().contains(&me) {
                     epoch_ended(&tx, date)?;
                     if back {
-                        ask_whoever_is_back(&tx, date)?;
+                        ask_whoever_is_back(&tx, recent)?;
                     }
                 }
                 if cancels {
                     cancel_invites(&tx, now)?;
                 }
                 let group = self.group.as_mut().ok_or(Error::Damaged)?;
-                forget_old_keys(&tx, group, now)?;
+                forget_old_keys(&tx, group, trusted)?;
                 save_position(&tx, next, group)?;
                 set_meta(
                     &tx,
@@ -5085,7 +5395,7 @@ impl Engine {
             return Ok(false);
         };
         let shared: BTreeSet<HeaderId> = log.ancestors(position).collect();
-        let oldest = self.date()?.saturating_sub(CARRY_SECONDS) as i64;
+        let oldest = self.trusted_date()?.saturating_sub(CARRY_SECONDS) as i64;
         let rows: Vec<(Vec<u8>, [u8; 32])> = self
             .db
             .prepare(
@@ -5369,15 +5679,28 @@ impl Engine {
     /// Deletes carried ciphertext and old keys after 7 days. Run at start and then hourly.
     pub fn expire(&mut self) -> Result<(), Error> {
         let now = self.now();
-        let limit = now.saturating_sub(CARRY_SECONDS) as i64;
         let was_ahead = self.clock_was_ahead(now)?;
         if was_ahead {
             self.start_the_week_now(now)?;
         }
-        if was_ahead || now > meta_number(&self.db, LATEST)?.unwrap_or(0) {
-            set_meta(&self.db, LATEST, &now.to_le_bytes())?;
+        let is_ahead = self.trusted()? < now;
+        if was_ahead || is_ahead && self.has_settled(CLOCK_DAYS)? {
+            self.trust(now)?;
+        } else if !is_ahead {
+            if now > meta_number(&self.db, LATEST)?.unwrap_or(0) {
+                set_meta(&self.db, LATEST, &now.to_le_bytes())?;
+            }
+            if meta(&self.db, CLOCK_BACK)?.is_none() {
+                self.forget_meta(&[CLOCK_WAIT, CLOCK_DENIED])?;
+            }
+        }
+        if meta(&self.db, HEARD)?.is_none() {
+            self.heard_someone()?;
         }
         self.note_removal()?;
+        // Until the clock is believed, nothing gets any older.
+        let now = self.trusted()?;
+        let limit = now.saturating_sub(CARRY_SECONDS) as i64;
         // We can no longer look for these, so ask for them instead.
         self.db.execute(
             "UPDATE posts SET state = ?1 WHERE state = ?2 AND received < ?3",
@@ -5428,25 +5751,37 @@ impl Engine {
             "SELECT EXISTS (SELECT 1 FROM posts WHERE received > ?1)
              OR EXISTS (SELECT 1 FROM epochs WHERE ended > ?1)
              OR EXISTS (SELECT 1 FROM channels WHERE deleted > ?1)
+             OR EXISTS (SELECT 1 FROM to_tell WHERE since > ?1)
+             OR EXISTS (SELECT 1 FROM not_heard WHERE since > ?1)
              OR EXISTS (SELECT 1 FROM invites WHERE expires > ?2)",
             [now as i64, (now + INVITE_SECONDS) as i64],
             |r| r.get(0),
         )?;
         let removed = meta_number(&self.db, REMOVED)?.unwrap_or(0);
-        let later = later || self.date()? > now || removed > now;
-        let noticed = meta_number(&self.db, CLOCK_BACK)?;
-        match noticed {
+        let heard = meta_number(&self.db, HEARD)?.unwrap_or(0);
+        let later = later || self.date()? > now || removed.max(heard) > now;
+        // It can go back from one wrong time to another.
+        let still_ahead = self.trusted()? < now;
+        let days = match still_ahead {
+            true => CLOCK_DAYS,
+            false => CLOCK_BACK_DAYS,
+        };
+        match meta(&self.db, CLOCK_BACK)? {
             Some(_) if !later => {
-                self.db
-                    .execute("DELETE FROM meta WHERE name = ?1", [CLOCK_BACK])?;
+                self.forget_meta(&[CLOCK_BACK, CLOCK_WAIT, CLOCK_DENIED])?;
                 Ok(false)
             }
-            Some(noticed) if noticed <= now => Ok(now - noticed >= CLOCK_SETTLES),
-            _ if later => {
-                set_meta(&self.db, CLOCK_BACK, &now.to_le_bytes())?;
-                Ok(false)
+            Some(_) => self.has_settled(days),
+            None if later => {
+                // What was counted while it was further ahead says nothing about this.
+                self.forget_meta(&[CLOCK_WAIT])?;
+                if !still_ahead {
+                    self.forget_meta(&[CLOCK_DENIED])?;
+                }
+                set_meta(&self.db, CLOCK_BACK, &[])?;
+                self.has_settled(days)
             }
-            _ => Ok(false),
+            None => Ok(false),
         }
     }
 
@@ -5466,6 +5801,10 @@ impl Engine {
         )?;
         self.db
             .execute("UPDATE channels SET deleted = ?1 WHERE deleted > ?1", [now])?;
+        for table in ["to_tell", "not_heard"] {
+            let sql = format!("UPDATE {table} SET since = ?1 WHERE since > ?1");
+            self.db.execute(&sql, [now])?;
+        }
         // Late messages are found by comparing these.
         self.db
             .execute("UPDATE messages SET arrived = ?1 WHERE arrived > ?1", [now])?;
@@ -5474,15 +5813,17 @@ impl Engine {
             [invites],
         )?;
         let now = now as u64;
-        if meta_number(&self.db, REMOVED)?.is_some_and(|at| at > now) {
-            set_meta(&self.db, REMOVED, &now.to_le_bytes())?;
+        for name in [REMOVED, HEARD] {
+            if meta_number(&self.db, name)?.is_some_and(|at| at > now) {
+                set_meta(&self.db, name, &now.to_le_bytes())?;
+            }
         }
         Ok(())
     }
 
     /// Asks once more for posts we still cannot read, a week after each request.
     fn ask_again(&mut self) -> Result<(), Error> {
-        let now = self.now();
+        let now = self.trusted()?;
         let last = meta_number(&self.db, ASKED_AGAIN)?.unwrap_or(0);
         // Asks if a whole number of weeks has passed since the last time we looked.
         self.db.execute(

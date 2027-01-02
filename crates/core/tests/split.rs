@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
+use tetherless_core::log::MAX_LOST_EACH;
 use tetherless_core::{
     Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MAX_CHANNELS,
     MemberId, Rank, Request, SignatureCheck, SignedHeader, Step,
@@ -124,6 +125,7 @@ impl World {
         let other = self.heard_backwards();
         assert_eq!(other.winning_path(), self.log.winning_path());
         assert_eq!(other.carry_over(), self.log.carry_over());
+        assert_eq!(other.real_channels(), self.log.real_channels());
     }
 }
 
@@ -149,12 +151,9 @@ fn removed_admin_cannot_undo_their_removal() {
     // and removes two members for good measure.
     let changes = vec![Change::Remove(id(3)), Change::Remove(id(5))];
     let fake = Header::child(base, id(1), changes.clone(), [200; 32]).id();
-    assert!(w.with_hash(1, base, changes, [200; 32]).is_err());
-    assert!(w.by(1, fake, vec![Change::Add(id(66))]).is_err());
-    assert!(
-        w.heard_backwards().get(fake).is_some(),
-        "some devices have it"
-    );
+    // It is kept, and changes nothing.
+    w.with_hash(1, base, changes, [200; 32]).unwrap();
+    w.by(1, fake, vec![Change::Add(id(66))]).unwrap();
     w.assert_order_does_not_matter();
     assert_eq!(w.log.tip(), gone);
     assert!(w.log.roster().members().contains(&id(2)));
@@ -173,9 +172,10 @@ fn removed_admin_cannot_replace_their_own_earlier_commit() {
         .unwrap();
     let gone = w.by(OWNER, work, vec![Change::Remove(id(1))]).unwrap();
     for n in 0..=254 {
-        assert!(w.with_hash(1, base, vec![], [n; 32]).is_err());
+        let kept = w.with_hash(1, base, vec![], [n; 32]).is_ok();
+        assert_eq!(kept, usize::from(n) < MAX_LOST_EACH);
+        assert_eq!(w.log.tip(), gone);
     }
-    assert_eq!(w.log.tip(), gone);
     w.assert_order_does_not_matter();
 }
 
@@ -394,6 +394,9 @@ fn ignored_work_is_asked_for_when_its_author_is_an_admin_again() {
         .by(OWNER, base, vec![Change::SetAdmins(vec![id(1)])])
         .unwrap();
     assert!(!w.log.take_ask_again(), "nothing was ignored");
+    for _ in 0..MAX_LOST_EACH {
+        w.by(2, base, vec![]).unwrap();
+    }
     assert_eq!(w.by(2, base, vec![]), Err(InsertError::Ignored));
     let next = w.by(OWNER, demoted, vec![Change::Add(id(10))]).unwrap();
     assert!(!w.log.take_ask_again(), "it still does not count");
@@ -459,9 +462,10 @@ fn removed_admin_cannot_fill_the_log() {
     for n in 0..3000u32 {
         let mut hash = [9; 32];
         hash[..4].copy_from_slice(&n.to_be_bytes());
-        assert!(w.with_hash(1, base, vec![], hash).is_err());
+        let kept = w.with_hash(1, base, vec![], hash).is_ok();
+        assert_eq!(kept, (n as usize) < MAX_LOST_EACH);
     }
-    assert_eq!(w.log.iter().count(), 3);
+    assert_eq!(w.log.iter().count(), 3 + MAX_LOST_EACH);
     w.by(OWNER, gone, vec![Change::Remove(id(2))]).unwrap();
 }
 
@@ -503,6 +507,10 @@ fn ignored_work_is_accepted_once_someone_senior_builds_on_it() {
     let mut other = Log::new(w.all[0].clone(), &Fake).unwrap();
     other.insert(w.all[1].clone(), &Fake).unwrap();
     other.insert(removal, &Fake).unwrap();
+    for n in 0..MAX_LOST_EACH as u8 {
+        let old = sign(2, Header::child(base, id(2), vec![], [100 + n; 32]));
+        other.insert(old, &Fake).unwrap();
+    }
     assert!(
         other.insert(w.all[2].clone(), &Fake).is_err(),
         "Bob was removed"
@@ -525,7 +533,7 @@ fn ignored_work_does_not_change_what_is_redone() {
     // A split: admin 1 invites them again while the owner does something else.
     w.by(1, removed, vec![Change::Add(id(10))]).unwrap();
     w.by(OWNER, removed, vec![Change::Add(id(11))]).unwrap();
-    assert!(w.by(2, base, vec![]).is_err());
+    w.by(2, base, vec![]).unwrap();
     assert_eq!(w.log.carry_over().add, [id(10)].into());
     w.assert_order_does_not_matter();
 }
@@ -703,6 +711,7 @@ proptest! {
         prop_assert_eq!(other.winning_path(), w.log.winning_path());
         prop_assert_eq!(other.roster(), w.log.roster());
         prop_assert_eq!(other.carry_over(), w.log.carry_over());
+        prop_assert_eq!(other.real_channels(), w.log.real_channels());
 
         let roster = w.log.roster();
         prop_assert!(roster.members().contains(&roster.owner()));
@@ -1230,10 +1239,124 @@ fn a_channel_that_the_owner_deleted_or_kept_stays_so() {
 fn changes_to_channels_by_a_demoted_admin_are_not_kept() {
     let (mut w, base) = World::new();
     w.by(1, base, vec![set(1, "theirs")]).unwrap();
-    w.by(OWNER, base, vec![Change::SetAdmins(vec![id(2)])])
+    assert!(w.log.real_channels().contains(&channel(1)));
+    let demoted = w
+        .by(OWNER, base, vec![Change::SetAdmins(vec![id(2)])])
         .unwrap();
     assert_eq!(w.log.carry_over().channels, []);
+    assert_eq!(*w.log.real_channels(), [ChannelId::GENERAL].into());
     w.assert_order_does_not_matter();
+    // An admin again, so it is made again.
+    let back = vec![Change::SetAdmins(vec![id(1), id(2)])];
+    let back = w.by(OWNER, demoted, back).unwrap();
+    assert_eq!(w.log.carry_over().channels, [set(1, "theirs")]);
+    assert!(w.log.real_channels().contains(&channel(1)));
+    w.by(OWNER, back, vec![set(1, "theirs")]).unwrap();
+    assert!(w.log.real_channels().contains(&channel(1)));
+}
+
+/// What was written in one that is not real is shown elsewhere. Not if it was deleted on purpose.
+#[test]
+fn a_channel_is_real_if_it_was_ever_there_for_everyone() {
+    let (mut w, base) = World::new();
+    let base = w.by(OWNER, base, vec![set(1, "a")]).unwrap();
+    let theirs = vec![set(0, "lobby"), set(1, "b"), set(2, "c"), set(3, "d")];
+    let theirs = w.by(1, base, theirs).unwrap();
+    w.by(2, theirs, vec![Change::DeleteChannel(channel(3))])
+        .unwrap();
+    let demoted = vec![Change::SetAdmins(vec![id(2)])];
+    let demoted = w.by(OWNER, base, demoted).unwrap();
+    let real = [0, 1, 3].map(channel).into();
+    assert_eq!(*w.log.real_channels(), real);
+    w.assert_order_does_not_matter();
+    w.by(OWNER, demoted, vec![Change::DeleteChannel(channel(1))])
+        .unwrap();
+    assert_eq!(*w.log.real_channels(), real);
+}
+
+/// Two admins make, delete and bring back a channel just as the owner demotes both. Whoever hears of that
+/// first gets what they did only afterwards, and must come to the same answer.
+#[test]
+fn what_demoted_admins_last_did_with_a_channel_counts_for_everyone() {
+    let gone = || vec![Change::DeleteChannel(channel(1))];
+    let there = || vec![set(1, "a")];
+    for (last, real) in [
+        (vec![], false),
+        (vec![gone()], true),
+        (vec![gone(), vec![], there()], false),
+        (vec![gone(), there(), vec![], gone(), vec![]], true),
+    ] {
+        let (mut w, base) = World::new();
+        let demoted = sign(
+            OWNER,
+            Header::child(base, id(OWNER), vec![Change::SetAdmins(vec![])], [99; 32]),
+        );
+        let mut first = Log::new(w.all[0].clone(), &Fake).unwrap();
+        first.insert(w.all[1].clone(), &Fake).unwrap();
+        first.insert(demoted.clone(), &Fake).unwrap();
+        let mut at = w.by(1, base, there()).unwrap();
+        for (n, changes) in last.into_iter().enumerate() {
+            at = w.by(1 + n as u8 % 2, at, changes).unwrap();
+        }
+        // At the same moment, so this says nothing about what the other did.
+        w.by(2, base, vec![set(2, "b")]).unwrap();
+        for step in &w.all {
+            first.insert(step.clone(), &Fake).unwrap();
+        }
+        w.log.insert(demoted, &Fake).unwrap();
+        for log in [&w.log, &first] {
+            assert_eq!(log.real_channels().contains(&channel(1)), real);
+            assert!(!log.real_channels().contains(&channel(2)));
+            assert_eq!(log.carry_over(), &Default::default());
+        }
+    }
+}
+
+/// An altered app gives each person other steps, with more than anyone keeps in all. One of them has the
+/// one that deletes a channel, the other does not.
+#[test]
+fn a_demoted_admin_cannot_make_others_disagree_about_a_channel() {
+    for before in [false, true] {
+        let (mut w, base) = World::new();
+        let made = w.by(1, base, vec![set(1, "a")]).unwrap();
+        let demoted = sign(
+            OWNER,
+            Header::child(base, id(OWNER), vec![Change::SetAdmins(vec![])], [99; 32]),
+        );
+        let mut logs = [0, 1].map(|_| {
+            let mut log = Log::new(w.all[0].clone(), &Fake).unwrap();
+            for step in &w.all[1..] {
+                log.insert(step.clone(), &Fake).unwrap();
+            }
+            log
+        });
+        let delete = vec![Change::DeleteChannel(channel(1))];
+        let delete = sign(2, Header::child(made, id(2), delete, [98; 32]));
+        if before {
+            logs[0].insert(delete.clone(), &Fake).unwrap();
+        }
+        for (i, log) in logs.iter_mut().enumerate() {
+            log.insert(demoted.clone(), &Fake).unwrap();
+            if i == 0 && !before {
+                log.insert(delete.clone(), &Fake).unwrap();
+            }
+            assert_eq!(log.real_channels().contains(&channel(1)), i == 0);
+        }
+        // A step of their own on top of each. What was built on theirs counts no more than that.
+        let theirs = |i: u8, n: u8| {
+            sign(
+                2,
+                Header::child(made, id(2), vec![], [n, i].repeat(16).try_into().unwrap()),
+            )
+        };
+        for (i, log) in logs.iter_mut().enumerate() {
+            for n in 0..40 {
+                let _ = log.insert(theirs(i as u8, n), &Fake);
+            }
+            assert!(log.ignored().count() >= 8);
+            assert!(!log.real_channels().contains(&channel(1)), "{before} {i}");
+        }
+    }
 }
 
 /// Two admins each filled the group with channels. There is only room for some of the lost ones, and
@@ -1250,6 +1373,7 @@ fn lost_channels_are_kept_only_while_there_is_room() {
     let won = w.by(1, base, make(1, 45)).unwrap();
     let again = w.log.carry_over().channels.clone();
     assert_eq!(again.len(), MAX_CHANNELS - 46);
+    assert_eq!(w.log.real_channels().len(), MAX_CHANNELS);
     w.by(1, won, again).unwrap();
     assert_eq!(w.log.roster().channels().len(), MAX_CHANNELS);
     assert_eq!(w.log.carry_over().channels, []);

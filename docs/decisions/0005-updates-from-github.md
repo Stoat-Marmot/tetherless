@@ -37,4 +37,4 @@ The signing key needs a safe offline backup. If it is lost, everyone must reinst
 
 Before friends use the desktop app (M2a), apps must tell each other their version, leave room for the signed notice, and give an old version a clear answer.
 
-Since 2026-12-31, apps tell each other their version when they connect, and there is room to say more there, such as the notice. Someone who cannot join because one of the apps is too old is told so. Still missing: when the way apps connect changes, an old and a new app simply do not connect, and neither says why.
+Since 2026-12-31, apps tell each other their version when they connect, and there is room to say more there, such as the notice. Someone who cannot join because one of the apps is too old is told so. Since 2027-01-01, when the way apps connect changes, an app that calls a friend's and is refused for that says that one of the two needs an update. Apps from before that still say nothing.

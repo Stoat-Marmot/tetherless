@@ -465,6 +465,140 @@ pub fn take_out(db: &Connection, tag: Tag) -> rusqlite::Result<Option<u64>> {
     Ok(Some(arrived as u64))
 }
 
+/// Moves these messages from one channel to another, where only the messages there count for their
+/// places. Both channels are then as if each message had always been where it is now.
+///
+/// All at once, since an altered app can name messages so that moving each by itself would move all the
+/// others too.
+pub fn move_all(
+    db: &Connection,
+    tags: &[Tag],
+    from: ChannelId,
+    to: ChannelId,
+) -> rusqlite::Result<()> {
+    let moving: BTreeSet<Tag> = tags.iter().copied().collect();
+    let mut named = BTreeSet::new();
+    let mut left = BTreeSet::new();
+    for tag in &moving {
+        named.extend(names(db, from, *tag)?.difference(&moving));
+        let below = followers(db, from, *tag)?.into_iter().map(|p| p.tag);
+        left.extend(below.filter(|tag| !moving.contains(tag)));
+    }
+    for tag in &moving {
+        db.prepare_cached("UPDATE follows SET channel = ?2 WHERE tag = ?1")?
+            .execute(params![tag.0, to.0])?;
+        db.prepare_cached("UPDATE messages SET channel = ?2, wrong = 0 WHERE tag = ?1")?
+            .execute(params![tag.0, to.0])?;
+    }
+
+    // What showed that these dates are wrong may be gone. The same goes for what they showed in turn.
+    let mut doubted = BTreeSet::new();
+    let mut check: Vec<Tag> = named.iter().copied().collect();
+    while let Some(tag) = check.pop() {
+        let clear = "UPDATE messages SET wrong = 0 WHERE tag = ?1 AND wrong = 1";
+        if db.prepare_cached(clear)?.execute([tag.0])? > 0 {
+            doubted.insert(tag);
+            check.extend(names(db, from, tag)?);
+        }
+    }
+    for tag in &doubted {
+        for follower in followers(db, from, *tag)? {
+            correct_dates(db, from, follower.tag, dates_of(db, follower.tag)?)?;
+        }
+    }
+    left.extend(doubted);
+    place_all(db, from, left)?;
+    note_newest(db, from, &named)?;
+
+    let mut affected = moving.clone();
+    for tag in &moving {
+        for named in correct_dates(db, to, *tag, dates_of(db, *tag)?)? {
+            affected.insert(named.tag);
+        }
+        for follower in followers(db, to, *tag)? {
+            for named in correct_dates(db, to, follower.tag, dates_of(db, follower.tag)?)? {
+                affected.insert(named.tag);
+            }
+        }
+    }
+    place_all(db, to, affected)?;
+    let mut ends = moving.clone();
+    for tag in &moving {
+        ends.extend(names(db, to, *tag)?);
+    }
+    note_newest(db, to, &ends)
+}
+
+/// The messages in this channel that this one names.
+fn names(db: &Connection, channel: ChannelId, tag: Tag) -> rusqlite::Result<BTreeSet<Tag>> {
+    db.prepare_cached(
+        "SELECT before FROM follows
+         CROSS JOIN messages ON messages.tag = before AND messages.channel = follows.channel
+         WHERE follows.tag = ?1 AND follows.channel = ?2",
+    )?
+    .query_map(params![tag.0, channel.0], |r| r.get(0).map(Tag))?
+    .collect()
+}
+
+fn dates_of(db: &Connection, tag: Tag) -> rusqlite::Result<Dates> {
+    db.prepare_cached("SELECT sent, seen, wrong FROM messages WHERE tag = ?1")?
+        .query_row([tag.0], Dates::read)
+}
+
+/// Notes again whether nothing in this channel names these.
+fn note_newest(db: &Connection, channel: ChannelId, tags: &BTreeSet<Tag>) -> rusqlite::Result<()> {
+    for tag in tags {
+        db.prepare_cached(
+            "UPDATE messages SET newest =
+                 NOT EXISTS (SELECT 1 FROM follows WHERE before = ?1 AND channel = ?2)
+             WHERE tag = ?1 AND channel = ?2",
+        )?
+        .execute(params![tag.0, channel.0])?;
+    }
+    Ok(())
+}
+
+/// Works out the places of these again, and of everything below them, each once. Unlike for
+/// `place_again`, the places so far do not have to be in order.
+fn place_all(
+    db: &Connection,
+    channel: ChannelId,
+    from: impl IntoIterator<Item = Tag>,
+) -> rusqlite::Result<()> {
+    let mut found: BTreeSet<Tag> = from.into_iter().collect();
+    let mut look: Vec<Tag> = found.iter().copied().collect();
+    while let Some(tag) = look.pop() {
+        for below in followers(db, channel, tag)? {
+            if found.insert(below.tag) {
+                look.push(below.tag);
+            }
+        }
+    }
+    // How many of the messages that each one names have no place yet.
+    let mut waits = BTreeMap::new();
+    for tag in &found {
+        let count = names(db, channel, *tag)?.intersection(&found).count();
+        waits.insert(*tag, count);
+    }
+    let mut ready: Vec<Tag> = found.into_iter().filter(|tag| waits[tag] == 0).collect();
+    while let Some(tag) = ready.pop() {
+        let place = work_out(db, channel, tag, dates_of(db, tag)?)?;
+        db.prepare_cached(
+            "UPDATE messages SET at = ?2, turn = ?3 WHERE tag = ?1 AND (at, turn) != (?2, ?3)",
+        )?
+        .execute(params![tag.0, place.at, place.turn])?;
+        for below in followers(db, channel, tag)? {
+            if let Some(count) = waits.get_mut(&below.tag) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(below.tag);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Part of the chat: where it starts and how long it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -616,6 +750,81 @@ mod tests {
     }
 
     /// Only the tables, in memory, since the random test makes hundreds.
+    /// Everything that a channel's order is made of.
+    type Shape = Vec<([u8; 32], [u8; 16], i64, i64, bool, bool)>;
+
+    fn shape(db: &Connection) -> Shape {
+        let all = "SELECT tag, channel, at, turn, wrong, newest FROM messages ORDER BY tag";
+        let mut all = db.prepare(all).unwrap();
+        let rows = all.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        });
+        rows.unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    proptest! {
+        /// Whoever gets the messages of a lost channel later puts them in the first one at once.
+        #[test]
+        fn moving_messages_is_as_if_they_had_always_been_there(
+            made in prop::collection::vec(
+                (0..40u64, prop::option::of(0..40u64), any::<bool>(),
+                 prop::collection::vec(any::<prop::sample::Index>(), 0..4)),
+                1..14,
+            ),
+        ) {
+            let mut all: Vec<(Text, bool)> = Vec::new();
+            for (n, (sent, seen, lost, after)) in made.into_iter().enumerate() {
+                let mut tags = BTreeSet::new();
+                if n > 0 {
+                    tags.extend(after.iter().map(|i| all[i.index(n)].0.tag(ANN)));
+                }
+                let m = Text {
+                    seen: seen.map(|d| d * DAY),
+                    ..write(n as u32, sent * DAY, tags.into_iter().collect())
+                };
+                all.push((m, lost));
+            }
+            let (apart, together) = (new(), new());
+            for (m, lost) in &all {
+                let channel = if *lost { OTHER } else { ChannelId::GENERAL };
+                super::add(&apart, channel, ANN, m, m.tag(ANN), 1).unwrap();
+                add(&together, ANN, m, 1).unwrap();
+            }
+            let before = shape(&apart);
+            let lost: Vec<Tag> = all.iter().filter(|m| m.1).map(|m| m.0.tag(ANN)).collect();
+            move_all(&apart, &lost, OTHER, ChannelId::GENERAL).unwrap();
+            prop_assert_eq!(shape(&apart), shape(&together));
+            move_all(&together, &lost, ChannelId::GENERAL, OTHER).unwrap();
+            prop_assert_eq!(shape(&together), before);
+        }
+    }
+
+    /// Each names the one before, but is from an earlier time. So each move would shift all that are left.
+    #[test]
+    fn moving_many_reads_each_only_a_few_times() {
+        let took = [1000, 4000].map(|count| {
+            let db = new();
+            let mut tags: Vec<Tag> = Vec::new();
+            for n in 0..count {
+                let after = tags.last().copied().into_iter().collect();
+                let m = write(n, 7 * DAY - u64::from(n), after);
+                tags.push(m.tag(ANN));
+                super::add(&db, OTHER, ANN, &m, m.tag(ANN), 1).unwrap();
+            }
+            let start = std::time::Instant::now();
+            move_all(&db, &tags, OTHER, ChannelId::GENERAL).unwrap();
+            start.elapsed()
+        });
+        assert!(took[1] < 10 * took[0], "{took:?}");
+    }
+
     fn new() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../../store/src/schema.sql"))

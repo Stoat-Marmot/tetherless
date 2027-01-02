@@ -99,7 +99,7 @@ export function Start({ home, failed, again, done }: {
             <h1>You were removed from the group</h1>
             <p className="soft">
               Its messages are hidden, and will be deleted from this PC
-              {home.deletes_at !== null && ` between ${day(home.deletes_at)} and ${day(home.deletes_at + 7 * 86400)}`}. If you
+              {home.deletes_at !== null && ` between ${day(home.deletes_at)} and ${day(home.deletes_at + 7 * 86400)}, or later if you seldom open the app`}. If you
               are let back in before then, you get them back.
             </p>
           </>

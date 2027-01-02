@@ -13,6 +13,7 @@ import {
   onHidden,
   onKeeping,
   onShown,
+  onUnswitched,
   readUpTo,
   sawCancelled,
   send,
@@ -260,6 +261,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setWanted(undefined);
       setKeeping(true);
     }).catch(() => undefined);
+    return () => void stop.then((end) => end?.());
+  }, []);
+
+  useEffect(() => {
+    const say = (why: string) => setNotes((notes) => [...notes.filter((note) => note !== why), why].slice(-3));
+    const stop = onUnswitched(say).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
 

@@ -208,3 +208,17 @@ CREATE TABLE IF NOT EXISTS channels (
     -- Who first wrote in it, if we have never heard that there is such a channel.
     unknown BLOB
 ) STRICT;
+
+-- Channels that are there, or were and were deleted. What was written in any other is shown in the first
+-- one. See `Log::real_channels`.
+CREATE TABLE IF NOT EXISTS real_channels (
+    id BLOB PRIMARY KEY
+) STRICT;
+
+-- The messages that are shown in the first one for that, by their tag, and where they say they are.
+CREATE TABLE IF NOT EXISTS moved (
+    tag     BLOB PRIMARY KEY,
+    channel BLOB NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS moved_by_channel ON moved (channel);

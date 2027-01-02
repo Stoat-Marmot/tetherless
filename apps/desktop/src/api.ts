@@ -220,6 +220,9 @@ export const onHidden = (work: () => void) => listen("hidden", work);
 /** The window is back. If they clicked a notification, it says about which channel. */
 export const onShown = (work: (channel: string | null) => void) =>
   listen<string | null>("shown", ({ payload }) => work(payload));
+/** They used the menu by the clock to turn notifications on or off, and it did not work. */
+export const onUnswitched = (work: (why: string) => void) =>
+  listen<string>("unswitched", ({ payload }) => work(payload));
 /** They clicked the X for the first time, and the app will keep running. */
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");

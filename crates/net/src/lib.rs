@@ -7,7 +7,10 @@ use std::{sync::Arc, time::Duration};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
+    endpoint::{
+        ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, SendStream,
+        TransportErrorCode, presets,
+    },
 };
 use rustls::{
     NamedGroup,
@@ -15,7 +18,10 @@ use rustls::{
 };
 use tokio::time::timeout;
 
+/// Apps with a different one cannot connect, and say so. See `Error::OtherVersion`.
 const ALPN: &[u8] = b"tetherless/3";
+/// What an app answers if it has none of the protocols we offer, as TLS numbers it.
+const NO_SUCH_PROTOCOL: u8 = 120;
 const CHANNEL_LABEL: &[u8] = b"tetherless/identity/0";
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 
@@ -29,6 +35,9 @@ pub enum Error {
     UntrustedRelay,
     #[error("the connection failed or closed")]
     Closed,
+    /// Nobody has proved who they are at this point, so a relay could make this up.
+    #[error("the other app connects in a different way, so one of the two needs an update")]
+    OtherVersion,
     #[error("the connection was not post-quantum")]
     NotPostQuantum,
     #[error("the peer sent too much at once")]
@@ -56,19 +65,50 @@ pub fn endpoint_id(secret: &[u8; 32]) -> [u8; 32] {
     *SecretKey::from_bytes(secret).public().as_bytes()
 }
 
+/// Why we could not connect.
+fn why(error: &ConnectError) -> Error {
+    let source = match error {
+        ConnectError::Connection { source, .. } => source,
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return Error::Closed,
+    };
+    match source {
+        ConnectionError::ConnectionClosed(close)
+            if close.error_code == TransportErrorCode::crypto(NO_SUCH_PROTOCOL) =>
+        {
+            Error::OtherVersion
+        }
+        _ => Error::Closed,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Net {
     endpoint: Endpoint,
     trusted: RelayMap,
+    protocol: Vec<u8>,
 }
 
 impl Net {
     /// Starts the relay-only endpoint. It works without a relay, and connects when one answers.
     pub async fn start(secret: [u8; 32], relays: Relays) -> Result<Self, Error> {
+        Self::start_as(secret, relays, ALPN).await
+    }
+
+    /// For tests: like an app that connects in another way.
+    #[cfg(feature = "test-relay")]
+    pub async fn start_other_version(secret: [u8; 32], relays: Relays) -> Result<Self, Error> {
+        Self::start_as(secret, relays, b"tetherless/other").await
+    }
+
+    async fn start_as(secret: [u8; 32], relays: Relays, protocol: &[u8]) -> Result<Self, Error> {
         let builder = Endpoint::builder(presets::Empty)
             .crypto_provider(post_quantum_only())
             .secret_key(SecretKey::from_bytes(&secret))
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![protocol.to_vec()])
             .clear_ip_transports();
         let trusted = match &relays {
             Relays::Public => RelayMode::Default.relay_map(),
@@ -86,7 +126,11 @@ impl Net {
         if !endpoint.bound_sockets().is_empty() {
             return Err(Error::Bind);
         }
-        Ok(Self { endpoint, trusted })
+        Ok(Self {
+            endpoint,
+            trusted,
+            protocol: protocol.to_vec(),
+        })
     }
 
     pub fn id(&self) -> [u8; 32] {
@@ -132,9 +176,9 @@ impl Net {
         let work = async {
             let conn = self
                 .endpoint
-                .connect(addr, ALPN)
+                .connect(addr, &self.protocol)
                 .await
-                .map_err(|_| Error::Closed)?;
+                .map_err(|e| why(&e))?;
             let (send, recv) = conn.open_bi().await.map_err(|_| Error::Closed)?;
             Link::new(conn, send, recv, true)
         };

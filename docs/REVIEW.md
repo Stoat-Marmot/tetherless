@@ -363,3 +363,35 @@ Fix it, add a test, and add a line here.
 | After a refused answer in a pop-up, what someone typed went nowhere | Try it with only the keyboard |
 | A rude name could not be hidden once its owner had left | What happens to what they leave behind |
 | After a wrong clock and an old copy of the profile, an earlier name replaced the latest | Has the wrong time |
+| A clock that jumped far ahead deleted undelivered messages, old keys, deleted channels and a removed person's chat at once | Has the wrong time |
+| A clock that jumped far ahead also stopped the app from telling someone that they were removed | Has the wrong time |
+| Two apps that connect in different ways each looked offline to the other, and nobody was told why | Is from a newer version |
+| Someone who was removed and not reached within 14 days never heard why nobody answered | Arrives late |
+| What was written in a channel was hidden and then deleted if the admin who made it was demoted at that moment | Two things at once |
+| The first fix for that looked at the demoted admin's steps, but whoever hears of the demotion first never keeps those | Arrives late |
+| Turning notifications on or off by the clock said nothing if it could not be saved | Fails quietly |
+| A wrong clock that jumped once more was believed at once, since the wait was measured with that same clock | Has the wrong time |
+| A wrong clock was believed right at the start, before anyone could connect and disagree | Has the wrong time |
+| After a holiday, the app said that someone may have been removed, though it had not been open to hear anyone | Is old |
+| Messages of a channel that was deleted on purpose came up in the first one once whoever deleted it was demoted | Two things at once |
+| A reply in a lost channel did not count as one, and what was read there was new again after it moved | Two things at once |
+| What a newer app wrote in a lost channel could not be read after the update | Is from a newer version |
+| Moving a crafted channel shifted every message left in it for each one that moved | Is hostile |
+| Moving messages to another channel and back left dates marked as wrong | Runs twice |
+| Someone removed while the clock was far behind was never told | Has the wrong time |
+| The terminal blamed the group when an inviter's app could not be connected to | Fails quietly |
+| The fix for clocks that jump again never believed the clock of someone who opens the app briefly or seldom, so nothing of theirs was ever deleted | Is old |
+| A clock that was put right was never believed by someone who opens the app seldom, even if all friends agreed | Has the wrong time |
+| After a clock that was far behind, two days alone were enough to say that someone may have been removed | Has the wrong time |
+| A friend's app with another version answered, and still counted as nobody | Is from a newer version |
+| The first start after an update looked for the answered message in the wrong channel | Is from an older version |
+| Messages of a deleted channel showed up for whoever heard of the demotion before the deletion | Two things at once |
+| Messages of a channel that was brought back stayed hidden, and were deleted, for whoever never heard that it was back | Two things at once |
+| A demoted admin could send the two halves of an old step apart, to get round the limit on its size (found while fixing the two above) | Is hostile |
+| The passphrase test failed now and then, since one person wrote before they had the other's message from the same second | Two things at once |
+| A demoted admin could make everyone send each other 16 MB of old steps each time they connected | Is hostile |
+| A demoted admin could send each person other old steps, so that they disagreed about a lost channel | Is hostile |
+| Messages that were hidden late were only deleted after a restart or the next change to the group | Arrives late |
+| A demoted admin could make "Invited by" disappear for others | Is hostile |
+| A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
+| A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
