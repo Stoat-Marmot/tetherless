@@ -338,6 +338,8 @@ struct World {
     /// Channels that nobody has deleted since, and who made each.
     made: BTreeMap<ChannelId, usize>,
     kept: Vec<Kept>,
+    /// How often a copy that was replaced was used all the same.
+    went_on: usize,
     clock: u64,
     /// Counts actions.
     when: usize,
@@ -397,6 +399,7 @@ impl World {
             more: BTreeMap::new(),
             made: BTreeMap::new(),
             kept: Vec::new(),
+            went_on: 0,
             clock: 0,
             when: 0,
             counted: BTreeMap::new(),
@@ -1514,6 +1517,7 @@ impl World {
             return false;
         };
         REPLACED.fetch_add(1, Relaxed);
+        self.went_on += 1;
         self.people[p].stale = true;
         self.people[p].replaced = false;
         match self.at(p).use_this_copy() {
@@ -1848,7 +1852,8 @@ fn the_rules_hold_whatever_happens() {
         world.settle();
         assert!(world.see(2).is_current());
     }
-    assert_eq!(REPLACED.load(Relaxed), 1);
+    // Other tests add to `REPLACED` at the same time.
+    assert_eq!(world.went_on, 1);
     // Nor to remove someone while there is an invite.
     world.act(Action::KeepInvite(1));
     world.act(Action::Remove(0, 2));

@@ -470,3 +470,4 @@ Fix it, add a test, and add a line here.
 | The random group test did not expect a copy to forget that it was replaced when that could not be saved | Run it many times |
 | The random group test expected someone who uses an invite on a new PC to be in at once, but the group first has to note which PC counts | Run it many times |
 | Someone who was let in on a new PC, removed and invited again within a minute was told that the invite had failed, though they were in | Leave and come back |
+| A random group test counted what another test did at the same moment, so it failed on GitHub and passed when run by itself | Runs twice |
