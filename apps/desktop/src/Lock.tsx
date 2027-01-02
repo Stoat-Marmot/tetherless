@@ -151,7 +151,8 @@ export function Lock({ home, failed, backup, leave, opening, done }: {
     if (!form) return;
     const ask = () => {
       const real = (size: number) => Math.ceil(size * devicePixelRatio);
-      if (card.current) void fit(real(WIDTH), real(card.current.scrollHeight));
+      // It is rounded, and a part of a dot too few brings two scrollbars.
+      if (card.current) void fit(real(WIDTH), real(card.current.scrollHeight + 1));
     };
     const watch = new ResizeObserver(ask);
     watch.observe(form);

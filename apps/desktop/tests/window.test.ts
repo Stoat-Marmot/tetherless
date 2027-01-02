@@ -1363,6 +1363,16 @@ describe("the window", { concurrency: 4 }, () => {
       return height;
     }
     const open = await fits();
+    // With another scale or font, its height is not a whole number.
+    for (const more of [0.2, 0.4, 0.6]) {
+      const before = await p.get("app.fits.length");
+      await p.get(`(document.querySelector(".card form").lastElementChild.style.marginBottom = "${more}px", 0)`);
+      await p.until(`app.fits.length > ${before}`);
+      const needs = `48 + document.querySelector(".card form").getBoundingClientRect().height`;
+      assert.ok(await p.get(`app.fits.at(-1).height >= ${needs}`), `${more} more`);
+    }
+    await p.get(`(document.querySelector(".card form").lastElementChild.style.marginBottom = "", 0)`);
+    await sleep(100);
     const asked = await p.get("app.fits.length");
     await p.size(120, 480);
     await sleep(150);
