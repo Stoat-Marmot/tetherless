@@ -413,3 +413,4 @@ Fix it, add a test, and add a line here.
 | A wait meant for a closing app also held up everyone whose profile something else had open | Fails quietly |
 | The window was shown before the first messages on a slower machine, because "nothing yet" from a profile that was still opening counted as read | Arrives late |
 | The page said that it was drawn before its picture was on the screen, so an older one still came first | Try the window in the real app too |
+| What was typed right after the start was lost, since the message box asked for the keyboard while the page was still invisible | Try the window in the real app too |

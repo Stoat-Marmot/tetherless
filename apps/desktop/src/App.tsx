@@ -197,6 +197,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   useInsertionEffect(() => {
     if (drawn) document.documentElement.classList.add("drawn");
   }, [drawn]);
+  useLayoutEffect(() => {
+    // The box was there before the messages, and could not have it yet.
+    if (drawn && document.activeElement === document.body) document.querySelector("textarea")?.focus();
+  }, [drawn]);
   useEffect(() => (drawn ? onPainted(() => void ready().catch(() => undefined)) : undefined), [drawn]);
 
   /** What they may be looking at, and whether they are using the window. */
@@ -391,7 +395,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     const next = document.querySelector<HTMLElement>(".notice.problem button");
     if (next) next.focus({ preventScroll: true });
     else view.current?.focus();
-  }, [elsewhere]);
+  }, [elsewhere, drawn]);
 
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {

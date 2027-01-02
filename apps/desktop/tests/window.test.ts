@@ -1775,7 +1775,7 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`app.asked.filter((command) => command === "messages").length > 1`);
     await sleep(100);
     assert.equal(await p.get("app.ready ?? null"), null);
-    await p.get(`(app.hold.add("messages"), app.group = "in", app.people = [app.person("Bob", {})], app.fire("changed"))`);
+    await p.get(`(app.hold.add("messages"), app.group = "in", app.can_write = true, app.people = [app.person("Bob", {})], app.fire("changed"))`);
     await p.until("app.held.length > 0");
     await sleep(50);
     assert.equal(await p.get("app.ready ?? null"), null, "a group without its messages");
@@ -1784,6 +1784,8 @@ describe("the window", { concurrency: 4 }, () => {
     await p.get("app.answer()");
     await p.until("app.ready");
     assert.equal(await p.get(painted), 1);
+    // What they type at once is not lost.
+    assert.equal(await p.get("document.activeElement.tagName"), "TEXTAREA");
     assert.match(String(await p.get("app.ready")), /message \d+[^]*Members, [1-9]/);
   });
 
