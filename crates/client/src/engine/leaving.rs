@@ -548,6 +548,7 @@ impl Engine {
 /// Every message and picture, and what we kept to pass on. Not what tells us who is in the group, or how to reach
 /// them, since they still have to hear that we left.
 fn delete_chat(db: &Connection) -> Result<(), Error> {
+    remember_deleted(db)?;
     for table in [
         "posts",
         "messages",
@@ -561,6 +562,12 @@ fn delete_chat(db: &Connection) -> Result<(), Error> {
         db.execute(&format!("DELETE FROM {table}"), [])?;
     }
     db.execute("DELETE FROM meta WHERE name = ?1", [EMOJI])?;
+    Ok(())
+}
+
+/// Notes which messages are about to be deleted, so that they stay gone. See `was_deleted`.
+pub(super) fn remember_deleted(db: &Connection) -> Result<(), Error> {
+    db.execute("INSERT OR IGNORE INTO deleted SELECT tag FROM messages", [])?;
     Ok(())
 }
 
