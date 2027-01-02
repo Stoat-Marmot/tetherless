@@ -122,8 +122,8 @@ export function BackupSetting({ home, note, open }: { home: Home; note: string; 
       </div>
       {home.needs_admin && (
         <p className="soft">
-          You can't move yet. Only an admin can let you in on another PC, and your group has none. Make someone an admin
-          under Members first.
+          You can't move yet. Only an admin can let you in on another PC, and your group has no admin who is staying. Make
+          someone else an admin under Members first.
         </p>
       )}
       <p className="ok" role="status">

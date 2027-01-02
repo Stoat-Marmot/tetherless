@@ -495,8 +495,22 @@ Fix it, add a test, and add a line here.
 | Other data could be hidden in or behind a picture | Is hostile |
 | Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |
 | Two builds gave the same name to a style, so once they were put together a warning could not be seen (found before it was merged) | Two things at once |
+| The app checked that other people's changes left exactly the listed members with keys, but not its own. Only the random group test did | Fails quietly |
+| A full disk at the start skipped a check until the next start (found before it was merged) | Stops halfway |
+| Someone was told to make a new group, but the app did not let them (found before it was merged) | Try what a text tells people to do |
+| A notice about one group was still there in the next (found before it was merged) | Is old |
 | Someone who deleted the chat and came back saw a message again that they had deleted, because someone else still needed it | Leave and come back |
 | Someone who had deleted the chat and come back was told, after some days away, that messages were missing, though they had only deleted them (found before it was merged) | Search for everything that looks at what was changed |
 | The random group test called it needless when a message that nobody had confirmed went to someone new, though nobody it was for was left | Run it many times |
 | The random group test did not expect an app to hear, just before it sends, that the person a message names is not in the group | Run it many times |
 | The random group test did not expect a request to leave to come first when what it names arrives in another order | Run it many times |
+| The app waited for an admin who had asked to leave, and whose app does nothing for the group any more (found before it was merged) | Leave and come back |
+| A message from just before another copy took over could still go out without being counted outside the profile, so an older copy could use its key again. The first fix closed one of two ways out, and its test looked only at that one | Search for everything that looks at what was changed |
+| After "Use this PC instead" and a restart, an app that was let in again could not send, and then needed to be let in once more | Stops halfway |
+| The text client told a copy that had moved away that it would be added back by itself | Arrives late |
+| An old copy that another PC had replaced was told that its keys were wrong, and could delete the group (found before it was merged) | Arrives late |
+| A backup that was restored on the PC it came from could not get back into the group. A fix had expected a count that a backup does not have, and every test restored it somewhere else (found before it was merged) | Is old |
+| The text client told an owner with no admin that being added back happens by itself | Fails quietly |
+| If the record outside the profile was lost or went back, an old copy forgot how far the newer one had got. It did not ask to be let in until a restart, or had to be let in twice | Is old |
+| The text client told someone who was removed that being added back happens by itself | Fails quietly |
+| A new test wrote to a lock file, which only Windows refuses, so it failed on GitHub and passed on Linux | Run it on Windows |

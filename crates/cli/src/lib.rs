@@ -31,7 +31,11 @@ Anything else is sent to the first channel. WHO is a nickname or the start of an
 
 const ONLINE: &str = "Connected to a relay.";
 const HEARD_NOBODY: &str = "Nobody in the community has answered for over a week. They may just be offline, or you may have been removed. If you were, you need a new invite to come back.";
-const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
+const OLD_COPY: &str = "This profile was replaced with an older copy, or was put back from a backup. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
+const OLD_COPY_ALONE: &str = "This profile was replaced with an older copy, or was put back from a backup. You can read, but not send. Only an admin can let you in, and your group has no admin who is staying. If you still have your other PC, make someone an admin there.";
+
+const WRONG_KEYS: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send until the app of an admin who is online gives you new keys. That happens by itself.";
+const STUCK: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send. Only an admin's app could give you new keys, and your group has no admin who is staying. The desktop app can delete this group, so that you can make a new one.";
 
 /// Runs until `/quit` or the input ends.
 pub async fn run(
@@ -49,8 +53,14 @@ pub async fn run(
         ),
     )
     .await?;
-    if node.with(|e| e.is_old_copy()) {
-        say(&mut output, OLD_COPY).await?;
+    // Someone who is out needs an invite, and nothing happens by itself.
+    let waits = node.with(|e| e.is_member(e.me()) || e.will_be_added_back());
+    if waits && node.with(|e| e.has_wrong_keys()) {
+        let text = node.with(|e| wrong_keys(e));
+        say(&mut output, &text).await?;
+    } else if waits && node.with(|e| e.is_old_copy() && e.stopped().is_none()) {
+        let alone = node.with(|e| e.nobody_could_add_us_back());
+        say(&mut output, if alone { OLD_COPY_ALONE } else { OLD_COPY }).await?;
     }
     let outdated = node.with(|e| {
         let who = e.needs_update_for()?;
@@ -131,6 +141,13 @@ fn cancelled(engine: &mut Engine) -> Option<String> {
     ))
 }
 
+fn wrong_keys(engine: &Engine) -> String {
+    match engine.is_stuck() {
+        true => STUCK.into(),
+        false => WRONG_KEYS.into(),
+    }
+}
+
 fn describe(engine: &Engine, event: &Event) -> Option<String> {
     match event {
         Event::Message(m) => Some(format!(
@@ -169,6 +186,12 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::CannotSend => Some(
             "Nothing can be sent, because this PC could not save it first. Is the disk full? \
              It keeps trying."
+                .into(),
+        ),
+        Event::WrongKeys => Some(wrong_keys(engine)),
+        Event::WrongMembers => Some(
+            "A change to the group was stopped, because the member list and the encryption did not \
+             match. This is a fault in Tetherless. The group is as it was before."
                 .into(),
         ),
     }

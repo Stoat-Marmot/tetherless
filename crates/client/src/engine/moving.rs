@@ -12,10 +12,10 @@ use tetherless_store::rusqlite::{Connection, OptionalExtension, params};
 use super::away::{BACK, CHANNELS, COMPANY, GAVE_UP, SEEN};
 use super::leaving::{ASKED_WITH, CHOSE, COMING_BACK, LEFT, LEFT_TOLD};
 use super::{
-    ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, HEARD, INVITED,
-    KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND, SETTINGS,
-    STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures, random_id,
-    set_meta,
+    ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENCRYPTED, ENDPOINT, Engine, Event, HEARD,
+    INVITED, KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND,
+    SETTINGS, STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures,
+    random_id, set_meta,
 };
 use crate::Error;
 
@@ -269,14 +269,22 @@ impl Engine {
             id: random_id()?,
             earlier: self.copies_so_far(),
         };
-        let marked = self.marked.get();
+        // Messages that are not counted outside the profile yet can still go out, and used our keys.
+        // A restored backup has no count.
+        let counts = [meta_number(&self.db, ENCRYPTED)?, self.old_copy];
+        let marked = counts
+            .into_iter()
+            .flatten()
+            .fold(self.marked.get(), u64::max);
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, COPY, &encode(&mine))?;
         tx.execute("DELETE FROM meta WHERE name = ?1", [STAYS])?;
         note_old_copy(&tx, marked)?;
         tx.commit()?;
-        self.old_copy = Some(marked);
+        (self.old_copy, self.wrong_keys) = (Some(marked), false);
         self.copy = Copy::read(&self.db)?;
+        // Nobody waits for it from here. Messages are still in the profile.
+        self.outbox.clear();
         Ok(())
     }
 
@@ -364,7 +372,8 @@ impl Engine {
 
     /// Only someone else can add us back. An owner without an admin would be stuck.
     pub fn nobody_could_add_us_back(&self) -> bool {
-        let alone = |r: &tetherless_core::Roster| r.admins().is_empty();
+        // The app of someone who left does nothing for the group any more.
+        let alone = |r: &tetherless_core::Roster| r.admins().iter().all(|a| self.is_leaving(*a));
         self.my_rank() == Rank::OWNER && self.roster().is_some_and(alone)
     }
 
@@ -448,6 +457,10 @@ impl Engine {
             }
             engine.address_checked = None;
             engine.events.push(Event::MembersChanged);
+            // Nobody looked while this copy was not in use.
+            if engine.ask_for_right_keys()? {
+                engine.events.push(Event::WrongKeys);
+            }
             engine.settle()
         })?;
         // The owner and admins can tell the group themselves. If that does not work now, it is tried

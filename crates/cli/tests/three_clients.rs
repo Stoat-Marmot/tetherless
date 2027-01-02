@@ -524,3 +524,108 @@ async fn ten_people_join_at_once() {
         person.see("welcome everyone").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_keys_are_explained_once_at_every_start() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&relays).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    a.stop().await;
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let wrong = "INSERT INTO meta SELECT 'old_copy', value FROM meta WHERE name = 'encrypted';
+                 INSERT INTO meta VALUES ('wrong_keys', x'01')";
+    db.execute_batch(wrong).unwrap();
+    drop(db);
+    for _ in 0..2 {
+        a.open().await;
+        a.type_in("/help").await;
+        let mut said = 0;
+        let screen = &mut a.running.as_mut().unwrap().screen;
+        while let Ok(Ok(Some(line))) = timeout(Duration::from_secs(2), screen.next_line()).await {
+            said += usize::from(line.contains("keys do not match the member list"));
+            assert!(!line.contains("older copy"));
+        }
+        assert_eq!(said, 1);
+        a.stop().await;
+    }
+    // Without the fault, it is an older copy, and the owner has no admin.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch("DELETE FROM meta WHERE name = 'wrong_keys'")
+        .unwrap();
+    drop(db);
+    a.open().await;
+    let line = a.see("older copy").await;
+    assert!(line.contains("no admin who is staying") && !line.contains("by itself"));
+    a.stop().await;
+
+    // It moved away meanwhile, so nobody gives this copy new keys.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch("INSERT INTO meta VALUES ('retired', x'')")
+        .unwrap();
+    drop(db);
+    a.open().await;
+    a.type_in("/help").await;
+    let mut moved = 0;
+    let screen = &mut a.running.as_mut().unwrap().screen;
+    while let Ok(Ok(Some(line))) = timeout(Duration::from_secs(2), screen.next_line()).await {
+        moved += usize::from(line.contains("moved to another PC"));
+        assert!(!line.contains("by itself"), "{line}");
+    }
+    assert_eq!(moved, 1);
+    a.stop().await;
+}
+
+/// Only an invite brings them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_removed_is_not_told_that_an_old_copy_is_added_back() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&relays).await;
+    let (mut b, b_id) = Client::new(&relays).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    a.type_in(&format!("/remove {b_id}")).await;
+    b.see("You were removed").await;
+    b.stop().await;
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let old =
+        "INSERT OR REPLACE INTO meta SELECT 'old_copy', value FROM meta WHERE name = 'encrypted'";
+    db.execute_batch(old).unwrap();
+    drop(db);
+    b.open().await;
+    let start = b.ask("/help").await;
+    assert!(!start.contains("by itself"), "{start}");
+    b.stop().await;
+    a.stop().await;
+}
+
+/// They deleted the profile, for example after forgetting a passphrase, and this PC keeps its count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_restored_on_the_same_pc_is_let_in() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&relays).await;
+    let (mut b, _) = Client::new(&relays).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    b.stop().await;
+    let marks = b.dir.path().join("marks");
+    let file = b.dir.path().join("b.tetherless");
+    let mut engine =
+        Engine::open_without_waiting(b.dir.path(), None, Marks::Folder(marks.clone())).unwrap();
+    engine.save_backup(&file, "a long passphrase").unwrap();
+    drop(engine);
+    let dir = tempfile::tempdir().unwrap();
+    let profile = tetherless_client::Profile::claim(dir.path()).unwrap();
+    profile.restore(&file, "a long passphrase", None).unwrap();
+    drop(profile);
+    std::fs::rename(marks, dir.path().join("marks")).unwrap();
+    b.dir = dir;
+    b.open().await;
+    b.until("here again", |answer| !answer.contains("Error"))
+        .await;
+    a.see("here again").await;
+    a.stop().await;
+    b.stop().await;
+}

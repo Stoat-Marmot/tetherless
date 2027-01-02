@@ -4,29 +4,36 @@ import { Ask } from "./Ask";
 
 const roleOf = (home: Home) => home.people.find((person) => person.you)?.role ?? null;
 
+/** They are the owner, and can delete the group instead of leaving it. */
+const canDelete = (home: Home) => home.is_alone || home.may_start_over;
+
 /** At the end of the settings. */
 export function LeaveSetting({ home, leave }: { home: Home; leave: () => void }) {
   const [asked, setAsked] = useState(false);
   const owner = roleOf(home) === "owner";
   return (
     <fieldset>
-      <legend>{home.is_alone ? "Delete the group" : "Leave the group"}</legend>
+      <legend>{canDelete(home) ? "Delete the group" : "Leave the group"}</legend>
       <div className="line">
         <p>
-          {home.is_alone
+          {home.is_stuck
+            ? "This PC can never use it again. Delete it to make a new one."
+            : home.may_start_over
+            ? "An admin's app can still repair it for this PC. Delete it only if no admin will ever be online again."
+            : home.is_alone
             ? "Nobody else is in it. If you made it by mistake, you can delete it."
             : "You stop getting its messages, and your friends see that you left."}
         </p>
         <div className="row">
-          <button className="plain" onClick={() => (owner && !home.is_alone ? setAsked(true) : leave())}>
-            {home.is_alone ? "Delete group" : "Leave group"}
+          <button className="plain" onClick={() => (owner && !canDelete(home) ? setAsked(true) : leave())}>
+            {canDelete(home) ? "Delete group" : "Leave group"}
           </button>
         </div>
       </div>
       <p className="soft" role="status">
         {asked &&
           owner &&
-          !home.is_alone &&
+          !canDelete(home) &&
           "You own this group, so you cannot leave it yet. Without an owner, nobody could choose the admins. A later version will let you hand the group over first."}
       </p>
     </fieldset>
@@ -34,20 +41,26 @@ export function LeaveSetting({ home, leave }: { home: Home; leave: () => void })
 }
 
 /** Whether they can do now what that button offers. */
-export const canLeave = (home: Home) => home.group === "in" && (home.is_alone || roleOf(home) !== "owner");
+export const canLeave = (home: Home) => home.group === "in" && (canDelete(home) || roleOf(home) !== "owner");
 
 /** Nothing happens before they say yes here. */
 export function LeavePopup({ home, done }: { home: Home; done: () => void }) {
   const [keep, setKeep] = useState(true);
   // It stays what they were asked, also if someone joins at that moment.
-  const [alone] = useState(home.is_alone);
-  if (alone) {
+  const [deletes] = useState(canDelete(home));
+  const [others] = useState(home.people.length > 1);
+  const [waits] = useState(home.may_start_over && !home.is_stuck);
+  if (deletes) {
     return (
       <Ask title="Delete this group?" yes="Delete group" deletes go={deleteGroup} done={done}>
         <ul className="facts">
+          {waits && <li>If an admin comes online, their app repairs the group for this PC, and you lose nothing.</li>}
           <li>Its channels, its messages and your unused invites are deleted from this PC.</li>
           <li>This cannot be undone.</li>
           <li>After this, you can make or join another group.</li>
+          {others && (
+            <li>Your friends keep the old group. Each of them has to leave it and delete its messages before they can join your new one.</li>
+          )}
         </ul>
       </Ask>
     );

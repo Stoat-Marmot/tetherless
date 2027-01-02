@@ -80,10 +80,14 @@ pub enum Error {
         "this profile was replaced with an older copy, so an admin's app must add you back before you can send"
     )]
     OldCopy,
+    #[error(
+        "this app's keys do not match the member list, so an admin's app must give it new ones before you can send"
+    )]
+    WrongKeys,
     #[error("this copy of your profile is not in use, because it moved to another PC")]
     Stopped,
     #[error(
-        "only the owner or an admin can add you back, and your group has no admin. Make someone an admin first"
+        "only the owner or an admin can add you back, and your group has no admin who is staying. Make someone else an admin first"
     )]
     NoAdmin,
     #[error("not connected to a relay yet")]
@@ -121,6 +125,11 @@ impl Error {
     /// True if the passphrase is wrong, or the profile belongs to another Windows account.
     pub fn is_locked(&self) -> bool {
         matches!(self, Self::Store(tetherless_store::Error::Locked))
+    }
+
+    /// True if a change was stopped because the member list and the encryption did not match.
+    pub fn is_wrong_members(&self) -> bool {
+        matches!(self, Self::Crypto(tetherless_crypto::Error::WrongMembers))
     }
 
     /// True if this device could not read or save, for example because the disk is full. Whatever

@@ -32,6 +32,8 @@ Status: draft, version 0. Nothing here is stable.
 - Only the owner and admins change who is in it. Each change is a signed step in the community log, and splits are settled by rank ([decision](decisions/0004-community-log.md)).
 - Several people joining at once are added in one commit.
 - Every commit renews its author's keys. Members refuse a commit that does anything its signed step does not say.
+- After every commit, also one of its own, the app checks that exactly the people on the signed member list have the group's keys. If they differ after a change of its own, it does not save or send that change, and says so. Only a fault in the app can cause that. The notice stays until a change by anyone works, or the app restarts. Until then the app waits a minute before it tries to repair the group by itself again, then longer each time, up to an hour.
+- The app checks the same when it opens, after it stopped a change, and when a copy of the profile is used again. If its keys were already for other people than the list says, others cannot read what it sends. Everyone checks each change, so the others should still have the right keys. From then on it can be read, but not send or change the group, and it asks to be added back with fresh keys, as [an old copy](#noticing-an-old-copy) does. The app of the owner or an admin does that by itself. If there is no admin, or each of them has asked to leave, the owner is told that nobody can. An owner who waits for this can delete the group from their PC and make a new one, since perhaps no admin will ever be online again.
 - Message lengths are rounded up to a multiple of 256 bytes.
 - A removed member is sent their own removal, and nothing after it. An app that needs an update to understand the removal goes on sending to them until then.
 
@@ -319,7 +321,7 @@ A backup is one file. The app writes it where the person chooses, and never send
 - A backup also says that someone is [leaving](#leaving) or coming back, and who else has asked to leave. A profile made from it goes on with that. One from before they left undoes the leaving, like any old copy. If they are out of the group by then, it stays out and needs an invite, as they would.
 - A copy that was replaced cannot leave the group, since that is up to the copy that counts. If it had left before that, "Use this PC instead" takes the leaving back.
 - Everyone sees in their window that someone moved, until they click it away. The log says nothing about the PC, and nothing about an IP address. Someone who joins later is not told of earlier moves.
-- An owner who has no admin cannot move, because nobody could let them back in. They can save a backup, with a warning in red. If they use one all the same, the app says that only an admin can let them in, and that the group has none.
+- An owner who has no admin, or only admins who have asked to leave, cannot move, because nobody could let them back in. They can save a backup, with a warning in red. If they use one all the same, the app says that only an admin can let them in, and that the group has no admin who is staying.
 
 ## Desktop app
 
@@ -335,7 +337,7 @@ A backup is one file. The app writes it where the person chooses, and never send
 - At the end of the settings, everyone but the owner can leave the group. It asks first, says that coming back takes a new invite, and lets them keep the chat or delete it.
 - Afterwards the settings close. If they kept the chat, it says that they left, whether anyone has heard yet, and whether they are out. Otherwise the page for joining or making a group says so. For an admin it says that only the owner's app can take them out.
 - A chat they kept can be read there, but nothing can be written. It stays until they delete it, or join or make a different group. If they come back to the same group, it goes on. The page for joining stays until they can write again. If they chose to delete it, the messages are gone at once, and the rest once they are out. Messages that are gone stay gone if they come back to the group later.
-- The owner is told that handing the group over comes later. While they are alone in the group, as when it was made by mistake, they can delete it instead. That asks first and cannot be undone.
+- The owner is told that handing the group over comes later. While they are alone in the group, as when it was made by mistake, they can delete it instead. That asks first and cannot be undone. The same goes for an owner whose app has the [wrong keys](#groups). Their friends then have to leave the old group and delete what is left of it before they can join another.
 - Someone who leaves a group whose owner has deleted it can never be taken out. They can delete what is left at any time, and are warned if nobody has heard yet.
 
 ### Channels in the window

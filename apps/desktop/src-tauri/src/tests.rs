@@ -17,8 +17,8 @@ use tetherless_client::{
     Engine, ForMe, Item, Marks, Needs, Node, Profile, picture,
     show::{mention, short},
 };
-use tetherless_core::{ChannelId, Header};
-use tetherless_crypto::{Invite, Payload};
+use tetherless_core::{Change as GroupChange, ChannelId, Header};
+use tetherless_crypto::{Group as Keys, Invite, Mls, Newcomer, Payload, key_package};
 use tetherless_net::{Net, Relays};
 use tokio::{
     sync::Notify,
@@ -3293,7 +3293,7 @@ async fn someone_moves_to_another_pc() {
     let file = at_a.path().join("moved.tetherless");
     a.pick(file.clone());
     let why = a.save_backup("correct horse", true).await.unwrap_err();
-    assert!(why.contains("Make someone an admin"), "{why}");
+    assert!(why.contains("Make someone else an admin"), "{why}");
     assert!(!file.exists());
 
     assert!(
@@ -3420,7 +3420,7 @@ async fn only_a_profile_that_was_never_used_makes_way_for_a_backup() {
     assert!(why.contains("was kept"), "{why}");
     // Nobody can let an owner in who has no admin, so they are not told to wait for that.
     let problem = b.with(home).await.unwrap().problem.unwrap();
-    assert!(problem.contains("your group has none"), "{problem}");
+    assert!(problem.contains("has no admin who is staying"), "{problem}");
     for app in [a, b] {
         quit(app).await;
     }
@@ -3434,4 +3434,81 @@ fn a_backup_gets_a_safe_name() {
         "Tetherless backup 2027-01-02.tetherless"
     );
     assert_eq!(name("..\\..\\x/1"), "Tetherless backup 1.tetherless");
+}
+
+/// They would otherwise wait for messages that cannot come.
+#[tokio::test(flavor = "multi_thread")]
+async fn they_are_told_if_the_wrong_people_have_keys() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 2].map(|()| TempDir::new().unwrap());
+    let [mut a, stranger] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        Engine::open_with(dir.path(), None, marks).unwrap()
+    });
+    a.create_community().unwrap();
+    // As a fault in the app might.
+    let [ours, theirs] = dirs
+        .each_ref()
+        .map(|dir| tetherless_store::open(dir.path(), None).unwrap());
+    let [mls, other] = [&ours, &theirs].map(|db| Mls::new(tetherless_store::mls_storage(db)));
+    let (mls, other) = (mls.unwrap(), other.unwrap());
+    let package = key_package(&other, stranger.identity()).unwrap();
+    let newcomer = Newcomer::parse(&mls, &package).unwrap();
+    let find = "SELECT value FROM meta WHERE name = 'group'";
+    let id: Vec<u8> = ours.query_row(find, [], |r| r.get(0)).unwrap();
+    let tables = [
+        "openmls_encryption_keys",
+        "openmls_epoch_keys_pairs",
+        "openmls_group_data",
+        "openmls_own_leaf_nodes",
+        "openmls_proposals",
+    ];
+    for table in tables {
+        let copy = format!("CREATE TEMP TABLE kept_{table} AS SELECT * FROM main.{table}");
+        ours.execute_batch(&copy).unwrap();
+    }
+    let let_in = |a: &Engine| {
+        let mut keys = Keys::load(&mls, &id).unwrap().unwrap();
+        let both = BTreeSet::from([a.me(), stranger.me()]);
+        let change = [GroupChange::Add(stranger.me())];
+        let (me, tip, new) = (a.identity(), a.log_tip().unwrap(), newcomer.clone());
+        let made = keys.commit(&mls, me, tip, &change, &[new], &both);
+        made.unwrap();
+    };
+    // The app reads the wrong keys, and then the disk has the right ones again.
+    let_in(&a);
+    a.remove(stranger.me()).unwrap_err();
+    for table in tables {
+        let back = format!(
+            "DELETE FROM main.{table}; INSERT INTO main.{table} SELECT * FROM kept_{table}"
+        );
+        ours.execute_batch(&back).unwrap();
+    }
+    a.make_channel("games").unwrap_err();
+    let node = Node::start(a, Relays::Test(relays.clone())).await.unwrap();
+    let now = home(&node).unwrap();
+    assert!(now.can_write);
+    assert!(now.notices.iter().any(|n| n.contains("did not match")));
+    node.with(|e| let_in(e));
+    node.stop().await;
+
+    let node = open(&dirs[0], &relays).await;
+    let now = home(&node).unwrap();
+    assert!(!now.can_write);
+    assert!(
+        now.problem
+            .unwrap()
+            .contains("you need to make a new group")
+    );
+    assert!(now.notices.iter().all(|n| !n.contains("did not match")));
+    assert!(now.is_stuck && now.may_start_over && !now.is_alone);
+    node.with(|e| e.make_channel("games")).unwrap_err();
+    assert_eq!(home(&node).unwrap().channels.len(), 1);
+    node.stop().await;
+}
+
+#[test]
+fn a_stopped_change_says_that_nothing_was_changed() {
+    let fault = tetherless_client::Error::Crypto(tetherless_crypto::Error::WrongMembers);
+    assert!(view::why_not(&fault).starts_with("Nothing was changed."));
 }

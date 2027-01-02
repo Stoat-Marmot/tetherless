@@ -119,6 +119,8 @@ const ASKING: Backoff = Backoff::new(10, 60 * 60);
 const LOOKING_FAR: Backoff = Backoff::new(30, 60 * 60);
 /// How often one person can be added back. Each time is a permanent step in the log.
 const ADDING_BACK: Backoff = Backoff::new(60, 24 * 60 * 60);
+/// How often the app tries to repair the group by itself while `Engine::wrong_members` holds.
+const REPAIRING: Backoff = Backoff::new(60, 60 * 60);
 /// Most repairs in one step. Each may carry a request of almost 7 KB, and a step has a size limit.
 const MAX_REPAIRS: usize = 8;
 
@@ -435,6 +437,12 @@ pub enum Event {
     /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
     /// and it keeps trying.
     CannotSend,
+    /// A change we made was stopped, because the member list and the encryption did not match.
+    /// Reported once. See `Engine::wrong_members`.
+    WrongMembers,
+    /// Our keys are for other people than the log lists, so we wait for fresh ones. Reported once. See
+    /// `Engine::has_wrong_keys`.
+    WrongKeys,
     /// This copy of the profile does nothing more, because another one takes its place. See
     /// `Engine::stopped`.
     Stopped,
@@ -642,6 +650,12 @@ pub struct Engine {
     said_cannot_send: bool,
     /// Something that arrived could not be saved, and nothing has been since.
     cannot_keep: bool,
+    /// Set since a change of ours would have left the encryption with other members than the log.
+    wrong_members: bool,
+    /// See `has_wrong_keys`. Only counts while `old_copy` is set.
+    wrong_keys: bool,
+    /// When to repair the group again after that.
+    repairing: Backoff,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
     out_of_step: bool,
     /// Set until what an older version kept for us has been read. A full disk can prevent that.
@@ -742,6 +756,8 @@ fn meta_number(db: &Connection, name: &str) -> Result<Option<u64>, Error> {
 /// How many things we have encrypted for the group, plus a random start that hides the number.
 const ENCRYPTED: &str = "encrypted";
 const OLD_COPY: &str = "old_copy";
+/// Set beside that if it is not an older copy, but has keys for other people than the log lists.
+const WRONG_KEYS: &str = "wrong_keys";
 /// Present while we may have messages that only a losing version of the group was sent. Empty until
 /// `forget_losing_confirmations` has run.
 const RESEND: &str = "resend";
@@ -890,6 +906,7 @@ fn count_encryption(db: &Connection) -> Result<(), Error> {
 /// From now on, this counts as an old copy, until it is added back with fresh keys.
 fn note_old_copy(db: &Connection, marked: u64) -> Result<(), Error> {
     forget_key_packages(db)?;
+    db.execute("DELETE FROM meta WHERE name = ?1", [WRONG_KEYS])?;
     set_meta(db, OLD_COPY, &marked.to_le_bytes())?;
     // We may have chosen a later name or picture than the one in here.
     set_meta(db, KEEP_MY_NAME, &0u64.to_le_bytes())?;
@@ -904,8 +921,13 @@ fn note_old_copy(db: &Connection, marked: u64) -> Result<(), Error> {
 fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error> {
     let count = meta_number(db, ENCRYPTED)?;
     let old_copy = meta_number(db, OLD_COPY)?;
-    match (mark.read()?, count) {
+    let mark_now = mark.read()?;
+    // If the mark was lost or went back, an old copy still knows what it was behind.
+    match (mark_now.max(old_copy), count) {
         (Some(marked), count) if count.is_none_or(|c| c < marked) => {
+            if mark_now != Some(marked) {
+                mark.write(marked)?;
+            }
             // This may be an old copy of an old copy, so compare which mark it was behind.
             if old_copy != Some(marked) {
                 let tx = Nested::begin(db)?;
@@ -933,8 +955,13 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
 /// Saves that we now have keys no other copy of this profile has ever had.
 fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> {
     if let Some(marked) = old_copy {
-        set_meta(db, ENCRYPTED, &marked.to_le_bytes())?;
-        db.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+        // Never back. What was counted here may be in the mark already.
+        let count = meta_number(db, ENCRYPTED)?.unwrap_or(0).max(marked);
+        set_meta(db, ENCRYPTED, &count.to_le_bytes())?;
+        db.execute(
+            "DELETE FROM meta WHERE name IN (?1, ?2)",
+            [OLD_COPY, WRONG_KEYS],
+        )?;
         // Others may know a later address that we have no record of, so give the next one a new date
         // even if it is the same as this.
         if let Some(Ok(Content::Presence {
@@ -1616,6 +1643,7 @@ impl Engine {
         let mark = marks.claim(&mark_name(&me))?;
         let (marked, old_copy) = check_mark(&db, &mark)?;
         let old_copy = moving::begin(&db, marked, old_copy)?;
+        let wrong_keys = meta(&db, WRONG_KEYS)?.is_some();
 
         let log = load_log(&db, &check)?;
         let mut engine = Self {
@@ -1656,6 +1684,9 @@ impl Engine {
             reused_keys: BTreeSet::new(),
             said_cannot_send: false,
             cannot_keep: false,
+            wrong_members: false,
+            wrong_keys,
+            repairing: REPAIRING,
             out_of_step: false,
             newer_unread: true,
             newer_group: false,
@@ -1677,6 +1708,7 @@ impl Engine {
         engine.had = engine.last_number()?;
         // Finishes anything left over, such as a step whose keys turned out to be missing.
         let start = |engine: &mut Self| {
+            engine.ask_for_right_keys()?;
             engine.start_counting_new()?;
             engine.note_given_up()?;
             engine.sort_out_old_posts()?;
@@ -1766,6 +1798,7 @@ impl Engine {
         let rejoin = self.rejoins.get(&self.me.id()).cloned();
         let waits = (self.asking, self.looking_far);
         let said_stopped = self.said_stopped;
+        let wrong_members = self.wrong_members;
         let address = (self.address.clone(), self.announced);
         self.db.execute_batch("SAVEPOINT together")?;
         let result = work(self);
@@ -1781,6 +1814,7 @@ impl Engine {
             (self.asking, self.looking_far) = waits;
             (self.address, self.announced) = address;
             self.said_stopped = said_stopped;
+            self.wrong_members = wrong_members;
             self.undo()?;
             // Its keys were saved earlier, so it still works.
             self.rejoins.extend(rejoin.map(|r| (r.member(), r)));
@@ -1813,6 +1847,7 @@ impl Engine {
             self.db.execute_batch("ROLLBACK")?;
         }
         self.old_copy = meta_number(&self.db, OLD_COPY)?;
+        self.wrong_keys = meta(&self.db, WRONG_KEYS)?.is_some();
         self.rejoins.remove(&self.me.id());
         self.log = load_log(&self.db, &self.check)?;
         self.reload()
@@ -1868,9 +1903,41 @@ impl Engine {
     pub fn keys_match_members(&self) -> Result<bool, Error> {
         let roster = self.position.and_then(|p| self.log.as_ref()?.roster_at(p));
         match (&self.group, roster) {
-            (Some(group), Some(roster)) => Ok(group.members()? == *roster.members()),
+            // An error here means that someone's keys are not their own.
+            (Some(group), Some(roster)) => {
+                Ok(group.members().is_ok_and(|all| all == *roster.members()))
+            }
             _ => Ok(true),
         }
+    }
+
+    /// True if our keys are for other people than the log lists. Only a fault in the app can cause
+    /// that. Everyone checks each change, so the others have the right ones, and nobody can read what
+    /// we send. So we only read until an admin's app adds us back with fresh keys, like an old copy.
+    pub fn has_wrong_keys(&self) -> bool {
+        self.is_old_copy() && self.wrong_keys && self.stopped().is_none()
+    }
+
+    /// Call before `settle`, which then asks for them. Returns whether it has just found that they are
+    /// wrong.
+    pub(crate) fn ask_for_right_keys(&mut self) -> Result<bool, Error> {
+        if self.old_copy.is_some()
+            || self.stopped().is_some()
+            || self.has_left()
+            || !self.is_in_group()
+            || self.keys_match_members()?
+        {
+            return Ok(false);
+        }
+        // What we encrypted so far counts, or this would look like an older copy once it is over.
+        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        let tx = Nested::begin(&self.db)?;
+        forget_key_packages(&tx)?;
+        set_meta(&tx, OLD_COPY, &count.to_le_bytes())?;
+        set_meta(&tx, WRONG_KEYS, &[1])?;
+        tx.commit()?;
+        (self.old_copy, self.wrong_keys) = (Some(count), true);
+        Ok(true)
     }
 
     /// How often we encrypted this text for a group that had this member.
@@ -1950,10 +2017,13 @@ impl Engine {
         if !self.db.is_autocommit() {
             return Err(Error::Damaged);
         }
-        if self.old_copy.is_some() {
+        let count = meta_number(&self.db, ENCRYPTED)?;
+        // It encrypts nothing any more, but may have done so just before it became one. A restored backup
+        // has no count until it is let in.
+        if self.old_copy.is_some() && count.is_none_or(|c| c <= self.marked.get()) {
             return Ok(());
         }
-        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        let count = count.ok_or(Error::Damaged)?;
         if count < self.marked.get() {
             return Err(Error::OldCopy);
         }
@@ -1973,6 +2043,7 @@ impl Engine {
     fn check_may_encrypt(&self) -> Result<(), Error> {
         match self.old_copy {
             _ if self.stopped().is_some() => Err(Error::Stopped),
+            Some(_) if self.wrong_keys => Err(Error::WrongKeys),
             Some(_) => Err(Error::OldCopy),
             None => Ok(()),
         }
@@ -2727,6 +2798,39 @@ impl Engine {
         self.cannot_keep
     }
 
+    /// Whether our last change to the group was stopped, because the encryption would not have had
+    /// exactly the members in the log. Only a fault in the app can cause that.
+    pub fn wrong_members(&self) -> bool {
+        self.wrong_members
+    }
+
+    /// Call once for everything that was changed together, so one part that worked cannot hide that
+    /// another did not.
+    fn note_members(&mut self, result: &Result<(), Error>) {
+        match result {
+            Ok(()) => self.wrong_members = false,
+            Err(e) if e.is_wrong_members() => {
+                if !std::mem::replace(&mut self.wrong_members, true) {
+                    self.events.push(Event::WrongMembers);
+                }
+                // If this fails, `catch_up` tries again.
+                let _ = self.check_our_keys();
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// After a change was stopped, looks whether our keys were wrong before it.
+    fn check_our_keys(&mut self) -> Result<(), Error> {
+        self.together(|engine| match engine.ask_for_right_keys()? {
+            true => {
+                engine.events.push(Event::WrongKeys);
+                engine.settle()
+            }
+            false => Ok(()),
+        })
+    }
+
     /// If something could not be saved, tries whether something can be now. Nobody may send anything for
     /// days, and the warning would stay all that time.
     pub fn try_to_keep(&mut self) -> Result<(), Error> {
@@ -2763,7 +2867,7 @@ impl Engine {
         save_position(&tx, id, &group)?;
         save_fresh_keys(&tx, self.old_copy)?;
         tx.commit()?;
-        self.old_copy = None;
+        (self.old_copy, self.wrong_keys) = (None, false);
         (self.log, self.group, self.position) = (Some(log), Some(group), Some(id));
         self.announce()?;
         Ok(id)
@@ -2963,7 +3067,12 @@ impl Engine {
                 newcomers.push(newcomer);
             }
         }
-        self.commit_what_works(&changes, &newcomers)
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let result = self.commit_what_works(&changes, &newcomers);
+        self.note_members(&result);
+        result
     }
 
     /// Makes changes in one step, each with the invite it uses up. If they do not work together,
@@ -2980,7 +3089,7 @@ impl Engine {
         let mut commit = |part: &[(Change, Option<[u8; 32]>)]| {
             let changes = part.iter().map(|(change, _)| change.clone()).collect();
             let invites = part.iter().filter_map(|(_, invite)| *invite).collect();
-            self.commit(changes, newcomers, &invites)
+            self.commit_part(changes, newcomers, &invites)
         };
         let mut result = commit(changes);
         if changes.len() > 1 && matches!(&result, Err(e) if !e.is_storage()) {
@@ -2988,7 +3097,7 @@ impl Engine {
             for one in changes.chunks(1) {
                 match commit(one) {
                     Err(e) if e.is_storage() => return Err(e),
-                    one => result = result.and(one),
+                    one => result = both(result, one),
                 }
             }
         }
@@ -3228,6 +3337,18 @@ impl Engine {
         newcomers: &[Newcomer],
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
+        let result = self.commit_part(changes, newcomers, used_invites);
+        self.note_members(&result);
+        result
+    }
+
+    /// Whoever calls this also calls `note_members`.
+    fn commit_part(
+        &mut self,
+        changes: Vec<Change>,
+        newcomers: &[Newcomer],
+        used_invites: &BTreeSet<[u8; 32]>,
+    ) -> Result<(), Error> {
         self.together(|engine| {
             let result = engine.try_commit(changes, newcomers, used_invites);
             if result.is_err() {
@@ -3278,7 +3399,7 @@ impl Engine {
             }
         }
         // Check permission before touching any keys.
-        roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
+        let after = roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
         log.check_requests(at, &changes, &self.check)?;
         if !log.may_add(self.me.id()) {
             return Err(InsertError::Ignored.into());
@@ -3290,7 +3411,14 @@ impl Engine {
         let tx = Nested::begin(&self.db)?;
         count_encryption(&tx)?;
         let payload = group
-            .commit(&mls(&tx)?, &self.me, at, &changes, newcomers)?
+            .commit(
+                &mls(&tx)?,
+                &self.me,
+                at,
+                &changes,
+                newcomers,
+                after.members(),
+            )?
             .encode();
         let header = Header::child(at, self.me.id(), changes.clone(), Payload::hash(&payload));
         let signed = self.me.sign_header(header)?;
@@ -4993,13 +5121,26 @@ impl Engine {
         self.is_current() && self.my_rank() == Rank::OWNER && self.log.as_ref().is_some_and(alone)
     }
 
-    /// Deletes everything from a group that we were removed from or left, or that only we are in: its
-    /// messages, members and keys. We stay the same person, so we can be invited back, and are free to
+    /// Whether our keys are wrong and nobody can give us others, since we are the owner and there is no
+    /// admin. All that is left is to make another group.
+    pub fn is_stuck(&self) -> bool {
+        self.has_wrong_keys() && self.nobody_could_add_us_back()
+    }
+
+    /// Whether we are the owner and have the wrong keys. An admin's app may still help, but perhaps none
+    /// will ever be there again. The app cannot know, and the owner cannot leave.
+    pub fn may_start_over(&self) -> bool {
+        self.has_wrong_keys() && self.my_rank() == Rank::OWNER
+    }
+
+    /// Deletes everything from a group that we were removed from or left, that only we are in, or that
+    /// we may never be able to use again: its messages, members and keys. We stay the same person, so we can be invited back, and are free to
     /// join or make another group.
     pub fn delete_group(&mut self) -> Result<(), Error> {
         self.together(|engine| {
             // They may have been let back in while they were asked.
-            if !engine.is_removed() && !engine.has_left() && !engine.is_alone() {
+            let may_go = engine.is_alone() || engine.may_start_over();
+            if !engine.is_removed() && !engine.has_left() && !may_go {
                 return Err(Error::Behind);
             }
             let tx = Nested::begin(&engine.db)?;
@@ -5012,10 +5153,18 @@ impl Engine {
             for name in names.iter().filter(|n| !NOT_GROUP.contains(&n.as_str())) {
                 tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
             }
+            // The keys that were wrong are gone. This never was an older copy.
+            if engine.has_wrong_keys() {
+                tx.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+            }
             // The next group gets another address, since everyone in this one knows the last.
             engine.endpoint_secret()?;
             Ok(tx.commit()?)
         })?;
+        if self.has_wrong_keys() {
+            self.old_copy = None;
+        }
+        self.wrong_keys = false;
         (self.log, self.group, self.position) = (None, None, None);
         (self.channels_noted, self.channels_sorted) = (None, None);
         *self.visible.borrow_mut() = Default::default();
@@ -5042,6 +5191,7 @@ impl Engine {
         (self.answering, self.compare_again) = (false, false);
         self.asked_to_join = None;
         self.leaving = Leaving::default();
+        (self.wrong_members, self.repairing) = (false, REPAIRING);
         self.events.push(Event::Deleted);
         Ok(())
     }
@@ -5049,6 +5199,9 @@ impl Engine {
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
         self.stay_out()?;
+        if self.wrong_members && self.old_copy.is_none() {
+            self.check_our_keys()?;
+        }
         let now = self.now();
         // A clock that went back must not make this wait longer.
         if let Some(until) = self.left_out_until
@@ -5058,6 +5211,8 @@ impl Engine {
             self.compare_again = true;
         }
         if self.newer_unread {
+            // That was undone too if something could not be saved when this opened.
+            self.check_our_keys()?;
             self.together(|e| {
                 e.start_counting_new()?;
                 e.note_given_up()?;
@@ -5201,11 +5356,13 @@ impl Engine {
                 continue;
             }
             self.position = Some(next);
+            // It was checked as well.
+            self.wrong_members = false;
             if starts_over {
                 self.sort_out_old_posts()?;
             }
             if joins {
-                self.old_copy = None;
+                (self.old_copy, self.wrong_keys) = (None, false);
                 if returns {
                     self.is_back();
                 }
@@ -6016,7 +6173,8 @@ impl Engine {
     }
 
     pub fn needs_repair(&self) -> Result<bool, Error> {
-        Ok(!self.repairs()?.0.is_empty())
+        let waits = self.wrong_members && !self.repairing.ready(self.now());
+        Ok(!waits && !self.repairs()?.0.is_empty())
     }
 
     /// Makes the repairs in one step, or a few if there are many. Admins should wait their turn by rank, so they rarely clash.
@@ -6030,11 +6188,18 @@ impl Engine {
         for part in changes.chunks(MAX_REPAIRS) {
             match self.commit_what_works(part, &newcomers) {
                 Err(e) if e.is_storage() => return Err(e),
-                part => result = result.and(part),
+                part => result = both(result, part),
             }
         }
         // Whoever could not be added has to wait too, or we would try each second.
         let now = self.now();
+        if !changes.is_empty() {
+            self.note_members(&result);
+        }
+        match &result {
+            Err(e) if e.is_wrong_members() => self.repairing.used(now),
+            _ => self.repairing = REPAIRING,
+        }
         for id in newcomers.iter().map(|n| n.id).chain(stay) {
             let wait = self.adding_back.entry(id);
             wait.or_insert(ADDING_BACK).used(now);
@@ -6258,6 +6423,14 @@ fn tell_at(log: &Log, told: &mut Vec<HeaderId>) {
 #[path = "engine/moving.rs"]
 mod moving;
 pub use moving::{Backup, Move, Stopped};
+
+/// The first error, unless the other one says that the app is at fault.
+fn both(first: Result<(), Error>, second: Result<(), Error>) -> Result<(), Error> {
+    match second {
+        Err(e) if e.is_wrong_members() => Err(e),
+        second => first.and(second),
+    }
+}
 
 fn encode_steps(steps: &[HeaderId]) -> Vec<u8> {
     postcard::to_allocvec(steps).expect("steps always encode")

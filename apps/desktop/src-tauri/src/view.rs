@@ -30,6 +30,10 @@ const CANNOT_KEEP: &str = "Messages from your friends cannot be saved on this PC
                            missing here. Is the disk full? Free some space, and they come by \
                            themselves.";
 
+const WRONG_MEMBERS: &str = "A change to the group was stopped, because the member list and the \
+                             encryption did not match. The group is as it was before. This is a \
+                             fault in Tetherless, so please report it.";
+
 const HEARD_NOBODY: &str = "Nobody in this group has answered for over a week. They may just be \
                             offline, or you may have been removed. If you were, you need a new \
                             invite to come back. You can use one under Settings.";
@@ -60,7 +64,7 @@ pub struct Home {
     pub can_back_up: bool,
     /// When they last did, in seconds since 1970.
     pub backed_up: Option<u64>,
-    /// They own the group and it has no admin, so nobody could add them back on another PC.
+    /// They own the group and it has no admin who is staying, so nobody could add them back on another PC.
     pub needs_admin: bool,
     /// Those who moved to another PC, until this person has seen that.
     pub moves: Vec<Move>,
@@ -101,6 +105,10 @@ pub struct Home {
     pub parting: Option<Parting>,
     /// They are the only one in the group, so they can delete it.
     pub is_alone: bool,
+    /// They own the group, but have the wrong keys for it, so they can delete it too.
+    pub may_start_over: bool,
+    /// Then nobody can give them the right ones either.
+    pub is_stuck: bool,
     /// How the window looks. Nothing until the settings could be read.
     pub look: Option<Look>,
 }
@@ -590,10 +598,31 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if stopped.is_some() {
             Some("This profile moved to another PC, so this copy is not used any more.")
+        } else if e.is_stuck() {
+            Some(
+                "Because of a fault in Tetherless, this PC does not have the right keys for your \
+                 group. You can read, but not send. Only an admin's app could give you new keys, and \
+                 your group has no admin who is staying, so you need to make a new group. First \
+                 delete this one at the end of Settings. Please report this.",
+            )
+        } else if e.may_start_over() {
+            Some(
+                "Because of a fault in Tetherless, this PC does not have the right keys for your \
+                 group. You can read, but not send until the app of an admin who is online gives you \
+                 new ones. That happens by itself. If no admin will ever be online again, you can \
+                 delete this group at the end of Settings and make a new one. Please report this.",
+            )
+        } else if e.has_wrong_keys() {
+            Some(
+                "Because of a fault in Tetherless, this PC does not have the right keys for your \
+                 group. You can read, but not send until the app of an admin who is online gives you \
+                 new ones. That happens by itself. Please report this.",
+            )
         } else if (e.is_moving() || e.is_old_copy()) && e.nobody_could_add_us_back() {
             Some(
                 "You can read, but not send. Only an admin can let this PC in, and your group has \
-                 none. If you still have your other PC, make someone an admin there.",
+                 no admin who is staying. If you still have your other PC, make someone an admin \
+                 there.",
             )
         } else if e.is_coming_back() {
             Some(
@@ -639,6 +668,10 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         if e.cannot_keep() {
             notices.push(CANNOT_KEEP.into());
+        }
+        // If our keys are wrong, they are told that instead.
+        if e.wrong_members() && !e.has_wrong_keys() && goes_on && belongs {
+            notices.push(WRONG_MEMBERS.into());
         }
         // Nothing about a group they are out of is of use to them, or theirs to see.
         let removed = matches!(group, Group::Removed | Group::Left);
@@ -833,6 +866,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 by_owner: e.my_rank() != Rank::NONE,
             }),
             is_alone: e.is_alone(),
+            may_start_over: e.may_start_over(),
+            is_stuck: e.is_stuck(),
             look: None,
         })
     })
@@ -992,8 +1027,8 @@ pub fn why_not(error: &Error) -> String {
             "A name needs a letter or number in it, and at most {MAX_CHANNEL_NAME} characters. Some \
              signs that cannot be seen are not allowed, and a few emoji have those in them."
         ),
-        Error::NoAdmin => "Only an admin can let you in on another PC, and your group has none. Make \
-                           someone an admin under Members first."
+        Error::NoAdmin => "Only an admin can let you in on another PC, and your group has no \
+                           admin who is staying. Make someone else an admin under Members first."
             .into(),
         Error::Stopped => "Your profile moved to another PC, so this copy is not used any more.".into(),
         Error::BadPicture => {
@@ -1019,6 +1054,11 @@ pub fn why_not(error: &Error) -> String {
                                       one here. Choose Join a group, and use an invite to that \
                                       group."
             .into(),
+        e if e.is_wrong_members() => {
+            "Nothing was changed. The member list and the encryption did not match, so Tetherless \
+             stopped this. It is a fault in the app, so please report it."
+                .into()
+        }
         e if e.is_storage() => {
             format!("This could not be saved. Is the disk full? The app says: {e}")
         }

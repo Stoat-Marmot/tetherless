@@ -245,6 +245,8 @@
       deletes_at: app.group === "removed" ? 1893456000 : null,
       parting: app.parting,
       is_alone: app.group === "in" && app.people.length === 1 && app.people[0].role === "owner",
+      may_start_over: !!app.may_start_over,
+      is_stuck: !!app.is_stuck,
       look: app.asks ? null : { background: app.settings.background, dim: app.settings.dim, members: app.settings.members },
     }),
     make_profile: ({ passphrase }) => {

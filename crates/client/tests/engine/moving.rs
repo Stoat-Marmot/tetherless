@@ -848,3 +848,185 @@ fn a_copy_that_has_stopped_does_not_say_that_it_is_here_or_ask_about_others() {
     a.engine.note_presence(&BTreeSet::new()).unwrap();
     assert!(a.engine.take_outbox().is_empty());
 }
+
+/// The marks in a profile's folder, without the lock files beside them. Windows lets nobody write to
+/// those while the profile is open.
+fn mark_files(p: &Peer) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(p.dir.path().join("marks")).unwrap();
+    let all = all.map(|f| f.unwrap().path());
+    let marks: Vec<_> = all.filter(|f| f.metadata().unwrap().len() == 8).collect();
+    assert!(!marks.is_empty());
+    marks
+}
+
+/// Opens a backup on the PC it came from, after the profile there was deleted. Its mark stays.
+fn restore_at_home(backup: &std::path::Path, from: Peer, endpoint: u8) -> Peer {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::claim(dir.path()).unwrap();
+    profile.restore(backup, PHRASE, None).unwrap();
+    drop(profile);
+    let marks = dir.path().join("marks");
+    std::fs::create_dir(&marks).unwrap();
+    for mark in mark_files(&from) {
+        std::fs::copy(&mark, marks.join(mark.file_name().unwrap())).unwrap();
+    }
+    let mut engine = open(&dir);
+    engine.set_address([endpoint; 32], RELAY.into()).unwrap();
+    Peer {
+        started: Instant::now(),
+        engine,
+        dir,
+    }
+}
+
+fn assert_can_send(p: &mut Peer) {
+    assert!(p.engine.is_current() && !p.engine.is_old_copy());
+    p.engine.take_outbox();
+    p.engine.send("back").unwrap();
+    let out = p.engine.take_outbox();
+    assert!(out.iter().any(|i| matches!(i, Item::Post { .. })));
+    assert!(!p.engine.cannot_send());
+}
+
+/// The owner, an admin and a member.
+#[test]
+fn a_backup_restored_on_the_same_pc_is_let_in() {
+    for who in [0, 1, 3] {
+        let mut group = four();
+        let backup = back_up(&mut group[who]);
+        let from = std::mem::replace(&mut group[who], Peer::new(9));
+        group[who] = restore_at_home(&backup, from, 14);
+        let p = &mut group[who];
+        assert!(p.engine.is_old_copy());
+        // It asks to be let in.
+        assert!(!p.engine.take_outbox().is_empty() && !p.engine.cannot_send());
+        settle(&mut group.each_mut());
+        assert_can_send(&mut group[who]);
+        let p = std::mem::replace(&mut group[who], Peer::new(9));
+        assert_can_send(&mut p.restart());
+    }
+}
+
+#[test]
+fn someone_who_restored_a_backup_can_be_invited_after_a_removal() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut d = restore_at_home(&backup, d, 14);
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!d.engine.is_member(d.id()));
+    let invite = a.engine.create_invite().unwrap();
+    let package = d.engine.start_join(&invite).unwrap();
+    let ready = a.engine.check_join(d.id(), &invite.secret, &package);
+    a.engine.admit(vec![ready.unwrap()]).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_can_send(&mut d);
+}
+
+fn lose_marks(p: &Peer) {
+    for mark in mark_files(p) {
+        std::fs::remove_file(mark).unwrap();
+    }
+}
+
+/// Windows can lose what is written outside the profile, before or after an admin's app saw the request.
+#[test]
+fn a_restored_backup_is_let_in_once_also_if_its_mark_is_lost() {
+    for asked_first in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let backup = back_up(&mut d);
+        let d = restore_at_home(&backup, d, 14);
+        if asked_first {
+            give(&d, &mut a);
+        }
+        let known = number(&d, "old_copy");
+        lose_marks(&d);
+        let mut d = d.restart();
+        assert!(d.engine.is_old_copy());
+        d.engine.set_address([14; 32], RELAY.into()).unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_can_send(&mut d);
+        assert!(number(&d, "encrypted") > known);
+        assert_can_send(&mut d.restart());
+    }
+}
+
+#[test]
+fn a_backup_restored_on_the_same_pc_can_take_over_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut other = restore(&backup, 15);
+    let mut home = restore_at_home(&backup, d, 14);
+    settle(&mut [&mut a, &mut b, &mut c, &mut other]);
+    assert!(other.engine.is_current());
+    home.engine.clock_offset = a.engine.clock_offset;
+    give_steps(&a, &mut home);
+    assert!(home.engine.stopped().is_some());
+    home.engine.use_this_copy().unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut home]);
+    assert_can_send(&mut home);
+}
+
+fn number(p: &Peer, name: &str) -> u64 {
+    let db = tetherless_store::open(p.dir.path(), None).unwrap();
+    let get = "SELECT value FROM meta WHERE name = ?1";
+    let value: Vec<u8> = db.query_row(get, [name], |r| r.get(0)).unwrap();
+    u64::from_le_bytes(value.try_into().unwrap())
+}
+
+fn set_number(p: &Peer, name: &str, to: u64) {
+    let db = tetherless_store::open(p.dir.path(), None).unwrap();
+    let set = "INSERT OR REPLACE INTO meta VALUES (?1, ?2)";
+    db.execute(set, params![name, to.to_le_bytes()]).unwrap();
+}
+
+/// Dave's old PC after his profile went on elsewhere, and the group.
+fn replaced() -> ([Peer; 3], Peer) {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut other = restore(&backup, 15);
+    settle(&mut [&mut a, &mut b, &mut c, &mut other]);
+    d.engine.clock_offset = a.engine.clock_offset;
+    give_steps(&a, &mut d);
+    assert!(d.engine.stopped().is_some());
+    ([a, b, c], d)
+}
+
+/// The mark was lost, but the profile still knows that a newer one had got further.
+#[test]
+fn a_copy_that_is_used_again_keeps_the_highest_count_it_knows() {
+    let (_group, d) = replaced();
+    let newer = number(&d, "encrypted") + 7;
+    set_number(&d, "old_copy", newer);
+    let mut d = d.restart();
+    d.engine.use_this_copy().unwrap();
+    assert_eq!(number(&d, "old_copy"), newer);
+}
+
+/// The mark went back to between the two, so a copy from in between must not look good again.
+#[test]
+fn an_old_copy_keeps_the_highest_count_it_knows_if_the_mark_goes_back() {
+    let [_a, _b, _c, d] = four();
+    let count = number(&d, "encrypted");
+    set_number(&d, "old_copy", count + 100);
+    for mark in mark_files(&d) {
+        std::fs::write(mark, (count + 10).to_le_bytes()).unwrap();
+    }
+    let d = d.restart();
+    assert_eq!(number(&d, "old_copy"), count + 100);
+    assert!(marks(&d).contains(&(count + 100).to_le_bytes().to_vec()));
+}
+
+/// Earlier versions could note a count from before the last messages.
+#[test]
+fn fresh_keys_do_not_set_the_count_back() {
+    let ([mut a, mut b, mut c], mut d) = replaced();
+    d.engine.use_this_copy().unwrap();
+    let count = number(&d, "encrypted");
+    set_number(&d, "encrypted", count + 50);
+    let mut d = d.restart();
+    d.engine.set_address([16; 32], RELAY.into()).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(number(&d, "encrypted") >= count + 50);
+    assert_can_send(&mut d);
+}
