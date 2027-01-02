@@ -39,6 +39,9 @@ pub fn open<T>(
     }
     let (patience, closes) = waits?;
     let file = profile.join(ASK);
+    // Before it can answer, or Windows would keep its window behind the others.
+    #[cfg(windows)]
+    tetherless_front::let_another_in_front();
     let asks = fs::write(&file, "").is_ok();
     let started = Instant::now();
     loop {

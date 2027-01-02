@@ -13,6 +13,9 @@
 //! - Windows does not play its own animation for it meanwhile. That would start again from the small one.
 //!
 //! As the app starts, the page is drawn before anyone sees the window.
+//!
+//! Bringing the window to the front: Tauri presses the Alt key for them if Windows refuses. Nothing of ours
+//! may press keys on someone's PC.
 #![cfg(windows)]
 
 use windows::Win32::Graphics::Dwm;
@@ -26,6 +29,25 @@ pub fn in_front(window: isize) -> bool {
     let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     // There is none while they change windows, or while the PC is locked.
     !front.is_invalid() && front.0 as isize == window
+}
+
+/// Brings a window that is shown to the front, with the keyboard. Windows refuses if they did not just do
+/// something in this app, unless whoever they did it in allowed it. Then the button in the taskbar flashes.
+#[allow(unsafe_code)]
+pub fn bring_to_front(window: isize) -> bool {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
+    // SAFETY: it only takes a number. If that names no window, it fails.
+    unsafe { SetForegroundWindow(HWND(window as *mut _)) }.as_bool()
+}
+
+/// Lets another program come to the front, until they press or click something. They just opened this copy
+/// of the app, and the one that already runs should show its window instead. It works for every program,
+/// since we do not know which one that is.
+#[allow(unsafe_code)]
+pub fn let_another_in_front() {
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // SAFETY: it only takes a number. If we may not allow it, it fails, and the window only flashes.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 /// What a window goes back to when it is no longer maximised.
@@ -164,6 +186,7 @@ mod tests {
     #[test]
     fn no_window_is_never_in_front() {
         assert!(!super::in_front(0));
+        assert!(!super::bring_to_front(0));
     }
 
     #[test]

@@ -3053,6 +3053,21 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     }
 }
 
+/// Tauri presses Alt if Windows does not let the window come to the front, and its menus press keys for
+/// copying and pasting.
+#[test]
+fn nothing_presses_keys_for_them() {
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    assert_eq!(code.matches("window.set_focus()").count(), 1);
+    assert!(code.contains("#[cfg(not(windows))]let_=window.set_focus();}"));
+    assert!(code.contains("let_=window.unminimize();to_front(&window);"));
+    for never in ["PredefinedMenuItem", "fullscreen", "SendInput"] {
+        assert!(!code.contains(never), "{never}");
+    }
+    let again: String = include_str!("again.rs").split_whitespace().collect();
+    assert!(again.contains("tetherless_front::let_another_in_front();letasks=fs::write("));
+}
+
 #[test]
 fn the_window_grows_evenly() {
     let [main, left, _] = monitors();

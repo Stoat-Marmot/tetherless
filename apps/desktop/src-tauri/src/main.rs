@@ -649,11 +649,26 @@ fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
         appear(&window);
         let _ = window.show();
         let _ = window.unminimize();
-        let _ = window.set_focus();
+        to_front(&window);
     }
     let _ = app.emit("shown", channel.map(view::channel_id));
     // The taskbar forgot the count.
     app.state::<App>().notices.look.notify_one();
+}
+
+/// Never `set_focus` on Windows: if it is refused, it presses the Alt key for them, and another program
+/// may have the keyboard then.
+fn to_front(window: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(handle) = window.hwnd() {
+        let handle = handle.0 as isize;
+        // In turn, since showing it happens there too.
+        let _ = window.run_on_main_thread(move || {
+            tetherless_front::bring_to_front(handle);
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = window.set_focus();
 }
 
 /// Puts the window in its place, if Windows started the app and it was never shown.

@@ -422,6 +422,7 @@ Fix it, add a test, and add a line here.
 | The page said that it was drawn before its picture was on the screen, so an older one still came first | Try the window in the real app too |
 | What was typed right after the start was lost, since the message box asked for the keyboard while the page was still invisible | Try the window in the real app too |
 | An app that started by the clock could take the keyboard, so what was typed went to a chat that nobody saw | Try the window in the real app too |
+| Tauri pressed the Alt key for people when Windows did not let the window come to the front | Try the window in the real app too |
 | Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
 | Someone whose group had been deleted by its owner could not make or join another | Arrives late |
 | Someone who left and came straight back could be taken out by an admin's app that had only heard of the leaving | Arrives late |
