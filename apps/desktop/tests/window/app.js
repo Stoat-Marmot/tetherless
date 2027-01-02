@@ -84,7 +84,7 @@
       starts: false,
     },
     /** What is left of a group that they left. */
-    parting: setup.group === "left" ? { keep: true, told: false, done: false } : null,
+    parting: setup.group === "left" ? { keep: true, told: false, done: false, by_owner: false } : null,
     /** "hidden" or "quit", once the window asked for that. */
     ended: null,
     /** What joining says: true, false, or why not. */
@@ -249,7 +249,7 @@
       app.fire("changed");
     },
     leave_group: ({ keep }) => {
-      Object.assign(app, { group: "left", can_write: false, people: [], parting: { keep, told: false, done: false } });
+      Object.assign(app, { group: "left", can_write: false, people: [], parting: { keep, told: false, done: false, by_owner: false } });
       if (!keep) app.lines = [];
       app.fire("changed");
     },

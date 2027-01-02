@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Item, Marks, show::mention};
+use tetherless_core::Leave;
 use tetherless_core::SignedHeader;
-use tetherless_crypto::{Leave, Side};
+use tetherless_crypto::Side;
 
 /// Everything a small community has sent, and the engine of one member who has it all.
 pub struct Community {
@@ -128,8 +129,11 @@ impl Community {
         };
         let leave = Leave {
             community: owner.community().unwrap(),
+            tip: owner.log_tip().unwrap(),
             added: steps.iter().filter_map(adds).collect(),
-            request: Some([7; 32]),
+            requests: vec![[7; 32]],
+            public_key: Vec::new(),
+            signature: Vec::new(),
         };
         let leave = Item::Leave(admin.identity().sign_leave(leave).unwrap());
         owner.receive(leave.clone()).unwrap();
@@ -138,6 +142,11 @@ impl Community {
         items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
         owner.set_my_name("Owner").unwrap();
         items.extend(owner.names_missing_from(&Default::default()).unwrap());
+        // The step that takes them out holds what they signed.
+        let before = owner.step_ids().unwrap();
+        owner.repair().unwrap();
+        assert!(!owner.is_member(admin.me()));
+        items.extend(owner.steps_missing_from(&before).unwrap());
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
             variant(

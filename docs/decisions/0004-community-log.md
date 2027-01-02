@@ -76,13 +76,16 @@ Steps about channels need version 2 of the header. An app from before that keeps
 
 ### Leaving
 
-Added on 2027-01-02. Someone who leaves signs a request, which is not part of the log. An admin's app then takes them out with a step that says so, which is not the same as removing them.
+Added on 2027-01-02. Someone who leaves signs a request. An admin's app then takes them out with a step that holds it, which is not the same as removing them. Everyone checks the request, as with one to be added back: it must be from that person, for this group, and from after they were last let in.
 
 - Both take the person out and change the keys. Only someone who could remove them may do either.
-- A removal on any version beats letting the person in on another, so nobody gets around it. Taking out someone who asked for it does not: if another admin let them in again at the same time, they had changed their mind. An admin's app then lets them in once more by itself.
-- If they left again after that, they stay out.
+- A removal on any version beats letting the person in on another, so nobody gets around it, also not by leaving at the same moment. Taking out someone who asked for it does not: if another admin let them in again at the same time, they had changed their mind. An admin's app then lets them in once more by itself.
+- The request names the steps that let them in and the keys they had asked to be added back with. Letting them in counts as a change of mind only if it is none of those. So if they left again after that, they stay out, and an old request to be added back does not count, whoever still has it.
+- It also names the latest step they knew, and apps wait for that one first. Otherwise an admin who removes someone and then leaves could lose that removal: once they are out, what they did on a losing version no longer counts.
+- A removal that loses is made again even if the winning version took the person out for leaving. If it arrives very late, after they came back with a new invite, they are removed once more and need another.
 - It is not made again after a split, as a removal is. The request still counts if they have not come back, so an admin's app acts on it again.
-- An admin who wrongly says that someone asked for it gains nothing, since a removal would have been stronger.
+- No admin can say that someone asked for it without their signature.
+- A request is at most 7 KB, and an app puts at most 8 of these, or requests to be added back, in one step.
 
 This step needs version 3 of the header. An app from before that keeps it, and says that an update is needed.
 

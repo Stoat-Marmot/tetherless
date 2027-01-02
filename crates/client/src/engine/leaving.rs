@@ -8,8 +8,8 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use tetherless_core::{Change, HeaderId, Log, MemberId, Rank};
-use tetherless_crypto::{Leave, Rejoin, SignedLeave};
+use tetherless_core::{Change, Header, HeaderId, Leave, Log, MemberId, Rank};
+use tetherless_crypto::Rejoin;
 use tetherless_store::rusqlite::{Connection, params};
 
 use super::{EMOJI, Engine, Error, Event, Item, JOINING, Nested, encode, meta, set_meta};
@@ -20,8 +20,8 @@ const LEFT: &str = "left";
 const LEFT_TOLD: &str = "left_told";
 /// We left, but nobody had taken us out when we changed our mind. Holds whether we had deleted the chat.
 pub(super) const COMING_BACK: &str = "coming_back";
-/// Most steps that one of these may list. Nobody is let in or added back that often.
-const MAX_ADDED: usize = 2048;
+/// The keys of our latest requests to be added back.
+pub(super) const ASKED_WITH: &str = "asked_with";
 
 /// What we have left of a group that we left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,11 +44,12 @@ pub(super) struct Leaving {
     pub keep: Option<bool>,
     pub coming_back: bool,
     /// Everyone's, also those that do not count any more.
-    all: BTreeMap<MemberId, SignedLeave>,
+    all: BTreeMap<MemberId, Leave>,
     /// Who is leaving, for the version of the log that this was worked out for.
     now: RefCell<Option<(Version, BTreeSet<MemberId>)>>,
-    /// Members who use an invite at this moment, since they changed their mind.
-    returning: BTreeMap<MemberId, Instant>,
+    /// Members who use an invite at this moment, since they changed their mind, and the steps that had
+    /// let them in before.
+    returning: BTreeMap<MemberId, (Instant, Vec<HeaderId>)>,
 }
 
 impl Leaving {
@@ -56,7 +57,7 @@ impl Leaving {
         let mut all = BTreeMap::new();
         let mut find = db.prepare_cached("SELECT record FROM leaves")?;
         for record in find.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-            let signed: SignedLeave = postcard::from_bytes(&record?).map_err(|_| Error::Damaged)?;
+            let signed: Leave = postcard::from_bytes(&record?).map_err(|_| Error::Damaged)?;
             all.insert(signed.member(), signed);
         }
         Ok(Self {
@@ -70,11 +71,11 @@ impl Leaving {
 }
 
 /// Tells two of them by the same person apart.
-fn digest(signed: &SignedLeave) -> [u8; 32] {
+fn digest(signed: &Leave) -> [u8; 32] {
     Sha256::digest(encode(signed)).into()
 }
 
-fn save(db: &Connection, signed: &SignedLeave) -> Result<(), Error> {
+fn save(db: &Connection, signed: &Leave) -> Result<(), Error> {
     db.execute(
         "INSERT OR REPLACE INTO leaves VALUES (?1, ?2)",
         params![signed.member().0, encode(signed)],
@@ -82,46 +83,45 @@ fn save(db: &Connection, signed: &SignedLeave) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether this is still what they want. Not once they were let in or added back again. Steps on a
-/// version that lost count too, or a split could take someone out who had come back. But not those
-/// of someone who is no admin any more, since not everyone has them.
-fn counts(log: &Log, signed: &SignedLeave) -> bool {
-    let (member, leave) = (signed.member(), &signed.leave);
-    let path: BTreeSet<_> = log.winning_path().iter().collect();
-    log.community() == leave.community
-        && !log.iter().any(|(id, step, _)| {
-            step.header.adds(member)
-                && !leave.added.contains(&id)
-                && (path.contains(&id) || log.roster().rank(step.header.author) != Rank::NONE)
-        })
-}
-
-/// The same for someone who is out already, but was let in or added back on a version that lost. They
-/// may have left before they heard of that, or it was for what they had asked before they left.
-fn is_over(log: &Log, signed: &SignedLeave) -> bool {
-    let (member, leave) = (signed.member(), &signed.leave);
-    let since = log.iter().filter(|(id, step, _)| {
-        !leave.added.contains(id) && log.roster().rank(step.header.author) != Rank::NONE
-    });
-    let mut changes = since.flat_map(|(_, step, _)| &step.header.changes);
-    log.community() == leave.community
-        && !changes.any(|change| match change {
-            Change::AddBack(r) => r.member() == member && Some(r.keys) != leave.request,
-            _ => change.added() == Some(member),
-        })
+pub(super) fn asked_with(db: &Connection) -> Result<Vec<[u8; 32]>, Error> {
+    let asked = meta(db, ASKED_WITH)?.map(|asked| postcard::from_bytes(&asked));
+    Ok(asked
+        .transpose()
+        .map_err(|_| Error::Damaged)?
+        .unwrap_or_default())
 }
 
 impl Engine {
     /// Whether we left the group, and what is left of it here.
     pub fn parting(&self) -> Result<Option<Parting>, Error> {
         let Some(keep) = self.leaving.keep else {
-            return Ok(None);
+            // They changed their mind, but were taken out first. `stay_out` settles that in a while.
+            let out = self.leaving.coming_back && !self.is_member(self.me());
+            let out = out && !self.will_be_added_back() && self.departed(self.me());
+            return Ok(match out {
+                true => Some(Parting {
+                    keep: !self.had_deleted()?,
+                    told: true,
+                    done: true,
+                }),
+                false => None,
+            });
         };
         Ok(Some(Parting {
             keep,
             told: meta(&self.db, LEFT_TOLD)?.is_some(),
-            done: !self.is_member(self.me()),
+            done: self.is_out()?,
         }))
+    }
+
+    /// Whether we left and are out for good. Someone whom only a split left out is not a member, but an
+    /// admin's app would add them again, so first another app has to know that they left.
+    pub(super) fn is_out(&self) -> Result<bool, Error> {
+        let (me, log) = (self.me(), self.log.as_ref());
+        let left_out = log.is_some_and(|log| log.carry_over().add.contains(&me));
+        Ok(self.has_left()
+            && !self.is_member(me)
+            && (!left_out || meta(&self.db, LEFT_TOLD)?.is_some()))
     }
 
     pub fn has_left(&self) -> bool {
@@ -137,7 +137,7 @@ impl Engine {
         if now.as_ref().is_none_or(|(at, _)| *at != version) {
             let roster = log.roster();
             let all = self.leaving.all.iter().filter(|(id, signed)| {
-                roster.members().contains(id) && roster.owner() != **id && counts(log, signed)
+                roster.members().contains(id) && roster.owner() != **id && log.still_leaves(signed)
             });
             *now = Some((version, all.map(|(id, _)| *id).collect()));
         }
@@ -196,20 +196,22 @@ impl Engine {
             Ok(())
         })?;
         // The rest stays until the others know.
-        match self.is_member(self.me()) {
-            true => Ok(()),
-            false => self.delete_group(),
+        match self.is_out()? {
+            true => self.delete_group(),
+            false => Ok(()),
         }
     }
 
     fn sign_leave(&mut self) -> Result<(), Error> {
         let log = self.log.as_ref().ok_or(Error::NotMember)?;
         let me = self.me.id();
-        let added = log.iter().filter(|(_, step, _)| step.header.adds(me));
         let leave = Leave {
             community: log.community(),
-            added: added.map(|(id, ..)| id).take(MAX_ADDED).collect(),
-            request: self.rejoins.get(&me).map(|r| r.request.keys),
+            tip: log.tip(),
+            added: log.let_in_by(me),
+            requests: asked_with(&self.db)?,
+            public_key: Vec::new(),
+            signature: Vec::new(),
         };
         let signed = self.me.sign_leave(leave)?;
         let tx = Nested::begin(&self.db)?;
@@ -231,7 +233,7 @@ impl Engine {
         self.sign_leave()
     }
 
-    /// They use an invite to the group that they left, and its maker's app has answered. If nobody has
+    /// They use an invite to the group that they left, and its maker's app has accepted it. If nobody has
     /// taken us out yet, we ask to be added back, and then what we signed does not count any more.
     pub fn come_back(&mut self) -> Result<(), Error> {
         let Some(keep) = self.leaving.keep else {
@@ -256,25 +258,32 @@ impl Engine {
 
     /// A member has just used an invite, so nobody here takes them out while they come back.
     pub fn expect_back(&mut self, member: MemberId) {
-        self.leaving.returning.insert(member, Instant::now());
+        let before = self.log.as_ref().map(|log| log.let_in_by(member));
+        let now = (Instant::now(), before.unwrap_or_default());
+        self.leaving.returning.insert(member, now);
     }
 
     /// Whether they are doing that now. What they ask for has to reach us.
     pub(super) fn comes_back(&self, member: MemberId) -> bool {
         let used = self.leaving.returning.get(&member);
-        used.is_some_and(|at| at.elapsed() < JOINING)
+        used.is_some_and(|(at, _)| at.elapsed() < JOINING)
     }
 
     /// Whether someone with more say took them out because they had left, just as they used an invite
     /// from us. Then we let them in with the keys that they asked with.
     pub(super) fn changed_their_mind(&self, member: MemberId) -> bool {
+        self.comes_back(member) && self.departed(member)
+    }
+
+    /// Whether the last that happened to them is that they were taken out because they had left.
+    fn departed(&self, member: MemberId) -> bool {
         let Some(log) = &self.log else { return false };
         let mut path = log.winning_path().iter().rev();
-        let about = |id: &HeaderId| {
-            let changes = log.get(*id)?.header.changes.iter();
-            changes.rev().find(|c| c.member() == Some(member)).cloned()
-        };
-        self.comes_back(member) && matches!(path.find_map(about), Some(Change::Depart(_)))
+        let last = path.find_map(|id| {
+            let mut changes = log.get(*id)?.header.changes.iter();
+            changes.find(|c| c.member() == Some(member))
+        });
+        matches!(last, Some(Change::Depart(_)))
     }
 
     /// Whom we let in on a version of the log that lost, and who still want to be in the group. An
@@ -284,8 +293,21 @@ impl Engine {
             return BTreeSet::new();
         };
         let all = log.carry_over().add.iter().copied();
-        all.filter(|id| !self.leaving.all.get(id).is_some_and(|l| is_over(log, l)))
-            .collect()
+        all.filter(|id| {
+            !self
+                .leaving
+                .all
+                .get(id)
+                .is_some_and(|l| log.still_leaves(l))
+        })
+        .collect()
+    }
+
+    /// Whether to tell someone who is leaving, and hear it from them. Also those whom a split left out, or
+    /// an admin who has not heard of it would add them again.
+    pub fn hears_of_leaving(&self, member: MemberId) -> bool {
+        let left_out = |log: &Log| log.carry_over().add.contains(&member);
+        self.is_member(member) || self.log.as_ref().is_some_and(left_out)
     }
 
     /// We are in the group again. What was left out of our lists meanwhile is compared again.
@@ -296,12 +318,49 @@ impl Engine {
         (self.leaving.keep, self.leaving.coming_back) = (None, false);
     }
 
+    /// Whether a step that lets us in is what we want. If we left, only if we are using an invite, or had
+    /// used one and then asked to be added back.
+    pub(super) fn comes_by_choice(&self, header: &Header) -> bool {
+        let let_in = header
+            .changes
+            .iter()
+            .any(|c| *c == Change::Add(self.me.id()));
+        !self.has_left() || let_in && self.is_joining()
+    }
+
+    /// We changed our mind, but were taken out before anyone could add us back, and nobody will. Then we
+    /// have left after all, and what we chose for the chat still holds.
+    pub(super) fn stay_out(&mut self) -> Result<(), Error> {
+        let me = self.me();
+        let waits = self.is_member(me) || self.will_be_added_back() || self.is_joining();
+        if !self.leaving.coming_back || waits || !self.departed(me) {
+            return Ok(());
+        }
+        let deleted = self.had_deleted()?;
+        let tx = Nested::begin(&self.db)?;
+        set_meta(&tx, LEFT, &[u8::from(!deleted)])?;
+        set_meta(&tx, LEFT_TOLD, &[])?;
+        tx.execute("DELETE FROM meta WHERE name = ?1", [COMING_BACK])?;
+        tx.commit()?;
+        (self.leaving.keep, self.leaving.coming_back) = (Some(!deleted), false);
+        self.events.push(Event::MembersChanged);
+        Ok(())
+    }
+
+    /// Whether they had chosen to delete the chat, before they changed their mind.
+    pub(super) fn had_deleted(&self) -> Result<bool, Error> {
+        Ok(meta(&self.db, COMING_BACK)?.is_some_and(|deleted| deleted == [1]))
+    }
+
+    /// Whether they changed their mind while still on the member list, and wait for an admin's app.
+    pub fn is_coming_back(&self) -> bool {
+        self.leaving.coming_back && self.is_member(self.me())
+    }
+
     /// Whether they asked to be added back before they left, so that it does not count any more.
     pub(super) fn is_void(&self, request: &Rejoin) -> bool {
         let signed = self.leaving.all.get(&request.member());
-        signed.zip(self.log.as_ref()).is_some_and(|(signed, log)| {
-            signed.leave.request == Some(request.request.keys) && counts(log, signed)
-        })
+        signed.is_some_and(|leave| leave.requests.contains(&request.request.keys))
     }
 
     /// Those whom we can take out now because they asked for it.
@@ -315,51 +374,88 @@ impl Engine {
             let asks = request.is_some_and(|r| self.rejoin_still_applies(r) && !self.is_void(r));
             asks || self.comes_back(*id)
         };
-        let all = self.leaving.all.keys().filter(|id| {
+        let all = self.leaving.all.iter().filter(|(id, _)| {
             self.is_leaving(**id)
                 && **id != self.me()
                 && roster.may_remove(rank, **id)
                 && !stays(id)
         });
-        all.map(|id| Change::Depart(*id)).collect()
+        all.map(|(_, leave)| Change::Depart(leave.clone()))
+            .collect()
     }
 
-    pub(super) fn receive_leave(&mut self, signed: SignedLeave) -> Result<(), Error> {
+    pub(super) fn receive_leave(&mut self, signed: Leave) -> Result<(), Error> {
         let member = signed.member();
         let Some(log) = &self.log else { return Ok(()) };
-        if member == self.me()
-            || log.community() != signed.leave.community
-            || signed.leave.added.len() > MAX_ADDED
-        {
+        if member == self.me() || log.community() != signed.community {
             return Ok(());
         }
-        if !self.is_member(member) && !log.carry_over().add.contains(&member) {
+        if !self.hears_of_leaving(member) {
             return match self.was_ever_member(member) {
                 true => Ok(()),
                 // What let them in may still be on its way.
                 false => Err(Error::OutOfOrder),
             };
         }
+        // Perhaps they removed someone in that step, and could not any more once they are out.
+        let tip = signed.tip;
+        if log.get(tip).is_none() && !log.is_ignored(tip) && !log.has_later(tip) {
+            return Err(Error::OutOfOrder);
+        }
+        let older = |known: &Leave| {
+            let adds =
+                |new: &[[u8; 32]], old: &[[u8; 32]]| new.iter().any(|one| !old.contains(one));
+            let steps = |leave: &Leave| leave.added.iter().map(|id| id.0).collect::<Vec<_>>();
+            adds(&steps(&signed), &steps(known)) || adds(&signed.requests, &known.requests)
+        };
         let known = self.leaving.all.get(&member);
-        if known.is_some_and(|known| *known == signed || counts(log, known))
-            || !counts(log, &signed)
-            || !self.check.check_leave(&signed)
+        if known.is_some_and(|known| log.still_leaves(known) && !older(known))
+            || !log.still_leaves(&signed)
+            || !signed.is_authentic(&self.check)
         {
             return Ok(());
         }
         save(&self.db, &signed)?;
         self.leaving.all.insert(member, signed.clone());
+        // They came back and have left again since, so nobody waits for them now.
+        let asked = self.rejoins.get(&member).is_some_and(|r| self.is_void(r));
+        let returned = self.leaving.returning.get(&member);
+        let again =
+            returned.is_some_and(|(_, old)| signed.added.iter().any(|id| !old.contains(id)));
+        if asked || again {
+            self.leaving.returning.remove(&member);
+        }
         *self.leaving.now.borrow_mut() = None;
+        *self.visible.borrow_mut() = Default::default();
         self.outbox.push(Item::Leave(signed));
         self.events.push(Event::MembersChanged);
-        Ok(())
+        // If a split had left them out, nobody waits for them any more.
+        self.address_checked = None;
+        self.renew_address()
     }
 
-    /// Who is leaving, and which of what they signed we have.
+    /// Who is leaving, and which of what they signed we have. Also for those whom a split left out, since
+    /// the log alone says that they are to be added again.
     pub fn leaves(&self) -> BTreeMap<MemberId, [u8; 32]> {
-        let all = self.leaving.all.iter();
-        let all = all.filter(|(id, _)| self.is_leaving(**id));
+        let Some(log) = &self.log else {
+            return BTreeMap::new();
+        };
+        let left_out = &log.carry_over().add;
+        let all = self.leaving.all.iter().filter(|(id, leave)| {
+            self.is_leaving(**id) || left_out.contains(id) && log.still_leaves(leave)
+        });
         all.map(|(id, signed)| (*id, digest(signed))).collect()
+    }
+
+    /// What we signed when we left, if that still holds.
+    pub fn our_leave(&self) -> Option<Item> {
+        let signed = self.leaving.all.get(&self.me());
+        signed.filter(|_| self.has_left()).cloned().map(Item::Leave)
+    }
+
+    /// Whether we have exactly this, and it counts.
+    pub fn has_leave(&self, leave: &Leave) -> bool {
+        self.leaves().get(&leave.member()) == Some(&digest(leave))
     }
 
     /// A member has these. If ours is among them, the group will hear of it.
@@ -377,13 +473,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Those that a peer lacks.
+    /// Those that a peer lacks, or has an earlier one of.
     pub fn leaves_missing_from(&self, have: &BTreeMap<MemberId, [u8; 32]>) -> Vec<Item> {
-        let lacks = self
-            .leaves()
-            .into_keys()
-            .filter(|id| !have.contains_key(id));
-        let signed = lacks.filter_map(|id| self.leaving.all.get(&id).cloned());
+        let ours = self.leaves().into_iter();
+        let lacks = ours.filter(|(id, digest)| have.get(id) != Some(digest));
+        let signed = lacks.filter_map(|(id, _)| self.leaving.all.get(&id).cloned());
         signed.map(Item::Leave).collect()
     }
 }

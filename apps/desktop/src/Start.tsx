@@ -7,17 +7,19 @@ import { day } from "./words";
 /** How far the group has got with it. */
 const whoKnows = (parting: Parting) =>
   parting.told
-    ? "Your friends' apps know. An admin's app takes you off the member list."
+    ? `Your friends' apps know. ${parting.by_owner ? "The owner's" : "An admin's"} app takes you off the member list.`
     : "Nobody's app has heard it yet. Keep Tetherless open until a friend is online, or they still see you on the member list.";
 
 type Step = "start" | "sure" | "delete" | "join" | "joining";
 
 /** What someone sees while they are in no group, also after they were removed from one or left it. */
-export function Start({ home, failed, again, done }: {
+export function Start({ home, failed, again, enters, done }: {
   home: Home;
   failed: string;
   /** They came from the settings to use an invite to the group that they are in. */
   again: boolean;
+  /** They wait to be let in, or not any more. Until then, this page has to stay. */
+  enters: (is: boolean) => void;
   /** They made a group or are in one, or what was left of the old one is gone. Or they went back. */
   done: (joined?: boolean) => void;
 }) {
@@ -72,6 +74,7 @@ export function Start({ home, failed, again, done }: {
       if (!named) await setMyName(name);
       // The page is gone.
       if (!joining.current) return;
+      enters(true);
       go("joining");
       if (await join(text)) return done(true);
       setStep("join");
@@ -79,6 +82,7 @@ export function Start({ home, failed, again, done }: {
       setStep("join");
       setError(`${why}`);
     } finally {
+      enters(false);
       setBusy(false);
       joining.current = false;
     }
@@ -140,18 +144,16 @@ export function Start({ home, failed, again, done }: {
             {old ? "Delete what is left of the old one first." : "You become its owner and invite your friends."}
           </span>
         </button>
-        {removed && (
+        {old && (
           <div className="row">
             <button className="plain" onClick={() => go("delete")}>
               Delete now
             </button>
-          </div>
-        )}
-        {parting?.keep && (
-          <div className="row">
-            <button className="plain" onClick={() => done()}>
-              Back to chat
-            </button>
+            {parting?.keep && (
+              <button className="plain" onClick={() => done()}>
+                Back to chat
+              </button>
+            )}
           </div>
         )}
       </>

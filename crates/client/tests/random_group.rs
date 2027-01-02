@@ -568,7 +568,8 @@ impl World {
 
     fn pass_addresses(&mut self, from: usize, to: usize, trouble: Option<&Trouble>) -> bool {
         let (them, me) = (self.see(from).me(), self.see(to).me());
-        if !self.see(from).is_member(me) || !self.see(to).is_member(them) {
+        // Also someone whom a split left out has to say that they leave.
+        if !self.see(from).hears_of_leaving(me) || !self.see(to).hears_of_leaving(them) {
             return false;
         }
         let mut state = trouble.map_or(1, |t| t.seed);
@@ -1762,6 +1763,10 @@ fn the_rules_hold_whatever_happens() {
         }
         other.act(Action::InviteBack(0, 0));
         assert!(other.see(2).is_current());
+        // Also if they leave again at once.
+        if waits {
+            other.act(Action::Leave(2, false));
+        }
         other.settle();
         other.check();
     }

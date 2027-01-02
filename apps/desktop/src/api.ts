@@ -88,6 +88,8 @@ export type Parting = {
   told: boolean;
   /** They are off the member list. */
   done: boolean;
+  /** They were an admin, so only the owner's app can take them off it. */
+  by_owner: boolean;
 };
 
 /** How the window looks. Part of the settings. */

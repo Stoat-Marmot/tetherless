@@ -103,9 +103,8 @@ enum Size {
     Small,
     /// It should grow, to this place if it was saved, but it is minimised.
     Grows(Option<Place>),
-    /// Windows started the app, so it is only by the clock. It goes here once they open it, and was left
-    /// there.
-    Hidden(Option<Place>, Option<Place>),
+    /// Windows started the app, so it is only by the clock. This is where it was left.
+    Hidden(Option<Place>),
     #[default]
     Whole,
 }
@@ -661,14 +660,19 @@ fn appear(window: &WebviewWindow) {
     let waits = {
         let mut size = lock(&places.size);
         match *size {
-            Size::Hidden(to, saved) => {
+            Size::Hidden(saved) => {
                 *size = Size::Whole;
-                Some((to, saved))
+                Some(saved)
             }
             _ => None,
         }
     };
-    if let Some((to, saved)) = waits {
+    if let Some(saved) = waits {
+        // The monitors may not have been on yet when Windows started, or have changed since.
+        let to = saved.and_then(|place| place.fit(&monitors(window.app_handle())));
+        if let Some(to) = to {
+            put(window, to);
+        }
         placed(window, to, saved);
     }
 }
@@ -1033,7 +1037,9 @@ fn profile(mut args: impl Iterator<Item = OsString>) -> Option<(PathBuf, bool)> 
     if first != "--profile" || more.is_some() && !quietly || args.next().is_some() {
         return None;
     }
-    Some((std::path::absolute(folder).ok()?, quietly))
+    // Without a \ at the end, so that each folder has only one name.
+    let folder = std::path::absolute(folder).ok()?.components().collect();
+    Some((folder, quietly))
 }
 
 /// They chose whether a new profile gets a passphrase.
@@ -1125,10 +1131,17 @@ async fn listen(app: AppHandle, mut events: Receiver<Event>) {
 
 /// Shows a profile that needed nothing from them.
 async fn start(app: AppHandle, engine: Engine) {
-    match app.state::<App>().start(engine).await {
+    let state = app.state::<App>();
+    match state.start(engine).await {
         Some(events) => opened(&app, events),
         None => {
             let _ = app.emit("changed", ());
+            // Out of sight, nobody would hear that it could not start.
+            let failed = matches!(*state.stage.read().await, Stage::Failed(_));
+            let hidden = matches!(*lock(&state.places.size), Size::Hidden(_));
+            if failed && hidden {
+                show(&app);
+            }
         }
     }
 }
@@ -1351,7 +1364,7 @@ fn open_window(
         (Some(_), _, _) => {}
         (None, _, _) if quietly => {
             // Windows tells us too little about a hidden window to follow it.
-            *lock(&app.state::<App>().places.size) = Size::Hidden(to, saved);
+            *lock(&app.state::<App>().places.size) = Size::Hidden(saved);
             return Ok(());
         }
         (None, _, _) => placed(&window, to, saved),
@@ -1683,8 +1696,13 @@ fn stop(app: &AppHandle, files: &Path) {
 fn main() {
     let (folder, quietly) = profile(std::env::args_os().skip(1)).unzip();
     let quietly = quietly.unwrap_or_default();
+    // Windows still starts it after the profile was deleted. There is nobody to ask for a new one.
+    if quietly && !folder.as_deref().is_some_and(Profile::is_in) {
+        return;
+    }
     let claim = |folder: &PathBuf| {
-        again::open(folder, again::PATIENCE, || {
+        let patience = (!quietly).then_some(again::PATIENCE);
+        again::open(folder, patience, || {
             let profile = Profile::claim(folder)?;
             let needs = profile.needs()?;
             let access = Access::new(profile, Marks::system()?, Relays::Public);

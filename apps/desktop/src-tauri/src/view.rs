@@ -84,6 +84,8 @@ pub struct Parting {
     pub told: bool,
     /// They are off the member list.
     pub done: bool,
+    /// They were an admin, so only the owner's app can take them off it.
+    pub by_owner: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -428,6 +430,10 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             group = Group::Left;
             Some(match (parting.done, parting.told) {
                 (true, _) => "You left this group, and are off its member list.",
+                (false, true) if e.my_rank() != Rank::NONE => {
+                    "You left this group. Your friends' apps know, and the owner's app will take you \
+                     off the member list."
+                }
                 (false, true) => {
                     "You left this group. Your friends' apps know, and an admin's app will take you \
                      off the member list."
@@ -462,6 +468,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         } else if e.is_removed() {
             group = Group::Removed;
             Some("You are no longer in this group. You need a new invite to come back.")
+        } else if e.is_coming_back() {
+            Some(
+                "You are coming back to this group. You can read, but not send until the app of an \
+                 admin who is online adds you back. That happens by itself.",
+            )
         } else if e.is_old_copy() {
             Some(
                 "This profile was replaced with an older copy. You can read, but not send until \
@@ -625,6 +636,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 keep: p.keep,
                 told: p.told,
                 done: p.done,
+                by_owner: e.my_rank() != Rank::NONE,
             }),
             is_alone: e.is_alone(),
             look: None,

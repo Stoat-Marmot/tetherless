@@ -171,9 +171,11 @@ impl Roster {
                 ensure(self.members.insert(*id), Denied::Conflict)?;
                 ensure(self.members.len() <= MAX_MEMBERS, Denied::Full)
             }
-            Change::Remove(id) | Change::Depart(id) => {
-                ensure(self.members.remove(id), Denied::Conflict)?;
-                self.admins.retain(|a| a != id);
+            Change::Remove(_) | Change::Depart(_) => {
+                let id = change.taken_out();
+                let out = id.is_some_and(|id| self.members.remove(&id));
+                ensure(out, Denied::Conflict)?;
+                self.admins.retain(|a| Some(*a) != id);
                 Ok(())
             }
             Change::Readd(_) | Change::AddBack(_) => {

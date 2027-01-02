@@ -1,5 +1,8 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+/** What they can type in. */
+const TYPED = "input:not([type=radio], [type=checkbox])";
+
 /**
  * A question in front of the window. Nothing happens before they say yes, and it stays until that
  * worked. `ready` is false while there is nothing to say yes to.
@@ -23,7 +26,7 @@ export function Ask({ title, yes, deletes, ready = true, go, done, children }: {
     const dialog = box.current;
     dialog?.showModal();
     // Enter alone must not do anything, unless they have to type first.
-    (dialog?.querySelector("input") ?? no.current)?.focus();
+    (dialog?.querySelector<HTMLElement>(TYPED) ?? no.current)?.focus();
     return () => dialog?.close();
   }, []);
 
@@ -31,7 +34,7 @@ export function Ask({ title, yes, deletes, ready = true, go, done, children }: {
   useEffect(() => {
     const dialog = box.current;
     if (!error || busy || dialog?.querySelector(":focus")) return;
-    (dialog?.querySelector("input") ?? no.current)?.focus();
+    (dialog?.querySelector<HTMLElement>(TYPED) ?? no.current)?.focus();
   }, [error, busy]);
 
   async function run() {
@@ -62,6 +65,11 @@ export function Ask({ title, yes, deletes, ready = true, go, done, children }: {
     >
       <h1 id="question">{title}</h1>
       <form
+        // In a choice between two things, Enter would otherwise say yes to the whole question.
+        onKeyDown={(event) => {
+          const at = event.target;
+          if (event.key === "Enter" && at instanceof HTMLInputElement && !at.matches(TYPED)) event.preventDefault();
+        }}
         onSubmit={(event) => {
           event.preventDefault();
           if (ready) void run();

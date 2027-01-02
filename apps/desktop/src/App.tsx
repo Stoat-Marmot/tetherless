@@ -97,25 +97,39 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [restyled, setRestyled] = useState<Partial<Look>>({});
   const look = home?.look ? { ...home.look, ...restyled } : null;
   const members = look?.members ?? true;
-  const styling = useRef<{ part: Partial<Look>; timer?: ReturnType<typeof setTimeout> }>({ part: {} });
+  const [unstyled, setUnstyled] = useState("");
+  const styling = useRef<{
+    part: Partial<Look>;
+    timer?: ReturnType<typeof setTimeout>;
+    /** It is saved, and every answer from this one on has it. */
+    from?: number;
+  }>({ part: {} });
+  /** How often the app was asked for everything about the group, and which answer is which. */
+  const [turns] = useState(() => ({ last: 0, of: new WeakMap<Home, number>() }));
   /** Shows at once, and is saved once they stop moving the slider. */
   function restyle(part: Partial<Look>) {
     const now = styling.current;
     now.part = { ...now.part, ...part };
+    now.from = undefined;
     setRestyled(now.part);
+    setUnstyled("");
     clearTimeout(now.timer);
     now.timer = setTimeout(async () => {
       const saved = now.part;
       try {
         await changeSettings(saved);
-        await load(false);
+        // Unless they changed something again since. An answer that is on its way may be from before.
+        if (now.part === saved) now.from = turns.last + 1;
+        void load(false);
       } catch (why) {
-        setNotes((notes) => [...notes, `This could not be saved: ${why}`].slice(-3));
+        const text = `This could not be saved: ${why}`;
+        // The notes are behind the settings.
+        if (inSettings.current) setUnstyled(text);
+        else setNotes((notes) => [...notes, text].slice(-3));
+        if (now.part !== saved) return;
+        now.part = {};
+        setRestyled({});
       }
-      // Unless they changed something again since.
-      if (now.part !== saved) return;
-      now.part = {};
-      setRestyled({});
     }, 300);
   }
   /** They use an invite to the group that they are in, as far as their app knows. */
@@ -132,8 +146,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const reads = parted && !!home.parting?.keep;
   // Who is in it now is no longer theirs to know.
   const listing = members && !parted;
+  /** They are being let in. The app may say that they are in the group before they can write. */
+  const [entering, setEntering] = useState(false);
+  const page = useRef("");
+  if (!entering) page.current = again ? "again" : (home?.group ?? "");
   const away =
-    again || !!home?.asks || home?.group === "none" || home?.group === "removed" || (parted && (!reads || moving));
+    again ||
+    entering || !!home?.asks || home?.group === "none" || home?.group === "removed" || (parted && (!reads || moving));
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -167,7 +186,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [wanted, setWanted] = useState<Wanted>();
   const [load] = useState(() =>
     refresher({
-      getHome,
+      async getHome() {
+        const turn = ++turns.last;
+        const home = await getHome();
+        turns.of.set(home, turn);
+        return home;
+      },
       async getMessages() {
         const from = view.current!;
         const chat = await from.get();
@@ -195,6 +219,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           return more.length || !same ? [...left, ...more].slice(-3) : notes;
         });
         setHome(home);
+        const { from } = styling.current;
+        if (from !== undefined && turns.of.get(home)! >= from) {
+          styling.current.part = {};
+          styling.current.from = undefined;
+          setRestyled({});
+        }
       },
       showProblem: setFailed,
     }),
@@ -335,6 +365,8 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
 
   useEffect(() => {
     if (!parted) setMoving(false);
+    // What came of it is said there.
+    else setSettings(false);
   }, [parted]);
   const leaves = going === "leave" && !!home && canLeave(home);
   const deletes = going === "delete" && reads;
@@ -438,10 +470,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       {away && home && !home.asks && (
         <Start
           // Hearing that they were removed must not stop what they are doing about it.
-          key={again ? "again" : home.group}
+          key={page.current}
           home={home}
           failed={failed}
           again={again}
+          enters={setEntering}
           done={(joined) => {
             if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
             setAgain(false);
@@ -557,6 +590,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             home={home}
             look={look}
             restyle={restyle}
+            unsaved={unstyled}
             leave={() => setGoing("leave")}
             note={changed}
             name={() => setNaming({})}
@@ -569,7 +603,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               heard.current = false;
               setAgain(true);
             }}
-            done={() => setSettings(false)}
+            done={() => {
+              setSettings(false);
+              setUnstyled("");
+            }}
           />}
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>

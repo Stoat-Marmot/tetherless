@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use tetherless_core::log::MAX_LOST_EACH;
 use tetherless_core::{
-    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MAX_CHANNELS,
-    MemberId, Rank, Request, SignatureCheck, SignedHeader, Step,
+    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Leave, Log,
+    MAX_CHANNELS, MemberId, Rank, Request, SignatureCheck, SignedHeader, Step,
 };
 
 /// Stands in for real signatures: the "signature" repeats the key and message.
@@ -49,6 +49,20 @@ fn request(n: u8, tip: HeaderId) -> Request {
 
 fn add_back(n: u8, tip: HeaderId) -> Change {
     Change::AddBack(request(n, tip))
+}
+
+/// A member's real wish to be taken out.
+fn leave(n: u8, community: HeaderId, tip: HeaderId, added: Vec<HeaderId>, asked: &[u8]) -> Leave {
+    let mut leave = Leave {
+        community,
+        tip,
+        added,
+        requests: asked.iter().map(|keys| [*keys; 32]).collect(),
+        public_key: key(n),
+        signature: Vec::new(),
+    };
+    leave.signature = [key(n), leave.signing_bytes()].concat();
+    leave
 }
 
 const OWNER: u8 = 0;
@@ -107,6 +121,14 @@ impl World {
             self.all.push(signed);
         }
         added
+    }
+
+    /// Takes out someone who knew everything up to that step when they left.
+    fn depart(&self, n: u8, at: HeaderId) -> Change {
+        let let_in = self.log.ancestors(at);
+        let let_in = let_in.filter(|step| self.log.get(*step).unwrap().header.adds(id(n)));
+        let added = let_in.chain(self.log.let_in_by(id(n))).collect();
+        Change::Depart(leave(n, self.log.community(), at, added, &[]))
     }
 
     /// A device that heard the latest news last, so it kept steps that others ignored.
@@ -205,7 +227,7 @@ fn removal_on_the_losing_side_is_carried_over_once() {
 fn whoever_changed_their_mind_stays() {
     for (by, other) in [(1, 2), (2, 1)] {
         let (mut w, base) = World::new();
-        let gone = w.by(by, base, vec![Change::Depart(id(5))]).unwrap();
+        let gone = w.by(by, base, vec![w.depart(5, base)]).unwrap();
         let back = w.by(other, base, vec![add_back(5, base)]).unwrap();
         w.assert_order_does_not_matter();
         assert_eq!(w.log.tip(), if by == 1 { gone } else { back });
@@ -216,8 +238,8 @@ fn whoever_changed_their_mind_stays() {
             let again = w.by(1, gone, vec![Change::Add(id(5))]).unwrap();
             assert_eq!(*w.log.carry_over(), Default::default());
             // Another time, nobody undoes it.
-            w.by(1, again, vec![Change::Depart(id(5))]).unwrap();
-            assert_eq!(w.log.carry_over().add, [id(5)].into());
+            w.by(1, again, vec![w.depart(5, again)]).unwrap();
+            assert_eq!(*w.log.carry_over(), Default::default());
         } else {
             assert!(todo.add.is_empty() && w.log.roster().members().contains(&id(5)));
         }
@@ -242,21 +264,83 @@ fn someone_who_was_removed_does_not_stay() {
 #[test]
 fn someone_who_left_again_stays_out() {
     let (mut w, base) = World::new();
-    w.by(1, base, vec![Change::Depart(id(5))]).unwrap();
+    w.by(1, base, vec![w.depart(5, base)]).unwrap();
     let back = w.by(2, base, vec![add_back(5, base)]).unwrap();
     assert_eq!(w.log.carry_over().add, [id(5)].into());
-    w.by(2, back, vec![Change::Depart(id(5))]).unwrap();
+    w.by(2, back, vec![w.depart(5, back)]).unwrap();
     assert_eq!(*w.log.carry_over(), Default::default());
     w.assert_order_does_not_matter();
+}
+
+/// Each request to be added back counts for one stay only. Leaving makes the earlier ones void, also if a
+/// step with one of them turns up later.
+#[test]
+fn what_they_asked_before_they_left_does_not_bring_them_back() {
+    for (asked, comes_back) in [(&[5][..], false), (&[], true)] {
+        let (mut w, base) = World::new();
+        let left = leave(5, w.log.community(), base, vec![base], asked);
+        w.by(1, base, vec![Change::Depart(left.clone())]).unwrap();
+        w.by(2, base, vec![add_back(5, base)]).unwrap();
+        assert_eq!(w.log.carry_over().add.contains(&id(5)), comes_back);
+        assert_eq!(w.log.still_leaves(&left), !comes_back);
+        w.assert_order_does_not_matter();
+    }
+}
+
+/// Otherwise an admin could take someone out and make it look like their own wish.
+#[test]
+fn nobody_is_said_to_have_left_without_their_word() {
+    let (mut w, base) = World::new();
+    let group = w.log.community();
+    let mut by_an_admin = leave(3, group, base, vec![base], &[]);
+    by_an_admin.signature = [key(1), by_an_admin.signing_bytes()].concat();
+    let mut more = leave(3, group, base, vec![], &[]);
+    more.added.push(base);
+    let fakes = [
+        ("signed by an admin", by_an_admin),
+        ("with more steps than they signed", more),
+        (
+            "for another group",
+            leave(3, HeaderId([9; 32]), base, vec![base], &[]),
+        ),
+        (
+            "from before they were let in",
+            leave(3, group, group, vec![], &[]),
+        ),
+    ];
+    for (what, fake) in fakes {
+        let gone = w.by(1, base, vec![Change::Depart(fake)]);
+        assert_eq!(gone, Err(InsertError::Ignored), "{what}");
+    }
+    let left = w.depart(3, base);
+    let gone = w.by(1, base, vec![left.clone()]).unwrap();
+    let back = w.by(1, gone, vec![Change::Add(id(3))]).unwrap();
+    assert_eq!(w.by(1, back, vec![left]), Err(InsertError::Ignored), "used");
+    w.by(1, back, vec![w.depart(3, back)]).unwrap();
+}
+
+/// A removal counts whoever else took them out, on whichever version.
+#[test]
+fn a_removal_is_made_again_though_they_left() {
+    let (mut w, base) = World::new();
+    w.by(2, base, vec![Change::Remove(id(5))]).unwrap();
+    let gone = w.by(1, base, vec![w.depart(5, base)]).unwrap();
+    assert!(w.log.carry_over().add.is_empty());
+    // Someone else let them in again without knowing of it.
+    let back = w.by(1, gone, vec![Change::Add(id(5))]).unwrap();
+    assert_eq!(w.log.carry_over().remove, [id(5)].into());
+    w.assert_order_does_not_matter();
+    w.by(1, back, vec![Change::Remove(id(5))]).unwrap();
+    assert_eq!(*w.log.carry_over(), Default::default());
 }
 
 #[test]
 fn only_who_may_remove_someone_takes_them_out_when_they_leave() {
     let (mut w, base) = World::new();
     for (by, who) in [(1, 2), (1, OWNER), (3, 4), (2, 1)] {
-        assert!(w.by(by, base, vec![Change::Depart(id(who))]).is_err());
+        assert!(w.by(by, base, vec![w.depart(who, base)]).is_err());
     }
-    w.by(OWNER, base, vec![Change::Depart(id(1))]).unwrap();
+    w.by(OWNER, base, vec![w.depart(1, base)]).unwrap();
 }
 
 /// Signs steps on every old header the attacker once had power over, and tries many hashes.
@@ -675,7 +759,7 @@ fn only_a_step_with_a_newer_change_needs_the_newer_version() {
         let seen = Step::read_as(&sign(1, header).encode(), 0).unwrap();
         assert_eq!(matches!(seen, Step::Later(_)), newer);
     }
-    let departs = Header::child(base, id(1), vec![Change::Depart(id(3))], [1; 32]);
+    let departs = Header::child(base, id(1), vec![w.depart(3, base)], [1; 32]);
     for (newest, newer) in [(2, true), (3, false)] {
         let seen = Step::read_as(&sign(1, departs.clone()).encode(), newest).unwrap();
         assert_eq!(matches!(seen, Step::Later(_)), newer);
@@ -693,7 +777,8 @@ fn change() -> impl Strategy<Value = Change> {
     prop_oneof![
         3 => who.clone().prop_map(Change::Add),
         4 => who.clone().prop_map(Change::Remove),
-        3 => who.clone().prop_map(Change::Depart),
+        // What it lists is filled in later.
+        3 => (1u8..7).prop_map(|n| Change::Depart(leave(n, HeaderId([0; 32]), HeaderId([0; 32]), vec![], &[]))),
         // The step it names is filled in later.
         2 => (1u8..7).prop_map(|n| add_back(n, HeaderId([0; 32]))),
         2 => prop::collection::vec(who, 0..4).prop_map(Change::SetAdmins),
@@ -720,6 +805,10 @@ proptest! {
                     // Fresh, or from the start, so that it may have been used already.
                     let n = asked.keys[0];
                     *asked = request(n, if n % 2 == 0 { parent } else { base });
+                }
+                if let Change::Depart(left) = change {
+                    let n = left.public_key[0];
+                    *change = w.depart(n, if n % 2 == 0 { parent } else { base });
                 }
             }
             // Not every random change is allowed. Those are simply not made.
@@ -1489,4 +1578,35 @@ fn the_last_change_to_a_channel_on_a_lost_version_counts() {
     let again = &w.log.carry_over().channels;
     assert_eq!(*again, [set(1, "second"), set(2, "senior")]);
     w.assert_order_does_not_matter();
+}
+
+/// An admin who lost the split had let the same people in and out many times. Each of those who left must
+/// not make everyone go through all of it again.
+#[test]
+fn many_who_left_on_a_losing_version_cost_no_more_than_many_who_were_removed() {
+    let time = |left: bool| {
+        let (mut w, base) = World::new();
+        let won = w.by(1, base, vec![Change::Add(id(11))]).unwrap();
+        let mut at = base;
+        for step in 0..300 {
+            let change = |n: u8| match (step % 2 == 0, left) {
+                (true, _) => Change::Add(id(n)),
+                (_, false) => Change::Remove(id(n)),
+                _ => Change::Depart(leave(n, w.log.community(), at, vec![at], &[])),
+            };
+            let changes = (20..120).map(change).collect();
+            let signed = sign(
+                2,
+                Header::child(at, id(2), changes, [(step % 251) as u8; 32]),
+            );
+            at = signed.header.id();
+            w.log.restore(signed, &Fake).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(w.log.tip(), won);
+        assert!(w.log.carry_over().add.is_empty());
+        started.elapsed()
+    };
+    let (removed, left) = (time(false), time(true));
+    assert!(left < 10 * removed, "{left:?} and {removed:?}");
 }

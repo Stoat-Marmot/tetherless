@@ -4,11 +4,13 @@ import { LeaveSetting } from "./Leave";
 import { PassphraseSetting, type Way } from "./Lock";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, look, restyle, note, name, change: open, again, leave, done }: {
+export function SettingsPage({ home, look, restyle, unsaved, note, name, change: open, again, leave, done }: {
   home?: Home;
   /** How the window looks now, which may not be saved yet. */
   look: Look | null;
   restyle: (part: Partial<Look>) => void;
+  /** Why that could not be saved. */
+  unsaved: string;
   /** What just happened to the passphrase. */
   note: string;
   /** They want to change their name. */
@@ -94,7 +96,7 @@ export function SettingsPage({ home, look, restyle, note, name, change: open, ag
         </button>
       </header>
       <p className="error" role="alert">
-        {error}
+        {error || unsaved}
       </p>
       {settings && (
         <>

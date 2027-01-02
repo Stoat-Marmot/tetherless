@@ -462,7 +462,9 @@ async fn leaving_and_coming_back() {
     })
     .await;
     until("b knows", || home(&b).unwrap().parting.unwrap().told).await;
-    assert!(!home(&b).unwrap().parting.unwrap().done);
+    let parting = home(&b).unwrap().parting.unwrap();
+    assert!(!parting.done && parting.by_owner);
+    assert!(home(&b).unwrap().problem.unwrap().contains("owner's app"));
     let (_, text) = view::invite(&c).unwrap();
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
     until("b is back", || home(&b).unwrap().can_write).await;
@@ -889,6 +891,9 @@ fn the_profile_folder_is_where_we_were_started() {
     assert_eq!(read(&["--profile", "mine"]), Some((mine.clone(), false)));
     let started = read(&["--profile", "mine", "--quietly"]);
     assert_eq!(started, Some((mine.clone(), true)), "Windows did that");
+    // Windows' list would otherwise get a second line for the same profile.
+    let (folder, _) = read(&["--profile", "./mine//"]).unwrap();
+    assert_eq!(folder.as_os_str(), mine.as_os_str());
     let files = crate::browser_files(Some(&mine));
     assert!(files.starts_with(here.join("mine")));
     assert_eq!(read(&["--profile"]), None);
@@ -2039,7 +2044,7 @@ fn opening_it_again_shows_the_one_that_runs() {
             }
             started.elapsed() < Duration::from_secs(10)
         });
-        assert!(again::open(at, Duration::from_secs(20), busy).is_none());
+        assert!(again::open(at, Some(Duration::from_secs(20)), busy).is_none());
         answers.join().unwrap()
     });
     assert!(runs, "it was asked");
@@ -2050,15 +2055,17 @@ fn opening_it_again_shows_the_one_that_runs() {
         tries.set(tries.get() + 1);
         if tries.get() == 1 { busy() } else { Ok(()) }
     };
-    assert!(matches!(again::open(at, SHORT, closed), Some(Ok(()))));
-    assert!(matches!(again::open(at, SHORT, busy), Some(Err(e)) if e.in_use()));
+    assert!(matches!(again::open(at, Some(SHORT), closed), Some(Ok(()))));
+    assert!(matches!(again::open(at, Some(SHORT), busy), Some(Err(e)) if e.in_use()));
     assert!(!again::asked(at), "it leaves nothing behind");
+    // Windows started it, and the running copy must not show up because of that.
+    assert!(again::open(at, None, busy).is_none() && !again::asked(at));
 
     // Other problems are not the running copy's.
     let damaged = || Err::<(), _>(Error::Damaged);
     let began = Instant::now();
     assert!(matches!(
-        again::open(at, Duration::from_secs(20), damaged),
+        again::open(at, Some(Duration::from_secs(20)), damaged),
         Some(Err(Error::Damaged))
     ));
     assert!(began.elapsed() < Duration::from_secs(5));
@@ -2658,8 +2665,15 @@ fn the_window_uses_the_saved_place() {
          window(app,files,&settings(to,asks.is_some()))?;",
         "(None,_,_)=>placed(&window,to,saved),}window.show()}",
         // Windows started it, so nobody sees it until they open it.
-        "(None,_,_)ifquietly=>{*lock(&app.state::<App>().places.size)=Size::Hidden(to,saved);returnOk(());}",
-        "ifletSome((to,saved))=waits{placed(window,to,saved);}}",
+        "(None,_,_)ifquietly=>{*lock(&app.state::<App>().places.size)=Size::Hidden(saved);returnOk(());}",
+        // The monitors may be others by then.
+        "ifletSome(saved)=waits{\
+         letto=saved.and_then(|place|place.fit(&monitors(window.app_handle())));\
+         ifletSome(to)=to{put(window,to);}placed(window,to,saved);}}",
+        // Nobody would see why it did not start.
+        "iffailed&&hidden{show(&app);}",
+        "ifquietly&&!folder.as_deref().is_some_and(Profile::is_in){return;}",
+        "letpatience=(!quietly).then_some(again::PATIENCE);again::open(folder,patience,",
         "appear(&window);let_=window.show();",
         ".opened(at.or(saved),saved.is_some(),exact);\
          ifmaximised&&!already{let_=window.maximize();}\

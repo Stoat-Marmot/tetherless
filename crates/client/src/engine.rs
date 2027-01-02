@@ -17,12 +17,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tetherless_core::{
-    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Log, MemberId, Rank,
-    Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
+    Change, Channel, ChannelId, Denied, Header, HeaderId, InsertError, Later, Leave, Log, MemberId,
+    Rank, Roster, SignedHeader, Step, is_channel_name, is_person_name, takes_power_from,
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
-    Payload, Rejoin, SignedAddress, SignedLeave, SignedName, Verifier, key_package,
+    Payload, Rejoin, SignedAddress, SignedName, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -117,8 +117,8 @@ const ASKING: Backoff = Backoff::new(10, 60 * 60);
 const LOOKING_FAR: Backoff = Backoff::new(30, 60 * 60);
 /// How often one person can be added back. Each time is a permanent step in the log.
 const ADDING_BACK: Backoff = Backoff::new(60, 24 * 60 * 60);
-/// Most repairs in one step. Each may carry a request of almost 4 KB, and a step has a size limit.
-const MAX_REPAIRS: usize = 16;
+/// Most repairs in one step. Each may carry a request of almost 7 KB, and a step has a size limit.
+const MAX_REPAIRS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PostId(pub [u8; 32]);
@@ -137,7 +137,7 @@ pub enum Item {
     Rejoin(Rejoin),
     Address(SignedAddress),
     Name(SignedName),
-    Leave(SignedLeave),
+    Leave(Leave),
 }
 
 impl Item {
@@ -2226,7 +2226,7 @@ impl Engine {
             return Ok(Vec::new());
         };
         // They know, so there is nothing more to say.
-        if self.has_left() && !self.is_member(self.me()) {
+        if self.is_out()? {
             return Ok(Vec::new());
         }
         let mut members = log.roster().members().clone();
@@ -4211,6 +4211,9 @@ impl Engine {
         if self.is_member(peer) {
             return of_the_group || !self.is_leaving(peer);
         }
+        if matches!(item, Item::Leave(_)) {
+            return self.hears_of_leaving(peer);
+        }
         let Item::Step { signed, .. } = item else {
             return false;
         };
@@ -4374,6 +4377,11 @@ impl Engine {
     }
 
     fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {
+        // They deleted the chat and then changed their mind. What they had must not come back, and its keys
+        // are used. Once they are let in, they start afresh.
+        if matches!(item, Item::Post { .. }) && self.leaving.coming_back && self.had_deleted()? {
+            return Ok(None);
+        }
         match item {
             // We only go on listening until we hear that we are out.
             Item::Post { .. } | Item::Rejoin(_) | Item::Name(_) if self.has_left() => Ok(None),
@@ -4722,8 +4730,9 @@ impl Engine {
     /// cannot understand it, we may have been let back in, or a channel brought back, so it waits for
     /// longer. Not for ever, since it has to go some day.
     pub fn delete_when_due(&mut self, heard: bool) -> Result<(), Error> {
+        self.stay_out()?;
         // The last of it, such as who was in the group.
-        if self.leaving.keep == Some(false) && !self.is_member(self.me()) {
+        if self.leaving.keep == Some(false) && self.is_out()? {
             return match self.is_joining() {
                 true => Ok(()),
                 false => self.delete_group(),
@@ -4801,6 +4810,7 @@ impl Engine {
 
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
+        self.stay_out()?;
         if self.newer_unread {
             self.together(|e| {
                 e.start_counting_new()?;
@@ -4870,6 +4880,8 @@ impl Engine {
             let starts_over = joins
                 && (self.position.is_none() || deleted)
                 && log.ancestors(next).skip(1).any(listed);
+            // Someone who left and did not ask for this still wants to go. See `leave_again`.
+            let returns = joins && self.comes_by_choice(&header);
             let (now, date, trusted) = (self.now(), self.date()?, self.trusted()?);
             let recent = self.trusted_date()?;
 
@@ -4894,8 +4906,10 @@ impl Engine {
                         set_meta(&tx, BACK_AT, &next.0)?;
                     }
                     set_meta(&tx, RESEND, &[])?;
-                    forget_parting(&tx)?;
-                    tx.execute("DELETE FROM meta WHERE name = ?1", [COMING_BACK])?;
+                    if returns {
+                        forget_parting(&tx)?;
+                        tx.execute("DELETE FROM meta WHERE name = ?1", [COMING_BACK])?;
+                    }
                     // The new group has no past epochs.
                     tx.execute("DELETE FROM epochs", [])?;
                     // Whoever we asked before may have ignored the version we asked on.
@@ -4942,7 +4956,9 @@ impl Engine {
             }
             if joins {
                 self.old_copy = None;
-                self.is_back();
+                if returns {
+                    self.is_back();
+                }
                 self.events.push(Event::Joined);
             } else if was_member && !roster.members().contains(&me) {
                 self.events.push(Event::Removed);
@@ -5594,6 +5610,11 @@ impl Engine {
         let package = key_package(&mls(&tx)?, &self.me)?;
         tx.commit()?;
         let request = self.me.sign_rejoin(tip, package)?;
+        // Leaving makes it void, also after a restart.
+        let mut asked = leaving::asked_with(&self.db)?;
+        asked.insert(0, request.request.keys);
+        asked.truncate(Leave::MAX_LISTED);
+        set_meta(&self.db, leaving::ASKED_WITH, &encode(&asked))?;
         self.rejoins.insert(me, request.clone());
         self.outbox.push(Item::Rejoin(request));
         Ok(())
@@ -5633,9 +5654,11 @@ impl Engine {
 
     fn rejoin_is_useful(&self, request: &Rejoin) -> bool {
         let known = self.rejoins.get(&request.member()).is_some_and(|old| {
-            old == request || self.rejoin_still_applies(old) && !self.is_newer(request, old)
+            let counts = self.rejoin_still_applies(old) && !self.is_void(old);
+            old == request || counts && !self.is_newer(request, old)
         });
         !known
+            && !self.is_void(request)
             && self.rejoin_still_applies(request)
             && self.check.check_rejoin(request)
             && self.rejoin_is_usable(request).unwrap_or(false)
