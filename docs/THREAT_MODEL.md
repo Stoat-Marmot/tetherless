@@ -86,7 +86,7 @@ One group of friends, not a public service. No independent audit has been arrang
 - Starting with Windows leaves an entry in the registry that says where the app and the profile folder are, outside the encrypted profile. That can include the Windows user name. It does not say who the person is in the group.
 - A bad admin who removes ordinary members while the owner is away for more than 7 days can cost them their history. Those members can be invited back, but what their apps deleted is gone.
 - After a removal, everyone else's address changes, so a removed person's altered app cannot go on seeing who is online. Some gaps are left:
-  - A member's old address answers until their app has heard of the removal and another member has the new address. If the new one has no connection to a relay yet, it answers for up to 2 minutes more. A member who is on an older version of the app does not change theirs at all.
+  - A member's old address answers until their app has heard of the removal and another member has the new address. If the new one has no connection to a relay yet, it answers for up to 2 minutes more. That does not go for a PC that someone has moved away from. A member who is on an older version of the app does not change theirs at all.
   - For up to 30 days, an app answers at its old address for 2 minutes every hour or two while some member has not shown that they have the new one. Otherwise two members who were apart could lose each other for good.
   - The app that removed them calls them until they know. An altered app can answer and act as if it does not, up to 20 times. Each of those calls shows that this person is online, but not where.
   - A member who stays can tell them any new address.

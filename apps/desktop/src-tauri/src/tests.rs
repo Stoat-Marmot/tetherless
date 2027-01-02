@@ -2437,6 +2437,20 @@ fn opening_it_again_shows_the_one_that_runs() {
     again::closing(at, false);
     assert_eq!(std::fs::read_dir(at).unwrap().count(), 0);
 
+    // It says that it has closed a moment before the profile is free.
+    again::closing(at, true);
+    let began = Instant::now();
+    let nearly = || match began.elapsed().as_millis() {
+        0..900 => busy(),
+        900..1200 => {
+            again::closing(at, false);
+            busy()
+        }
+        _ => Ok(()),
+    };
+    let waits = Some((Duration::from_millis(800), again::CLOSES));
+    assert!(matches!(again::open(at, waits, nearly), Some(Ok(()))));
+
     // Other problems are not the running copy's.
     let damaged = || Err::<(), _>(Error::Damaged);
     let began = Instant::now();
@@ -3145,14 +3159,16 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
 #[test]
 fn a_second_copy_knows_which_one_runs() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(crate::runs_with(dir.path()), None);
-    // The later one comes first by its name. The others do not count.
-    for end in ["1000-20", "900-100", "7-x", "-300", "5000000000-400"] {
-        std::fs::create_dir(dir.path().join(format!("{}{end}", crate::FILES))).unwrap();
-    }
-    assert_eq!(crate::runs_with(dir.path()), Some(900));
-    std::fs::create_dir(crate::browser_files(Some(dir.path()))).unwrap();
-    assert_eq!(crate::runs_with(dir.path()), Some(std::process::id()));
+    let at = dir.path();
+    assert_eq!(again::runs_with(at), None);
+    // A crash left this behind.
+    std::fs::write(at.join("tetherless-runs"), "900").unwrap();
+    again::runs(at);
+    assert_eq!(again::runs_with(at), Some(std::process::id()));
+    std::fs::write(at.join("tetherless-runs"), "x").unwrap();
+    assert_eq!(again::runs_with(at), None);
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    assert!(code.contains("ifletSome(profile)=&ours{again::runs(profile);}"));
 }
 
 /// Tauri presses Alt if Windows does not let the window come to the front, and its menus press keys for

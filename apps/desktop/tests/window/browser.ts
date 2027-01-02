@@ -23,7 +23,7 @@ const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javas
 const root = join(import.meta.dirname, "../..");
 const RULES: string = JSON.parse(readFileSync(join(root, "src-tauri/tauri.conf.json"), "utf8")).app.security.csp;
 
-export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; patient?: boolean; height?: number; my_name?: string | null; group?: "none" | "removed" | "left" | "unknown"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean; stopped?: "moved" | "replaced"; needs_admin?: boolean };
+export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; patient?: boolean; height?: number; my_name?: string | null; group?: "none" | "removed" | "left" | "unknown"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean; stopped?: "moved" | "replaced"; broken?: string; needs_admin?: boolean };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
 
 export async function start(place?: string) {

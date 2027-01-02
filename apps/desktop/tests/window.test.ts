@@ -2398,6 +2398,14 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until("app.ready && document.querySelector('li[data-number]')");
   });
 
+  page("why the app could not start is shown at once", { group: "unknown", broken: "It could not start." }, async (p) => {
+    await p.until("app.ready !== undefined");
+    assert.match(String(await p.get("app.ready")), /It could not start/);
+    assert.ok(Number(await p.get("document.querySelector('.notice.problem').getBoundingClientRect().height")) > 0);
+    // Not only because it took too long.
+    assert.ok(Number(await p.get(`performance.getEntriesByName("first-contentful-paint")[0].startTime`)) < 700);
+  });
+
   page("the window is not kept back for long", { group: "unknown" }, async (p) => {
     await p.until("app.ready !== undefined && document.documentElement.matches('.drawn')");
   });

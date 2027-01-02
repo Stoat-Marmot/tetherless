@@ -62,6 +62,8 @@ export type Home = {
   asks: "choice" | "passphrase" | null;
   /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
   passphrase: { on: boolean; always: boolean };
+  /** The profile is still opening. If it cannot be opened, `problem` says why. */
+  opening: boolean;
   /** This copy of the profile is not used any more: they moved it, or the group lets another one in now. */
   stopped: "moved" | "replaced" | null;
   /** The open profile was never in a group, so a backup can take its place. */

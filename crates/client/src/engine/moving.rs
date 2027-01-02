@@ -13,9 +13,9 @@ use super::away::{BACK, CHANNELS, COMPANY, GAVE_UP, SEEN};
 use super::leaving::{ASKED_WITH, CHOSE, COMING_BACK, LEFT, LEFT_TOLD};
 use super::{
     ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, HEARD, INVITED,
-    KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND, SETTINGS,
-    STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures, random_id,
-    set_meta,
+    KEEP_MY_NAME, LATEST, LEFT_OUT, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND,
+    SETTINGS, STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures,
+    random_id, set_meta,
 };
 use crate::Error;
 
@@ -35,7 +35,7 @@ const MOVES_NOTED: &str = "moves_noted";
 
 /// What a backup has of our own notes. Anything that is added later stays out of it, unless it is named
 /// here. Keys that encrypt must not be in it, or two copies could use one twice.
-const IN_BACKUP: [&str; 36] = [
+const IN_BACKUP: [&str; 37] = [
     "identity",
     "position",
     "joined",
@@ -57,6 +57,7 @@ const IN_BACKUP: [&str; 36] = [
     KEEP_MY_NAME,
     LATEST,
     LEFT,
+    LEFT_OUT,
     LEFT_TOLD,
     MOVES_NOTED,
     MY_NAME,

@@ -848,3 +848,24 @@ fn a_copy_that_has_stopped_does_not_say_that_it_is_here_or_ask_about_others() {
     a.engine.note_presence(&BTreeSet::new()).unwrap();
     assert!(a.engine.take_outbox().is_empty());
 }
+
+/// Each call shows that we are online.
+#[test]
+fn a_restored_copy_does_not_call_someone_who_was_told() {
+    let ([mut a, mut b, mut c, mut d], n) = nina_is_left_out();
+    b.engine.was_told(n.id()).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("b.backup");
+    b.engine
+        .start_backup()
+        .unwrap()
+        .save(&file, PHRASE)
+        .unwrap();
+    let mut b = restore(&file, 9);
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(b.engine.is_current());
+    a.engine.remove(d.id()).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c]);
+    assert!(!b.engine.is_member(d.id()));
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
+}

@@ -386,3 +386,24 @@ async fn the_old_address_answers_until_the_new_one_has_a_relay() {
     }
     assert!(had[0] != alice.address() && had[1] != bob.address());
 }
+
+/// The other PC answers at that address, and a relay can only send people to one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_was_moved_gives_up_its_address_without_waiting_for_a_relay() {
+    let (_relays, url, _server) = run_relay_server().await.unwrap();
+    let slow = Arc::new(AtomicU64::new(0));
+    let mut at = (*url).clone();
+    let port = slow_relay(url.port().unwrap(), slow.clone()).await;
+    at.set_port(Some(port)).unwrap();
+    let [_alice, bob, _dave] = group(&RelayMap::from(RelayUrl::from(at))).await;
+    slow.store(60, Relaxed);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bob.backup");
+    bob.with(|e| e.move_away(&file, "a long passphrase for this test"))
+        .unwrap();
+    let started = Instant::now();
+    while bob.node.as_ref().unwrap().on_relay() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        sleep(Duration::from_millis(50)).await;
+    }
+}

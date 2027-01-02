@@ -454,6 +454,13 @@ Fix it, add a test, and add a line here.
 | What was typed right after the start was lost, since the message box asked for the keyboard while the page was still invisible | Try the window in the real app too |
 | An app that started by the clock could take the keyboard, so what was typed went to a chat that nobody saw | Try the window in the real app too |
 | Tauri pressed the Alt key for people when Windows did not let the window come to the front | Try the window in the real app too |
+| A restored or moved profile forgot who had been told that they are out, and called them again after the next removal (found before it was merged) | Is old |
+| Someone who never said that they know they are out got up to 20 more calls after each later removal | Is hostile |
+| The reason why the app could not start was hidden for most of a second, behind an empty window (found before it was merged) | Fails quietly |
+| A copy of the app opened just as a slow one closed said that the profile was in use (found before it was merged) | Two things at once |
+| A PC that someone had moved away from could go on answering at the address of the new one while the relay was slow (found before it was merged) | Arrives late |
+| Which copy of the app runs was taken from the time in a folder's name, so one from when the clock was ahead counted as the latest (found before it was merged) | Has the wrong time |
+| If Windows refused to uncover the window, nothing noticed (found before it was merged) | Fails quietly |
 | The small window for a new profile had two scrollbars at a scaling of 125%, because the page rounded its height down | Try the window in the real app too |
 | Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
 | Someone whose group had been deleted by its owner could not make or join another | Arrives late |

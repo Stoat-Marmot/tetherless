@@ -7621,17 +7621,7 @@ fn someone_who_was_never_told_can_use_a_new_invite() {
 /// nobody removed her, and she only knows where everyone was before.
 #[test]
 fn someone_let_in_by_a_demoted_admin_is_told() {
-    let [mut a, mut b, mut c, mut d] = four();
-    let mut n = Peer::new(5);
-    admit(&mut b, &mut [&mut n]);
-    give(&n, &mut b);
-    a.engine.set_admins(vec![c.id()]).unwrap();
-    for _ in 0..3 {
-        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
-        if a.engine.needs_repair().unwrap() {
-            a.engine.repair().unwrap();
-        }
-    }
+    let ([mut a, mut b, mut c, d], mut n) = nina_is_left_out();
     assert!(b.engine.is_current() && !b.engine.is_member(n.id()));
     assert_eq!(calls(&n, &b), Some([2; 32]));
     assert_ne!(endpoint(&b), [2; 32]);
@@ -7649,6 +7639,36 @@ fn someone_let_in_by_a_demoted_admin_is_told() {
     a.engine.remove(d.id()).unwrap();
     sync(&mut [&mut a, &mut b, &mut c]);
     assert!(!b.engine.is_to_be_told(n.id()).unwrap(), "only once");
+}
+
+/// An altered app can answer each call and never say that it knows.
+#[test]
+fn someone_who_was_called_often_enough_is_not_called_after_a_later_removal() {
+    let ([mut a, mut b, mut c, d], n) = nina_is_left_out();
+    for _ in 0..20 {
+        assert!(b.engine.is_to_be_told(n.id()).unwrap());
+        b.engine.reached(n.id()).unwrap();
+    }
+    assert_eq!(b.engine.next_to_tell().unwrap(), None);
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
+}
+
+fn nina_is_left_out() -> ([Peer; 4], Peer) {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut n = Peer::new(5);
+    admit(&mut b, &mut [&mut n]);
+    give(&n, &mut b);
+    a.engine.set_admins(vec![c.id()]).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    ([a, b, c, d], n)
 }
 
 /// Bob lets Nina in just as Alice changes something, so she is added once more. Much later, she is removed

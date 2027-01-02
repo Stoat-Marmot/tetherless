@@ -337,6 +337,7 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
     Ok(match &*app.stage.read().await {
         Stage::Starting => view::Home {
             look,
+            opening: true,
             ..problem("Opening your profile…")
         },
         Stage::Asks(asks) => view::Home {
@@ -1490,20 +1491,24 @@ fn open_window(
     window.show()
 }
 
-/// The page is there, or takes too long. Nothing happens if they see the window already.
-fn reveal(app: &AppHandle) {
-    cover(app, false);
+/// The page is there, or takes too long. Nothing happens if they see the window already. Gives whether
+/// it can be seen now, or is gone.
+fn reveal(app: &AppHandle) -> bool {
+    cover(app, false)
 }
 
 #[cfg(windows)]
-fn cover(app: &AppHandle, is: bool) {
-    if let Some(Ok(window)) = app.get_webview_window("main").map(|w| w.hwnd()) {
-        tetherless_front::cover(window.0 as isize, is);
+fn cover(app: &AppHandle, is: bool) -> bool {
+    match app.get_webview_window("main").map(|w| w.hwnd()) {
+        Some(Ok(window)) => tetherless_front::cover(window.0 as isize, is),
+        _ => true,
     }
 }
 
 #[cfg(not(windows))]
-fn cover(_app: &AppHandle, _is: bool) {}
+fn cover(_app: &AppHandle, _is: bool) -> bool {
+    true
+}
 
 /// The page has drawn the chat, or what it has to ask. Before that, they would see an empty window.
 #[tauri::command]
@@ -1785,32 +1790,19 @@ fn delete(files: &Path) {
     }
 }
 
-/// When the app made a folder with this name, and the number Windows gave to it then.
-fn made_by(folder: &Path) -> Option<(u128, u32)> {
-    let name = folder.file_name()?.to_str()?;
-    let (program, started) = name.strip_prefix(FILES)?.split_once('-')?;
-    let number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-    (number(program) && number(started)).then_some(())?;
-    Some((started.parse().ok()?, program.parse().ok()?))
-}
-
-/// The number of the copy of the app that has this profile open. A crash can leave older ones behind.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn runs_with(profile: &Path) -> Option<u32> {
-    let all = std::fs::read_dir(profile).into_iter().flatten().flatten();
-    let latest = all.filter_map(|entry| made_by(&entry.path())).max();
-    latest.map(|(_, program)| program)
-}
-
 /// Whether the app made this folder. `browser_files` gives out names like this, and WebView2 puts
 /// one folder in it and nothing else. A person could have a folder with a name like it, and what is
 /// deleted here is gone for good, so anything else stays.
 fn is_browser_files(folder: &Path) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let name = folder.file_name().and_then(|name| name.to_str());
+    let named = name
+        .and_then(|name| name.strip_prefix(FILES)?.split_once('-'))
+        .is_some_and(|(program, started)| number(program) && number(started));
     let is_theirs = |entry: std::io::Result<std::fs::DirEntry>| {
         entry.is_ok_and(|e| e.file_name() == BROWSER_FOLDER && e.path().is_dir())
     };
-    made_by(folder).is_some()
-        && std::fs::read_dir(folder).is_ok_and(|mut inside| inside.all(is_theirs))
+    named && std::fs::read_dir(folder).is_ok_and(|mut inside| inside.all(is_theirs))
 }
 
 /// Deletes what the browser part left behind if the app crashed or was forced to close. A crash
@@ -1878,6 +1870,9 @@ fn main() {
         _ => None,
     };
     let ours = folder.filter(|_| access.is_some());
+    if let Some(profile) = &ours {
+        again::runs(profile);
+    }
     let notices = Notices::default();
     // So that the window has its colours from the start.
     if let Some(settings) = engine.as_ref().and_then(|e| Settings::of(e).ok()) {
@@ -2007,14 +2002,16 @@ fn main() {
                 std::thread::spawn(move || show_when_asked(&handle, &folder));
                 std::thread::spawn(move || clear(&profile, &window_files));
             }
-            // There is no chat to wait for.
-            if asks.is_none() && engine.is_none() {
-                reveal(app.handle());
-            }
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
                 tokio::time::sleep(DRAWN).await;
-                reveal(&handle);
+                // Windows should never refuse, but nobody could see the window then.
+                for _ in 0..60 {
+                    if reveal(&handle) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             });
             if let Some(engine) = engine {
                 async_runtime::spawn(start(app.handle().clone(), engine));

@@ -14,6 +14,8 @@ use tetherless_client::Error;
 const ASK: &str = "tetherless-show";
 /// The running copy leaves this one while it closes.
 const CLOSING: &str = "tetherless-closing";
+/// The number that Windows gave to the running copy.
+const RUNS: &str = "tetherless-runs";
 
 /// How often the running copy looks.
 pub const EVERY: Duration = Duration::from_millis(200);
@@ -41,20 +43,26 @@ pub fn open<T>(
     let file = profile.join(ASK);
     // Before it can answer, or Windows would keep its window behind the others.
     #[cfg(windows)]
-    if let Some(program) = crate::runs_with(profile) {
+    if let Some(program) = runs_with(profile) {
         tetherless_front::let_in_front(program);
     }
     let asks = fs::write(&file, "").is_ok();
     let started = Instant::now();
+    // It takes the file away just before the profile is free.
+    let mut since = started;
     loop {
         sleep(EVERY / 4);
         if asks && !file.exists() {
             return None;
         }
         let opened = open();
-        let closing = profile.join(CLOSING).exists();
-        let wait = if closing { closes } else { patience };
-        if is_busy(&opened) && started.elapsed() < wait {
+        let waits = if profile.join(CLOSING).exists() {
+            since = Instant::now();
+            started.elapsed() < closes
+        } else {
+            since.elapsed() < patience
+        };
+        if is_busy(&opened) && waits {
             continue;
         }
         // If it is gone after all, it was just answered.
@@ -77,6 +85,19 @@ pub fn closing(profile: &Path, is: bool) {
     } else {
         fs::remove_file(file)
     };
+}
+
+/// Notes that this copy has the profile open. What a crash left behind does not matter, since whoever opens
+/// the profile next writes over it.
+pub fn runs(profile: &Path) {
+    // Without it, our window only flashes when they open the app again.
+    let _ = fs::write(profile.join(RUNS), std::process::id().to_string());
+}
+
+/// Which program has this profile open. Only this one may come to the front then.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn runs_with(profile: &Path) -> Option<u32> {
+    fs::read_to_string(profile.join(RUNS)).ok()?.parse().ok()
 }
 
 /// Whether a new copy asked since the last time.

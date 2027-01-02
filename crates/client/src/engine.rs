@@ -760,8 +760,9 @@ const EARLIER_ADDRESSES: i64 = 8;
 /// reaches them that we are online, so there are only a few of those. They see nothing of the others.
 const TELL_FOR: u64 = 14 * 24 * 60 * 60;
 const MAX_KNOCKS: i64 = 20;
-/// Whom we let in on a version that lost, and who know by now that they are out, each with the step that
-/// let them in. Without this, they would be told again after every later removal.
+/// Whom we let in on a version that lost, and who know by now that they are out or were called often
+/// enough, each with the step that let them in. Without this, they would be called again after every later
+/// removal.
 const LEFT_OUT: &str = "left_out";
 const FIRST_KNOCK: u64 = 60;
 /// The time until the next try if they are not there, in seconds. Their PC may not be on for long.
@@ -2377,10 +2378,20 @@ impl Engine {
 
     /// They know now, or could.
     pub fn was_told(&mut self, member: MemberId) -> Result<(), Error> {
+        self.stop_telling(&[member])
+    }
+
+    fn stop_telling(&mut self, members: &[MemberId]) -> Result<(), Error> {
+        if members.is_empty() {
+            return Ok(());
+        }
         let ours = self.log.as_ref().map(|l| let_in_elsewhere(l, self.me.id()));
-        let ours = ours.into_iter().flatten().filter(|(_, id)| *id == member);
+        let ours = ours.into_iter().flatten();
+        let ours = ours.filter(|(_, id)| members.contains(id));
         let tx = Nested::begin(&self.db)?;
-        tx.execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
+        for member in members {
+            tx.execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
+        }
         note_left_out(&tx, left_out_before(&tx)?, ours)?;
         Ok(tx.commit()?)
     }
@@ -2402,10 +2413,13 @@ impl Engine {
             return Ok(None);
         }
         let now = self.now();
-        self.db.execute(
-            "DELETE FROM to_tell WHERE since < ?1 OR knocks >= ?2",
-            params![self.trusted()?.saturating_sub(TELL_FOR) as i64, MAX_KNOCKS],
-        )?;
+        let since = self.trusted()?.saturating_sub(TELL_FOR) as i64;
+        let over: Vec<_> = self
+            .db
+            .prepare_cached("SELECT member FROM to_tell WHERE since < ?1 OR knocks >= ?2")?
+            .query_map(params![since, MAX_KNOCKS], |r| r.get(0).map(MemberId))?
+            .collect::<Result<_, _>>()?;
+        self.stop_telling(&over)?;
         // A clock that was ahead would otherwise put it off for years.
         self.db.execute(
             "UPDATE to_tell SET next = ?1 WHERE next > ?2",

@@ -278,7 +278,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
 
   /** There is more to see than an empty window or group, or it takes too long. */
   const [late, setLate] = useState(false);
-  const drawn = late || failed !== "" || !!home?.asks || stopped || (home?.group === "in" || reads ? read : !!home && home.group !== "unknown");
+  const drawn = late || failed !== "" || !!home?.asks || stopped || (home?.group === "in" || reads ? read : !!home && !home.opening);
   useEffect(() => {
     const timer = setTimeout(() => setLate(true), 800);
     return () => clearTimeout(timer);

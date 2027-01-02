@@ -773,7 +773,8 @@ impl Listening {
         }
     }
 
-    /// Whether it still has to answer. `works` is whether our latest address has a relay.
+    /// Whether it still has to answer. `works` is whether nothing has to answer instead of our latest
+    /// address.
     fn stays(&self, now: Instant, works: bool) -> bool {
         let instead = !works && self.was_latest && self.net.on_relay();
         self.until > now || instead && self.until + NEW_ADDRESS_WAIT > now
@@ -800,13 +801,14 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
     loop {
         tick.tick().await;
         while closing.try_join_next().is_some() {}
-        let (current, old, back) = {
+        let (current, old, back, stopped) = {
             let mut engine = lock_engine(&inner.engine);
             let current = engine.secret_to_answer_at();
             let (Ok(current), Ok(old)) = (current, engine.old_endpoint_secret()) else {
                 continue;
             };
-            (current, old, engine.time_to_go_back().ok().flatten())
+            let back = engine.time_to_go_back().ok().flatten();
+            (current, old, back, engine.stopped().is_some())
         };
         // Kept until it works, since it comes only once in a while.
         go_back = back.or(go_back);
@@ -843,7 +845,8 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
         listening.sort_by_key(|l| l.secret == current);
         let latest = listening.last_mut().expect("it was just found");
         latest.was_latest = true;
-        let works = latest.net.on_relay();
+        // Once we have moved to another PC, that one answers at the address before.
+        let works = latest.net.on_relay() || stopped;
         let (keep, end) = listening.into_iter().partition(|l| l.stays(now, works));
         listening = keep;
         *lock(&inner.nets) = listening.iter().map(|l| l.net.clone()).collect();

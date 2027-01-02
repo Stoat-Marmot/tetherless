@@ -164,9 +164,9 @@ fn no_animation(window: isize, off: bool) {
 /// Keeps a window that is shown from being seen, until it is uncovered. Its page is drawn meanwhile, which
 /// does not happen while it is hidden.
 ///
-/// If this fails, the window can be seen.
-pub fn cover(window: isize, is: bool) {
-    let _ = set(window, Dwm::DWMWA_CLOAK, is);
+/// Gives whether Windows did it. If not, the window stays as it was.
+pub fn cover(window: isize, is: bool) -> bool {
+    set(window, Dwm::DWMWA_CLOAK, is).is_ok()
 }
 
 #[allow(unsafe_code)]
@@ -209,6 +209,6 @@ mod tests {
         assert!(!super::put(0, to));
         assert!(!super::maximise(0, to));
         drop(super::Still::new(0));
-        super::cover(0, true);
+        assert!(!super::cover(0, true));
     }
 }
