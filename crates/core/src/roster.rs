@@ -53,7 +53,7 @@ pub struct Roster {
     admins: Vec<MemberId>,
     members: BTreeSet<MemberId>,
     bots: BTreeSet<MemberId>,
-    /// The oldest first. Shared, since the log keeps a list for every step.
+    /// Shared, since the log keeps a list for every step.
     channels: Arc<Vec<Channel>>,
 }
 
@@ -85,7 +85,7 @@ impl Roster {
         &self.bots
     }
 
-    /// In the order they were made. The first one is always `ChannelId::GENERAL`.
+    /// The first one is always `ChannelId::GENERAL`. `Log::channels` has them in the order to show.
     pub fn channels(&self) -> &[Channel] {
         &self.channels
     }

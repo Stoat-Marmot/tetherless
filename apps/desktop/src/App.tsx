@@ -15,12 +15,13 @@ import {
   onShown,
   onUnswitched,
   readUpTo,
+  ready,
   sawCancelled,
   send,
   setUnsent,
   setUsing,
 } from "./api";
-import { ALREADY_IN, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
+import { alreadyIn, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
 import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
 import { Dunes } from "./Dunes";
 import { front } from "./front";
@@ -88,6 +89,8 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [asked] = useState(() => new WeakMap<Chat, View>());
   const [failed, setFailed] = useState("");
   const [deaf, setDeaf] = useState(false);
+  /** The first messages are there. */
+  const [read, setRead] = useState(false);
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
@@ -140,8 +143,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       showChat(chat) {
         const from = asked.get(chat);
         // They have gone to another channel since, and these messages must not show up there.
-        if (from && from === view.current) from.show(chat);
-        else void load(true);
+        if (from && from === view.current) {
+          from.show(chat);
+          setRead(true);
+        } else void load(true);
       },
       showHome: (home) => {
         // The chat does not fit in the small window. `done` reads this again.
@@ -176,6 +181,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       changes.stop();
     };
   }, [load]);
+
+  /** There is more to see than an empty window or group. */
+  const drawn = failed !== "" || !!home?.asks || (home?.group === "in" ? read : !!home && home.group !== "unknown");
+  // The browser draws nothing new for a hidden window, so this cannot wait for it to do so.
+  useEffect(() => {
+    if (drawn) void ready().catch(() => undefined);
+  }, [drawn]);
 
   /** What they may be looking at, and whether they are using the window. */
   const showing = useRef<string | null>(null);
@@ -395,7 +407,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           failed={failed}
           again={again}
           done={(joined) => {
-            if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
+            if (again && joined && !heard.current) setNotes(alreadyIn);
             setAgain(false);
             void load(true);
           }}

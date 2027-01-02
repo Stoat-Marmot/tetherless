@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Home, Person } from "../src/api.ts";
-import { arrivals, isOver, wasDeleted, withNames } from "../src/arrivals.ts";
+import { alreadyIn, arrivals, isOver, wasDeleted, withNames } from "../src/arrivals.ts";
 import { until } from "../src/words.ts";
 
 const person = (id: string, invited_by: string | null = null) => ({ id, name: id, you: id === "me", invited_by }) as Person;
@@ -55,6 +55,10 @@ test("earlier notes go once they are no longer true", () => {
   joined(home("removed", sam));
   const back = joined(home("in", me, sam));
   assert.ok(isOver(first, back, now) && !isOver(first, [], now));
+  const again = alreadyIn([first, ...back, "sam joined."]);
+  assert.equal(again.length, 2, "only one of them says that they are in");
+  assert.deepEqual(alreadyIn(again), again);
+  assert.ok(isOver(again[1]!, [first], now) && isOver(again[1]!, back, now));
   assert.ok(isOver(wasDeleted("games", true), [], now) && !isOver(wasDeleted("plans", true), [], now));
 });
 

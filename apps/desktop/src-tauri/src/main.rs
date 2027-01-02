@@ -114,6 +114,8 @@ struct Places {
     blank: Notify,
     /// They want nothing to move on its own.
     still: AtomicBool,
+    /// The window was shown for the first time.
+    shown: AtomicBool,
     track: Mutex<Track>,
 }
 
@@ -134,8 +136,8 @@ struct Notices {
     /// Our window's number in Windows.
     #[cfg(windows)]
     window: OnceLock<isize>,
-    /// Whether the page has the keyboard. On Windows it can be wrong about that.
-    #[cfg(not(windows))]
+    /// Whether the page has the keyboard. On Windows it can be wrong about that, so only tests use it.
+    #[cfg(any(not(windows), test))]
     focus: AtomicBool,
     settings: Mutex<Settings>,
     /// Whether the settings are what was saved.
@@ -161,7 +163,7 @@ impl Default for Notices {
             using: Mutex::default(),
             #[cfg(windows)]
             window: OnceLock::new(),
-            #[cfg(not(windows))]
+            #[cfg(any(not(windows), test))]
             focus: AtomicBool::default(),
             settings: Mutex::new(Settings::UNKNOWN),
             loaded: AtomicBool::default(),
@@ -194,12 +196,12 @@ impl Notices {
 
     /// Whether they are using our window. Always asked again, since nothing says when that ends.
     fn in_front(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         let front = self
             .window
             .get()
             .is_some_and(|window| tetherless_front::in_front(*window));
-        #[cfg(not(windows))]
+        #[cfg(any(not(windows), test))]
         let front = self.focus.load(Relaxed);
         front
     }
@@ -587,6 +589,7 @@ fn show(app: &AppHandle) {
 
 /// Without a channel, it shows the one they were in.
 fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
+    app.state::<App>().places.shown.store(true, Relaxed);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -599,10 +602,12 @@ fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
 
 /// They opened the app again, and expect to see it.
 fn show_when_asked(app: &AppHandle, profile: &Path) {
-    // One that a crash left behind.
+    // Those that a crash left behind.
     again::asked(profile);
+    again::closing(profile, false);
     while !*lock(&app.state::<App>().notices.ended) {
-        if again::asked(profile) {
+        // Once it is gone, the app is closing. Then the new copy has to open one itself.
+        if app.get_webview_window("main").is_some() && again::asked(profile) {
             show(app);
         }
         std::thread::sleep(again::EVERY);
@@ -745,7 +750,10 @@ async fn tell(app: &App, draw: impl Fn(u64), changed: impl Fn()) {
             tokio::time::sleep(AGAIN).await;
             continue;
         };
-        let step = watch.step(&unread, notices.using(), notices.settings(), Instant::now());
+        // Noted, or `check_using` would not see that they left if it never saw them come.
+        let using = notices.using();
+        *lock(&notices.using) = using;
+        let step = watch.step(&unread, using, notices.settings(), Instant::now());
         if step.clear {
             notices.clear();
         }
@@ -1144,7 +1152,9 @@ fn back_of(_window: &WebviewWindow) -> Option<Area> {
 
 /// Notes where the window is for now.
 fn note_place(app: &AppHandle) {
-    if !app.state::<App>().places.whole() {
+    let places = &app.state::<App>().places;
+    // Windows maximises a window only once it is shown.
+    if !places.whole() || !places.shown.load(Relaxed) {
         return;
     }
     let Some(window) = app.get_webview_window("main") else {
@@ -1214,7 +1224,10 @@ fn monitors(app: &AppHandle) -> Vec<Monitor> {
     main.iter().chain(&all).map(monitor).collect()
 }
 
-/// Opens the window where they left it, wherever the mouse is. If it has to ask something first, it is
+/// How long the page may take to draw the chat before the window is shown without it.
+const DRAWN: Duration = Duration::from_secs(1);
+
+/// Makes the window where they left it, wherever the mouse is. `reveal` shows it. If it has to ask something first, it is
 /// small and in the middle of the main monitor: only an open profile says where it was left.
 fn open_window(
     app: &tauri::App,
@@ -1245,8 +1258,24 @@ fn open_window(
         (Some(_), _, _) => {}
         (None, _, _) => placed(&window, to, saved),
     }
+    Ok(())
+}
+
+/// Shows the window for the first time. Must run on the main thread, so that nothing moves in between.
+fn reveal(app: &AppHandle) {
+    if app.state::<App>().places.shown.swap(true, Relaxed) {
+        return;
+    }
     // Never `set_focus`: they may be using another window by now.
-    window.show()
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+    }
+}
+
+/// The page has drawn the chat, or what it has to ask. Before that, they would see an empty window.
+#[tauri::command]
+fn ready(app: AppHandle) {
+    reveal(&app);
 }
 
 /// What the window shows until the page is there. The page starts with the same colour, see `style.css`.
@@ -1564,7 +1593,7 @@ fn stop(app: &AppHandle, files: &Path) {
 fn main() {
     let folder = profile(std::env::args_os().skip(1));
     let claim = |folder: &PathBuf| {
-        again::open(folder, again::PATIENCE, || {
+        again::open(folder, (again::PATIENCE, again::CLOSES), || {
             let profile = Profile::claim(folder)?;
             let needs = profile.needs()?;
             let access = Access::new(profile, Marks::system()?, Relays::Public);
@@ -1591,6 +1620,7 @@ fn main() {
     let ours = folder.filter(|_| access.is_some());
     let files = browser_files(ours.as_deref());
     let window_files = files.clone();
+    let closes = ours.clone();
     tauri::Builder::default()
         .manage(App {
             access,
@@ -1658,6 +1688,7 @@ fn main() {
             copy_link,
             using,
             keep_running,
+            ready,
             fit,
             blank,
             quit
@@ -1686,6 +1717,16 @@ fn main() {
                 std::thread::spawn(move || show_when_asked(&handle, &folder));
                 std::thread::spawn(move || clear(&profile, &window_files));
             }
+            // There is no chat to wait for.
+            if asks.is_none() && engine.is_none() {
+                reveal(app.handle());
+            }
+            let handle = app.handle().clone();
+            async_runtime::spawn(async move {
+                tokio::time::sleep(DRAWN).await;
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || reveal(&app));
+            });
             if let Some(engine) = engine {
                 async_runtime::spawn(start(app.handle().clone(), engine));
             }
@@ -1695,7 +1736,13 @@ fn main() {
         .expect("the window can be made")
         .run(move |app, event| {
             if let RunEvent::Exit = event {
+                if let Some(profile) = &closes {
+                    again::closing(profile, true);
+                }
                 stop(app, &files);
+                if let Some(profile) = &closes {
+                    again::closing(profile, false);
+                }
             }
         });
 }

@@ -333,7 +333,11 @@ fn many_member_changes_do_not_slow_down_messages() {
     let admins = [b.id()];
     let many = if full() { 400 } else { 90 };
     let mut done = 0;
-    let mut measure = |changes: usize| {
+    let mut measure = |changes: usize, hours: u64| {
+        for peer in [&mut *a, &mut *b] {
+            peer.engine.clock_offset = hours * 60 * 60;
+            peer.engine.expire().unwrap();
+        }
         while done < changes {
             a.change(&admins, done);
             done += 1;
@@ -347,8 +351,11 @@ fn many_member_changes_do_not_slow_down_messages() {
         times
     };
     // Small sizes say little here, since a group starts with no old keys at all.
-    let before = measure(30);
-    let after = measure(many);
+    let before = measure(30, 0);
+    // More keys are kept for an hour, in case messages from before all those changes are on their way.
+    let just_then = measure(many, 0);
+    compare("member changes, in that hour", &before, &just_then, 4);
+    let after = measure(many, 2);
     compare("member changes", &before, &after, 2);
 }
 

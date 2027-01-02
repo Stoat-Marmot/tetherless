@@ -396,3 +396,18 @@ Fix it, add a test, and add a line here.
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
+| After many changes in a few minutes, messages from before them could not be read until their author was back | Is huge |
+| Someone let in by an admin who was removed at that moment was told only if that admin's app did it | Fails quietly |
+| With a slow relay, everyone who stayed after a removal was out of reach for a few seconds, and the window said so | Arrives late |
+| A channel that was brought back went to the end of the list | Someone undoes it |
+| A message that came during a short look at the window did not count as new | Two things at once |
+| Opening the app again right after quitting it showed nothing for three seconds | Runs twice |
+| A double click on a link brought the window back in front of the browser | Runs twice |
+| After a double click on a link, the next click on it did nothing | Runs twice |
+| The menu of a link stayed where it was when a message moved the link | Two things at once |
+| Using an invite to a group they were already in said so twice | Runs twice |
+| The window showed a plain colour and then an empty group before the chat | Try the window in the real app too |
+| Two people named by a removed admin could have everyone's app call them without end, by naming each other | Is hostile |
+| An app hung up before it got an address that was sent after "that was everything" | Stops halfway |
+| Someone who was let in after a split and removed much later was called again by those who came after | Is old |
+| A wait meant for a closing app also held up everyone whose profile something else had open | Fails quietly |

@@ -14,7 +14,7 @@ use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
 use tetherless_client::{
-    Engine, ForMe, Item, Marks, Needs, Node, Profile,
+    Engine, Event, ForMe, Item, Marks, Needs, Node, Profile,
     show::{mention, short},
 };
 use tetherless_core::{ChannelId, Header};
@@ -586,6 +586,7 @@ fn the_window_may_do_very_little() {
             "allow-copy-link",
             "allow-using",
             "allow-keep-running",
+            "allow-ready",
             "allow-fit",
             "allow-blank",
             "allow-quit",
@@ -1891,6 +1892,49 @@ async fn a_message_pops_up_until_it_is_read() {
     assert!(include_str!("main.rs").contains("tell(&teller.state::<App>(), draw, changed).await"));
 }
 
+/// They looked at the window for less than the time between two questions of the page, and a message
+/// came meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_a_short_look_still_counts_afterwards() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (a, b) = (open(&at_a, &relays).await, open(&at_b, &relays).await);
+    a.with(|e| e.create_community()).unwrap();
+    until("on a relay", || a.on_relay() && b.on_relay()).await;
+    let invite = a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite).await.unwrap();
+    let mut events = a.events();
+    let app = Arc::new(app(a));
+    let looks = Arc::new(AtomicU64::new(0));
+    let count = Arc::new(AtomicU64::new(99));
+    let telling = tokio::spawn({
+        let (app, looks, count) = (app.clone(), looks.clone(), count.clone());
+        let draw = move |now| {
+            count.store(now, Relaxed);
+            looks.fetch_add(1, Relaxed);
+        };
+        async move { crate::tell(&app, draw, || {}).await }
+    });
+    until("the first look", || count.load(Relaxed) == 0).await;
+    *crate::lock(&app.notices.chat) = Some(GENERAL);
+    app.notices.check_using();
+    assert_eq!(*crate::lock(&app.notices.using), None, "not in front yet");
+
+    // The page has not asked since.
+    app.notices.focus.store(true, Relaxed);
+    b.send("hi").unwrap();
+    while !matches!(events.recv().await.unwrap(), Event::Message(_)) {}
+    let before = looks.load(Relaxed);
+    app.notices.look.notify_one();
+    until("it looked", || looks.load(Relaxed) > before).await;
+    assert_eq!(count.load(Relaxed), 0, "they are looking at it");
+    app.notices.focus.store(false, Relaxed);
+    app.notices.check_using();
+    until("it counts", || count.load(Relaxed) == 1).await;
+    telling.abort();
+    b.stop().await;
+}
+
 /// Nothing else may happen for a long time, so it has to try again by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_look_is_tried_again() {
@@ -1931,7 +1975,7 @@ fn opening_it_again_shows_the_one_that_runs() {
             }
             started.elapsed() < Duration::from_secs(10)
         });
-        assert!(again::open(at, Duration::from_secs(20), busy).is_none());
+        assert!(again::open(at, (Duration::from_secs(20), SHORT), busy).is_none());
         answers.join().unwrap()
     });
     assert!(runs, "it was asked");
@@ -1942,15 +1986,40 @@ fn opening_it_again_shows_the_one_that_runs() {
         tries.set(tries.get() + 1);
         if tries.get() == 1 { busy() } else { Ok(()) }
     };
-    assert!(matches!(again::open(at, SHORT, closed), Some(Ok(()))));
-    assert!(matches!(again::open(at, SHORT, busy), Some(Err(e)) if e.in_use()));
+    assert!(matches!(
+        again::open(at, (SHORT, SHORT), closed),
+        Some(Ok(()))
+    ));
+    assert!(matches!(again::open(at, (SHORT, again::CLOSES), busy), Some(Err(e)) if e.in_use()));
     assert!(!again::asked(at), "it leaves nothing behind");
+
+    // It was quit a moment ago, and takes longer to close than it may take to answer.
+    again::closing(at, true);
+    let began = Instant::now();
+    let closing = || match began.elapsed() < Duration::from_secs(5) {
+        true => busy(),
+        false => Ok(()),
+    };
+    assert!(matches!(
+        again::open(at, (again::PATIENCE, again::CLOSES), closing),
+        Some(Ok(()))
+    ));
+    assert!(
+        began.elapsed() < Duration::from_secs(7),
+        "at once after that"
+    );
+    assert!(
+        !again::asked(at),
+        "or the new one would think that it was asked"
+    );
+    again::closing(at, false);
+    assert_eq!(std::fs::read_dir(at).unwrap().count(), 0);
 
     // Other problems are not the running copy's.
     let damaged = || Err::<(), _>(Error::Damaged);
     let began = Instant::now();
     assert!(matches!(
-        again::open(at, Duration::from_secs(20), damaged),
+        again::open(at, (Duration::from_secs(20), SHORT), damaged),
         Some(Err(Error::Damaged))
     ));
     assert!(began.elapsed() < Duration::from_secs(5));
@@ -2546,7 +2615,7 @@ fn the_window_uses_the_saved_place() {
         "None=>saved.and_then(|place|place.fit(&monitors)),};\
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
          window(app,files,&settings(to,asks.is_some()))?;",
-        "(None,_,_)=>placed(&window,to,saved),}window.show()}",
+        "(None,_,_)=>placed(&window,to,saved),}Ok(())}",
         ".opened(at.or(saved),saved.is_some(),exact);\
          ifmaximised&&!already{let_=window.maximize();}\
          async_runtime::spawn(follow(app.clone()));}",
@@ -2607,7 +2676,8 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     let code = code.filter(|line| !line.trim_start().starts_with("//"));
     let code: String = code.flat_map(str::split_whitespace).collect();
     for used in [
-        "fnnote_place(app:&AppHandle){if!app.state::<App>().places.whole(){return;}",
+        "fnnote_place(app:&AppHandle){letplaces=&app.state::<App>().places;\
+         if!places.whole()||!places.shown.load(Relaxed){return;}",
         "Some(asks)=>monitors.first().map(|m|m.middle(small(asks),None)),",
         "leave_small(app).await;matchentered{",
         "make_blank(app).await;",

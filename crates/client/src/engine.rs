@@ -51,6 +51,11 @@ pub(crate) const MAX_LISTED: usize = 200_000;
 /// Most past epochs to keep keys for. They are saved together each time any of them changes, so
 /// many of them would slow down every message.
 const MAX_PAST_EPOCHS: u32 = 30;
+/// The same for those that were replaced in the last hour. Someone can make or rename many channels in
+/// a few minutes, while messages from before that are still on their way. Each one kept makes every
+/// message a little slower, so this is not for longer.
+const MAX_RECENT_EPOCHS: u32 = 80;
+const RECENT_EPOCHS: u64 = 60 * 60;
 /// Most posts named in one request, so the request itself stays under `MAX_BODY`.
 const MAX_MISSING: usize = 500;
 /// Most answers named in one request, for the same reason.
@@ -696,6 +701,12 @@ const EARLIER_ADDRESSES: i64 = 8;
 /// reaches them that we are online, so there are only a few of those. They see nothing of the others.
 const TELL_FOR: u64 = 14 * 24 * 60 * 60;
 const MAX_KNOCKS: i64 = 20;
+/// The same for people whom someone else let in on a version that lost. A bad admin could name helpers, to
+/// go on seeing who is online, so these are few, and each is taken on only once.
+const KNOCKS_FOR_OTHERS: i64 = 3;
+const MAX_FOR_EACH: usize = 3;
+/// Who those were, and those of our own who know by now, each with the step that let them in.
+const LEFT_OUT: &str = "left_out";
 const FIRST_KNOCK: u64 = 60;
 /// The time until the next try if they are not there, in seconds. Their PC may not be on for long.
 const TRY_AGAIN: Range<u64> = 4 * 60..8 * 60;
@@ -1034,8 +1045,14 @@ fn count_unknown(db: &Connection, ours: bool, since: u64) -> Result<u64, Error> 
 fn forget_old_keys(db: &Connection, group: &mut Group, now: u64) -> Result<(), Error> {
     let limit = now.saturating_sub(KEEP_EPOCHS.as_secs()) as i64;
     db.execute("DELETE FROM epochs WHERE ended < ?1", [limit])?;
-    let keep: u32 = db.query_row("SELECT count(*) FROM epochs", [], |r| r.get(0))?;
-    Ok(group.keep_past_epochs(&mls(db)?, keep.min(MAX_PAST_EPOCHS) as usize)?)
+    let recent = now.saturating_sub(RECENT_EPOCHS) as i64;
+    let (all, recent): (u32, u32) = db.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE ended >= ?1) FROM epochs",
+        [recent],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let keep = all.min(MAX_PAST_EPOCHS).max(recent.min(MAX_RECENT_EPOCHS));
+    Ok(group.keep_past_epochs(&mls(db)?, keep as usize)?)
 }
 
 /// Someone who was removed may still have an invite, and could use it as a new person. Must be in the
@@ -1931,16 +1948,86 @@ impl Engine {
     /// Whom we let in on a version that lost, if they are not coming back. Nobody removed them, and the
     /// others may never have heard of them.
     fn left_out(&self, log: &Log, welcome: &BTreeSet<MemberId>) -> BTreeSet<MemberId> {
-        let path: BTreeSet<_> = log.winning_path().iter().collect();
-        let ours = log
-            .iter()
-            .filter(|(id, signed, _)| signed.header.author == self.me.id() && !path.contains(id));
-        let added = ours.flat_map(|(_, signed, _)| &signed.header.changes);
-        let added = added.filter_map(|c| match c {
-            Change::Add(id) => Some(*id),
-            _ => None,
-        });
-        added.filter(|id| !welcome.contains(id)).collect()
+        let mut left_out = let_in_elsewhere(log, self.me.id());
+        left_out.retain(|(_, id)| !welcome.contains(id));
+        left_out.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Where to reach those whom we let in on a version that lost. We may have been removed just then,
+    /// and delete all this, so others have to be able to tell them. Only for members.
+    pub fn addresses_left_out(&self) -> Result<Vec<Item>, Error> {
+        let Some(log) = &self.log else {
+            return Ok(Vec::new());
+        };
+        let mut welcome = log.roster().members().clone();
+        welcome.extend(&log.carry_over().add);
+        let find = "SELECT record FROM signed_addresses WHERE member = ?1";
+        let mut items = Vec::new();
+        for member in self.left_out(log, &welcome) {
+            let record: Option<Vec<u8>> = self
+                .db
+                .query_row(find, [member.0], |r| r.get(0))
+                .optional()?;
+            if let Some(record) = record {
+                let record = postcard::from_bytes(&record).map_err(|_| Error::Damaged)?;
+                items.push(Item::Address(record));
+            }
+        }
+        Ok(items)
+    }
+
+    /// Like `receive`, from the person at the other end of a connection.
+    pub fn receive_from(&mut self, from: MemberId, item: Item) -> Result<Option<PostId>, Error> {
+        match &item {
+            Item::Address(signed) if self.may_be_left_out(signed.member()) => {
+                self.receive_left_out(from, signed).map(|()| None)
+            }
+            _ => self.receive(item),
+        }
+    }
+
+    fn may_be_left_out(&self, member: MemberId) -> bool {
+        member != self.me() && !self.is_member(member) && self.is_current()
+    }
+
+    /// Where to reach someone who is out of the group because `from`, who let them in, lost their role
+    /// at that moment. Then we tell them, in the same way as someone we removed: from an address made for
+    /// that one call. This goes no further, and is used for nothing else.
+    ///
+    /// Only from whoever let them in. Otherwise two such people could go on naming each other.
+    fn receive_left_out(&mut self, from: MemberId, signed: &SignedAddress) -> Result<(), Error> {
+        let (member, address) = (signed.member(), &signed.address);
+        let Some(log) = &self.log else { return Ok(()) };
+        let known = left_out_before(&self.db)?;
+        let by_them = |(at, _): &&(HeaderId, MemberId)| {
+            log.get(*at)
+                .is_some_and(|signed| signed.header.author == from)
+        };
+        let new = let_in_elsewhere(log, from)
+            .into_iter()
+            .find(|new| new.1 == member && !known.contains(new));
+        let Some(new) = new else { return Ok(()) };
+        if from == self.me.id()
+            || log.carry_over().add.contains(&member)
+            || log.get(address.step).is_none()
+            || known.iter().filter(by_them).count() >= MAX_FOR_EACH
+            || !is_relay(&address.relay)
+            || i64::try_from(address.since).is_err()
+            || !self.check.check_address(signed)
+        {
+            return Ok(());
+        }
+        let (now, date) = (self.now(), self.date()?);
+        let tx = Nested::begin(&self.db)?;
+        let (endpoint, relay) = (&address.endpoint, &address.relay);
+        save_address(&tx, member, endpoint, relay, address.since)?;
+        let knocks = MAX_KNOCKS - KNOCKS_FOR_OTHERS;
+        tx.execute(
+            "INSERT OR IGNORE INTO to_tell (member, since, next, knocks) VALUES (?1, ?2, ?3, ?4)",
+            params![member.0, date as i64, (now + FIRST_KNOCK) as i64, knocks],
+        )?;
+        note_left_out(&tx, known, [new])?;
+        Ok(tx.commit()?)
     }
 
     /// Takes a new address once someone who may know ours is not a member any more. They could go on
@@ -1991,7 +2078,11 @@ impl Engine {
                 )?;
             }
             let (now, date) = (self.now(), self.date()?);
-            for member in self.left_out(log, &welcome) {
+            let known = left_out_before(&tx)?;
+            for (at, member) in let_in_elsewhere(log, self.me.id()) {
+                if welcome.contains(&member) || known.contains(&(at, member)) {
+                    continue;
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
                     params![member.0, date as i64, (now + FIRST_KNOCK) as i64],
@@ -2105,11 +2196,10 @@ impl Engine {
         if member == self.me() {
             return self.receive_our_address(signed);
         }
-        if !self.is_member(member)
-            || !is_relay(&address.relay)
-            || i64::try_from(address.since).is_err()
-            || !self.reach().contains(&address.step)
-        {
+        if !is_relay(&address.relay) || i64::try_from(address.since).is_err() {
+            return Ok(());
+        }
+        if !self.is_member(member) || !self.reach().contains(&address.step) {
             return Ok(());
         }
         let known = self.address_dates()?.get(&member).copied();
@@ -2259,9 +2349,12 @@ impl Engine {
 
     /// They know now, or could.
     pub fn was_told(&mut self, member: MemberId) -> Result<(), Error> {
-        self.db
-            .execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
-        Ok(())
+        let ours = self.log.as_ref().map(|l| let_in_elsewhere(l, self.me.id()));
+        let ours = ours.into_iter().flatten().filter(|(_, id)| *id == member);
+        let tx = Nested::begin(&self.db)?;
+        tx.execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
+        note_left_out(&tx, left_out_before(&tx)?, ours)?;
+        Ok(tx.commit()?)
     }
 
     /// They answered a call, so they know that we are online.
@@ -2835,9 +2928,9 @@ impl Engine {
 
     // Channels
 
-    /// The channels there are now. The first one is always there.
+    /// The channels there are now, in the order to show them. The first one is always there.
     pub fn channels(&self) -> &[Channel] {
-        self.roster().map_or(&[], Roster::channels)
+        self.log.as_ref().map_or(&[], Log::channels)
     }
 
     fn has_channel(&self, id: ChannelId) -> bool {
@@ -5874,6 +5967,56 @@ fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
         params![ASK_ONCE_MORE, REQUESTED, oldest_to_ask_for(now)],
     )?;
     Ok(())
+}
+
+/// Everyone `by` added on a version that lost, with the step that did it. Not those who were let in
+/// after all, whatever happened to them then: whoever removes them tells them.
+fn let_in_elsewhere(log: &Log, by: MemberId) -> BTreeSet<(HeaderId, MemberId)> {
+    let path: BTreeSet<_> = log.winning_path().iter().copied().collect();
+    let adds = |signed: &SignedHeader| -> Vec<MemberId> {
+        let added = signed.header.changes.iter().filter_map(|c| match c {
+            Change::Add(id) => Some(*id),
+            _ => None,
+        });
+        added.collect()
+    };
+    let mut found = BTreeSet::new();
+    for (id, signed, _) in log.iter() {
+        if signed.header.author != by || path.contains(&id) {
+            continue;
+        }
+        let added = adds(signed);
+        if added.is_empty() {
+            continue;
+        }
+        let before: BTreeSet<_> = log.ancestors(id).collect();
+        let since = path.iter().filter(|at| !before.contains(at));
+        let later: BTreeSet<_> = since.filter_map(|at| log.get(*at)).flat_map(adds).collect();
+        let out = added.into_iter().filter(|who| !later.contains(who));
+        found.extend(out.map(|who| (id, who)));
+    }
+    found
+}
+
+fn left_out_before(db: &Connection) -> Result<BTreeSet<(HeaderId, MemberId)>, Error> {
+    let known = meta(db, LEFT_OUT)?;
+    known.map_or(Ok(BTreeSet::new()), |bytes| {
+        postcard::from_bytes(&bytes).map_err(|_| Error::Damaged)
+    })
+}
+
+fn note_left_out(
+    db: &Connection,
+    mut known: BTreeSet<(HeaderId, MemberId)>,
+    new: impl IntoIterator<Item = (HeaderId, MemberId)>,
+) -> Result<(), Error> {
+    let had = known.len();
+    known.extend(new);
+    if known.len() == had {
+        return Ok(());
+    }
+    let bytes = postcard::to_allocvec(&known).expect("steps always encode");
+    set_meta(db, LEFT_OUT, &bytes)
 }
 
 /// Notes that everyone in this version of the group may know our address.

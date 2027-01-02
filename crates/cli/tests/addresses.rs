@@ -2,16 +2,23 @@
 
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
-use iroh::{RelayMap, test_utils::run_relay_server};
+use iroh::{RelayMap, RelayUrl, test_utils::run_relay_server};
 use tempfile::TempDir;
 use tetherless_client::{Contact, Engine, Event, Marks, Node};
 use tetherless_core::MemberId;
 use tetherless_net::{Net, Relays, endpoint_id};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
 
 const HOUR: u64 = 60 * 60;
 /// An old address answers for five seconds after it is not needed.
@@ -336,4 +343,83 @@ async fn two_halves_that_both_moved_find_each_other() {
     .await;
     let secret = alice.with(|e| e.endpoint_secret()).unwrap();
     assert_eq!(endpoint_id(&secret), alice.address());
+}
+
+/// A way to the relay on this port, where each new connection first waits for `slow` seconds.
+async fn slow_relay(port: u16, slow: Arc<AtomicU64>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let wait = Duration::from_secs(slow.load(Relaxed));
+            tokio::spawn(async move {
+                sleep(wait).await;
+                if let Ok(mut to) = TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    here
+}
+
+/// Otherwise nobody could reach them meanwhile, and the window says that they are not connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_address_answers_until_the_new_one_has_a_relay() {
+    let (_relays, url, _server) = run_relay_server().await.unwrap();
+    let slow = Arc::new(AtomicU64::new(0));
+    let mut at = (*url).clone();
+    let port = slow_relay(url.port().unwrap(), slow.clone()).await;
+    at.set_port(Some(port)).unwrap();
+    let [alice, bob, dave] = group(&RelayMap::from(RelayUrl::from(at))).await;
+    let had = [&alice, &bob].map(App::address);
+    // Longer than an old address waits for anything else.
+    slow.store(9, Relaxed);
+    alice.with(|e| e.remove(dave.me)).unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(16) {
+        for app in [&alice, &bob] {
+            let on = app.node.as_ref().unwrap().on_relay();
+            assert!(on, "no relay after {:?}", started.elapsed());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(had[0] != alice.address() && had[1] != bob.address());
+}
+
+/// Alice removes Bob just as he lets Nina in, and he deletes the chat as soon as he hears of it. Only
+/// Alice can tell Nina then.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_let_in_by_an_admin_removed_just_then_is_told() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let [mut alice, mut bob] = group(&relays).await;
+    alice.with(|e| e.set_admins(vec![bob.me])).unwrap();
+    until("he is an admin", || {
+        bob.with(|e| e.roster().unwrap().admins() == [bob.me])
+    })
+    .await;
+    alice.close().await;
+    let mut nina = App::new(&relays).await;
+    let invite = bob.with(|e| e.create_invite()).unwrap();
+    nina.node.as_ref().unwrap().join(&invite).await.unwrap();
+    until("he knows where she is", || !bob.knows(&nina).is_empty()).await;
+    bob.close().await;
+    nina.close().await;
+    alice.open(&relays).await;
+    alice.with(|e| e.remove(bob.me)).unwrap();
+    // Then it takes a call from Alice, who hangs up once he knows.
+    sleep(OLD_GONE).await;
+
+    bob.open(&relays).await;
+    alice.with(|e| e.clock_offset = 120);
+    until("he is told", || bob.with(|e| e.is_removed())).await;
+    until("Alice knows of her", || {
+        alice.with(|e| e.is_to_be_told(nina.me)).unwrap()
+    })
+    .await;
+    bob.with(|e| e.delete_group()).unwrap();
+    bob.close().await;
+    nina.open(&relays).await;
+    alice.with(|e| e.clock_offset = 240);
+    until("she is told", || nina.with(|e| e.is_removed())).await;
 }

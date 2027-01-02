@@ -4,15 +4,21 @@ import { called } from "./words.ts";
 export const BACK = "You are back in the group. You will not see messages from while you were out.";
 const JOINED = "You are in the group. You can see messages from now on, not older ones.";
 /** They used an invite, but their own app never heard that they were out. */
-export const ALREADY_IN = "Your friend's app says that you are in the group.";
+const ALREADY_IN = "Your friend's app says that you are in the group.";
 
 const deletedNote = (name: string) => `# ${name} was deleted.`;
 export const wasDeleted = (name: string, draft: boolean) =>
   deletedNote(name) + (draft ? " What you were writing there comes back if the channel does." : "");
 
+/** Each of these says that they are in the group, so only the latest stays. */
+const IN = [ALREADY_IN, JOINED, BACK];
+
+/** The notes, once they used an invite although their app already had them in the group. */
+export const alreadyIn = (notes: string[]) => [...notes.filter((note) => !IN.includes(note)), ALREADY_IN];
+
 /** Whether an earlier note is no longer worth saying, now that there are these. */
 export const isOver = (note: string, more: string[], home: Home) =>
-  (more.includes(BACK) && [ALREADY_IN, JOINED, BACK].includes(note)) ||
+  (more.some((one) => IN.includes(one)) && IN.includes(note)) ||
   home.channels.some(({ name }) => note.startsWith(deletedNote(name)));
 
 /** The same note once the names in it are known. Someone's name comes a moment after they do. */

@@ -339,6 +339,9 @@
     blank: ({ still }) => {
       app.still = still;
     },
+    ready: () => {
+      app.ready ??= document.querySelector("#root").innerText;
+    },
     fit: (size) => {
       app.fits.push(size);
     },

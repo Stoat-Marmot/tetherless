@@ -37,7 +37,7 @@ Status: draft, version 0. Nothing here is stable.
 
 ### Old keys
 - An epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed. If it was closed for over a day, it first [checks its clock](#clocks).
-- At most 30 past epochs are kept, however recent. Someone who missed more changes than that asks for older messages again.
+- At most 30 past epochs are kept, or up to 80 if that many were replaced in the last hour, for example while someone sets up channels. That hour lasts longer while the app [does not trust the PC's clock](#clocks). Someone who missed more changes than that asks for older messages again.
 - If deleting keys fails, the app says so and tries again after a minute, then less often, up to an hour.
 
 ### Messages that arrive out of order
@@ -145,7 +145,7 @@ Everyone in the group can read and write in every text channel. All of them use 
 - If an admin is demoted just as they make a channel, nobody keeps that channel. What was written in it is shown in the first channel instead, for everyone. If the channel is made after all, its messages go back to it. A channel that an altered app made up is treated the same. But if the last thing anyone did with the channel was to delete it, its messages stay hidden, even if that person was demoted too. Everyone keeps the last steps of a demoted admin for this, [up to 32](decisions/0004-community-log.md#which-headers-are-kept), so they all come to the same answer. Someone who made 32 or more does not count for this.
 - A message in a channel that was deleted, and whose messages are gone, is kept hidden in case the channel comes back, and deleted after the same time. An app keeps up to 50 such channels from each person and ignores more.
 - Every change to a channel sends each member about 17 KB in a group of four, and more in a larger one. Making many in a row can slow the connection down for a minute or two.
-- Every change to a channel changes the group's keys, and apps keep the last 30 old ones. So if more than 30 channels are made in a row, a message that was still on its way comes only once its author's app is online and sends it again.
+- Every change to a channel changes the group's keys, and apps keep the last 30 old ones, or 80 for an hour. So if more than 80 channels are made in a row, a message that was still on its way comes only once its author's app is online and sends it again.
 - Someone who joins sees every channel, but only messages from then on.
 
 ### Messages from a newer version
@@ -211,7 +211,7 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - Two members can both have moved while they were apart, and then neither knows where the other is. So for 30 days, or until every member has shown that they have the new address, the app goes back to an old one for 2 minutes, at random times every 1 to 2 hours.
 - Apps keep a few earlier addresses of each member and try those too, up to four at a time, since someone who put back an old copy of their profile answers there.
 - The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then every 4 to 8 minutes, until they know, for at most 14 days. Someone who is not there sees nothing of that. Once a call is answered, the next is about an hour later, and there are at most 20 of those. Each tries their latest address and an earlier one.
-- Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way.
+- Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way. Since that admin may be out as well, their app also gives the person's signed address to each member it meets. That member's app then tells them too, if it has the step that let them in. It takes the address only from whoever let them in, once for each person, for at most three people from each admin, and not for anyone who was let in after all. It ends after three calls that were answered, and does not pass the address on or use it for anything else.
 - Someone who was never told still thinks that they are a member, and finds nobody. Once their app has been without anyone for a week, and was online for 10 minutes on at least three days of it, it says that the others may be offline or that they may have been removed. If the app is not opened every day, that can take a few days longer, until it [believes the clock](#clocks). A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
 ## Invites and contacts
@@ -262,7 +262,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 - The channels are on the left, each with how many messages are unread. The owner and admins also get a button to make one, and a menu beside each to rename or delete it. Deleting asks first.
 - What someone was writing stays in its channel while they are in another. If a message could not be sent, its channel says "Not sent", and closing the window asks first and goes there.
 - If the channel on the screen is deleted, the window goes to the first one and says so.
-- Channels are in the order they were made. They cannot be moved yet.
+- Channels are in the order they were first made, also if one was deleted and brought back. They cannot be moved yet.
 
 ### Names
 There are no accounts: a person is their identity key. Each person chooses what they want to be called.

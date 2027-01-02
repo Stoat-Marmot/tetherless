@@ -226,6 +226,8 @@ export const onUnswitched = (work: (why: string) => void) =>
 /** They clicked the X for the first time, and the app will keep running. */
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
+/** The page is drawn, so the window can be shown. */
+export const ready = () => invoke<void>("ready");
 /** Says how much room the page needs while the window is small, in real pixels. */
 export const fit = (width: number, height: number) => invoke<void>("fit", { width, height });
 /** The window is about to grow. Until `blank`, it waits a moment. */

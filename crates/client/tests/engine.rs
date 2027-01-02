@@ -160,6 +160,22 @@ fn give_steps(from: &Peer, to: &mut Peer) {
     }
 }
 
+/// The steps take hours to arrive, so only the usual number of old keys is left when the posts come.
+fn give_slowly(from: &Peer, to: &mut Peer) {
+    give_steps(from, to);
+    hours_pass(to);
+    give(from, to);
+}
+
+/// Since the last changes.
+fn hours_pass(p: &mut Peer) {
+    let db = tetherless_store::open(p.dir.path(), None).unwrap();
+    db.execute("UPDATE epochs SET ended = ended - 7200", [])
+        .unwrap();
+    drop(db);
+    p.engine.expire().unwrap();
+}
+
 fn sync(group: &mut [&mut Peer]) {
     // Enough rounds for a request, its answer, and passing both along.
     for _ in 0..4 {
@@ -351,7 +367,7 @@ fn a_message_from_too_many_changes_ago_is_sent_again() {
             let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
             a.engine.set_admins(admins).unwrap();
         }
-        give(&a, &mut d);
+        give_slowly(&a, &mut d);
         let kept = changes == 30;
         assert_eq!(d.texts().len(), usize::from(kept), "after {changes}");
         // Only Bob can send it again.
@@ -371,6 +387,7 @@ fn a_message_is_asked_for_again_if_its_author_was_away() {
             let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
             a.engine.set_admins(admins).unwrap();
         }
+        give_slowly(&a, &mut d);
         // Bob is away.
         for day in 0..=days {
             for p in [&mut a, &mut b, &mut d] {
@@ -405,6 +422,7 @@ fn an_unreadable_message_is_not_confirmed() {
     {
         d.engine.receive(step).unwrap();
     }
+    hours_pass(&mut d);
     for _ in 0..2 {
         assert_eq!(d.engine.receive(post.clone()).unwrap(), None);
     }
@@ -2625,8 +2643,8 @@ fn a_copy_that_expired_is_no_reason_to_refuse_another() {
         let admins = [b.id(), c.id()][..1 + n % 2].to_vec();
         a.engine.set_admins(admins).unwrap();
     }
-    give(&a, &mut c);
-    give(&a, &mut d);
+    give_slowly(&a, &mut c);
+    give_slowly(&a, &mut d);
     later(&mut [&mut a, &mut b, &mut c], 4000);
     assert_eq!(c.texts(), ["early"]);
     stay_open(&mut [&mut a, &mut b, &mut c], 9);
@@ -2717,7 +2735,7 @@ fn only_the_author_can_say_that_a_request_was_answered() {
         let now = d.engine.now() as i64;
         db.execute(claim, params![post.0, author.0, now]).unwrap();
         drop(db);
-        give(&a, &mut d);
+        give_slowly(&a, &mut d);
         later(&mut [&mut a, &mut b, &mut d], 4000);
         assert_eq!(d.texts(), expected, "claimed by someone else: {liar}");
     }
@@ -2793,7 +2811,7 @@ fn a_request_its_author_could_not_read_is_made_again_soon() {
             let admins = [to.id(), c.id()][..1 + n % 2].to_vec();
             a.engine.set_admins(admins).unwrap();
         }
-        give(&a, to);
+        give_slowly(&a, to);
     };
     change(&mut d);
     assert!(d.texts().is_empty());
@@ -2971,6 +2989,7 @@ fn someone_who_missed_a_message_gets_it_though_someone_new_joined() {
             let lie = "INSERT INTO sent SELECT ?1, message, step FROM sent WHERE post = ?2";
             db.execute(lie, params![missed.0, known.0]).unwrap();
         }
+        give_slowly(&a, &mut d);
         let everyone = &mut [&mut a, &mut b, &mut c, &mut d, &mut e];
         later(everyone, 240);
         let db = tetherless_store::open(everyone[3].dir.path(), None).unwrap();
@@ -3099,7 +3118,7 @@ fn one_missed_and_one_new() -> ([Peer; 5], PostId) {
 fn an_author_who_comes_back_late_can_still_send_what_someone_missed() {
     for (author, asker) in [(33, 36), (33, 38), (34, 36)] {
         let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-        give(&a, &mut d);
+        give_slowly(&a, &mut d);
         stay_open(&mut [&mut a, &mut d, &mut e], author - 1);
         b.engine.clock_offset = author * DAY;
         stay_open(&mut [&mut a, &mut b, &mut e], asker);
@@ -3113,12 +3132,12 @@ fn an_author_who_comes_back_late_can_still_send_what_someone_missed() {
 #[test]
 fn an_author_who_is_hardly_online_can_still_send_what_someone_missed() {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give(&a, &mut d);
+    give_slowly(&a, &mut d);
     for day in [30, 38, 46] {
         stay_open(&mut [&mut a, &mut d, &mut e], day);
         b.engine.clock_offset = day * DAY;
         b.engine.expire().unwrap();
-        give(&a, &mut b);
+        give_slowly(&a, &mut b);
         b.engine.catch_up().unwrap();
         give(&b, &mut a);
     }
@@ -3154,8 +3173,8 @@ fn what_carried_a_message_may_arrive_before_it() {
 #[test]
 fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
     let ([a, mut b, _c, mut d, _e], missed) = one_missed_and_one_new();
-    give(&a, &mut b);
-    give(&a, &mut d);
+    give_slowly(&a, &mut b);
+    give_slowly(&a, &mut d);
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
     let state = "SELECT state FROM posts WHERE id = ?1";
     let state = || -> i64 { dave.query_row(state, [missed.0], |r| r.get(0)).unwrap() };
@@ -3187,8 +3206,8 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
 #[test]
 fn a_waiting_request_still_says_that_someone_needs_a_message() {
     let ([a, mut b, _c, mut d, _e], missed) = one_missed_and_one_new();
-    give(&a, &mut b);
-    give(&a, &mut d);
+    give_slowly(&a, &mut b);
+    give_slowly(&a, &mut d);
     d.engine.clock_offset += 60;
     d.engine.catch_up().unwrap();
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
@@ -3218,7 +3237,7 @@ fn a_waiting_request_still_says_that_someone_needs_a_message() {
 /// 36, after his usual requests have ended. Bob has gone by then.
 fn told_late() -> [Peer; 4] {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give(&a, &mut d);
+    give_slowly(&a, &mut d);
     stay_open(&mut [&mut a, &mut d, &mut e], 32);
     b.engine.clock_offset = 33 * DAY;
     stay_open(&mut [&mut a, &mut b, &mut e], 36);
@@ -3256,16 +3275,16 @@ fn an_author_invited_back_is_asked_at_once_for_what_they_told_us_about() {
 #[test]
 fn a_clock_that_was_ahead_does_not_stop_the_weekly_requests() {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give(&a, &mut d);
+    give_slowly(&a, &mut d);
     stay_open(&mut [&mut a, &mut d, &mut e], 29);
     b.engine.clock_offset = 30 * DAY;
     b.engine.expire().unwrap();
-    give(&a, &mut b);
+    give_slowly(&a, &mut b);
     b.engine.catch_up().unwrap();
     give(&b, &mut a);
     a.engine.clock_offset = 30 * DAY;
     d.engine.clock_offset = 395 * DAY;
-    give(&a, &mut d);
+    give_slowly(&a, &mut d);
     d.engine.expire().unwrap();
     d.engine.catch_up().unwrap();
     d.engine.clock_offset = 30 * DAY;
@@ -3296,9 +3315,9 @@ fn many_answers_do_not_crowd_out_a_message_we_still_lack() {
 #[test]
 fn a_message_we_have_read_is_not_asked_for_even_with_many_answers() {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give(&a, &mut b);
+    give_slowly(&a, &mut b);
     b.engine.catch_up().unwrap();
-    give(&a, &mut d);
+    give_slowly(&a, &mut d);
     d.engine.clock_offset += 60;
     d.engine.catch_up().unwrap();
     give(&d, &mut b);
@@ -3397,6 +3416,7 @@ fn sending_a_message_again_is_announced() {
         let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
         a.engine.set_admins(admins).unwrap();
     }
+    give_slowly(&a, &mut d);
     // Bob is away.
     for day in 0..=9 {
         for p in [&mut a, &mut b, &mut d] {
@@ -5547,6 +5567,60 @@ fn a_deleted_channel_can_come_back_for_a_week() {
     assert!(matches!(again, Err(Error::NoChannel)));
 }
 
+/// Someone sets up a group, and a message from before that is still on its way.
+#[test]
+fn many_changes_in_a_row_do_not_hold_up_messages() {
+    let [mut a, mut b, _c, mut d] = four();
+    let say = |d: &mut Peer, text: &str| {
+        let id = d.say_and_find(text);
+        d.engine.carried(id).unwrap().unwrap()
+    };
+    let zero = say(&mut d, "zero");
+    let plans = a.engine.make_channel("plans").unwrap();
+    give_steps(&a, &mut d);
+    let late = ["one", "two"].map(|text| say(&mut d, text));
+    for n in 0..80 {
+        a.engine
+            .rename_channel(plans, &format!("plans {n}"))
+            .unwrap();
+    }
+    give(&a, &mut b);
+    b.engine.receive(late[0].clone()).unwrap();
+    assert_eq!(b.texts(), ["one"]);
+    // More keys make every message slower, so there is an end to them.
+    b.engine.receive(zero).unwrap();
+    assert_eq!(b.texts(), ["one"]);
+    // That is also why it is only for an hour.
+    b.engine.clock_offset = 61 * 60;
+    b.engine.expire().unwrap();
+    b.engine.receive(late[1].clone()).unwrap();
+    assert_eq!(b.texts(), ["one"]);
+}
+
+/// It would otherwise go to the end, where nobody looks for it.
+#[test]
+fn a_channel_that_is_brought_back_is_where_it_was() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let one = a.engine.make_channel("one").unwrap();
+    let two = a.engine.make_channel("two").unwrap();
+    a.engine.delete_channel(one).unwrap();
+    a.engine.make_channel("three").unwrap();
+    a.engine.delete_channel(two).unwrap();
+    assert_eq!(names(&a), ["general", "three"]);
+    a.engine.restore_channel(two).unwrap();
+    a.engine.restore_channel(one).unwrap();
+    a.engine.rename_channel(two, "zwei").unwrap();
+    a.engine.rename_channel(GENERAL, "lobby").unwrap();
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    // Also for someone who was not there when it was deleted.
+    for p in [&a, &b, &c, &d, &e] {
+        assert_eq!(names(p), ["lobby", "one", "zwei", "three"]);
+    }
+    assert_eq!(names(&b.restart()), ["lobby", "one", "zwei", "three"]);
+}
+
 #[test]
 fn a_deleted_channels_messages_are_gone_after_a_week() {
     let [mut a, mut b, mut c, mut d] = four();
@@ -5606,7 +5680,7 @@ fn a_deleted_channels_messages_are_gone_after_a_week() {
     }
     b.engine.restore_channel(plans).unwrap();
     give_steps(&b, &mut a);
-    assert_eq!(names(&a), ["general", "games", "plans"]);
+    assert_eq!(names(&a), ["general", "plans", "games"]);
     assert!(a.engine.messages_in(plans).unwrap().is_empty());
     assert_eq!(b.engine.messages_in(plans).unwrap().len(), 2);
 }
@@ -6344,6 +6418,12 @@ fn give_addresses(from: &mut Peer, to: &mut Peer) {
     }
 }
 
+fn signed_address(p: &Peer) -> Item {
+    let all = p.engine.addresses_missing_from(&BTreeMap::new()).unwrap();
+    let ours = |item: &Item| matches!(item, Item::Address(a) if a.member() == p.id());
+    all.into_iter().find(ours).unwrap()
+}
+
 /// Only what `to` would try first.
 fn calls(from: &Peer, to: &Peer) -> Option<[u8; 32]> {
     let all = from.engine.to_dial().unwrap();
@@ -6844,6 +6924,124 @@ fn someone_let_in_by_a_demoted_admin_is_told() {
     assert!(!n.engine.is_removed());
     give_steps(&b, &mut n);
     assert!(n.engine.is_removed());
+}
+
+/// The same, but Bob is removed, and deletes the chat at once. Then only what his app said before can
+/// help her.
+#[test]
+fn someone_let_in_by_an_admin_removed_just_then_is_told_by_others() {
+    let [mut a, mut b, mut c, _d] = four();
+    let mut n = Peer::new(5);
+    admit(&mut b, &mut [&mut n]);
+    give_addresses(&mut n, &mut b);
+    a.engine.remove(b.id()).unwrap();
+    give(&a, &mut c);
+    give_steps(&a, &mut b);
+    assert!(b.engine.is_removed());
+    let said = b.engine.addresses_left_out().unwrap();
+    assert_eq!(said.len(), 1);
+    // Before the step that let her in, she could be anyone.
+    a.engine.receive_from(b.id(), said[0].clone()).unwrap();
+    assert!(!a.engine.is_to_be_told(n.id()).unwrap());
+    give_steps(&b, &mut a);
+    a.engine.take_outbox();
+    // Or two people who are out could go on naming each other.
+    a.engine.receive_from(n.id(), said[0].clone()).unwrap();
+    assert!(!a.engine.is_to_be_told(n.id()).unwrap(), "not from him");
+    a.engine.receive_from(b.id(), said[0].clone()).unwrap();
+    assert!(
+        a.engine.take_outbox().is_empty(),
+        "nobody else hears it from us"
+    );
+    b.engine.delete_group().unwrap();
+    assert!(b.engine.addresses_left_out().unwrap().is_empty());
+
+    assert!(a.engine.is_to_be_told(n.id()).unwrap());
+    assert!(
+        !a.engine
+            .to_dial()
+            .unwrap()
+            .iter()
+            .any(|all| all[0].member == n.id())
+    );
+    // Bob has heard.
+    a.engine.was_told(b.id()).unwrap();
+    a.engine.clock_offset = 120;
+    let at = a.engine.next_to_tell().unwrap().unwrap();
+    assert_eq!((at[0].member, at[0].endpoint), (n.id(), [5; 32]));
+    n.engine.clock_offset = 300;
+    n.engine.set_address([7; 32], RELAY.into()).unwrap();
+    let newer = signed_address(&n);
+    give_steps(&a, &mut n);
+    assert!(n.engine.is_removed());
+    a.engine.was_told(n.id()).unwrap();
+    a.engine.receive_from(b.id(), said[0].clone()).unwrap();
+    for item in [said[0].clone(), newer] {
+        a.engine.receive_from(b.id(), item).unwrap();
+    }
+    assert!(!a.engine.is_to_be_told(n.id()).unwrap(), "only once");
+
+    // Someone removed in the usual way is no stranger to those who have all steps.
+    assert!(c.engine.addresses_left_out().unwrap().is_empty());
+}
+
+/// Bob lets Nina in just as Alice changes something, so she is added once more. Much later, she is removed
+/// like anyone else.
+#[test]
+fn someone_who_was_let_in_after_all_is_not_told_by_others() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut n = Peer::new(5);
+    admit(&mut b, &mut [&mut n]);
+    give_addresses(&mut n, &mut b);
+    a.engine.make_channel("plans").unwrap();
+    for _ in 0..4 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut n]);
+        for p in [&mut a, &mut b] {
+            if p.engine.needs_repair().unwrap() {
+                p.engine.repair().unwrap();
+            }
+        }
+    }
+    assert!(a.engine.is_member(n.id()));
+    a.engine.remove(n.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(b.engine.addresses_left_out().unwrap().is_empty());
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
+    // An altered app could still name her.
+    let said = signed_address(&n);
+    c.engine.receive_from(b.id(), said).unwrap();
+    assert!(!c.engine.is_to_be_told(n.id()).unwrap());
+}
+
+/// Otherwise a bad admin could go on seeing who is online.
+#[test]
+fn only_a_few_people_are_told_for_others() {
+    let [mut a, mut b, _c, _d] = four();
+    let mut others: Vec<_> = (10..15).map(Peer::new).collect();
+    for n in &mut others {
+        admit(&mut b, &mut [n]);
+        give_addresses(n, &mut b);
+    }
+    a.engine.remove(b.id()).unwrap();
+    a.engine.was_told(b.id()).unwrap();
+    give_steps(&b, &mut a);
+    give_steps(&a, &mut b);
+    let said = b.engine.addresses_left_out().unwrap();
+    assert_eq!(said.len(), 5);
+    let mut answered = 0;
+    for hours in 0..40 * 24 {
+        a.engine.clock_offset = hours * 60 * 60;
+        for item in &said {
+            a.engine.receive_from(b.id(), item.clone()).unwrap();
+        }
+        a.engine.expire().unwrap();
+        if let Some(to) = a.engine.next_to_tell().unwrap() {
+            a.engine.reached(to[0].member).unwrap();
+            answered += 1;
+        }
+    }
+    // Three people, three times each.
+    assert_eq!(answered, 9);
 }
 
 /// A copy of Bob's profile runs on a second PC. Each picks its own new address after a removal, and

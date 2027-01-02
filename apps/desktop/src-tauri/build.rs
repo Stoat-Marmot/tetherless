@@ -38,6 +38,7 @@ fn main() {
         "copy_link",
         "using",
         "keep_running",
+        "ready",
         "fit",
         "blank",
         "quit",

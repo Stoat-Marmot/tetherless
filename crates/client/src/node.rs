@@ -56,6 +56,9 @@ const SLEPT: Duration = Duration::from_secs(5);
 /// How long an old address still answers once it is not needed, so that those who are connected to it
 /// hear why it goes.
 const OLD_ADDRESS_WAIT: Duration = Duration::from_secs(5);
+/// How much longer the last one answers at most if the new one has no relay yet. Until then, nobody
+/// could reach us, and the window would say that we are not connected.
+const NEW_ADDRESS_WAIT: Duration = Duration::from_secs(2 * 60);
 /// How long we go back to an old address for. Longer than the longest pause of `dial_loop`.
 const GO_BACK_FOR: Duration = Duration::from_secs(2 * 60);
 /// How many earlier addresses of someone we try at once.
@@ -636,6 +639,8 @@ struct Listening {
     net: Net,
     /// It stays at least until then.
     until: Instant,
+    /// It is our latest address, or was. We only go back to the others for a moment.
+    was_latest: bool,
     _tasks: JoinSet<()>,
 }
 
@@ -648,8 +653,15 @@ impl Listening {
             secret,
             net,
             until: Instant::now(),
+            was_latest: false,
             _tasks: tasks,
         }
+    }
+
+    /// Whether it still has to answer. `works` is whether our latest address has a relay.
+    fn stays(&self, now: Instant, works: bool) -> bool {
+        let instead = !works && self.was_latest && self.net.on_relay();
+        self.until > now || instead && self.until + NEW_ADDRESS_WAIT > now
     }
 }
 
@@ -714,7 +726,10 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
             continue;
         }
         listening.sort_by_key(|l| l.secret == current);
-        let (keep, end) = listening.into_iter().partition(|l| l.until > now);
+        let latest = listening.last_mut().expect("it was just found");
+        latest.was_latest = true;
+        let works = latest.net.on_relay();
+        let (keep, end) = listening.into_iter().partition(|l| l.stays(now, works));
         listening = keep;
         *lock(&inner.nets) = listening.iter().map(|l| l.net.clone()).collect();
         for Listening { net, .. } in end {
@@ -1018,6 +1033,15 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
                     peer.send(&Frame::Item(item));
                 }
             }
+            {
+                // Before they know that we have heard everything. They may hang up then.
+                let engine = lock_engine(engine);
+                if engine.is_member(peer.member) {
+                    for item in engine.addresses_left_out()? {
+                        peer.send(&Frame::Item(item));
+                    }
+                }
+            }
             peer.send(&Frame::StepsDone);
             lock(&peer.telling).caught_up = true;
         }
@@ -1155,7 +1179,7 @@ async fn read_all(
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
             Frame::Item(item) => {
-                let result = lock_engine(&inner.engine).receive(item.clone());
+                let result = lock_engine(&inner.engine).receive_from(peer.member, item.clone());
                 inner.pump(Some((link, &item)));
                 match result {
                     Ok(Some(id)) => peer.send(&Frame::Stored(id)),
