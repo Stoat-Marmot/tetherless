@@ -273,6 +273,31 @@ fn an_owner_needs_an_admin_to_move() {
     new.engine.set_admins(vec![]).unwrap();
 }
 
+/// Dave changed his after the backup too, and the others still have that one.
+#[test]
+fn a_backup_has_everyones_pictures() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let [theirs, old, latest] = [0, 100, 200].map(drawn);
+    a.engine.set_my_picture(Some(theirs.clone())).unwrap();
+    d.engine.set_my_picture(Some(old.clone())).unwrap();
+    give_pictures(&a, &mut d);
+    give_pictures(&d, &mut a);
+    let backup = back_up(&mut d);
+    d.engine.clock_offset += 60;
+    d.engine.set_my_picture(Some(latest.clone())).unwrap();
+    give_pictures(&d, &mut a);
+
+    let mut new = restore(&backup, 9);
+    drop(d);
+    assert_eq!(seen(&new, &a), Some(theirs), "before anyone is there");
+    assert_eq!(new.engine.my_picture().unwrap(), Some(old));
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    give_pictures(&a, &mut new);
+    give_pictures(&new, &mut a);
+    assert_eq!(new.engine.my_picture().unwrap().as_ref(), Some(&latest));
+    assert_eq!(seen(&a, &new), Some(latest));
+}
+
 /// Its keys must not be in there, or two copies could encrypt with the same one.
 #[test]
 fn a_backup_has_no_keys_of_the_group() {
@@ -312,6 +337,7 @@ fn a_backup_has_no_keys_of_the_group() {
 fn every_note_is_known_to_be_in_a_backup_or_not() {
     let [mut a, mut b, mut c, mut d] = with_one_admin();
     d.engine.set_my_name("Dave").unwrap();
+    d.engine.set_my_picture(Some(drawn(0))).unwrap();
     a.engine.remove(c.id()).unwrap();
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
     d.say("hello");

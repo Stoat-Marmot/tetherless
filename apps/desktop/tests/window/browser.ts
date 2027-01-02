@@ -21,6 +21,7 @@ const PLACES = [
 ];
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const root = join(import.meta.dirname, "../..");
+const RULES: string = JSON.parse(readFileSync(join(root, "src-tauri/tauri.conf.json"), "utf8")).app.security.csp;
 
 export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; my_name?: string | null; group?: "none" | "removed" | "left"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean; stopped?: "moved" | "replaced"; needs_admin?: boolean };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
@@ -35,7 +36,11 @@ export async function start(place?: string) {
   const server = createServer((request, response) => {
     const file = normalize(join(dist, request.url === "/" ? "index.html" : (request.url ?? "")));
     if (!file.startsWith(dist) || !existsSync(file)) return void response.writeHead(404).end();
-    response.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" });
+    response.writeHead(200, {
+      "content-type": TYPES[extname(file)] ?? "application/octet-stream",
+      // The same rules as in the app, or what they stop would only be seen there.
+      "content-security-policy": RULES,
+    });
     response.end(readFileSync(file));
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -161,6 +166,12 @@ export async function start(place?: string) {
         get,
         until,
         size,
+        /** Gives a file to the first place that asks for one. */
+        async choose(path: string) {
+          const { root } = await ask("DOM.getDocument");
+          const { nodeId } = await ask("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file]" });
+          await ask("DOM.setFileInputFiles", { nodeId, files: [path] });
+        },
         /** Turns the mouse wheel over the messages, as a person would. */
         async wheel(by: number) {
           await ask("Input.dispatchMouseEvent", { type: "mouseWheel", x: 500, y: 300, deltaX: 0, deltaY: by });

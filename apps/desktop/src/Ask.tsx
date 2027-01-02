@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-/** What they can type in. */
-const TYPED = "input:not([type=radio], [type=checkbox])";
+/** What they can type in. Enter in a slider would say yes at once. */
+const TYPED = "input:not([type=radio], [type=checkbox], [type=range])";
 
 /**
  * A question in front of the window. Nothing happens before they say yes, and it stays until that

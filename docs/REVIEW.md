@@ -486,3 +486,12 @@ Fix it, add a test, and add a line here.
 | The random group test expected someone who uses an invite on a new PC to be in at once, but the group first has to note which PC counts | Run it many times |
 | Someone who was let in on a new PC, removed and invited again within a minute was told that the invite had failed, though they were in | Leave and come back |
 | A random group test counted what another test did at the same moment, so it failed on GitHub and passed when run by itself | Runs twice |
+| A picture that was cut off halfway counted as a whole one (found while building pictures) | Is hostile |
+| Someone who changed their picture or name too often and then took it back was never heard, as long as the others stayed connected | Is hostile |
+| The keyboard was left nowhere after choosing or removing a picture | Fails quietly |
+| A picture that could not be loaded once was not tried again | Fails quietly |
+| A very long picture was refused with the wrong reason | Is huge |
+| Enter alone showed a picture to everyone, since the first thing in the question was a slider | Runs twice |
+| Other data could be hidden in or behind a picture | Is hostile |
+| Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |
+| Two builds gave the same name to a style, so once they were put together a warning could not be seen (found before it was merged) | Two things at once |
