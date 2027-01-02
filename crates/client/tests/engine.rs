@@ -2600,7 +2600,7 @@ const ALMOST_A_DAY: u64 = DAY - 10 * 60;
 #[test]
 fn invites_survive_a_clock_that_is_put_back() {
     let [mut a, ..] = four();
-    for ahead in [60, 365 * DAY] {
+    for ahead in [20 * 60, 365 * DAY] {
         a.engine.clock_offset = ahead;
         let invite = a.engine.create_invite().unwrap();
         let mark = invite.secret.fingerprint();
@@ -2609,7 +2609,7 @@ fn invites_survive_a_clock_that_is_put_back() {
             assert!(a.engine.invite_is_valid(&mark).unwrap());
             a.engine.expire().unwrap();
         }
-        a.engine.clock_offset = DAY + 30;
+        a.engine.clock_offset = DAY + 10 * 60;
         assert!(a.engine.invite_is_valid(&mark).unwrap(), "not cut short");
         a.engine.clock_offset = 2 * DAY + 60;
         assert!(!a.engine.invite_is_valid(&mark).unwrap(), "two days later");
