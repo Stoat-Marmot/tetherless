@@ -20,11 +20,12 @@ pub const MAX_CHANGES: usize = 256;
 ///
 /// Every version starts with the version, parent and author, and ends with the commit. Apps that do
 /// not know the version rely on that. See `Later`.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MEMBER_DOMAIN: &[u8] = b"tetherless/member-id/0\0";
 const HEADER_DOMAIN: &[u8] = b"tetherless/header/0\0";
 const REQUEST_DOMAIN: &[u8] = b"tetherless/rejoin/1\0";
 const MOVE_DOMAIN: &[u8] = b"tetherless/move/0\0";
+const LEAVE_DOMAIN: &[u8] = b"tetherless/leave/0\0";
 
 macro_rules! id_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -81,8 +82,14 @@ pub enum Change {
     SetChannel(Channel),
     /// Its messages stay on each device for a while, so `SetChannel` can bring it back. Needs version 2.
     DeleteChannel(ChannelId),
+    /// Takes out someone who asked for it. If another version let them in again at the same time, they
+    /// changed their mind, and that counts. A `Remove` beats both. Needs version 3.
+    Depart(Leave),
+    /// Lets someone in although these steps on losing versions removed them, so that the removals are not
+    /// made again. Goes with an `Add`. One that its author has not heard of still counts. Needs version 3.
+    Forgive(MemberId, Vec<HeaderId>),
     /// Like `AddBack`, for a profile that was moved to another PC or restored from a backup. Every
-    /// other copy of it then stops. If the copy stays as it is, nobody gets new keys. Needs version 3.
+    /// other copy of it then stops. If the copy stays as it is, nobody gets new keys. Needs version 4.
     Move(Request, Moved),
 }
 
@@ -90,9 +97,18 @@ impl Change {
     /// Whom this is about, if it is about their place in the group or their profile.
     pub fn member(&self) -> Option<MemberId> {
         match self {
-            Self::Add(id) | Self::Remove(id) => Some(*id),
+            Self::Add(id) => Some(*id),
             Self::Move(request, _) => Some(request.member()),
-            _ => self.added_back(),
+            _ => self.taken_out().or_else(|| self.added_back()),
+        }
+    }
+
+    /// Who is out of the group after this, whether they asked for it or not.
+    pub fn taken_out(&self) -> Option<MemberId> {
+        match self {
+            Self::Remove(id) => Some(*id),
+            Self::Depart(leave) => Some(leave.member()),
+            _ => None,
         }
     }
 
@@ -124,6 +140,12 @@ impl Change {
         }
     }
 
+    /// The keys that whoever is added back asked with.
+    pub fn asked_with(&self) -> Option<[u8; 32]> {
+        self.added_back()?;
+        Some(self.request()?.0.keys)
+    }
+
     /// Which channel this changes.
     pub fn channel(&self) -> Option<ChannelId> {
         match self {
@@ -135,7 +157,8 @@ impl Change {
 
     fn version(&self) -> u8 {
         match self {
-            Self::Move(..) => 3,
+            Self::Move(..) => 4,
+            Self::Depart(_) | Self::Forgive(..) => 3,
             Self::SetChannel(_) | Self::DeleteChannel(_) => 2,
             Self::AddBack(_) => 1,
             _ => 0,
@@ -191,6 +214,51 @@ impl Request {
     pub fn is_authentic(&self, moved: Option<Moved>, check: &impl SignatureCheck) -> bool {
         let message = Self::signing_bytes(self.tip, &self.keys, moved);
         check.verify(&self.public_key, &message, &self.signature)
+    }
+}
+
+/// A member's signed wish to be taken out of the group. Nobody can take themselves out, since MLS does
+/// not let them make the new keys. Everyone checks it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leave {
+    pub community: HeaderId,
+    /// The latest step they knew. Nobody acts on this before they have that step, or what the person
+    /// did last as an admin could be lost.
+    pub tip: HeaderId,
+    /// The steps that let them in or added them back. Once there is another, they came back after this,
+    /// so it does not count any more.
+    pub added: Vec<HeaderId>,
+    /// The keys they had asked to be added back with before they left. Those requests are void.
+    pub requests: Vec<[u8; 32]>,
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl Leave {
+    /// Most steps, and most requests, that one may list. The largest then fits in a step several times.
+    pub const MAX_LISTED: usize = 32;
+
+    /// Who it claims to be from. Proven only by `is_authentic`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+
+    /// The bytes the member signs.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let signed = (&self.community, &self.tip, &self.added, &self.requests);
+        let signed = postcard::to_allocvec(&signed).expect("leaves always encode");
+        [LEAVE_DOMAIN, &signed].concat()
+    }
+
+    pub fn is_authentic(&self, check: &impl SignatureCheck) -> bool {
+        self.added.len() <= 2 * Self::MAX_LISTED
+            && self.requests.len() <= Self::MAX_LISTED
+            && check.verify(&self.public_key, &self.signing_bytes(), &self.signature)
+    }
+
+    /// Whether they left after this step let them in, or after they asked for it.
+    pub fn is_after(&self, step: HeaderId, keys: Option<[u8; 32]>) -> bool {
+        self.added.contains(&step) || keys.is_some_and(|keys| self.requests.contains(&keys))
     }
 }
 
@@ -252,6 +320,12 @@ impl Header {
     /// Whether it gives this member fresh group keys.
     pub fn adds(&self, id: MemberId) -> bool {
         self.changes.iter().any(|c| c.added() == Some(id))
+    }
+
+    /// Whether it does, and then the keys that they asked with, if they had to ask.
+    pub fn lets_in(&self, id: MemberId) -> Option<Option<[u8; 32]>> {
+        let change = self.changes.iter().find(|c| c.added() == Some(id))?;
+        Some(change.asked_with())
     }
 
     fn encode(&self) -> Vec<u8> {

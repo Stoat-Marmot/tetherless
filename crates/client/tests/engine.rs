@@ -150,7 +150,18 @@ fn give(from: &Peer, to: &mut Peer) -> Vec<Item> {
             }
         }
     }
+    give_leaves(from, to);
     sent
+}
+
+/// Who wants to leave, and that we know it of them.
+fn give_leaves(from: &Peer, to: &mut Peer) {
+    if from.engine.is_member(to.id()) && to.engine.is_member(from.id()) {
+        for item in from.engine.leaves_missing_from(&to.engine.leaves()) {
+            let _ = to.engine.receive(item);
+        }
+        to.engine.others_have_leaves(&from.engine.leaves()).unwrap();
+    }
 }
 
 fn give_steps(from: &Peer, to: &mut Peer) {
@@ -1697,6 +1708,634 @@ fn a_deleted_chat_leaves_room_for_another_group() {
     friend.say("new");
     sync(&mut [&mut d, &mut friend]);
     assert_eq!(d.texts(), ["new"]);
+}
+
+/// Lets everyone talk, and the admins do what is asked of them, until nothing is left to do.
+fn settle(group: &mut [&mut Peer]) {
+    for _ in 0..6 {
+        sync(group);
+        let mut admins: Vec<_> = group.iter_mut().collect();
+        admins.sort_by_key(|p| p.engine.my_rank());
+        let waits = |p: &&mut &mut Peer| p.engine.needs_repair().unwrap();
+        match admins.into_iter().find(waits) {
+            Some(admin) => admin.engine.repair().unwrap(),
+            None => return,
+        }
+    }
+    panic!("never settles");
+}
+
+fn leave_of(peer: &Peer) -> Item {
+    let mut all = peer.engine.leaves_missing_from(&BTreeMap::new());
+    assert_eq!(all.len(), 1);
+    all.pop().unwrap()
+}
+
+#[test]
+fn a_member_can_leave_and_keep_the_chat() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.leave(true).unwrap();
+    let parting = d.engine.parting().unwrap().unwrap();
+    assert!(parting.keep && !parting.told && !parting.done);
+    assert!(matches!(d.engine.send("still here"), Err(Error::Left)));
+    assert!(!d.engine.is_in() && !d.engine.is_current());
+    // From the moment they hear of it, nobody sends them anything or takes it from them.
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(d.engine.parting().unwrap().unwrap().told);
+    a.say("after");
+    for p in [&a, &b, &c] {
+        assert!(p.engine.is_leaving(d.id()) && p.engine.is_member(d.id()));
+        assert!(!p.engine.may_post(d.id()) && !p.engine.shares_with(d.id()));
+    }
+    for post in a.engine.posts_missing_from(&BTreeSet::new()).unwrap() {
+        assert!(!a.engine.may_send(d.id(), &post));
+    }
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c]);
+    assert!(!a.engine.is_member(d.id()) && a.engine.leaves().is_empty());
+    assert_eq!(b.texts(), ["before", "after"]);
+    // It is theirs to keep, unlike what someone else took them out of.
+    let mut d = d.restart();
+    assert!(d.engine.parting().unwrap().unwrap().done);
+    d.engine.clock_offset += 100 * DAY;
+    d.engine.expire().unwrap();
+    d.engine.delete_when_due(true).unwrap();
+    assert_eq!(d.texts(), ["before"]);
+    assert_eq!(d.engine.deletes_at().unwrap(), None);
+    assert!(d.engine.to_dial().unwrap().is_empty());
+    d.engine.delete_kept_chat().unwrap();
+    assert!(is_empty(&d) && !d.engine.has_left());
+    d.engine.create_community().unwrap();
+}
+
+#[test]
+fn a_member_can_leave_and_delete_the_chat() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.leave(false).unwrap();
+    assert!(d.texts().is_empty(), "at once");
+    let mut d = d.restart();
+    assert!(d.texts().is_empty() && d.engine.has_left());
+    // What others had still to send does not bring it back.
+    a.say("after");
+    for item in a.engine.posts_missing_from(&BTreeSet::new()).unwrap() {
+        assert_eq!(d.engine.receive(item).unwrap(), None);
+    }
+    assert!(d.texts().is_empty());
+    d.engine.delete_when_due(true).unwrap();
+    assert!(!is_empty(&d), "the others still have to hear of it");
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&d) && !d.engine.has_left());
+}
+
+/// They may change their mind about the chat before anyone has heard that they left.
+#[test]
+fn a_kept_chat_can_be_deleted_before_anyone_heard() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.say("before");
+    give(&a, &mut d);
+    d.engine.leave(true).unwrap();
+    d.engine.delete_kept_chat().unwrap();
+    assert!(d.texts().is_empty() && !is_empty(&d));
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    d.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&d));
+    assert_together(&[&a, &b, &c]);
+}
+
+#[test]
+fn the_owner_cannot_leave() {
+    let [mut a, ..] = four();
+    assert!(matches!(a.engine.leave(true), Err(Error::OwnerStays)));
+    assert!(a.engine.is_current());
+}
+
+/// Another admin's app may not take them out, as no admin may remove another.
+#[test]
+fn only_the_owners_app_lets_an_admin_go() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.engine.leave(true).unwrap();
+    sync(&mut [&mut b, &mut c, &mut d]);
+    assert!(c.engine.is_leaving(b.id()));
+    assert!(!c.engine.needs_repair().unwrap() && !d.engine.needs_repair().unwrap());
+    c.say("meanwhile");
+    // It reaches the owner through the others, after the one who left is gone.
+    drop(b);
+    settle(&mut [&mut a, &mut c, &mut d]);
+    assert_together(&[&a, &c, &d]);
+    assert_eq!(a.engine.roster().unwrap().members().len(), 3);
+    assert_eq!(a.texts(), ["meanwhile"]);
+}
+
+/// Whoever leaves while offline, and the members who hear it, all have to remember it.
+#[test]
+fn leaving_waits_for_an_admin_however_long_it_takes() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    d.engine.leave(true).unwrap();
+    let mut d = d.restart();
+    assert!(!d.engine.parting().unwrap().unwrap().told);
+    // Only another ordinary member is there.
+    sync(&mut [&mut c, &mut d]);
+    assert!(d.engine.parting().unwrap().unwrap().told);
+    let id = d.id();
+    drop(d);
+    let mut c = c.restart();
+    assert!(c.engine.is_leaving(id) && !c.engine.needs_repair().unwrap());
+    c.engine.clock_offset += 20 * DAY;
+    settle(&mut [&mut b, &mut c]);
+    assert!(!b.engine.is_member(id));
+    settle(&mut [&mut a, &mut b, &mut c]);
+    assert_together(&[&a, &b, &c]);
+}
+
+/// What they signed once must not take them out again after they came back.
+#[test]
+fn a_request_to_leave_works_for_one_stay_only() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.engine.leave(true).unwrap();
+    let old = leave_of(&d);
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    admit(&mut a, &mut [&mut d]);
+    assert!(!d.engine.has_left() && d.engine.parting().unwrap().is_none());
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    for p in [&mut a, &mut b, &mut c] {
+        p.engine.receive(old.clone()).unwrap();
+        assert!(!p.engine.is_leaving(d.id()) && !p.engine.needs_repair().unwrap());
+    }
+    d.say("back");
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(a.texts(), ["back"]);
+    // But they can leave again.
+    d.engine.leave(true).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c]);
+    assert!(!a.engine.is_member(d.id()));
+}
+
+/// Nobody can make it look as if someone else wants to go.
+#[test]
+fn a_request_to_leave_must_be_signed_by_them() {
+    let [mut a, _b, mut c, d] = four();
+    c.engine.leave(true).unwrap();
+    let Item::Leave(signed) = leave_of(&c) else {
+        panic!()
+    };
+    // The same bytes with Dave's key in place of Carol's.
+    let mut bytes = postcard::to_allocvec(&signed).unwrap();
+    let [carol, dave] = [&c, &d].map(|p| p.engine.identity().public_key().to_vec());
+    let at = bytes.windows(carol.len()).position(|w| w == carol).unwrap();
+    bytes[at..at + dave.len()].copy_from_slice(&dave);
+    let forged: tetherless_core::Leave = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(forged.member(), d.id());
+    a.engine.receive(Item::Leave(forged)).unwrap();
+    assert!(!a.engine.is_leaving(d.id()) && !a.engine.needs_repair().unwrap());
+    // Nor does one for another group count.
+    let mut other = Peer::new(8);
+    other.engine.create_community().unwrap();
+    let foreign = tetherless_core::Leave {
+        community: other.engine.community().unwrap(),
+        ..signed
+    };
+    let foreign = d.engine.identity().sign_leave(foreign).unwrap();
+    a.engine.receive(Item::Leave(foreign)).unwrap();
+    assert!(!a.engine.is_leaving(d.id()));
+}
+
+/// The owner changes something at the same moment as an admin's app takes them out, so that step loses.
+#[test]
+fn someone_who_leaves_during_a_split_is_still_taken_out() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    d.engine.leave(true).unwrap();
+    give(&d, &mut b);
+    b.engine.repair().unwrap();
+    assert!(!b.engine.is_member(d.id()));
+    give(&b, &mut d);
+    assert!(d.engine.parting().unwrap().unwrap().done);
+    a.engine.make_channel("plans").unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_together(&[&a, &b, &c]);
+    assert!(!a.engine.is_member(d.id()));
+    assert!(d.engine.parting().unwrap().unwrap().done);
+    assert!(d.engine.has_left());
+}
+
+/// An admin lets someone in, they leave, and only then does the group hear of a change by the owner that
+/// makes the admin's step lose. They must not be brought along.
+#[test]
+fn someone_on_the_losing_side_who_left_is_not_brought_back() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    a.engine.make_channel("plans").unwrap();
+    e.engine.leave(true).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    assert_together(&[&a, &b, &c, &d]);
+    assert!(!a.engine.is_member(e.id()) && e.engine.has_left());
+}
+
+/// They left, and nobody has taken them out yet. An invite is then all it takes to stay.
+#[test]
+fn someone_can_come_back_before_anyone_took_them_out() {
+    for keep in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.say("before");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        d.engine.leave(keep).unwrap();
+        let old = leave_of(&d);
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        let invite = a.engine.create_invite().unwrap();
+        d.engine.start_join(&invite).unwrap();
+        // The network does these two once they are connected.
+        d.engine.come_back().unwrap();
+        a.engine.expect_back(d.id());
+        assert!(!d.engine.has_left() && !a.engine.needs_repair().unwrap());
+        let mut d = d.restart();
+        for item in d.engine.rejoin_requests() {
+            a.engine.receive(item).unwrap();
+        }
+        a.engine.repair().unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_together(&[&a, &b, &c, &d]);
+        for p in [&mut a, &mut b, &mut c] {
+            p.engine.receive(old.clone()).unwrap();
+            assert!(!p.engine.is_leaving(d.id()));
+        }
+        d.say("back");
+        a.say("welcome");
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        let expected = match keep {
+            true => vec!["back", "before", "welcome"],
+            false => vec!["back", "welcome"],
+        };
+        assert_eq!(sorted(d.texts()), expected);
+    }
+}
+
+/// One admin has only heard that Dave leaves, and takes him out while another lets him come back. He
+/// stays, whoever is more senior and whatever arrives first.
+#[test]
+fn someone_who_came_back_is_not_taken_out_by_another_admin() {
+    for senior_takes_them_out in [true, false] {
+        for hears_first in [true, false] {
+            let [mut a, mut b, mut c, mut d] = four();
+            d.engine.leave(true).unwrap();
+            let (taker, inviter) = match senior_takes_them_out {
+                true => (&mut b, &mut c),
+                false => (&mut c, &mut b),
+            };
+            taker.engine.receive(leave_of(&d)).unwrap();
+            taker.engine.repair().unwrap();
+            assert!(!taker.engine.is_member(d.id()));
+            let invite = inviter.engine.create_invite().unwrap();
+            d.engine.start_join(&invite).unwrap();
+            d.engine.come_back().unwrap();
+            inviter.engine.expect_back(d.id());
+            for item in d.engine.rejoin_requests() {
+                inviter.engine.receive(item).unwrap();
+            }
+            if hears_first {
+                give_steps(taker, inviter);
+                assert!(!inviter.engine.is_member(d.id()));
+            }
+            inviter.engine.repair().unwrap();
+            assert!(inviter.engine.is_member(d.id()));
+            give(inviter, &mut d);
+            assert!(d.engine.is_current() && !d.engine.has_left());
+            settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert_together(&[&a, &b, &c, &d]);
+            assert!(a.engine.is_member(d.id()) && !a.engine.is_leaving(d.id()));
+            d.say("back");
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert_eq!(a.texts(), ["back"]);
+            // It counted once. The next time they leave, they are out.
+            d.engine.leave(false).unwrap();
+            settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert!(!a.engine.is_member(d.id()) && d.engine.parting().unwrap().unwrap().done);
+        }
+    }
+}
+
+/// An admin who removes them means it, also if they had left and are coming back.
+#[test]
+fn coming_back_does_not_undo_a_removal() {
+    for hears_first in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        d.engine.leave(true).unwrap();
+        b.engine.remove(d.id()).unwrap();
+        let invite = c.engine.create_invite().unwrap();
+        d.engine.start_join(&invite).unwrap();
+        d.engine.come_back().unwrap();
+        c.engine.expect_back(d.id());
+        for item in d.engine.rejoin_requests() {
+            c.engine.receive(item).unwrap();
+        }
+        if hears_first {
+            give_steps(&b, &mut c);
+        }
+        let _ = c.engine.repair();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!([&a, &b, &c].iter().all(|p| !p.engine.is_member(d.id())));
+        assert!(d.engine.is_removed());
+    }
+}
+
+/// What leaving makes void must stay so for everyone, also for an app that joined after they were out.
+#[test]
+fn a_request_from_before_they_left_lets_nobody_in() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    a.engine.make_channel("plans").unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    assert!(a.engine.is_member(e.id()));
+    e.engine.leave(true).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    assert!(!a.engine.is_member(e.id()) && !a.engine.may_post(e.id()));
+    let mut f = Peer::new(6);
+    admit(&mut a, &mut [&mut f]);
+    a.engine.set_admins(vec![b.id(), c.id(), f.id()]).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d, &mut f]);
+    assert!(!f.engine.may_post(e.id()));
+    let tip = f.engine.log_tip().unwrap();
+    let db = tetherless_store::open(e.dir.path(), None).unwrap();
+    let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+    let package = key_package(&mls, e.engine.identity()).unwrap();
+    let asks = e.engine.identity().sign_rejoin(tip, package).unwrap();
+    f.engine.receive(Item::Rejoin(asks)).unwrap();
+    assert!(!f.engine.needs_repair().unwrap());
+    settle(&mut [&mut a, &mut b, &mut c, &mut d, &mut f]);
+    assert!(!a.engine.is_member(e.id()));
+}
+
+/// A split left Erin out, and she leaves before an admin adds her again. Only Bob hears it from her.
+#[test]
+fn someone_a_split_left_out_can_leave_too() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    a.engine.make_channel("plans").unwrap();
+    give_steps(&a, &mut b);
+    give(&b, &mut c);
+    give(&b, &mut e);
+    for item in e.engine.rejoin_requests() {
+        c.engine.receive(item).unwrap();
+    }
+    e.engine.leave(true).unwrap();
+    // Her app goes on calling until someone knows, or she would be added again.
+    assert!(!e.engine.parting().unwrap().unwrap().done);
+    assert!(!e.engine.to_dial().unwrap().is_empty());
+    e.engine.delete_kept_chat().unwrap();
+    assert!(!is_empty(&e));
+    assert!(b.engine.hears_of_leaving(e.id()));
+    b.engine.receive(leave_of(&e)).unwrap();
+    assert!(b.engine.leaves().contains_key(&e.id()));
+    e.engine.others_have_leaves(&b.engine.leaves()).unwrap();
+    assert!(e.engine.parting().unwrap().unwrap().done);
+    e.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&e));
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(e.id()));
+}
+
+/// Nobody waits any more for someone whom a split left out and who then left, so those who shared their
+/// address with them move.
+#[test]
+fn an_address_is_renewed_if_someone_a_split_left_out_leaves() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut e = Peer::new(5);
+    admit(&mut b, &mut [&mut e]);
+    sync(&mut [&mut b, &mut c]);
+    a.engine.make_channel("plans").unwrap();
+    give_steps(&a, &mut c);
+    give_steps(&a, &mut b);
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let before = c.engine.endpoint_secret().unwrap();
+    assert!(c.engine.is_current() && c.engine.may_post(e.id()));
+    e.engine.leave(true).unwrap();
+    c.engine.receive(leave_of(&e)).unwrap();
+    assert!(!c.engine.may_post(e.id()));
+    assert_ne!(before, c.engine.endpoint_secret().unwrap());
+}
+
+/// An admin's app adds Dave back with a request from before he left.
+#[test]
+fn someone_added_back_just_as_they_left_still_leaves() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.engine.make_channel("one").unwrap();
+    give(&b, &mut d);
+    a.engine.make_channel("two").unwrap();
+    give_steps(&a, &mut d);
+    let asked = d.engine.rejoin_requests();
+    assert_eq!(asked.len(), 1);
+    for item in asked {
+        a.engine.receive(item).unwrap();
+    }
+    d.engine.leave(true).unwrap();
+    a.engine.repair().unwrap();
+    give_steps(&a, &mut d);
+    assert!(d.engine.has_left());
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(d.id()) && d.engine.has_left());
+}
+
+#[test]
+fn someone_can_leave_come_back_and_leave_again_before_an_admin_hears_it() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    d.engine.leave(true).unwrap();
+    sync(&mut [&mut c, &mut d]);
+    d.engine.come_back().unwrap();
+    for item in d.engine.rejoin_requests() {
+        c.engine.receive(item).unwrap();
+    }
+    d.engine.leave(true).unwrap();
+    sync(&mut [&mut c, &mut d]);
+    assert!(d.engine.parting().unwrap().unwrap().told);
+    settle(&mut [&mut a, &mut b, &mut c]);
+    give(&a, &mut d);
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(d.id()) && d.engine.has_left());
+}
+
+/// Dave deletes the chat as he leaves, and changes his mind. Until he is let in, the others may send him
+/// again what he deleted. Its keys were used, and it must not come back either.
+#[test]
+fn what_they_deleted_does_not_come_back_while_they_wait_to_be_let_in() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.say("before");
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(d.texts(), ["before"]);
+    let sent = a.engine.posts_missing_from(&BTreeSet::new()).unwrap();
+    d.engine.leave(false).unwrap();
+    let invite = a.engine.create_invite().unwrap();
+    d.engine.start_join(&invite).unwrap();
+    d.engine.come_back().unwrap();
+    a.engine.expect_back(d.id());
+    for item in sent.clone() {
+        assert_eq!(d.engine.receive(item).unwrap(), None);
+    }
+    assert!(d.engine.reused_keys.is_empty() && d.texts().is_empty());
+    for item in d.engine.rejoin_requests() {
+        a.engine.receive(item).unwrap();
+    }
+    a.engine.repair().unwrap();
+    give(&a, &mut d);
+    for item in sent {
+        d.engine.receive(item).unwrap();
+    }
+    a.say("welcome");
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(d.engine.reused_keys.is_empty());
+    assert_eq!(d.texts(), ["welcome"]);
+}
+
+/// They came back with an invite and regret it at once. The inviter's app, which was waiting for them, must
+/// not go on doing so.
+#[test]
+fn someone_who_just_came_back_can_leave_at_once() {
+    for let_in_first in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        d.engine.leave(true).unwrap();
+        a.engine.receive(leave_of(&d)).unwrap();
+        let invite = a.engine.create_invite().unwrap();
+        d.engine.start_join(&invite).unwrap();
+        d.engine.come_back().unwrap();
+        a.engine.expect_back(d.id());
+        for item in d.engine.rejoin_requests() {
+            a.engine.receive(item).unwrap();
+        }
+        if let_in_first {
+            a.engine.repair().unwrap();
+            give(&a, &mut d);
+            assert!(d.engine.is_current());
+        }
+        d.engine.leave(true).unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(!a.engine.is_member(d.id()) && d.engine.has_left());
+    }
+}
+
+/// Dave needs new keys after a split, leaves, and changes his mind. The admin's app still has what he
+/// asked before he left, which does not count, and must take the new one.
+#[test]
+fn a_new_request_replaces_one_from_before_they_left() {
+    let [mut a, mut b, mut c, mut d] = four();
+    c.engine.make_channel("x").unwrap();
+    give(&c, &mut d);
+    b.engine.make_channel("y").unwrap();
+    settle(&mut [&mut a, &mut b, &mut c]);
+    for item in c.engine.rejoin_requests() {
+        a.engine.receive(item).unwrap();
+    }
+    while a.engine.needs_repair().unwrap() {
+        a.engine.repair().unwrap();
+    }
+    settle(&mut [&mut a, &mut b, &mut c]);
+    give_steps(&a, &mut d);
+    assert!(d.engine.is_stranded().unwrap());
+    for item in d.engine.rejoin_requests() {
+        a.engine.receive(item).unwrap();
+    }
+    d.engine.leave(true).unwrap();
+    a.engine.receive(leave_of(&d)).unwrap();
+    let invite = a.engine.create_invite().unwrap();
+    d.engine.start_join(&invite).unwrap();
+    d.engine.come_back().unwrap();
+    a.engine.expect_back(d.id());
+    for item in d.engine.rejoin_requests() {
+        a.engine.receive(item).unwrap();
+    }
+    a.engine.repair().unwrap();
+    give(&a, &mut d);
+    assert!(d.engine.is_current() && a.engine.is_member(d.id()));
+}
+
+/// Carol removes Dave, and then leaves. Whoever takes her out first has to hear of the removal, or it
+/// would be lost, since nobody makes it again for someone who is no admin any more.
+#[test]
+fn what_an_admin_did_just_before_leaving_counts() {
+    let [mut a, mut b, mut c, mut d] = four();
+    c.engine.remove(d.id()).unwrap();
+    c.engine.leave(true).unwrap();
+    let early = a.engine.receive(leave_of(&c));
+    assert!(matches!(early, Err(Error::OutOfOrder)));
+    assert!(!a.engine.needs_repair().unwrap());
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(c.id()) && !a.engine.is_member(d.id()));
+}
+
+/// Dave heard that Carol removed him, leaves, and uses an invite from someone who had not heard it.
+#[test]
+fn leaving_is_no_way_around_a_removal() {
+    let [mut a, mut b, mut c, mut d] = four();
+    c.engine.remove(d.id()).unwrap();
+    d.engine.leave(true).unwrap();
+    a.engine.expect_back(d.id());
+    b.engine.receive(leave_of(&d)).unwrap();
+    b.engine.repair().unwrap();
+    d.engine.come_back().unwrap();
+    for item in d.engine.rejoin_requests() {
+        a.engine.receive(item).unwrap();
+    }
+    give_steps(&b, &mut a);
+    a.engine.repair().unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(d.id()));
+}
+
+/// The inviter's app closed just after Dave changed his mind, and another admin's app took him out.
+#[test]
+fn a_return_that_fails_keeps_what_they_chose_for_the_chat() {
+    for keep in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.say("before");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        d.engine.leave(keep).unwrap();
+        b.engine.receive(leave_of(&d)).unwrap();
+        d.engine.come_back().unwrap();
+        b.engine.repair().unwrap();
+        give_steps(&b, &mut d);
+        d.engine.catch_up().unwrap();
+        let parting = d.engine.parting().unwrap().unwrap();
+        assert!(parting.done && parting.keep == keep);
+        assert_eq!(d.engine.deletes_at().unwrap(), None);
+        days_pass(&mut d, 8);
+        assert_eq!(is_empty(&d), !keep);
+        if keep {
+            assert_eq!(d.texts(), ["before"]);
+        }
+        // A new invite still works.
+        give_steps(&b, &mut a);
+        a.engine.clock_offset = d.engine.clock_offset;
+        admit(&mut a, &mut [&mut d]);
+        assert!(d.engine.is_current() && !d.engine.has_left());
+    }
+}
+
+/// A group that only its owner was ever in, or is in now, was made by mistake or is over.
+#[test]
+fn an_owner_can_delete_a_group_that_only_they_are_in() {
+    let [mut a, mut b] = [1, 2].map(Peer::new);
+    a.engine.create_community().unwrap();
+    a.say("anyone?");
+    assert!(a.engine.is_alone());
+    admit(&mut a, &mut [&mut b]);
+    assert!(!a.engine.is_alone() && a.engine.delete_group().is_err());
+    assert!(!b.engine.is_alone() && b.engine.delete_group().is_err());
+    a.engine.remove(b.id()).unwrap();
+    a.engine.delete_group().unwrap();
+    assert!(is_empty(&a));
+    a.engine.create_community().unwrap();
+    // Nobody told Bob, and nobody is left who could. He is not held back by a group that is gone.
+    let invite = a.engine.create_invite().unwrap();
+    assert!(b.engine.is_current() && b.engine.start_join(&invite).is_err());
+    b.engine.leave(false).unwrap();
+    assert!(!b.engine.parting().unwrap().unwrap().told);
+    b.engine.delete_group().unwrap();
+    admit(&mut a, &mut [&mut b]);
 }
 
 /// Someone who is just using a new invite needs what they have.
@@ -4921,7 +5560,7 @@ fn step_from_a_newer_app(by: &Peer, parent: HeaderId, payload: &[u8]) -> (Header
     let known = Header::child(parent, by.id(), vec![], Payload::hash(payload));
     let known = postcard::to_allocvec(&known).unwrap();
     let header = [
-        &[4],
+        &[5],
         &known[1..known.len() - 33],
         &[1, 99, 5],
         &known[known.len() - 32..],
@@ -5076,9 +5715,11 @@ fn what_came_before_an_update_is_read_after_it() {
                 db.execute(insert, params![id.unwrap().0, step.0, body, now])
                     .unwrap();
             }
-            Item::Rejoin(_) | Item::Move(..) | Item::Address(_) | Item::Name(_) => {
-                unreachable!()
-            }
+            Item::Rejoin(_)
+            | Item::Move(..)
+            | Item::Address(_)
+            | Item::Name(_)
+            | Item::Leave(_) => unreachable!(),
         }
     }
     drop(db);
@@ -5228,7 +5869,7 @@ fn a_group_made_by_a_newer_app_asks_for_an_update() {
     let mut b = Peer::new(2);
     a.engine.create_community().unwrap();
     let mut invite = a.engine.create_invite().unwrap();
-    let header = [&[4, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
+    let header = [&[5, 0][..], &a.id().0, &[1, 99, 5], &Payload::hash(b"new")].concat();
     let signed = [b"tetherless/header/0\0", &header[..]].concat();
     invite.community = HeaderId(sha2::Sha256::digest(&signed).into());
     let signature = a.signer().sign(&signed).unwrap();
@@ -6241,7 +6882,7 @@ fn many_people_can_be_added_back_at_once() {
     }
     a.engine.repair().unwrap();
     assert!(!a.engine.needs_repair().unwrap());
-    assert_eq!(a.engine.step_ids().unwrap().len(), steps + 2);
+    assert_eq!(a.engine.step_ids().unwrap().len(), steps + 3);
     a.say("hello");
     for p in &mut others {
         give(&a, p);
@@ -7964,6 +8605,187 @@ fn those_who_left_are_known_by_their_messages() {
     a.engine.remove(d.id()).unwrap();
     assert!(a.engine.is_member(e.id()));
     assert_eq!(a.engine.people_who_left().unwrap(), [d.id()]);
+}
+
+/// Also if they say the next time that they keep the chat. There is none to keep by then.
+#[test]
+fn a_chat_deleted_on_leaving_stays_deleted_if_they_leave_twice() {
+    for new_invite in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.say("before");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        let sent = a.engine.posts_missing_from(&BTreeSet::new()).unwrap();
+        d.engine.leave(false).unwrap();
+        d.engine.come_back().unwrap();
+        d.engine.leave(true).unwrap();
+        assert!(!d.engine.parting().unwrap().unwrap().keep);
+        if new_invite {
+            settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+            assert!(!a.engine.is_member(d.id()));
+            admit(&mut a, &mut [&mut d]);
+        } else {
+            let invite = a.engine.create_invite().unwrap();
+            d.engine.start_join(&invite).unwrap();
+            d.engine.come_back().unwrap();
+            a.engine.expect_back(d.id());
+            for item in sent {
+                d.engine.receive(item).unwrap();
+            }
+            for item in d.engine.rejoin_requests() {
+                a.engine.receive(item).unwrap();
+            }
+            a.engine.repair().unwrap();
+            give(&a, &mut d);
+        }
+        for _ in 0..5 {
+            settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+            later(&mut [&mut a, &mut b, &mut c, &mut d], 120);
+        }
+        assert!(d.engine.is_current());
+        assert!(d.engine.reused_keys.is_empty());
+        assert!(d.texts().is_empty(), "{new_invite}");
+        a.say("after");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_eq!(d.texts(), ["after"]);
+    }
+}
+
+/// It may be from after they were let in, so they have to ask for that step.
+#[test]
+fn a_message_from_an_unknown_step_is_asked_for_while_they_come_back() {
+    let [mut a, _b, _c, mut d] = four();
+    d.engine.leave(false).unwrap();
+    d.engine.come_back().unwrap();
+    a.engine.make_channel("plans").unwrap();
+    a.say("new");
+    let posts = a.engine.posts_missing_from(&BTreeSet::new()).unwrap();
+    let tip = a.engine.log_tip().unwrap();
+    let new = |item: &Item| matches!(item, Item::Post { step, .. } if *step == tip);
+    let post = posts.into_iter().find(new).unwrap();
+    assert!(matches!(d.engine.receive(post), Err(Error::OutOfOrder)));
+}
+
+/// Someone with an altered app can sign two requests to leave that each list something else.
+#[test]
+fn two_requests_to_leave_by_one_person_do_not_go_round_for_ever() {
+    let [mut a, _b, mut c, d] = four();
+    let tip = d.engine.log_tip().unwrap();
+    let added: Vec<_> = a.engine.step_ids().unwrap().into_iter().collect();
+    let make = |asked: &[u8]| {
+        let leave = tetherless_core::Leave {
+            community: a.engine.community().unwrap(),
+            tip,
+            added: added.clone(),
+            requests: asked.iter().map(|n| [*n; 32]).collect(),
+            public_key: vec![],
+            signature: vec![],
+        };
+        d.engine.identity().sign_leave(leave).unwrap()
+    };
+    let all = [make(&[1]), make(&[2]), make(&[1, 3]), make(&[4, 4, 4])];
+    a.engine.take_outbox();
+    c.engine.take_outbox();
+    for pair in [[0, 1], [1, 2], [2, 3], [3, 0]] {
+        a.engine.receive(Item::Leave(all[pair[0]].clone())).unwrap();
+        c.engine.receive(Item::Leave(all[pair[1]].clone())).unwrap();
+        for _ in 0..3 {
+            let (from_a, from_c) = (a.engine.take_outbox(), c.engine.take_outbox());
+            for item in from_a {
+                c.engine.receive(item).unwrap();
+            }
+            for item in from_c {
+                a.engine.receive(item).unwrap();
+            }
+        }
+        assert!(a.engine.take_outbox().is_empty() && c.engine.take_outbox().is_empty());
+        assert_eq!(a.engine.leaves(), c.engine.leaves());
+    }
+    assert!(a.engine.has_leave(&all[2]), "the one that names most");
+}
+
+/// Everyone knew of the removal when they were invited back, so that was on purpose.
+#[test]
+fn someone_removed_just_as_they_left_can_be_invited_back() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.engine.leave(true).unwrap();
+    b.engine.receive(leave_of(&d)).unwrap();
+    c.engine.remove(d.id()).unwrap();
+    b.engine.repair().unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(d.id()) && !a.engine.needs_repair().unwrap());
+    admit(&mut a, &mut [&mut d]);
+    assert!(!a.engine.needs_repair().unwrap(), "removed again at once");
+    for _ in 0..3 {
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    }
+    for peer in [&a, &b, &c, &d] {
+        assert!(peer.engine.is_member(d.id()));
+    }
+    assert!(d.engine.is_current() && !d.engine.has_left());
+    // It counts for what happened before, and not for a new removal.
+    c.engine.remove(d.id()).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(d.id()));
+}
+
+/// The app closes before the step that lets them in comes. They chose to come back all the same.
+#[test]
+fn someone_who_left_is_let_in_though_their_app_was_closed_meanwhile() {
+    for keep in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        d.engine.leave(keep).unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(!d.engine.is_member(d.id()));
+        let invite = a.engine.create_invite().unwrap();
+        let package = d.engine.start_join(&invite).unwrap();
+        let asked = a.engine.check_join(d.id(), &invite.secret, &package);
+        a.engine.admit(vec![asked.unwrap()]).unwrap();
+        d = d.restart();
+        d.engine.delete_when_due(true).unwrap();
+        give(&a, &mut d);
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(a.engine.is_member(d.id()) && d.engine.is_current());
+        assert!(!d.engine.has_left());
+        // That was for this time only.
+        d.engine.leave(keep).unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(!a.engine.is_member(d.id()));
+    }
+}
+
+/// What they chose to delete does not wait for ever for an invite that led to nothing.
+#[test]
+fn what_is_left_is_deleted_if_an_invite_led_to_nothing() {
+    let [mut a, mut b, mut c, mut d] = four();
+    d.engine.leave(false).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    let invite = a.engine.create_invite().unwrap();
+    d.engine.start_join(&invite).unwrap();
+    d = d.restart();
+    d.engine.delete_when_due(true).unwrap();
+    assert!(!is_empty(&d));
+    d.engine.clock_offset += DAY + 1;
+    d.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&d));
+}
+
+/// Nobody who is there got the request by itself, only the step that took them out, which then lost.
+#[test]
+fn a_request_to_leave_counts_if_only_a_lost_step_has_it() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    d.engine.leave(false).unwrap();
+    b.engine.receive(leave_of(&d)).unwrap();
+    b.engine.repair().unwrap();
+    give_steps(&b, &mut c);
+    give_steps(&b, &mut d);
+    d.engine.delete_when_due(true).unwrap();
+    assert!(is_empty(&d));
+    a.engine.make_channel("x").unwrap();
+    c = c.restart();
+    give_steps(&a, &mut c);
+    assert!(c.engine.is_leaving(d.id()));
+    settle(&mut [&mut a, &mut c]);
+    assert!(!a.engine.is_member(d.id()) && !c.engine.is_member(d.id()));
 }
 
 #[path = "engine/moving.rs"]

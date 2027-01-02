@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     channel::{Channel, ChannelId, MAX_CHANNELS, is_allowed_name},
-    header::{Change, Header, MemberId, Moved},
+    header::{Change, Header, Leave, MemberId, Moved},
 };
 
 /// Most people allowed in one community.
@@ -169,6 +169,7 @@ impl Roster {
         // MLS makes all changes at once, in no order. So two about one person could leave them with
         // the group's keys after the last of them removed them here.
         let (mut named, mut channels) = (BTreeSet::new(), BTreeSet::new());
+        let mut forgiven = BTreeSet::new();
         for change in &header.changes {
             if change.channel().is_some_and(|id| !channels.insert(id)) {
                 return Err(Denied::Conflict);
@@ -176,9 +177,17 @@ impl Roster {
             if change.member().is_some_and(|id| !named.insert(id)) {
                 return Err(Denied::Conflict);
             }
-            if let Change::Remove(id) = change
-                && next.members.contains(id)
-                && !may_remove(&next, rank, *id)
+            if let Change::Forgive(id, steps) = change {
+                let fits = (1..=Leave::MAX_LISTED).contains(&steps.len())
+                    && header.changes.contains(&Change::Add(*id))
+                    && forgiven.insert(*id);
+                if !fits {
+                    return Err(Denied::Conflict);
+                }
+            }
+            if let Some(id) = change.taken_out()
+                && next.members.contains(&id)
+                && !may_remove(&next, rank, id)
             {
                 return Err(Denied::NotRemovable);
             }
@@ -195,9 +204,11 @@ impl Roster {
                 ensure(self.members.insert(*id), Denied::Conflict)?;
                 ensure(self.members.len() <= MAX_MEMBERS, Denied::Full)
             }
-            Change::Remove(id) => {
-                ensure(self.members.remove(id), Denied::Conflict)?;
-                self.admins.retain(|a| a != id);
+            Change::Remove(_) | Change::Depart(_) => {
+                let id = change.taken_out();
+                let out = id.is_some_and(|id| self.members.remove(&id));
+                ensure(out, Denied::Conflict)?;
+                self.admins.retain(|a| Some(*a) != id);
                 Ok(())
             }
             Change::Readd(_) | Change::AddBack(_) | Change::Move(..) => {
@@ -228,6 +239,8 @@ impl Roster {
                 ensure(self.bots.len() <= MAX_BOTS, Denied::Full)
             }
             Change::RemoveBot(id) => ensure(self.bots.remove(id), Denied::Conflict),
+            // `apply_if` checks it, since it depends on the other changes.
+            Change::Forgive(..) => Ok(()),
             Change::SetChannel(channel) => {
                 ensure(is_allowed_name(&channel.name), Denied::BadChannelName)?;
                 let channels = Arc::make_mut(&mut self.channels);

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tetherless_core::{HeaderId, MemberId, Moved, Rank};
 use tetherless_store::rusqlite::{Connection, OptionalExtension, params};
 
+use super::leaving::{ASKED_WITH, CHOSE, COMING_BACK, LEFT, LEFT_TOLD};
 use super::{
     ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, INVITED,
     KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND, SETTINGS,
@@ -32,19 +33,24 @@ const MOVES_NOTED: &str = "moves_noted";
 
 /// What a backup has of our own notes. Anything that is added later stays out of it, unless it is named
 /// here. Keys that encrypt must not be in it, or two copies could use one twice.
-const IN_BACKUP: [&str; 23] = [
+const IN_BACKUP: [&str; 28] = [
     "identity",
     "position",
     "joined",
     ANNOUNCED,
     ASKED_AGAIN,
+    ASKED_WITH,
     CANCELLED,
+    CHOSE,
+    COMING_BACK,
     COPY,
     EMOJI,
     ENDPOINT,
     INVITED,
     KEEP_MY_NAME,
     LATEST,
+    LEFT,
+    LEFT_TOLD,
     MOVES_NOTED,
     MY_NAME,
     OLD_ENDPOINT,
@@ -60,7 +66,7 @@ const IN_BACKUP: [&str; 23] = [
 /// The same for those with the ID of a channel behind it.
 const EACH_CHANNEL: [&str; 2] = ["read:", "muted:"];
 /// Everything else in there is about keys, or about invites that only work from one copy.
-const TABLES: [&str; 20] = [
+const TABLES: [&str; 21] = [
     "meta",
     "steps",
     "later_steps",
@@ -74,6 +80,7 @@ const TABLES: [&str; 20] = [
     "addresses",
     "signed_addresses",
     "signed_names",
+    "leaves",
     "knows_address",
     "not_heard",
     "to_tell",
@@ -421,7 +428,11 @@ impl Engine {
                     tx.commit()?;
                     engine.copy = Copy::read(&engine.db)?;
                 }
-                Stopped::Replaced => engine.take_over()?,
+                Stopped::Replaced => {
+                    engine.take_over()?;
+                    // If we had left from here, another copy has undone that, and now we want to go on.
+                    engine.come_back()?;
+                }
             }
             engine.address_checked = None;
             engine.events.push(Event::MembersChanged);

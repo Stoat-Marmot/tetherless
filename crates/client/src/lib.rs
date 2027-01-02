@@ -13,7 +13,7 @@ use tetherless_store::rusqlite;
 
 pub use engine::{
     Answered, Backup, Contact, Deleted, Engine, Event, ForMe, Item, Late, Message, Move, News,
-    Page, PostId, Stopped, Unused,
+    Page, Parting, PostId, Stopped, Unused,
 };
 pub use node::Node;
 pub use stats::Stats;
@@ -61,6 +61,10 @@ pub enum Error {
         "you are no longer in this group, so you cannot send messages. You need a new invite to come back"
     )]
     Removed,
+    #[error("you left this group. You need a new invite to come back")]
+    Left,
+    #[error("the owner cannot leave, because nobody else could choose the admins")]
+    OwnerStays,
     #[error("only the owner and admins can do this")]
     NotAdmin,
     #[error("nobody new can join this group, because an older version of the app changed it")]

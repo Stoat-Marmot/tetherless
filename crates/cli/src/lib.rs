@@ -150,6 +150,9 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
         Event::HeardNobody => Some(HEARD_NOBODY.into()),
         Event::Online => Some(ONLINE.into()),
         Event::Joined => Some("You are in the group.".into()),
+        Event::Removed if matches!(engine.parting(), Ok(Some(_))) => {
+            Some("You are off the member list of the community you left.".into())
+        }
         Event::Removed => Some(
             "You were removed from the community. Its messages are deleted from this PC in 7 to 14 days."
                 .into(),

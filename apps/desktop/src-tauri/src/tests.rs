@@ -29,7 +29,8 @@ use crate::again;
 use crate::emoji::{self, Emoji, RECENT};
 use crate::locked::{ALWAYS, Access, Asks};
 use crate::notify::{
-    self, Change, Closes, Count, OnX, QUIET, Said, Settings, Shows, Step, Unread, Watch, closes,
+    self, Background, Change, Closes, Colours, Count, MOST_DIM, OnX, QUIET, Said, Settings, Shows,
+    Step, Unread, Watch, closes,
 };
 use crate::place::{self, Area, Monitor, Place, Track};
 use crate::view::{
@@ -605,6 +606,94 @@ async fn inviting_and_joining() {
     b.stop().await;
 }
 
+/// Over real connections: a member leaves and comes back, an admin leaves while the owner is away, and one
+/// changes their mind before anyone could take them out.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_and_coming_back() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let a = open(&dirs[0], &relays).await;
+    let b = open(&dirs[1], &relays).await;
+    let c = open(&dirs[2], &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    assert!(home(&a).unwrap().is_alone);
+    for joiner in [&b, &c] {
+        let (_, text) = view::invite(&a).unwrap();
+        joiner
+            .join(&Invite::from_text(&text).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(!home(&a).unwrap().is_alone);
+    a.send("before").unwrap();
+    until("it arrives", || {
+        texts(&b) == ["before"] && texts(&c) == ["before"]
+    })
+    .await;
+    let bob = b.with(|e| e.me());
+    a.with(|e| e.set_admins(vec![bob])).unwrap();
+    until("b is an admin", || home(&b).unwrap().can_invite).await;
+
+    c.with(|e| e.leave(true)).unwrap();
+    let left = home(&c).unwrap();
+    assert_eq!(left.group, Group::Left);
+    assert!(!left.can_write && left.people.is_empty() && left.channels.len() == 1);
+    assert!(c.send("still here?").is_err());
+    until("c is out", || {
+        home(&a).unwrap().people.len() == 2 && home(&b).unwrap().people.len() == 2
+    })
+    .await;
+    until("c hears that", || {
+        home(&c).unwrap().parting.is_some_and(|p| p.told && p.done)
+    })
+    .await;
+    assert_eq!(texts(&c), ["before"], "they kept it");
+    assert_eq!(notify::unread(&c).unwrap().count(), 0);
+
+    let (_, text) = view::invite(&a).unwrap();
+    c.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    let back = home(&c).unwrap();
+    assert_eq!((back.group, back.parting), (Group::In, None));
+    until("everyone sees c", || {
+        home(&a).unwrap().people.len() == 3 && home(&b).unwrap().people.len() == 3
+    })
+    .await;
+    c.with(|e| e.leave(false)).unwrap();
+    assert!(texts(&c).is_empty());
+    until("nothing is left", || home(&c).unwrap().group == Group::None).await;
+    until("c is out again", || home(&b).unwrap().people.len() == 2).await;
+
+    // Only the owner's app could take an admin out.
+    let (_, text) = view::invite(&a).unwrap();
+    c.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    let cara = c.with(|e| e.me());
+    a.with(|e| e.set_admins(vec![bob, cara])).unwrap();
+    until("c is an admin", || home(&c).unwrap().can_invite).await;
+    until("b and c meet", || b.connected().contains(&cara)).await;
+    a.stop().await;
+    b.with(|e| e.leave(true)).unwrap();
+    until("c hears that b leaves", || {
+        home(&c).unwrap().people.iter().any(|p| p.leaving)
+    })
+    .await;
+    until("b knows", || home(&b).unwrap().parting.unwrap().told).await;
+    let parting = home(&b).unwrap().parting.unwrap();
+    assert!(!parting.done && parting.by_owner);
+    assert!(home(&b).unwrap().problem.unwrap().contains("owner's app"));
+    let (_, text) = view::invite(&c).unwrap();
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("b is back", || home(&b).unwrap().can_write).await;
+    until("c sees that", || {
+        home(&c).unwrap().people.iter().all(|p| !p.leaving)
+    })
+    .await;
+    b.send("I stay").unwrap();
+    until("it arrives", || texts(&c).contains(&"I stay".into())).await;
+    b.stop().await;
+    c.stop().await;
+}
+
 /// The step from when they were first let in is no reason to close the page for joining either.
 #[test]
 fn someone_who_deleted_the_chat_and_is_joining_is_not_in_yet() {
@@ -791,6 +880,8 @@ fn the_window_may_do_very_little() {
             "allow-close",
             "allow-set-my-name",
             "allow-set-nickname",
+            "allow-leave-group",
+            "allow-delete-kept-chat",
             "allow-delete-group",
             "allow-make-group",
             "allow-invite",
@@ -804,6 +895,7 @@ fn the_window_may_do_very_little() {
             "allow-stop-joining",
             "allow-saved-settings",
             "allow-change-settings",
+            "allow-start-with-windows",
             "allow-saved-emoji",
             "allow-open-link",
             "allow-copy-link",
@@ -1018,11 +1110,19 @@ fn nothing_else_in_the_folder_is_deleted() {
 fn the_profile_folder_is_where_we_were_started() {
     let read = |args: &[&str]| crate::profile(args.iter().map(Into::into));
     let here = std::env::current_dir().unwrap();
-    assert_eq!(read(&["--profile", "mine"]), Some(here.join("mine")));
-    let files = crate::browser_files(read(&["--profile", "mine"]).as_deref());
+    let mine = here.join("mine");
+    assert_eq!(read(&["--profile", "mine"]), Some((mine.clone(), false)));
+    let started = read(&["--profile", "mine", "--quietly"]);
+    assert_eq!(started, Some((mine.clone(), true)), "Windows did that");
+    // Windows' list would otherwise get a second line for the same profile.
+    let (folder, _) = read(&["--profile", "./mine//"]).unwrap();
+    assert_eq!(folder.as_os_str(), mine.as_os_str());
+    let files = crate::browser_files(Some(&mine));
     assert!(files.starts_with(here.join("mine")));
     assert_eq!(read(&["--profile"]), None);
     assert_eq!(read(&["--profile", "a", "b"]), None);
+    assert_eq!(read(&["--profile", "a", "--quietly", "b"]), None);
+    assert_eq!(read(&["--quietly", "a"]), None);
 }
 
 /// Closing one deletes its files, and another may have just opened. If the profile is not ours, its
@@ -1809,6 +1909,10 @@ async fn unread_messages_and_settings_are_kept() {
         sound: false,
         shows: Shows::Nothing,
         on_x: OnX::Quit,
+        colours: Colours::Dark,
+        background: Background::Plain,
+        dim: 40,
+        members: false,
         ..Default::default()
     };
     chosen.save(&a).unwrap();
@@ -1856,6 +1960,14 @@ async fn unread_messages_and_settings_are_kept() {
         read(br#"{"on":"at night"}"#),
         Settings { on: false, ..usual }
     );
+    let odd = br#"{"colours":"red","background":"lake","dim":99,"members":"?"}"#;
+    assert_eq!(
+        read(odd),
+        Settings {
+            dim: MOST_DIM,
+            ..usual
+        }
+    );
     assert_eq!(read(b"?"), Settings::UNKNOWN);
     assert_eq!(read(b"[]"), Settings::UNKNOWN);
     a.stop().await;
@@ -1876,6 +1988,7 @@ fn stands_for(access: Option<Access>, stage: crate::Stage) -> crate::App {
         notices: Default::default(),
         picked: Default::default(),
         saving: Default::default(),
+        profile: None,
     }
 }
 
@@ -2156,7 +2269,7 @@ fn opening_it_again_shows_the_one_that_runs() {
             }
             started.elapsed() < Duration::from_secs(10)
         });
-        assert!(again::open(at, Duration::from_secs(20), busy).is_none());
+        assert!(again::open(at, Some(Duration::from_secs(20)), busy).is_none());
         answers.join().unwrap()
     });
     assert!(runs, "it was asked");
@@ -2167,15 +2280,17 @@ fn opening_it_again_shows_the_one_that_runs() {
         tries.set(tries.get() + 1);
         if tries.get() == 1 { busy() } else { Ok(()) }
     };
-    assert!(matches!(again::open(at, SHORT, closed), Some(Ok(()))));
-    assert!(matches!(again::open(at, SHORT, busy), Some(Err(e)) if e.in_use()));
+    assert!(matches!(again::open(at, Some(SHORT), closed), Some(Ok(()))));
+    assert!(matches!(again::open(at, Some(SHORT), busy), Some(Err(e)) if e.in_use()));
     assert!(!again::asked(at), "it leaves nothing behind");
+    // Windows started it, and the running copy must not show up because of that.
+    assert!(again::open(at, None, busy).is_none() && !again::asked(at));
 
     // Other problems are not the running copy's.
     let damaged = || Err::<(), _>(Error::Damaged);
     let began = Instant::now();
     assert!(matches!(
-        again::open(at, Duration::from_secs(20), damaged),
+        again::open(at, Some(Duration::from_secs(20)), damaged),
         Some(Err(Error::Damaged))
     ));
     assert!(began.elapsed() < Duration::from_secs(5));
@@ -2764,7 +2879,9 @@ fn the_window_uses_the_saved_place() {
     let code = code.filter(|line| !line.trim_start().starts_with("//"));
     let code: String = code.flat_map(str::split_whitespace).collect();
     for used in [
-        "letplace=engine.as_ref().and_then(Place::load);open_window(app,window_files.clone(),place,asks)?;",
+        "letplace=engine.as_ref().and_then(Place::load);\
+         letquietly=quietly&&engine.is_some();\
+         open_window(app,window_files.clone(),place,asks,quietly)?;",
         "fnmoved(app:&AppHandle){note_place(app);letplaces=&app.state::<App>().places;places.moved.notify_one();",
         "ifletStage::Open(node)=last{\
          lock(&state.places.track).settle();save_place(&state.places,&node);node.stop()",
@@ -2772,6 +2889,17 @@ fn the_window_uses_the_saved_place() {
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
          window(app,files,&settings(to,asks.is_some()))?;",
         "(None,_,_)=>placed(&window,to,saved),}window.show()}",
+        // Windows started it, so nobody sees it until they open it.
+        "(None,_,_)ifquietly=>{*lock(&app.state::<App>().places.size)=Size::Hidden(saved);returnOk(());}",
+        // The monitors may be others by then.
+        "ifletSome(saved)=waits{\
+         letto=saved.and_then(|place|place.fit(&monitors(window.app_handle())));\
+         ifletSome(to)=to{put(window,to);}placed(window,to,saved);}}",
+        // Nobody would see why it did not start.
+        "iffailed&&hidden{show(&app);}",
+        "ifquietly&&!folder.as_deref().is_some_and(Profile::is_in){return;}",
+        "letpatience=(!quietly).then_some(again::PATIENCE);again::open(folder,patience,",
+        "appear(&window);let_=window.show();",
         ".opened(at.or(saved),saved.is_some(),exact);\
          ifmaximised&&!already{let_=window.maximize();}\
          async_runtime::spawn(follow(app.clone()));}",
@@ -2846,7 +2974,7 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
         "ifstate.notices.in_front(){let_=page.set_focus();}there}",
         // Or the X could leave it running where nobody sees that it waits for the passphrase.
         "letopen=open&&self.places.whole();",
-        "Stage::Open(node)=>node.with(|e|Place::load(e)),",
+        "node.with(|e|Place::load(e))}_=>None,};make_blank(app).await;",
         "ifminimised(&window){return;}",
         "ifminimised(&window){*lock(size)=Size::Grows(saved);return;}",
         "if!matches!(*lock(&app.places.size),Size::Small){return;}",
@@ -2915,14 +3043,14 @@ fn the_window_starts_in_the_colours_of_the_page() {
     let (code, _) = code.split_once("\n}").unwrap();
     let style = include_str!("../../src/style.css");
     for (name, small) in [("solid", true), ("sky-0", false)] {
-        let start = format!("--{name}: #");
-        let mut found = style.split(&start).skip(1);
-        for dark in [false, true] {
-            let colour = found.next().unwrap().split_once(';').unwrap().0;
-            let colour = if colour.len() == 3 {
-                colour.chars().flat_map(|c| [c, c]).collect()
-            } else {
-                colour.to_string()
+        let start = format!("--{name}: light-dark(");
+        let both = style.split_once(&start).unwrap().1;
+        let both = both.split_once(");").unwrap().0.split(", ");
+        for (dark, colour) in [false, true].into_iter().zip(both) {
+            let colour = colour.strip_prefix('#').unwrap();
+            let colour: String = match colour.len() {
+                3 => colour.chars().flat_map(|c| [c, c]).collect(),
+                _ => colour.into(),
             };
             let parts =
                 [&colour[..2], &colour[2..4], &colour[4..]].map(|part| format!("0x{part}, "));
@@ -3079,7 +3207,28 @@ async fn someone_moves_to_another_pc() {
     b.with(|n| n.with(|e| e.use_this_copy())).await.unwrap();
     let replaced = Some(crate::view::Stopped::Replaced);
     within("it stops", async || about(&b).await.stopped == replaced).await;
-    for app in [a, b, c] {
+    quit(c).await;
+
+    // They were removed, and put the backup back on yet another PC. An invite gets them in there too.
+    a.with(|n| {
+        n.with(|e| {
+            let who = e.roster().unwrap().members().iter().find(|m| **m != e.me());
+            let who = *who.unwrap();
+            e.remove(who)
+        })
+    })
+    .await
+    .unwrap();
+    let again = TempDir::new().unwrap();
+    let d = started(&again, &relays);
+    d.enter_with(Asks::Choice, TWO, backup).await.unwrap();
+    on_relay(&d).await;
+    let invite = a.with(|n| n.with(|e| e.create_invite())).await.unwrap();
+    if let crate::Stage::Open(node) = &*d.stage.read().await {
+        node.join(&invite).await.unwrap();
+    }
+    assert!(about(&d).await.can_write);
+    for app in [a, b, d] {
         quit(app).await;
     }
 }

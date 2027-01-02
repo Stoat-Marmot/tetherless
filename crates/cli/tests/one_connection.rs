@@ -467,8 +467,8 @@ async fn what_only_a_newer_app_sends_does_not_end_the_connection() {
 
     let large = postcard::to_allocvec(&(6u8, 1u8, step, vec![7u8; 40_000])).unwrap();
     for (what, frame, stays) in [
-        ("a new kind of frame", vec![10, 1, 2], true),
-        ("a new kind of item", vec![6, 6, 9], true),
+        ("a new kind of frame", vec![100, 1, 2], true),
+        ("a new kind of item", vec![6, 100, 9], true),
         ("a message that is too large", large, true),
         ("an empty frame", vec![], false),
         ("a damaged frame", vec![7, 1], false),
@@ -556,4 +556,151 @@ async fn a_friend_with_another_version_does_not_just_look_offline() {
     let _bob = Node::start(engine, Relays::Test(relays)).await.unwrap();
     until("connected again", || alice.connected().len() == 1).await;
     assert!(alice.cannot_connect().is_empty());
+}
+
+async fn reopen(relays: &RelayMap, dir: &TempDir) -> Node {
+    let marks = Marks::Folder(dir.path().join("marks"));
+    let engine = Engine::open_without_waiting(dir.path(), None, marks).unwrap();
+    let relays = Relays::Test(relays.clone());
+    Node::start(engine, relays).await.unwrap()
+}
+
+fn sent(node: &Node) -> u64 {
+    let all = node.stats().connections;
+    all.values().flatten().map(|q| q.sent).sum()
+}
+
+/// Dave leaves, which Carol hears, and changes his mind while only she is there. She is no admin, so all
+/// she can do is pass on that he stays. The two must not go on telling each other for ever either.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_changed_their_mind_is_heard_by_those_who_know_they_left() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 3).await;
+    let (d_dir, dave) = all.pop().unwrap();
+    let (_c_dir, carol) = all.pop().unwrap();
+    let (a_dir, alice) = all.pop().unwrap();
+    let id = dave.with(|e| e.me());
+    alice.stop().await;
+    dave.with(|e| e.leave(true)).unwrap();
+    until("Carol knows", || carol.with(|e| e.is_leaving(id))).await;
+    until("he knows that", || {
+        dave.with(|e| e.parting().unwrap().unwrap().told)
+    })
+    .await;
+    dave.stop().await;
+    let marks = Marks::Folder(d_dir.path().join("marks"));
+    let mut engine = Engine::open_without_waiting(d_dir.path(), None, marks).unwrap();
+    engine.come_back().unwrap();
+    drop(engine);
+    let dave = reopen(&relays, &d_dir).await;
+    until("she has his request", || {
+        carol.with(|e| !e.rejoin_requests().is_empty())
+    })
+    .await;
+    sleep(Duration::from_secs(3)).await;
+    let before = sent(&carol);
+    sleep(Duration::from_secs(5)).await;
+    let more = sent(&carol) - before;
+    assert!(more < 100, "{more} packets for nothing");
+    dave.stop().await;
+    let alice = reopen(&relays, &a_dir).await;
+    until("the owner hears both", || {
+        alice
+            .with(|e| !e.rejoin_requests().is_empty() || e.log_tip() != carol.with(|c| c.log_tip()))
+    })
+    .await;
+    sleep(Duration::from_secs(5)).await;
+    assert!(alice.with(|e| e.is_member(id)));
+}
+
+/// Nobody else can use one that was cancelled, and for someone who left it is no different. They have
+/// still left after trying.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_invite_does_not_undo_leaving() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_d_dir, dave) = all.pop().unwrap();
+    let (_a_dir, alice) = all.pop().unwrap();
+    let id = dave.with(|e| e.me());
+    let invite = alice.with(|e| e.create_invite()).unwrap();
+    let mark = invite.secret.fingerprint();
+    alice.with(|e| e.cancel_invite(&mark)).unwrap();
+    dave.with(|e| e.leave(true)).unwrap();
+    let answer = dave.join(&invite).await;
+    assert!(matches!(answer, Err(Error::Refused)), "{answer:?}");
+    assert!(dave.with(|e| e.has_left()));
+    until("out", || !alice.with(|e| e.is_member(id))).await;
+    assert!(dave.with(|e| e.has_left()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_answered_by_someone_else_does_not_undo_leaving() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 2).await;
+    let (_d_dir, dave) = all.pop().unwrap();
+    let (_a_dir, alice) = all.pop().unwrap();
+    let mut invite = alice.with(|e| e.create_invite()).unwrap();
+    alice.stop().await;
+    let (_o_dir, other) = start(&relays).await;
+    other.with(|e| e.create_community()).unwrap();
+    invite.relay_only_endpoint = contact(&other).endpoint;
+    dave.with(|e| e.leave(true)).unwrap();
+    assert!(dave.join(&invite).await.is_err());
+    assert!(dave.with(|e| e.has_left()));
+}
+
+/// Dave deleted the chat, so the rest goes as soon as he is out. Alice's app has to hear first that he
+/// knows, or it would go on calling him for days.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_left_and_deleted_the_chat_need_not_be_told_again() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let mut all = group(&relays, 3).await;
+    let (_a_dir, alice) = all.remove(0);
+    for (_, node) in &all {
+        let id = node.with(|e| e.me());
+        node.with(|e| e.leave(false)).unwrap();
+        until("out", || !alice.with(|e| e.is_member(id))).await;
+        until("everything is deleted", || {
+            node.with(|e| e.community().is_none())
+        })
+        .await;
+        assert!(!alice.with(|e| e.is_to_be_told(id)).unwrap());
+    }
+}
+
+/// The inviter is a friend who is connected already, and takes a moment to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_invite_from_a_friend_who_is_connected_does_not_undo_leaving() {
+    for wait in [0, 400] {
+        let (relays, _url, _server) = run_relay_server().await.unwrap();
+        let mut all = group(&relays, 3).await;
+        let (_d_dir, dave) = all.pop().unwrap();
+        let (_c_dir, carol) = all.pop().unwrap();
+        let (_a_dir, alice) = all.pop().unwrap();
+        let carol = std::sync::Arc::new(carol);
+        let id = dave.with(|e| e.me());
+        // Carol may invite, but only the owner can take out an admin.
+        let (c, d) = (carol.with(|e| e.me()), id);
+        alice.with(|e| e.set_admins(vec![d, c])).unwrap();
+        until("admins", || {
+            carol.with(|e| e.my_rank()) != tetherless_core::Rank::NONE
+                && dave.with(|e| e.my_rank()) != tetherless_core::Rank::NONE
+        })
+        .await;
+        let invite = carol.with(|e| e.create_invite()).unwrap();
+        let mark = invite.secret.fingerprint();
+        carol.with(|e| e.cancel_invite(&mark)).unwrap();
+        alice.stop().await;
+        dave.with(|e| e.leave(true)).unwrap();
+        until("Carol knows", || carol.with(|e| e.is_leaving(id))).await;
+        let busy = carol.clone();
+        let slow = std::thread::spawn(move || {
+            busy.with(|_| std::thread::sleep(Duration::from_millis(wait)))
+        });
+        sleep(Duration::from_millis(20)).await;
+        let answer = dave.join(&invite).await;
+        slow.join().unwrap();
+        assert!(matches!(answer, Err(Error::Refused)), "{wait}: {answer:?}");
+        assert!(dave.with(|e| e.has_left()), "wait {wait}");
+    }
 }

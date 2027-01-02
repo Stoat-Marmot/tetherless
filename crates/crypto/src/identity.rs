@@ -6,7 +6,9 @@ use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use tetherless_core::{Header, HeaderId, MemberId, Moved, Request, SignatureCheck, SignedHeader};
+use tetherless_core::{
+    Header, HeaderId, Leave, MemberId, Moved, Request, SignatureCheck, SignedHeader,
+};
 use zeroize::Zeroizing;
 
 use crate::{Error, group::package_hash};
@@ -125,6 +127,15 @@ impl Identity {
             name,
             public_key: self.public_key().to_vec(),
             signature,
+        })
+    }
+
+    /// Asks to be taken out of the group. `leave` says everything but who it is from.
+    pub fn sign_leave(&self, leave: Leave) -> Result<Leave, Error> {
+        Ok(Leave {
+            public_key: self.public_key().to_vec(),
+            signature: self.sign(&leave.signing_bytes())?,
+            ..leave
         })
     }
 

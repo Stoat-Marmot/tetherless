@@ -587,7 +587,7 @@ fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
     for change in changes {
         match change {
             Change::Add(id) => drop(adds.insert(*id)),
-            Change::Remove(id) => drop(removes.insert(*id)),
+            Change::Remove(_) | Change::Depart(_) => removes.extend(change.taken_out()),
             Change::Readd(_) | Change::AddBack(_) | Change::Move(..) => {
                 adds.extend(change.added_back());
                 removes.extend(change.added_back());
@@ -596,7 +596,8 @@ fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
             | Change::AddBot(_)
             | Change::RemoveBot(_)
             | Change::SetChannel(_)
-            | Change::DeleteChannel(_) => {}
+            | Change::DeleteChannel(_)
+            | Change::Forgive(..) => {}
         }
     }
     (adds, removes)

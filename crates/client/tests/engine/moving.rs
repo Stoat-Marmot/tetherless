@@ -553,3 +553,186 @@ fn an_owner_can_take_their_profile_back_once_there_is_an_admin() {
     assert!(a.engine.is_current() && a.engine.stopped().is_none());
     assert_eq!(new.engine.stopped(), Some(Stopped::Replaced));
 }
+
+/// What they chose goes with them, and so does what others asked for.
+#[test]
+fn someone_who_is_leaving_goes_on_leaving_from_a_backup() {
+    for keep in [true, false] {
+        let [mut a, mut b, mut c, mut d] = with_one_admin();
+        a.say("hello");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        c.engine.leave(true).unwrap();
+        give(&c, &mut d);
+        assert!(d.engine.is_leaving(c.id()));
+        d.engine.leave(keep).unwrap();
+        assert!(!d.engine.is_unused(), "nobody has heard of it yet");
+        if keep {
+            let have = d.engine.leaves();
+            d.engine.others_have_leaves(&have).unwrap();
+            // They used an invite, and then closed the app.
+            let invite = a.engine.create_invite().unwrap();
+            d.engine.start_join(&invite).unwrap();
+        }
+        let mut new = restore(&back_up(&mut d), 9);
+        drop(d);
+        let notes = new.engine.notes().unwrap();
+        assert_eq!(keep, notes.contains(&("chose_to_join".into(), true)));
+        assert!(new.engine.is_leaving(c.id()));
+        let parting = new.engine.parting().unwrap().unwrap();
+        assert_eq!(
+            (parting.keep, parting.told, parting.done),
+            (keep, keep, false)
+        );
+        assert!(new.engine.stopped().is_none());
+        settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+        for who in [&c, &new] {
+            assert!(!a.engine.is_member(who.id()));
+            assert!(who.engine.parting().unwrap().unwrap().done);
+        }
+        assert_eq!(new.texts().len(), usize::from(keep));
+        // That they were told has to be in there too, for someone whom a split left out.
+        assert!(new.engine.parting().unwrap().unwrap().told);
+        new.engine.delete_when_due(true).unwrap();
+        assert_eq!(new.engine.is_unused(), !keep);
+    }
+}
+
+#[test]
+fn someone_who_is_coming_back_goes_on_with_that_from_a_backup() {
+    for keep in [true, false] {
+        for leaves_again in [true, false] {
+            let [mut a, mut b, mut c, mut d] = four();
+            a.say("hello");
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            d.engine.leave(keep).unwrap();
+            d.engine.come_back().unwrap();
+            for item in d.engine.rejoin_requests() {
+                a.engine.receive(item).unwrap();
+            }
+            let mut new = restore(&back_up(&mut d), 9);
+            drop(d);
+            assert!(new.engine.is_coming_back());
+            if leaves_again {
+                // That makes what the old copy asked for void, so its keys have to be in there.
+                new.engine.leave(true).unwrap();
+                give(&new, &mut a);
+                assert!(a.engine.is_leaving(new.id()));
+                a.engine.repair().unwrap();
+                assert!(!a.engine.is_member(new.id()));
+                continue;
+            }
+            settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+            assert_together(&[&a, &b, &c, &new]);
+            assert_eq!(new.texts().len(), usize::from(keep), "deleted for good");
+        }
+    }
+}
+
+#[test]
+fn a_backup_from_before_they_left_does_not_let_them_in_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    d.engine.leave(true).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!a.engine.is_member(d.id()));
+    let mut new = restore(&backup, 9);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert!(!a.engine.is_member(new.id()));
+    assert!(new.engine.is_removed() && new.engine.stopped().is_none());
+    // An invite still works, as for anyone else.
+    let invite = a.engine.create_invite().unwrap();
+    let package = new.engine.start_join(&invite).unwrap();
+    let joiner = a.engine.check_join(new.id(), &invite.secret, &package);
+    a.engine.admit(vec![joiner.unwrap()]).unwrap();
+    give(&a, &mut new);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert_together(&[&a, &b, &c, &new]);
+}
+
+/// The request says only which copy counts, so it is no change of mind.
+#[test]
+fn someone_who_gave_up_a_move_can_leave() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let to = file(&d);
+    d.engine.move_away(&to, PHRASE).unwrap();
+    d.engine.use_this_copy().unwrap();
+    let asked = d.engine.rejoin_requests();
+    assert_eq!(asked.len(), 1);
+    for item in asked {
+        a.engine.receive(item).unwrap();
+    }
+    d.engine.leave(true).unwrap();
+    give(&d, &mut a);
+    a.engine.repair().unwrap();
+    assert!(!a.engine.is_member(d.id()));
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(d.engine.parting().unwrap().unwrap().done);
+}
+
+/// They had left on the old PC, and then put a backup back. Only one of the two can count.
+#[test]
+fn a_copy_that_was_replaced_does_not_go_on_leaving() {
+    for keep in [true, false] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.say("hello");
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        let backup = back_up(&mut d);
+        d.engine.leave(keep).unwrap();
+        let mut new = restore(&backup, 9);
+        settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+        assert_together(&[&a, &b, &c, &new]);
+        settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut d]);
+        assert_eq!(d.engine.stopped(), Some(Stopped::Replaced));
+        assert!(a.engine.is_member(d.id()) && !a.engine.is_leaving(d.id()));
+        assert!(matches!(d.engine.send("no"), Err(Error::Stopped)));
+
+        d.engine.use_this_copy().unwrap();
+        assert!(!d.engine.has_left());
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_together(&[&a, &b, &c, &d]);
+        assert_eq!(d.texts().len(), usize::from(keep));
+        settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+        assert!(matches!(new.engine.leave(true), Err(Error::Stopped)));
+        assert!(a.engine.is_member(d.id()) && !a.engine.is_leaving(d.id()));
+    }
+}
+
+/// They were let in on another PC just before. Their app gives up if this takes a minute.
+#[test]
+fn an_invite_works_at_once_for_someone_who_moved_lately() {
+    for leaves in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let backup = back_up(&mut d);
+        let mut new = restore(&backup, 9);
+        settle(&mut [&mut b, &mut c, &mut new, &mut a]);
+        let mut again = restore(&backup, 8);
+        let mut old = restore(&backup, 7);
+        meet(&mut [&mut a, &mut old]);
+        old.engine.use_this_copy().unwrap();
+        meet(&mut [&mut a, &mut old]);
+        a.engine.repair().unwrap();
+        meet(&mut [&mut a, &mut old]);
+        assert!(old.engine.is_current());
+        if leaves {
+            old.engine.leave(true).unwrap();
+            give(&old, &mut a);
+            let invite = a.engine.create_invite().unwrap();
+            old.engine.start_join(&invite).unwrap();
+            old.engine.come_back().unwrap();
+            a.engine.expect_back(old.id());
+            again = old;
+        } else {
+            a.engine.remove(old.id()).unwrap();
+            let invite = a.engine.create_invite().unwrap();
+            let package = again.engine.start_join(&invite).unwrap();
+            let joiner = a.engine.check_join(again.id(), &invite.secret, &package);
+            a.engine.admit(vec![joiner.unwrap()]).unwrap();
+            give(&a, &mut again);
+        }
+        meet(&mut [&mut a, &mut again]);
+        assert!(a.engine.needs_repair().unwrap(), "left: {leaves}");
+        a.engine.repair().unwrap();
+        give(&a, &mut again);
+        assert!(again.engine.is_current());
+    }
+}
