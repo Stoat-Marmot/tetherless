@@ -399,3 +399,4 @@ Fix it, add a test, and add a line here.
 | A test failed now and then, because its clock went exactly a day ahead and a second more is too much to believe | Has the wrong time |
 | A profile that was never in a group counted as used, so a backup could not take its place. Only a test of the real app side noticed | Try changes in the real app |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
+| A speed test failed once while other tests ran, because it measured the small job and the large one at different moments | Run it many times |
