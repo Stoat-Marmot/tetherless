@@ -37,6 +37,11 @@
   --sand-5: #8b3fb0;
 }
 
+/* Nobody should see an empty group first. `onPainted` counts on this too. */
+:root:not(.drawn) #root {
+  visibility: hidden;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --text: #fff;

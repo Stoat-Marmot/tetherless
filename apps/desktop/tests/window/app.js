@@ -146,7 +146,8 @@
   document.hasFocus = () => app.focus;
   // It gives up after 20 seconds, which is long for a test.
   const wait = window.setTimeout;
-  window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 2000 : time, ...rest);
+  const times = { 20_000: 2000, ...(setup.patient && { 800: 60_000 }) };
+  window.setTimeout = (work, time, ...rest) => wait(work, times[time] ?? time, ...rest);
 
   function messages({ channel, around, read }) {
     const room = app.room(channel);

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useInsertionEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type Chat,
   close,
@@ -29,6 +29,7 @@ import { InvitePopup, Invites } from "./Invites";
 import { type Asked, Former, Member, MemberPopup, Picture } from "./Members";
 import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
+import { onPainted } from "./painted";
 import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
 import { ChangePassphrase, Lock, type Way } from "./Lock";
@@ -185,14 +186,18 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     };
   }, [load]);
 
-  /** There is more to see than an empty window or group. */
-  const drawn = failed !== "" || !!home?.asks || (home?.group === "in" ? read : !!home && home.group !== "unknown");
+  /** There is more to see than an empty window or group, or it takes too long. */
+  const [late, setLate] = useState(false);
+  const drawn = late || failed !== "" || !!home?.asks || (home?.group === "in" ? read : !!home && home.group !== "unknown");
   useEffect(() => {
-    if (!drawn) return;
-    // By the second one, it is on the screen.
-    const next = requestAnimationFrame(() => requestAnimationFrame(() => void ready().catch(() => undefined)));
-    return () => cancelAnimationFrame(next);
+    const timer = setTimeout(() => setLate(true), 800);
+    return () => clearTimeout(timer);
+  }, []);
+  // Before anything in it gets the keyboard, which nothing that is invisible can have.
+  useInsertionEffect(() => {
+    if (drawn) document.documentElement.classList.add("drawn");
   }, [drawn]);
+  useEffect(() => (drawn ? onPainted(() => void ready().catch(() => undefined)) : undefined), [drawn]);
 
   /** What they may be looking at, and whether they are using the window. */
   const showing = useRef<string | null>(null);

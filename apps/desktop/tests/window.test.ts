@@ -1770,7 +1770,7 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get("app.opened.slice(2).join(' ')"), "https://a.com/b https://www.b.org/");
   });
 
-  page("the window is shown once there is something to see", { group: "unknown" }, async (p) => {
+  page("the window is shown once there is something to see", { group: "unknown", patient: true }, async (p) => {
     // It drew the home page once without knowing anything yet.
     await p.until(`app.asked.filter((command) => command === "messages").length > 1`);
     await sleep(100);
@@ -1779,9 +1779,16 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until("app.held.length > 0");
     await sleep(50);
     assert.equal(await p.get("app.ready ?? null"), null, "a group without its messages");
+    const painted = `performance.getEntriesByName("first-contentful-paint").length`;
+    assert.equal(await p.get(painted), 0, "nothing of it can be seen");
     await p.get("app.answer()");
     await p.until("app.ready");
+    assert.equal(await p.get(painted), 1);
     assert.match(String(await p.get("app.ready")), /message \d+[^]*Members, [1-9]/);
+  });
+
+  page("the window is not kept back for long", { group: "unknown" }, async (p) => {
+    await p.until("app.ready !== undefined && document.documentElement.matches('.drawn')");
   });
 
   page("the arrow keys reach a link where nobody can answer", {}, async (p) => {

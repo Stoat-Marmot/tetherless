@@ -412,3 +412,4 @@ Fix it, add a test, and add a line here.
 | Someone who was let in after a split and removed much later was called again by those who came after | Is old |
 | A wait meant for a closing app also held up everyone whose profile something else had open | Fails quietly |
 | The window was shown before the first messages on a slower machine, because "nothing yet" from a profile that was still opening counted as read | Arrives late |
+| The page said that it was drawn before its picture was on the screen, so an older one still came first | Try the window in the real app too |
