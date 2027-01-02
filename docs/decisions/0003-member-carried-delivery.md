@@ -27,7 +27,7 @@ The project owner expects to host one, probably on a Raspberry Pi.
 
 ## Costs
 
-- If nobody else is online before the sender leaves, the message waits on the sender's device.
+- If nobody else is online before the sender leaves, the message waits on the sender's device, with no time limit. Friends carry it for 7 days once they have it.
 - A friend carrying a direct message learns who it is for, roughly when it was sent, and its size.
 - Members use some of their own upload and disk space for others.
 

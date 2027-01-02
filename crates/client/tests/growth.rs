@@ -307,13 +307,20 @@ fn old_unconfirmed_messages_do_not_slow_down_comparing_lists() {
     let mut group = community(2);
     let a = &mut group[0];
     let many = if full() { 400_000 } else { 80_000 };
-    let measure = |ids| {
+    let mut measure = |ids| {
         add_history(a, ids, false);
         let db = tetherless_store::open(&a.profile.path(), None).unwrap();
         db.execute("UPDATE messages SET held = 0", []).unwrap();
         let mut times = Times::new();
         time(&mut times, "finding unconfirmed ones", || {
             a.engine.unconfirmed_posts().unwrap()
+        });
+        // The first try sends some again, and this is then done every few seconds.
+        for _ in 0..30 {
+            a.engine.send_waiting().unwrap();
+        }
+        time(&mut times, "looking for those to send again", || {
+            a.engine.send_waiting().unwrap()
         });
         times
     };
@@ -449,4 +456,46 @@ fn old_announcements_do_not_slow_down_answering() {
     // Half of what one person may have carried is for new messages, so more would leave no room.
     let after = measure(100..if full() { 4_000 } else { 1_000 });
     compare("old announcements", &before, &after, 4);
+}
+
+/// A member with an altered app can name the same made-up messages again and again.
+#[test]
+fn many_messages_after_someone_is_back_do_not_slow_down_finding_what_is_missing() {
+    let _turn = take_turns();
+    let mut group = community(2);
+    let [a, b] = &mut group[..] else {
+        unreachable!()
+    };
+    take(a, b.say());
+    a.engine.heard_someone().unwrap();
+    a.engine.clock_offset += 20 * 24 * 60 * 60;
+    a.engine.compare_clocks(&[a.engine.now()]).unwrap();
+    a.engine.heard_someone().unwrap();
+    let many = if full() { 10_000 } else { 4_000 };
+    let mut measure = |ids: std::ops::Range<u32>| {
+        add_history(a, ids.clone(), true);
+        let db = tetherless_store::open(&a.profile.path(), None).unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        for n in ids {
+            let mut tag = [7; 32];
+            tag[..4].copy_from_slice(&n.to_be_bytes());
+            for made_up in 200..208u8 {
+                let insert = "INSERT INTO follows (before, tag) VALUES (?1, ?2)";
+                db.execute(insert, params![[made_up; 32], tag]).unwrap();
+            }
+        }
+        db.execute_batch("COMMIT").unwrap();
+        // Another minute, or it would only remember.
+        let mut times = Times::new();
+        time(&mut times, "finding what is missing", || {
+            a.engine.clock_offset += 60;
+            let missed = a.engine.missed().unwrap();
+            assert_eq!(missed.len(), 1);
+        });
+        times
+    };
+    let before = measure(0..many / 8);
+    let after = measure(many / 8..many);
+    // It reads each of them, so eight times as many may take eight times as long, or a bit more.
+    compare("messages since they are back", &before, &after, 20);
 }

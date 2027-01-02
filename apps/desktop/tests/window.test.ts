@@ -887,6 +887,43 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get("app.cancelled"), 0);
   });
 
+  page("someone who was away for long is told once what is missing, in each channel", {}, async (p) => {
+    const at = new Date(2026, 5, 3, 12).getTime() / 1000;
+    const plans = await p.get(`app.channel("a", "plans", 3)`);
+    await p.get(`(app.channels[1].missed = ${at}, app.fire("changed"))`);
+    await p.until(`document.querySelectorAll(".channel").length === 2`);
+    assert.equal(await p.get(notice("Welcome back")), false, "nothing is missing in this one");
+    await p.get(`[...document.querySelectorAll(".channel")].find((b) => b.textContent.includes("plans")).click()`);
+    await p.until(notice("Welcome back. Messages before "));
+    const words = (await p.get(`document.querySelector(".missed").textContent`)) as string;
+    assert.match(words, /before (3 June|June 3) aren\u2019t available/);
+    await p.get(`app.fail.add("saw_missed")`);
+    await p.press("OK");
+    await p.until(notice("This could not be saved: the disk is full"));
+    assert.ok(await p.get(`!!document.querySelector(".missed")`), "it was not saved");
+    await p.get(`(app.fail.clear(), document.querySelector(".missed button").click())`);
+    await p.until(`!document.querySelector(".missed")`);
+    assert.equal(await p.get(`app.channels.find((one) => one.id === "${plans}").missed`), null);
+  });
+
+  page("whoever could remove someone is asked if they are still in the group", {}, async (p) => {
+    await p.get(`(app.people = [app.person("me", { you: true }), app.person("sam", { can: ["remove"] }), app.person("mia")],
+      app.quiet = [{ id: "sam", name: "Sam" }, { id: "mia", name: "Mia" }], app.fire("changed"))`);
+    await p.until(notice("Sam hasn\u2019t been online for 3 months. Are they still part of the group?"));
+    assert.equal(await p.get(notice("Mia hasn")), false, "one at a time");
+    assert.ok(!((await p.get(`document.querySelector(".quiet").textContent`)) as string).includes("emove"));
+    // The list may be hidden.
+    await p.press("Members");
+    await p.until(`!document.querySelector(".members")`);
+    await p.press("Manage");
+    await p.until(`document.querySelector('[data-person="sam"] .menu')?.matches(":popover-open")`);
+    assert.deepEqual(await p.get("app.changes"), [], "nothing happens by itself");
+    await p.get(`document.querySelector('[data-person="sam"] .menu').hidePopover()`);
+    await p.press("Still here");
+    await p.until(notice("Mia hasn\u2019t been online"));
+    assert.deepEqual(await p.get("app.quiet.map((one) => one.id)"), ["mia"]);
+  });
+
   page("a popup does not hide the question about an unsent message", {}, async (p) => {
     await p.get(`(app.can_invite = true, app.hold.add("send"), app.fire("changed"))`);
     await p.write("hello");

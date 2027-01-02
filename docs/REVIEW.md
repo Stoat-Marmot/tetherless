@@ -413,6 +413,17 @@ Fix it, add a test, and add a line here.
 | Junk behind a backup file was copied until the disk was full, and only then refused | Is hostile |
 | A message that could not be sent was lost without a question if the app closed after this PC had stopped | Fails quietly |
 | A channel that was made and deleted while the group was split could not be brought back by whoever had not followed that version. What was written in it was hidden, and they never knew | Two things at once |
+| A message that nobody had confirmed was no longer sent after 7 days, though nobody had it | Arrives late |
+| Someone alone in a group encrypted their waiting messages again every few seconds | Runs twice |
+| With years of messages that nobody confirmed, looking for those to send again froze the app for half a second every 5 seconds | Is huge |
+| The question about someone who was away for months went away for 10 minutes each time the relay was lost for a moment | Two things at once |
+| A test that looks for a step with a lower ID gave up after 500 tries, which fails about once in 500 runs | Run it many times |
+| A member could name the same made-up message in thousands of others, and freeze the app of someone who had just come back for a minute at a time | Is hostile |
+| Someone who installed the app a week before they joined was welcomed back, and so was someone who left within an hour of joining | Is old |
+| A message that had been delivered before an update, and then turned out not to be, counted as given up | Is from an older version |
+| One address dated in the future stopped the weekly date, so someone who was there every day looked away | Has the wrong time |
+| A second time away hid what was said about the first | Runs twice |
+| Tests of waiting messages moved the clock by exactly a day, so they failed if a real second passed as well | Has the wrong time |
 | A friend whose clock was between two others counted for both, so a right clock was called wrong | Has the wrong time |
 | An admin could add someone on two versions of the group, and was then not named as the one who let them in | Is hostile |
 | After the PC slept, people on dead connections counted as there, so the group could be changed on old knowledge | Is old |
