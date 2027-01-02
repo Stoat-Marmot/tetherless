@@ -38,6 +38,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2027-01-02 | People can choose a picture ([52](https://github.com/Stoat-Marmot/tetherless/pull/52)) |
 | 2027-01-02 | The app no longer thinks that its clock went back when a second begins at the wrong moment ([55](https://github.com/Stoat-Marmot/tetherless/pull/55)) |
 | 2027-01-02 | Messages that someone deleted with a chat stay gone if they come back to the group ([56](https://github.com/Stoat-Marmot/tetherless/pull/56)) |
+| 2027-01-02 | The app checks after its own changes too that exactly the people on the member list have keys, and repairs itself if its own are wrong ([57](https://github.com/Stoat-Marmot/tetherless/pull/57)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 
