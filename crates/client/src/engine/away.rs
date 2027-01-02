@@ -518,6 +518,7 @@ impl Engine {
         let quiet = seen.iter().filter(|(id, seen)| {
             roster.members().contains(id)
                 && roster.may_remove(rank, **id)
+                && !self.is_leaving(**id)
                 && is_long_ago(seen.at)
                 && is_long_ago(seen.still)
                 // Nothing new until we would have heard, but what is asked already stays.
@@ -533,6 +534,7 @@ impl Engine {
         quiet
             .filter(|id| {
                 roster.is_some_and(|r| r.members().contains(id) && r.may_remove(rank, *id))
+                    && !self.is_leaving(*id)
             })
             .collect()
     }

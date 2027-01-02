@@ -40,6 +40,29 @@ pub enum OnX {
     Quit,
 }
 
+/// Which colours the window has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Colours {
+    /// As Windows has them.
+    #[default]
+    Windows,
+    Light,
+    Dark,
+}
+
+/// What is behind the chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Background {
+    #[default]
+    Dunes,
+    Plain,
+}
+
+/// Any darker, and nobody could see what is there.
+pub const MOST_DIM: u8 = 80;
+
 /// Saved in the encrypted profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Settings {
@@ -49,6 +72,12 @@ pub struct Settings {
     pub on_x: OnX,
     /// They have been told that closing the window keeps the app running.
     pub knows_x: bool,
+    pub colours: Colours,
+    pub background: Background,
+    /// How much darker the background is, in percent.
+    pub dim: u8,
+    /// Whether the member list shows beside the chat.
+    pub members: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +88,10 @@ impl Default for Settings {
             shows: Shows::default(),
             on_x: OnX::default(),
             knows_x: false,
+            colours: Colours::default(),
+            background: Background::default(),
+            dim: 0,
+            members: true,
         }
     }
 }
@@ -72,10 +105,18 @@ impl Settings {
         shows: Shows::Nothing,
         on_x: OnX::Keep,
         knows_x: false,
+        colours: Colours::Windows,
+        background: Background::Dunes,
+        dim: 0,
+        members: true,
     };
 
     pub fn load(node: &Node) -> Result<Self, Error> {
-        let saved = node.with(|e| e.settings())?;
+        node.with(|e| Self::of(e))
+    }
+
+    pub fn of(engine: &Engine) -> Result<Self, Error> {
+        let saved = engine.settings()?;
         Ok(saved.map_or_else(Self::default, |bytes| Self::read(&bytes)))
     }
 
@@ -98,6 +139,10 @@ impl Settings {
             shows: one(&saved, "shows", usual.shows, unknown.shows),
             on_x: one(&saved, "on_x", usual.on_x, unknown.on_x),
             knows_x: one(&saved, "knows_x", usual.knows_x, unknown.knows_x),
+            colours: one(&saved, "colours", usual.colours, unknown.colours),
+            background: one(&saved, "background", usual.background, unknown.background),
+            dim: one(&saved, "dim", usual.dim, unknown.dim).min(MOST_DIM),
+            members: one(&saved, "members", usual.members, unknown.members),
         }
     }
 
@@ -115,6 +160,10 @@ pub struct Change {
     pub sound: Option<bool>,
     pub shows: Option<Shows>,
     pub on_x: Option<OnX>,
+    pub colours: Option<Colours>,
+    pub background: Option<Background>,
+    pub dim: Option<u8>,
+    pub members: Option<bool>,
 }
 
 impl Change {
@@ -123,6 +172,10 @@ impl Change {
         settings.sound = self.sound.unwrap_or(settings.sound);
         settings.shows = self.shows.unwrap_or(settings.shows);
         settings.on_x = self.on_x.unwrap_or(settings.on_x);
+        settings.colours = self.colours.unwrap_or(settings.colours);
+        settings.background = self.background.unwrap_or(settings.background);
+        settings.dim = self.dim.unwrap_or(settings.dim).min(MOST_DIM);
+        settings.members = self.members.unwrap_or(settings.members);
     }
 }
 
@@ -209,7 +262,7 @@ pub fn unread(node: &Node) -> Result<Unread, Error> {
         }
         // They cannot see those any more, and a pop-up that is still there goes too. The last one still
         // counts as old, so it does not pop up if they are let back in.
-        if e.is_removed() {
+        if e.is_removed() || e.has_left() {
             return Ok(Unread {
                 newest: found.newest,
                 ..Unread::default()

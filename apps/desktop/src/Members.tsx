@@ -35,7 +35,7 @@ export function Member({ person, ask, name, check }: {
   /** They want to see the safety number. */
   check: () => void;
 }) {
-  const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
+  const about = [person.role, person.leaving && "leaving", !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
   const by = person.invited_by;
   return (
     <li data-person={person.id}>

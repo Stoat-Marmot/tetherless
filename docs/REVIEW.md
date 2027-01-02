@@ -407,7 +407,6 @@ Fix it, add a test, and add a line here.
 | One address dated in the future stopped the weekly date, so someone who was there every day looked away | Has the wrong time |
 | A second time away hid what was said about the first | Runs twice |
 | The random group test took a channel that was made and deleted on a losing side for one that was lost | Two things at once |
-| The random group test did not expect that deleting a chat is refused while the removal could not be saved | Stops halfway |
 | Tests of waiting messages moved the clock by exactly a day, so they failed if a real second passed as well | Has the wrong time |
 | A friend whose clock was between two others counted for both, so a right clock was called wrong | Has the wrong time |
 | An admin could add someone on two versions of the group, and was then not named as the one who let them in | Is hostile |
@@ -419,3 +418,45 @@ Fix it, add a test, and add a line here.
 | A new test failed about once in six runs, because the relay made for it sometimes kept its connections after it was shut down | Two things at once |
 | Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |
 | Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
+| Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
+| Someone whose group had been deleted by its owner could not make or join another | Arrives late |
+| Someone who left and came straight back could be taken out by an admin's app that had only heard of the leaving | Arrives late |
+| Someone with many old steps could make every app work for minutes, going through all of them for each person who left | Is hostile |
+| Someone who was removed could get back in by leaving at the same moment and using an invite | Is hostile |
+| An admin who joined later did not know that someone had left, and let them in again with an old request | Arrives late |
+| Someone who left while a split had them out was added again, and nobody could take them out | Two things at once |
+| Someone who had just asked to be added back, left, and came back was never let in, since the old request was in the way | Leave and come back |
+| An admin removed someone and then left. The removal was lost if it arrived after the leaving | Arrives late |
+| After a return that failed, the chat that someone had chosen to keep was deleted | Stops halfway |
+| Leaving made only the latest request to be added back void, not the ones before | Runs twice |
+| Someone who had left was put back by a split, and then counted as a member who had never left | Two things at once |
+| Two apps sent each other the same request to leave without end once its author had changed their mind | Runs twice |
+| Nobody but the inviter heard that someone had changed their mind | Stops halfway |
+| Someone who left while a split had them out stopped calling before anyone knew | Stops halfway |
+| Someone who left while a split had them out could still see who was online | Two things at once |
+| An invite that was cancelled, or a friend who was not there, still undid the leaving | Stops halfway |
+| An admin's app went on calling someone who had left and deleted everything | Stops halfway |
+| The terminal told someone who left that they were removed | Fails quietly |
+| The page for joining closed and stopped itself as soon as someone who had left was on the list again | Leave and come back |
+| Pressing Enter twice left the group, since the keyboard was on the first choice and not on Cancel | Try it with only the keyboard |
+| Windows starting the app a second time brought up the window of the one that was running | Runs twice |
+| If an app that started by the clock could not start, nothing said so | Fails quietly |
+| An app that started by the clock opened its window where a monitor had been when Windows started | Two things at once |
+| An admin who left was told that an admin's app would take them out, but only the owner's can | Fails quietly |
+| After leaving from the settings, nothing said that it had worked | Fails quietly |
+| A background that could not be saved said so only behind the settings, and a slow answer showed the old one for a moment | Fails quietly |
+| A folder written with a \ at the end got a second line in Windows' list of what to start | Runs twice |
+| Windows went on starting the app for a profile that was deleted, and it asked to make a new one | Is old |
+| Someone who had left and deleted the chat was told to delete the rest, with no button for it | Try changes in the real app |
+| Someone who came back and left again at once stayed on the list for five minutes, since the inviter's app was still waiting for them | Leave and come back |
+| Someone who deleted the chat as they left and then changed their mind was sent it again before they were let in, and their app tried to read it with used keys | Leave and come back |
+| Someone could sign two requests to leave that each listed something else, and every app swapped them without end | Is hostile |
+| A cancelled invite still undid the leaving if its maker was connected already and took a moment to answer, since the app looked at the older connection | Two things at once |
+| The chat that someone had deleted on leaving came back if they changed their mind, left again and chose to keep it | Leave and come back |
+| Someone who was removed just as they left was removed again as soon as an admin invited them back | Two things at once |
+| If the app closed before the step that let someone back in came, it took them out again and their invite was wasted | Stops halfway |
+| An admin could stop someone from leaving by letting them in many times on old versions of the group | Is hostile |
+| A request to leave that only a losing step had was not used, so the person was on the list again | Two things at once |
+| The check with damaged data called it a fault when a step that it had not damaged changed the group | Run it many times |
+| The random group test did not expect a request to leave to arrive before the step that it names | Run it many times |
+| The random group test did not expect the app to keep a chat when the removal behind it could not be saved | Run it many times |

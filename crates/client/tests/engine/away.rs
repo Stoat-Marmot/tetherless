@@ -440,6 +440,35 @@ fn the_owner_and_admins_are_asked_about_someone_who_is_away_for_months() {
     assert!(a.engine.quiet_members().is_empty(), "he is back");
 }
 
+/// The question would come too late, since an admin's app takes them out by itself.
+#[test]
+fn nobody_is_asked_about_someone_who_is_leaving() {
+    let [mut a, mut b, mut c, mut d] = with_one_admin();
+    together_for(&mut [&mut a, &mut b, &mut c], 91);
+    assert_eq!(a.engine.quiet_members(), [d.id()]);
+    d.engine.leave(true).unwrap();
+    for item in d.engine.leaves_missing_from(&BTreeMap::new()) {
+        a.engine.receive(item).unwrap();
+    }
+    assert!(a.engine.is_member(d.id()) && a.engine.is_leaving(d.id()));
+    assert!(a.engine.quiet_members().is_empty());
+    a.engine.note_presence(&[b.id()].into()).unwrap();
+    assert!(a.engine.quiet_members().is_empty());
+}
+
+#[test]
+fn someone_who_left_sends_nothing_that_waits() {
+    let [_a, _b, _c, mut d] = four();
+    d.say("nobody was there");
+    d.engine.leave(true).unwrap();
+    d.engine.clock_offset = 8 * DAY;
+    d.engine.expire().unwrap();
+    d.engine.take_outbox();
+    d.engine.send_waiting().unwrap();
+    d.engine.note_presence(&BTreeSet::new()).unwrap();
+    assert!(d.engine.take_outbox().is_empty());
+}
+
 /// Only the owner can remove an admin, and nobody the owner.
 #[test]
 fn nobody_is_asked_about_someone_they_could_not_remove() {

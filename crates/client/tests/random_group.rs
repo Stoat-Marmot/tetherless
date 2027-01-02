@@ -44,6 +44,10 @@ static STUCK: AtomicUsize = AtomicUsize::new(0);
 static NEVER_TOLD: AtomicUsize = AtomicUsize::new(0);
 /// How often someone deleted the chat after a removal, and then got back in.
 static STARTED_OVER: AtomicUsize = AtomicUsize::new(0);
+/// How often someone left, came back before anyone had taken them out, and did so later.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+static CHANGED_THEIR_MIND: AtomicUsize = AtomicUsize::new(0);
+static LEFT_AND_BACK: AtomicUsize = AtomicUsize::new(0);
 static ADDRESSES_KNOWN: AtomicUsize = AtomicUsize::new(0);
 static ADDRESSES_HIDDEN: AtomicUsize = AtomicUsize::new(0);
 /// How often a change to a channel worked, and how often a channel had been carried over a split.
@@ -82,7 +86,9 @@ enum Action {
     /// Someone makes an invite that is not used yet.
     KeepInvite(u8),
     Remove(u8, u8),
-    /// Someone who was removed deletes what they have.
+    /// Someone leaves, and keeps the chat or not.
+    Leave(u8, bool),
+    /// Someone who was removed or left deletes what they have.
     Delete(u8),
     SetAdmins(Vec<u8>),
     Repair(u8),
@@ -167,6 +173,7 @@ fn action() -> impl Strategy<Value = Action> {
         3 => who().prop_map(Action::Delete),
         2 => (who(), who()).prop_map(|(a, b)| Action::InviteBack(a, b)),
         2 => (who(), who()).prop_map(|(a, b)| Action::Remove(a, b)),
+        2 => (who(), any::<bool>()).prop_map(|(a, keep)| Action::Leave(a, keep)),
         2 => who().prop_map(Action::KeepInvite),
         2 => prop::collection::vec(who(), 0..3).prop_map(Action::SetAdmins),
         3 => who().prop_map(Action::Repair),
@@ -236,6 +243,7 @@ fn restless() -> impl Strategy<Value = Vec<Action>> {
         3 => (0u8..2, 1u8..4).prop_map(|(by, who)| Action::Remove(by, who)),
         4 => (0u8..2, any::<u8>()).prop_map(|(by, who)| Action::InviteBack(by, who)),
         2 => (0u8..4).prop_map(Action::Delete),
+        2 => (1u8..4, any::<bool>()).prop_map(|(who, keep)| Action::Leave(who, keep)),
         2 => (0u8..2).prop_map(Action::KeepInvite),
         3 => (0u8..4).prop_map(Action::Say),
         2 => Just(Action::SetAdmins(vec![1])),
@@ -342,6 +350,7 @@ fn is_refusal(e: &Error) -> bool {
         e,
         Error::Behind
             | Error::Removed
+            | Error::Left
             | Error::OldCopy
             | Error::NotAdmin
             | Error::NotMember
@@ -463,7 +472,7 @@ impl World {
         // Only someone the inviter knows was removed. Picking anyone would rarely find one.
         let gone = |p: &usize| {
             let (engine, id) = (self.see(by), self.see(*p).me());
-            engine.was_ever_member(id) && !engine.is_member(id)
+            engine.was_ever_member(id) && (!engine.is_member(id) || engine.is_leaving(id))
         };
         let gone: Vec<_> = (0..self.people.len()).filter(gone).collect();
         if gone.is_empty() {
@@ -480,9 +489,27 @@ impl World {
             Ok(package) => package,
             Err(e) => return assert!(matches!(e, Error::AlreadyInCommunity), "{e}"),
         };
+        let (left, before) = (self.see(who).has_left(), self.see(who).log_tip());
+        // As soon as they are connected.
+        self.at(who).come_back().unwrap();
+        if self.see(by).is_member(id) {
+            self.at(by).expect_back(id);
+        }
         // They have to connect to use an invite, and find out what happened.
         self.pass(by, who, None);
         NEVER_TOLD.fetch_add((thought_so && !self.see(who).is_member(id)).into(), Relaxed);
+        // Nobody had taken them out, so they only need new keys.
+        if self.see(by).is_member(id) && left && self.see(by).is_current() {
+            self.pass(by, who, None);
+            self.pass(who, by, None);
+            if self.see(by).my_rank() != Rank::NONE && self.at(by).repair().is_ok() {
+                self.pass(by, who, None);
+                let same = self.see(who).log_tip() == self.see(by).log_tip();
+                let back = self.see(who).is_current() && same && self.see(who).log_tip() != before;
+                CHANGED_THEIR_MIND.fetch_add(back.into(), Relaxed);
+            }
+            return;
+        }
         // The inviter may not have heard that they were removed.
         let Ok(asked) = self.see(by).check_join(id, &invite.secret, &package) else {
             return;
@@ -497,7 +524,9 @@ impl World {
                 // newer version that the inviter does not. Then they are in, but need an update.
                 let same = self.see(who).log_tip() == self.see(by).log_tip();
                 assert!(self.see(who).is_in() || !same, "back in the group");
-                INVITED_BACK.fetch_add(self.see(who).is_current().into(), Relaxed);
+                let back = self.see(who).is_current();
+                INVITED_BACK.fetch_add(back.into(), Relaxed);
+                LEFT_AND_BACK.fetch_add((back && left).into(), Relaxed);
             }
             Err(e) => assert!(is_refusal(&e), "{e}"),
         }
@@ -546,8 +575,27 @@ impl World {
 
     fn pass_addresses(&mut self, from: usize, to: usize, trouble: Option<&Trouble>) -> bool {
         let (them, me) = (self.see(from).me(), self.see(to).me());
-        if !self.see(from).is_member(me) || !self.see(to).is_member(them) {
+        // Also someone whom a split left out has to say that they leave.
+        if !self.see(from).hears_of_leaving(me) || !self.see(to).hears_of_leaving(them) {
             return false;
+        }
+        let mut state = trouble.map_or(1, |t| t.seed);
+        let lose_one_in = trouble.map_or(0, |t| t.lose_one_in);
+        let mut leaves = self.see(from).leaves_missing_from(&self.see(to).leaves());
+        leaves.retain(|_| lose_one_in == 0 || !next(&mut state).is_multiple_of(lose_one_in.into()));
+        for item in leaves {
+            assert!(self.see(from).may_send(me, &item));
+            match self.at(to).receive(item) {
+                Ok(_) => {}
+                // The latest step they knew was lost on the way. It is asked for again.
+                Err(Error::OutOfOrder) if lose_one_in > 0 => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let have = self.see(from).leaves();
+        self.at(to).others_have_leaves(&have).unwrap();
+        if !self.see(from).shares_with(me) || !self.see(to).shares_with(them) {
+            return !self.at(to).take_outbox().is_empty();
         }
         let have = self.see(to).address_dates().unwrap();
         if have.get(&them).copied() == self.see(from).address_date().unwrap() {
@@ -734,22 +782,39 @@ impl World {
                 // Hardly anyone was removed, so take the next one who was.
                 let gone = (0..self.people.len()).map(|n| self.person(p.wrapping_add(n as u8)));
                 let gone = gone.collect::<Vec<_>>().into_iter();
-                let mut gone = gone.filter(|p| self.see(*p).is_removed());
+                let out = |w: &Self, p: usize| w.see(p).is_removed() || w.see(p).has_left();
+                let mut gone = gone.filter(|p| out(self, *p));
                 if let Some(p) = gone.next() {
                     let texts = everything(self.see(p));
-                    let mut texts: BTreeSet<_> = texts.into_iter().map(|m| m.text).collect();
-                    match self.at(p).delete_group() {
-                        Ok(()) => {}
-                        // The removal could not be saved earlier, nor undone until now.
-                        Err(Error::Behind) => return assert!(!self.see(p).is_removed()),
+                    let result = match self.see(p).has_left() {
+                        true => self.at(p).delete_kept_chat(),
+                        false => self.at(p).delete_group(),
+                    };
+                    self.at(p).take_events();
+                    match result {
+                        Ok(()) => self.note_deleted(p, texts),
+                        // Their removal could not be saved, and undoing that had failed too. So it
+                        // first finds out that it does not know of one yet, and keeps the chat.
+                        Err(Error::Behind) => assert!(!out(self, p), "it should be deleted"),
                         Err(e) => panic!("{e}"),
                     }
-                    self.at(p).take_events();
-                    assert!(everything(self.see(p)).is_empty());
-                    self.people[p].read[0].retain(|c, _| *c == ChannelId::GENERAL);
-                    let before = self.people[p].deleted[0].take().unwrap_or_default();
-                    texts.extend(before.texts);
-                    self.people[p].deleted[0] = Some(Deleted { texts, back: None });
+                }
+            }
+            Action::Leave(p, keep) => {
+                let p = self.person(p);
+                let (texts, had) = (everything(self.see(p)), self.see(p).has_left());
+                match self.at(p).leave(keep) {
+                    Ok(()) if had => {}
+                    Ok(()) => {
+                        LEFT.fetch_add(1, Relaxed);
+                        self.people[p].may_be_gone = true;
+                        self.lose_authority(p);
+                        if !keep {
+                            self.note_deleted(p, texts);
+                        }
+                    }
+                    Err(Error::OwnerStays) => assert_eq!(p, 0),
+                    Err(e) => assert!(is_refusal(&e), "{e}"),
                 }
             }
             Action::SetAdmins(who) => {
@@ -862,6 +927,16 @@ impl World {
             Action::Channel(p, n, make) => self.change_channel(self.person(p), n, make),
         }
         self.look();
+    }
+
+    /// Someone has just deleted the chat, which was this.
+    fn note_deleted(&mut self, p: usize, texts: Vec<Message>) {
+        assert!(everything(self.see(p)).is_empty());
+        let mut texts: BTreeSet<_> = texts.into_iter().map(|m| m.text).collect();
+        self.people[p].read[0].retain(|c, _| *c == ChannelId::GENERAL);
+        let before = self.people[p].deleted[0].take().unwrap_or_default();
+        texts.extend(before.texts);
+        self.people[p].deleted[0] = Some(Deleted { texts, back: None });
     }
 
     fn change_channel(&mut self, p: usize, n: u8, make: Make) {
@@ -989,7 +1064,7 @@ impl World {
             }
             Item::Step { signed, .. } => signed,
             Item::Rejoin(request) => &mut request.key_package,
-            Item::Address(_) | Item::Name(_) => unreachable!("not in either list"),
+            Item::Address(_) | Item::Name(_) | Item::Leave(_) => unreachable!("not in either list"),
         };
         let at = n as usize * 31 % bytes.len();
         bytes[at] ^= x;
@@ -1828,6 +1903,24 @@ fn the_rules_hold_whatever_happens() {
     world.act(Action::InviteBack(0, 0));
     world.settle();
     world.check();
+    // Nor to leave, and come back before anyone took them out and after it.
+    for waits in [false, true] {
+        let mut other = World::new();
+        other.act(Action::Leave(2, true));
+        other.act(Action::Meet(0, 2, CALM));
+        if waits {
+            other.settle();
+            assert!(!other.see(0).is_member(other.see(2).me()));
+        }
+        other.act(Action::InviteBack(0, 0));
+        assert!(other.see(2).is_current());
+        // Also if they leave again at once.
+        if waits {
+            other.act(Action::Leave(2, false));
+        }
+        other.settle();
+        other.check();
+    }
     the_rules_hold();
     let [keys, checked, excused] =
         [&KEYS_COMPARED, &DELIVERIES_CHECKED, &DELIVERIES_EXCUSED].map(|n| n.load(Relaxed));
@@ -1862,6 +1955,10 @@ fn the_rules_hold_whatever_happens() {
     let over = STARTED_OVER.load(Relaxed);
     println!("{over} times someone came back after deleting the chat");
     assert!(over > 0, "nobody ever did");
+    let [left, stayed, back] =
+        [&LEFT, &CHANGED_THEIR_MIND, &LEFT_AND_BACK].map(|n| n.load(Relaxed));
+    println!("{left} people left, {stayed} came back before they were out and {back} after");
+    assert!(left > 0 && stayed > 0 && back > 0, "nobody ever did");
     let [known, hidden] = [&ADDRESSES_KNOWN, &ADDRESSES_HIDDEN].map(|n| n.load(Relaxed));
     println!("{known} addresses known to members, {hidden} hidden from others");
     assert!(known > 0 && hidden > 0, "too few addresses were compared");
@@ -2092,4 +2189,43 @@ fn someone_let_in_by_an_admin_who_forgot_it_is_still_told() {
         let id = world.see(2).me();
         assert!(world.see(0).is_member(id) && world.see(2).is_current());
     }
+}
+
+/// The step is lost on the way, and only the request to leave, which names it, arrives.
+#[test]
+fn a_request_to_leave_can_come_before_the_step_that_it_names() {
+    for seed in 1..20 {
+        let mut world = World::new();
+        world.act(Action::SetAdmins(vec![1]));
+        world.settle();
+        world.act(Action::Channel(1, 0, Make::New));
+        world.act(Action::Leave(1, false));
+        let trouble = Trouble {
+            lose_one_in: 2,
+            shuffle: false,
+            seed,
+        };
+        world.act(Action::Meet(2, 1, trouble));
+        world.settle();
+        world.check();
+        let id = world.see(1).me();
+        assert!(!world.see(0).is_member(id));
+        assert_eq!(world.see(0).channels().len(), 2);
+    }
+}
+
+/// Nor does a removal that could not be saved count, so the chat must not be deleted because of it.
+#[test]
+fn a_chat_is_not_deleted_for_a_removal_that_could_not_be_saved() {
+    let mut world = World::new();
+    world.act(Action::Meet(1, 2, CALM));
+    world.act(Action::Remove(0, 2));
+    // Too little room for the step, and undoing it fails as well.
+    world.act(Action::NoSpace(2, 0, 3));
+    assert!(world.see(2).is_removed(), "it thinks so until then");
+    world.act(Action::Delete(2));
+    assert!(!world.see(2).is_removed() && world.see(2).community().is_some());
+    world.settle();
+    world.check();
+    assert!(world.see(2).is_removed());
 }

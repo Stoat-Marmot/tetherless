@@ -13,6 +13,8 @@ export type Person = {
   chosen: string | null;
   role: "owner" | "admin" | null;
   you: boolean;
+  /** They asked to be taken off the list, which an admin's app will do. */
+  leaving: boolean;
   /** They compared codes. */
   checked: boolean;
   /** The digits to compare. Null for ourselves. */
@@ -58,8 +60,11 @@ export type Home = {
   asks: "choice" | "passphrase" | null;
   /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
   passphrase: { on: boolean; always: boolean };
-  /** "removed" means that the chat is hidden, but comes back if they are let in again in time. */
-  group: "unknown" | "none" | "in" | "removed";
+  /**
+   * "removed" means that the chat is hidden, but comes back if they are let in again in time. "left" means
+   * that they went themselves, see `parting`.
+   */
+  group: "unknown" | "none" | "in" | "removed" | "left";
   problem: string | null;
   notices: string[];
   can_write: boolean;
@@ -84,6 +89,32 @@ export type Home = {
   quiet: Pick<Person, "id" | "name">[];
   /** When the chat of a group they were removed from is deleted, in seconds since 1970. */
   deletes_at: number | null;
+  /** What is left of a group that they left. */
+  parting: Parting | null;
+  /** They are the only one in the group, so they can delete it. */
+  is_alone: boolean;
+  /** Null until the settings are known. */
+  look: Look | null;
+};
+
+export type Parting = {
+  /** They can still read the chat. */
+  keep: boolean;
+  /** A friend's app knows that they left. */
+  told: boolean;
+  /** They are off the member list. */
+  done: boolean;
+  /** They were an admin, so only the owner's app can take them off it. */
+  by_owner: boolean;
+};
+
+/** How the window looks. Part of the settings. */
+export type Look = {
+  background: "dunes" | "plain";
+  /** How much darker the background is, in percent. */
+  dim: number;
+  /** Whether the member list shows. */
+  members: boolean;
 };
 
 export type Channel = {
@@ -165,7 +196,7 @@ export type Chat = {
   news: News | null;
 };
 
-export type Settings = {
+export type Settings = Look & {
   /** Notifications as a whole. */
   on: boolean;
   sound: boolean;
@@ -173,6 +204,10 @@ export type Settings = {
   on_x: "keep" | "quit";
   /** They were told that closing the window keeps the app running. Only the app changes this. */
   knows_x: boolean;
+  /** "windows" goes by what Windows has. */
+  colours: "windows" | "light" | "dark";
+  /** Whether Windows starts the app. Null where it cannot. Only `startWithWindows` changes this. */
+  starts: boolean | null;
 };
 
 /** The skin tone they picked, and the emoji they used last. Nobody else is told. */
@@ -217,7 +252,11 @@ export const setMyName = (name: string) => invoke<void>("set_my_name", { name })
 /** An empty one takes it away. Nobody else is told. */
 export const setNickname = (id: string, name: string) => invoke<void>("set_nickname", { id, name });
 export const makeGroup = () => invoke<void>("make_group");
-/** Deletes what is left of the group they were removed from. */
+/** Ask first. `keep` is whether the chat stays on this PC. */
+export const leaveGroup = (keep: boolean) => invoke<void>("leave_group", { keep });
+/** Deletes the chat that they kept when they left. */
+export const deleteKeptChat = () => invoke<void>("delete_kept_chat");
+/** Deletes what is left of a group they were removed from or left, or one that only they are in. */
 export const deleteGroup = () => invoke<void>("delete_group");
 /** Makes an invite and copies it. */
 export const makeInvite = () => invoke<Made>("invite");
@@ -261,6 +300,7 @@ export const quit = () => invoke<void>("quit");
 export const setUsing = (chat: string | null, focus: boolean) => invoke<boolean>("using", { chat, focus });
 export const getSettings = () => invoke<Settings | null>("saved_settings");
 export const changeSettings = (change: Partial<Settings>) => invoke<void>("change_settings", { change });
+export const startWithWindows = (on: boolean) => invoke<void>("start_with_windows", { on });
 /** Saves what they changed, if anything, and says what is saved then. `used` is an emoji they just used. */
 export const savedEmoji = (used: string | null = null, tone: number | null = null) =>
   invoke<SavedEmoji>("saved_emoji", { used, tone });

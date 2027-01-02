@@ -13,7 +13,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | Encrypted group text chat | Works |
 | Text channels, which the owner and admins make | Works |
 | Making and joining a group, single-use invites | Works |
-| Removing people, choosing admins | Works |
+| Removing people, choosing admins, leaving | Works |
 | Safety numbers | Works |
 | Warnings about a wrong PC clock and a full disk | Works |
 | Friends carrying messages for people who are offline | Works, for up to 7 days |
@@ -22,7 +22,7 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
-| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, pick emoji, open links, mention and reply to people, choose a name, give others private nicknames, compare safety numbers, mute channels, show notifications, ask for an optional passphrase, and open where you left it |
+| Desktop app | Being built (M2a). It can make or join a group, invite and remove people, choose admins, chat in channels, pick emoji, open links, mention and reply to people, choose a name, give others private nicknames, compare safety numbers, mute channels, show notifications, ask for an optional passphrase, start with Windows, use light or dark colours, leave a group, and open where you left it |
 | Backups and moving to another PC | Planned (M2a) |
 | Direct connections and voice | Planned (M3) |
 | Someone who can take over if the owner's profile is lost, and replacing a stolen profile | Planned (after voice, before friends rely on the app) |
@@ -54,6 +54,8 @@ From M3, friends who have verified each other will connect directly where their 
 
 Members keep each other's encrypted messages for up to 7 days and pass them on. A message that nobody has received yet waits on your PC for as long as it takes, and goes out when a friend connects. People who joined in the meantime can read it too. If you were away for longer and something is missing, the app says so. History stays on your PC, and nothing deletes it by itself, except if you are removed from the group. Then the chat is hidden at once and deleted after 7 to 14 days, unless you are let back in. The same goes for a channel that the owner or an admin deletes, unless one of them brings it back.
 
+You can also leave a group yourself, at the end of Settings, and keep the chat to read or delete it. Your friends see that you are leaving until an admin's app is online and takes you out. If you are an admin, only the owner's app can. The owner cannot leave yet, but can delete a group that nobody else is in.
+
 ## Try it
 
 You need Windows and:
@@ -84,6 +86,7 @@ If you set `CARGO_TARGET_DIR`, the program is in the `release` folder there inst
 
 - **The X does not quit.** Once your profile is open, Tetherless keeps running by the clock and still gets messages. Anyone using your PC can open it from there without a passphrase.
 - **To quit,** click the icon by the clock and choose Quit. In Settings, you can make the X quit instead.
+- **It can start with Windows,** quietly by the clock. That is off until you turn it on in Settings.
 - **A passphrase is optional.** It is asked for when Tetherless starts, not each time you open the window. Until you type it, no messages or notifications arrive.
 - **A forgotten passphrase cannot be reset.** You can only delete the profile and join again as someone new, with a new invite. If you own the group, it then has no owner for good.
 - **Notifications** say who wrote and where, but not what. If several messages are unread, they say how many instead of who. You can change what they show in Settings. In a channel you muted, they come only for mentions of you and replies to you. Windows may keep a copy of what they show.
