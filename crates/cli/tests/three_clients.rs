@@ -576,6 +576,30 @@ async fn wrong_keys_are_explained_once_at_every_start() {
     a.stop().await;
 }
 
+/// Only an invite brings them back.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_removed_is_not_told_that_an_old_copy_is_added_back() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&relays).await;
+    let (mut b, b_id) = Client::new(&relays).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    a.type_in(&format!("/remove {b_id}")).await;
+    b.see("You were removed").await;
+    b.stop().await;
+    let db = tetherless_store::open(b.dir.path(), None).unwrap();
+    let old =
+        "INSERT OR REPLACE INTO meta SELECT 'old_copy', value FROM meta WHERE name = 'encrypted'";
+    db.execute_batch(old).unwrap();
+    drop(db);
+    b.open().await;
+    let start = b.ask("/help").await;
+    assert!(!start.contains("by itself"), "{start}");
+    b.stop().await;
+    a.stop().await;
+}
+
 /// They deleted the profile, for example after forgetting a passphrase, and this PC keeps its count.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_restored_on_the_same_pc_is_let_in() {

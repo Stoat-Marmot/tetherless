@@ -921,8 +921,13 @@ fn note_old_copy(db: &Connection, marked: u64) -> Result<(), Error> {
 fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error> {
     let count = meta_number(db, ENCRYPTED)?;
     let old_copy = meta_number(db, OLD_COPY)?;
-    match (mark.read()?, count) {
+    let mark_now = mark.read()?;
+    // If the mark was lost or went back, an old copy still knows what it was behind.
+    match (mark_now.max(old_copy), count) {
         (Some(marked), count) if count.is_none_or(|c| c < marked) => {
+            if mark_now != Some(marked) {
+                mark.write(marked)?;
+            }
             // This may be an old copy of an old copy, so compare which mark it was behind.
             if old_copy != Some(marked) {
                 let tx = Nested::begin(db)?;

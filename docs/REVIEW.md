@@ -511,3 +511,5 @@ Fix it, add a test, and add a line here.
 | An old copy that another PC had replaced was told that its keys were wrong, and could delete the group (found before it was merged) | Arrives late |
 | A backup that was restored on the PC it came from could not get back into the group. A fix had expected a count that a backup does not have, and every test restored it somewhere else (found before it was merged) | Is old |
 | The text client told an owner with no admin that being added back happens by itself | Fails quietly |
+| If the record outside the profile was lost or went back, an old copy forgot how far the newer one had got. It did not ask to be let in until a restart, or had to be let in twice | Is old |
+| The text client told someone who was removed that being added back happens by itself | Fails quietly |

@@ -880,18 +880,67 @@ fn assert_can_send(p: &mut Peer) {
     assert!(!p.engine.cannot_send());
 }
 
+/// The owner, an admin and a member.
 #[test]
 fn a_backup_restored_on_the_same_pc_is_let_in() {
+    for who in [0, 1, 3] {
+        let mut group = four();
+        let backup = back_up(&mut group[who]);
+        let from = std::mem::replace(&mut group[who], Peer::new(9));
+        group[who] = restore_at_home(&backup, from, 14);
+        let p = &mut group[who];
+        assert!(p.engine.is_old_copy());
+        // It asks to be let in.
+        assert!(!p.engine.take_outbox().is_empty() && !p.engine.cannot_send());
+        settle(&mut group.each_mut());
+        assert_can_send(&mut group[who]);
+        let p = std::mem::replace(&mut group[who], Peer::new(9));
+        assert_can_send(&mut p.restart());
+    }
+}
+
+#[test]
+fn someone_who_restored_a_backup_can_be_invited_after_a_removal() {
     let [mut a, mut b, mut c, mut d] = four();
     let backup = back_up(&mut d);
     let mut d = restore_at_home(&backup, d, 14);
-    assert!(d.engine.is_old_copy());
-    // It asks to be let in.
-    assert!(!d.engine.take_outbox().is_empty() && !d.engine.cannot_send());
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(!d.engine.is_member(d.id()));
+    let invite = a.engine.create_invite().unwrap();
+    let package = d.engine.start_join(&invite).unwrap();
+    let ready = a.engine.check_join(d.id(), &invite.secret, &package);
+    a.engine.admit(vec![ready.unwrap()]).unwrap();
     settle(&mut [&mut a, &mut b, &mut c, &mut d]);
     assert_can_send(&mut d);
-    let mut d = d.restart();
-    assert_can_send(&mut d);
+}
+
+fn lose_marks(p: &Peer) {
+    for mark in std::fs::read_dir(p.dir.path().join("marks")).unwrap() {
+        std::fs::remove_file(mark.unwrap().path()).unwrap();
+    }
+}
+
+/// Windows can lose what is written outside the profile, before or after an admin's app saw the request.
+#[test]
+fn a_restored_backup_is_let_in_once_also_if_its_mark_is_lost() {
+    for asked_first in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let backup = back_up(&mut d);
+        let d = restore_at_home(&backup, d, 14);
+        if asked_first {
+            give(&d, &mut a);
+        }
+        let known = number(&d, "old_copy");
+        lose_marks(&d);
+        let mut d = d.restart();
+        assert!(d.engine.is_old_copy());
+        d.engine.set_address([14; 32], RELAY.into()).unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_can_send(&mut d);
+        assert!(number(&d, "encrypted") > known);
+        assert_can_send(&mut d.restart());
+    }
 }
 
 #[test]
@@ -944,6 +993,20 @@ fn a_copy_that_is_used_again_keeps_the_highest_count_it_knows() {
     let mut d = d.restart();
     d.engine.use_this_copy().unwrap();
     assert_eq!(number(&d, "old_copy"), newer);
+}
+
+/// The mark went back to between the two, so a copy from in between must not look good again.
+#[test]
+fn an_old_copy_keeps_the_highest_count_it_knows_if_the_mark_goes_back() {
+    let [_a, _b, _c, d] = four();
+    let count = number(&d, "encrypted");
+    set_number(&d, "old_copy", count + 100);
+    for mark in std::fs::read_dir(d.dir.path().join("marks")).unwrap() {
+        std::fs::write(mark.unwrap().path(), (count + 10).to_le_bytes()).unwrap();
+    }
+    let d = d.restart();
+    assert_eq!(number(&d, "old_copy"), count + 100);
+    assert!(marks(&d).contains(&(count + 100).to_le_bytes().to_vec()));
 }
 
 /// Earlier versions could note a count from before the last messages.

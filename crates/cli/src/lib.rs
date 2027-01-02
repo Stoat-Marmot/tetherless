@@ -31,7 +31,7 @@ Anything else is sent to the first channel. WHO is a nickname or the start of an
 
 const ONLINE: &str = "Connected to a relay.";
 const HEARD_NOBODY: &str = "Nobody in the community has answered for over a week. They may just be offline, or you may have been removed. If you were, you need a new invite to come back.";
-const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
+const OLD_COPY: &str = "This profile was replaced with an older copy, or was put back from a backup. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
 const OLD_COPY_ALONE: &str = "This profile was replaced with an older copy, or was put back from a backup. You can read, but not send. Only an admin can let you in, and your group has no admin who is staying. If you still have your other PC, make someone an admin there.";
 
 const WRONG_KEYS: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send until the app of an admin who is online gives you new keys. That happens by itself.";
@@ -53,10 +53,12 @@ pub async fn run(
         ),
     )
     .await?;
-    if node.with(|e| e.has_wrong_keys()) {
+    // Someone who is out needs an invite, and nothing happens by itself.
+    let waits = node.with(|e| e.is_member(e.me()) || e.will_be_added_back());
+    if waits && node.with(|e| e.has_wrong_keys()) {
         let text = node.with(|e| wrong_keys(e));
         say(&mut output, &text).await?;
-    } else if node.with(|e| e.is_old_copy() && e.stopped().is_none()) {
+    } else if waits && node.with(|e| e.is_old_copy() && e.stopped().is_none()) {
         let alone = node.with(|e| e.nobody_could_add_us_back());
         say(&mut output, if alone { OLD_COPY_ALONE } else { OLD_COPY }).await?;
     }
