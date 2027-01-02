@@ -738,7 +738,12 @@ impl World {
                 if let Some(p) = gone.next() {
                     let texts = everything(self.see(p));
                     let mut texts: BTreeSet<_> = texts.into_iter().map(|m| m.text).collect();
-                    self.at(p).delete_group().unwrap();
+                    match self.at(p).delete_group() {
+                        Ok(()) => {}
+                        // The removal could not be saved earlier, nor undone until now.
+                        Err(Error::Behind) => return assert!(!self.see(p).is_removed()),
+                        Err(e) => panic!("{e}"),
+                    }
                     self.at(p).take_events();
                     assert!(everything(self.see(p)).is_empty());
                     self.people[p].read[0].retain(|c, _| *c == ChannelId::GENERAL);
@@ -1533,6 +1538,13 @@ impl World {
     /// A split must not lose a channel, or bring back one that was deleted.
     fn check_channels(&self) {
         let roster = self.see(0).roster().unwrap();
+        let changes = self.headers().into_values().flat_map(|h| h.changes);
+        let on_purpose: BTreeSet<_> = changes
+            .filter_map(|change| match change {
+                Change::DeleteChannel(id) => Some(id),
+                _ => None,
+            })
+            .collect();
         for p in &self.people {
             let engine = p.engine.as_ref().unwrap();
             let deleted = engine.deleted_channels().unwrap();
@@ -1541,8 +1553,11 @@ impl World {
             for id in engine.every_channel().unwrap() {
                 let known = live(id) || deleted.iter().any(|c| c.id == id);
                 let empty = engine.messages_in(id).unwrap().is_empty();
+                // If it was made and deleted on a side that lost, others may only know what was
+                // written there, without a name. They cannot bring it back, but it goes in time.
+                let goes = on_purpose.contains(&id) && engine.has_something_to_delete();
                 assert!(
-                    known || empty,
+                    known || empty || goes,
                     "what was written in a lost channel is hidden"
                 );
             }
@@ -1690,6 +1705,48 @@ proptest! {
         world.check();
         world.check_waiting();
     }
+}
+
+/// It is still in memory after saving it and undoing that both failed. Nothing may be deleted for it.
+#[test]
+fn a_removal_that_could_not_be_saved_deletes_nothing() {
+    let mut world = World::new();
+    for action in [
+        Action::Say(2),
+        Action::Remove(1, 2),
+        Action::NoSpace(2, 1, 0),
+    ] {
+        world.act(action);
+    }
+    assert!(world.see(2).is_removed());
+    world.act(Action::Delete(2));
+    assert!(!world.see(2).is_removed());
+    assert_eq!(everything(world.see(2)).len(), 1);
+    world.settle();
+    world.check();
+}
+
+/// The owner never hears what the channel was called, only what was written in it.
+#[test]
+fn a_channel_made_and_deleted_on_a_losing_side_stays_deleted() {
+    let mut world = World::new();
+    for action in [
+        Action::Remove(0, 2),
+        Action::Channel(1, 0, Make::New),
+        Action::Say(1),
+        Action::Channel(1, 1, Make::Delete),
+    ] {
+        world.act(action);
+    }
+    world.settle();
+    world.check();
+    for p in [0, 1] {
+        let engine = world.see(p);
+        assert_eq!(engine.channels().len(), 1);
+        assert!(engine.messages_in(ChannelId::GENERAL).unwrap().is_empty());
+    }
+    let listed = [0, 1].map(|p| world.see(p).deleted_channels().unwrap().len());
+    assert_eq!(listed, [0, 1]);
 }
 
 /// To its author, they may be the first who can read it. Nobody confirms anything in these tests.

@@ -7,6 +7,8 @@ use super::*;
 const AWAY: u64 = CARRY_SECONDS;
 /// What was named before it arrived usually comes in this time.
 const STILL_COMING: u64 = 60;
+/// How many times away to remember, if nobody closes what we said about them.
+const MOST_BACK: usize = 4;
 /// Only what comes this soon after we are back can say that we missed something while we were away.
 const BACK_FOR: u64 = 24 * 60 * 60;
 /// How long someone has to be away before the owner and admins are asked about them.
@@ -27,6 +29,10 @@ pub(super) const GAVE_UP: &str = "gave_up";
 const BACK: &str = "back";
 /// On how many days we had company since we were last away.
 const COMPANY: &str = "company";
+/// When we last signed our address just to say that we are here.
+const SIGNED: &str = "signed";
+/// Which channels there were when we last had company in the group.
+const CHANNELS: &str = "channels_then";
 /// See `Seen`.
 const SEEN: &str = "seen";
 
@@ -53,6 +59,8 @@ struct Back {
     at: u64,
     /// Where the person does not want to hear of it any more.
     closed: BTreeSet<ChannelId>,
+    /// The channels that we knew before, or there is no telling whether we missed something in one.
+    known: BTreeSet<ChannelId>,
 }
 
 /// When someone was last there, as far as we know.
@@ -99,6 +107,22 @@ impl Engine {
 
     pub(super) fn given_up(&self) -> Result<GaveUp, Error> {
         Ok(load(&self.db, GAVE_UP)?.unwrap_or_default())
+    }
+
+    /// One of our messages was delivered before, but is not any more. So it was never given up.
+    pub(super) fn wait_again(&self, id: &[u8; 16]) -> Result<(), Error> {
+        let mut gave_up = self.given_up()?;
+        let find = "SELECT seq FROM messages WHERE author = ?1 AND id = ?2";
+        let mut find = self.db.prepare_cached(find)?;
+        let numbers = find.query_map(params![self.me().0, id], |r| r.get(0))?;
+        let numbers: Vec<i64> = numbers.collect::<Result<_, _>>()?;
+        let covered = numbers.into_iter().filter(|n| gave_up.covers(*n));
+        let covered: Vec<_> = covered.collect();
+        if covered.is_empty() {
+            return Ok(());
+        }
+        gave_up.except.extend(covered);
+        set_meta(&self.db, GAVE_UP, &encode(&gave_up))
     }
 
     /// Encrypts our messages again that nobody has confirmed, if nobody can get them otherwise. Call
@@ -216,89 +240,156 @@ impl Engine {
         let Some(last) = last.filter(|last| now >= last.saturating_add(AWAY)) else {
             return self.count_day(COMPANY, COMPANY_DAYS);
         };
+        // `last` is only saved now and then. Nothing came in the days after it.
+        let before = last.saturating_add(HEARD_AGAIN);
         let find = "SELECT seq FROM messages WHERE arrived <= ?1 ORDER BY seq DESC LIMIT 1";
         let after: Option<i64> = self
             .db
-            .query_row(find, [last as i64], |r| r.get(0))
+            .query_row(find, [before as i64], |r| r.get(0))
             .optional()?;
-        let back = Back {
+        // What they were told about an earlier time stays until they close it.
+        let mut all = self.backs()?;
+        let mut open = Vec::new();
+        for back in all.drain(..) {
+            if !self.missed_since(&back, now)?.is_empty() {
+                open.push(back);
+            }
+        }
+        open.truncate(MOST_BACK - 1);
+        open.push(Back {
             after: after.unwrap_or(0),
             until: None,
             at: now,
             closed: BTreeSet::new(),
-        };
+            known: load(&self.db, CHANNELS)?.unwrap_or_else(|| self.channel_ids()),
+        });
         self.forget_meta(&[COMPANY])?;
         *self.missed.borrow_mut() = None;
-        set_meta(&self.db, BACK, &encode(&back))
+        set_meta(&self.db, BACK, &encode(&open))
+    }
+
+    fn channel_ids(&self) -> BTreeSet<ChannelId> {
+        self.channels().iter().map(|c| c.id).collect()
+    }
+
+    pub(super) fn note_channels_then(&self) -> Result<(), Error> {
+        if !self.is_current() {
+            return Ok(());
+        }
+        set_meta(&self.db, CHANNELS, &encode(&self.channel_ids()))
+    }
+
+    fn backs(&self) -> Result<Vec<Back>, Error> {
+        Ok(load(&self.db, BACK)?.unwrap_or_default())
     }
 
     /// What comes long after we are back says nothing about when we were away.
     pub(super) fn stop_looking_back(&self) -> Result<(), Error> {
-        let Some(mut back) = load::<Back>(&self.db, BACK)? else {
-            return Ok(());
-        };
-        if back.until.is_none() && self.date()? >= back.at.saturating_add(BACK_FOR) {
+        let mut all = self.backs()?;
+        let now = self.date()?;
+        let is_over = |b: &&mut Back| b.until.is_none() && now >= b.at.saturating_add(BACK_FOR);
+        let mut changed = false;
+        for back in all.iter_mut().filter(is_over) {
             back.until = Some(self.last_number()?);
-            set_meta(&self.db, BACK, &encode(&back))?;
+            changed = true;
         }
-        Ok(())
+        match changed {
+            true => set_meta(&self.db, BACK, &encode(&all)),
+            false => Ok(()),
+        }
     }
 
     /// The channels in which messages are missing from when we were away, and the time of the first
     /// one that we have again. Each message names those before it, so we know that there were more.
     pub fn missed(&self) -> Result<Vec<(ChannelId, u64)>, Error> {
         let now = self.date()?;
-        let version = (self.last_number()?, now / STILL_COMING);
+        let backs = self.backs()?;
+        // Once we have been back for a while, a new message hardly ever changes anything.
+        let last = match backs.iter().any(|b| b.until.is_none()) {
+            true => self.last_number()?,
+            false => 0,
+        };
+        let version = (last, now / STILL_COMING);
         if let Some((for_version, found)) = &*self.missed.borrow()
             && *for_version == version
         {
             return Ok(found.clone());
         }
-        let mut found = Vec::new();
-        if let Some(back) = load::<Back>(&self.db, BACK)? {
-            for channel in self.channels() {
-                if back.closed.contains(&channel.id) {
-                    continue;
-                }
-                // What was missing before we went away is not news, such as what was sent before we
-                // joined.
-                let first: Option<i64> = self
-                    .db
-                    .prepare_cached(
-                        "SELECT at FROM messages INDEXED BY messages_by_channel
-                         WHERE channel = ?1 AND seq > ?2 AND seq <= ?3 AND arrived <= ?4
-                         AND EXISTS (
-                             SELECT 1 FROM follows WHERE follows.tag = messages.tag
-                             AND NOT EXISTS (SELECT 1 FROM messages WHERE tag = before)
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM follows AS earlier
-                                 CROSS JOIN messages AS old ON old.tag = earlier.tag
-                                 WHERE earlier.before = follows.before AND old.seq <= ?2))
-                         ORDER BY at, turn, sent, tag LIMIT 1",
-                    )?
-                    .query_row(
-                        params![
-                            channel.id.0,
-                            back.after,
-                            back.until.unwrap_or(i64::MAX),
-                            now.saturating_sub(STILL_COMING) as i64
-                        ],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                found.extend(first.map(|at| (channel.id, at as u64)));
+        // The latest one says enough: everything before it has gaps.
+        let mut latest = BTreeMap::new();
+        for back in backs {
+            for (channel, at) in self.missed_since(&back, now)? {
+                let known: &mut u64 = latest.entry(channel).or_default();
+                *known = at.max(*known);
             }
         }
+        let found: Vec<_> = latest.into_iter().collect();
         *self.missed.borrow_mut() = Some((version, found.clone()));
+        Ok(found)
+    }
+
+    fn missed_since(&self, back: &Back, now: u64) -> Result<Vec<(ChannelId, u64)>, Error> {
+        let mut found = Vec::new();
+        for channel in self.channels() {
+            if back.closed.contains(&channel.id) {
+                continue;
+            }
+            // Someone who never got anything there may just have joined, or it was all from before that.
+            let any = "SELECT EXISTS (SELECT 1 FROM messages INDEXED BY messages_by_channel
+                       WHERE channel = ?1 AND seq <= ?2)";
+            let had_some = || -> Result<bool, Error> {
+                let mut any = self.db.prepare_cached(any)?;
+                Ok(any.query_row(params![channel.id.0, back.after], |r| r.get(0))?)
+            };
+            if back.known.contains(&channel.id) && !had_some()? {
+                continue;
+            }
+            // Each missing one is looked at once, however many messages name it, or a member could
+            // make this take minutes. What was missing before we went away is not news, such as what
+            // was sent before we joined.
+            let first: Option<i64> = self
+                .db
+                .prepare_cached(
+                    "WITH came AS MATERIALIZED (
+                         SELECT at, turn, sent, messages.tag, follows.before
+                         FROM messages INDEXED BY messages_by_channel
+                         CROSS JOIN follows ON follows.tag = messages.tag
+                         WHERE messages.channel = ?1 AND seq > ?2 AND seq <= ?3 AND arrived <= ?4
+                     ), missing AS MATERIALIZED (
+                         SELECT before FROM (SELECT DISTINCT before FROM came) AS named
+                         WHERE NOT EXISTS (SELECT 1 FROM messages WHERE tag = named.before)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM follows AS earlier
+                             CROSS JOIN messages AS old ON old.tag = earlier.tag
+                             WHERE earlier.before = named.before AND old.seq <= ?2)
+                     )
+                     SELECT at FROM came WHERE before IN missing
+                     ORDER BY at, turn, sent, tag LIMIT 1",
+                )?
+                .query_row(
+                    params![
+                        channel.id.0,
+                        back.after,
+                        back.until.unwrap_or(i64::MAX),
+                        now.saturating_sub(STILL_COMING) as i64
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            found.extend(first.map(|at| (channel.id, at as u64)));
+        }
         Ok(found)
     }
 
     /// The person knows that messages are missing in this channel.
     pub fn saw_missed(&mut self, channel: ChannelId) -> Result<(), Error> {
         self.get_in_step()?;
-        if let Some(mut back) = load::<Back>(&self.db, BACK)? {
-            back.closed.insert(channel);
-            set_meta(&self.db, BACK, &encode(&back))?;
+        let mut all = self.backs()?;
+        if !all.is_empty() {
+            for back in &mut all {
+                back.closed.insert(channel);
+            }
+            set_meta(&self.db, BACK, &encode(&all))?;
         }
         *self.missed.borrow_mut() = None;
         Ok(())
@@ -317,12 +408,19 @@ impl Engine {
         let Some(SignedAddress { address, .. }) = self.signed_address()? else {
             return Ok(());
         };
-        if now < address.since.saturating_add(SIGN_AGAIN) {
+        // It is in the future if our clock was wrong when our address changed. Each later date still
+        // says that we are here.
+        let last = match address.since > now {
+            true => meta_number(&self.db, SIGNED)?.unwrap_or(0).min(now),
+            false => address.since,
+        };
+        if now < last.saturating_add(SIGN_AGAIN) {
             return Ok(());
         }
+        let since = now.max(address.since.saturating_add(WORTH_SAVING));
         let step = self.position.ok_or(Error::NotMember)?;
         let signed = self.me.sign_address(Address {
-            since: now,
+            since,
             step,
             ..address
         })?;
@@ -340,6 +438,7 @@ impl Engine {
         let tx = Nested::begin(&self.db)?;
         save_signed_address(&tx, self.me.id(), &signed)?;
         set_meta(&tx, ANNOUNCED, &said)?;
+        set_meta(&tx, SIGNED, &now.to_le_bytes())?;
         tx.commit()?;
         self.outbox.push(Item::Address(signed));
         Ok(())

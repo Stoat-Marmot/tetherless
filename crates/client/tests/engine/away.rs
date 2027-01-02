@@ -177,6 +177,25 @@ fn a_waiting_message_does_not_reach_someone_its_author_had_removed() {
     assert!(d.texts().is_empty());
 }
 
+/// Without the note of what was given up, and perhaps without what was sent for a message.
+fn as_an_older_version_leaves_it(p: Peer, gone: Option<PostId>) -> Peer {
+    let Peer { engine, dir, .. } = p;
+    drop(engine);
+    let db = tetherless_store::open(dir.path(), None).unwrap();
+    db.execute("DELETE FROM meta WHERE name = 'gave_up'", [])
+        .unwrap();
+    if let Some(post) = gone {
+        db.execute("UPDATE posts SET body = NULL WHERE id = ?1", [post.0])
+            .unwrap();
+    }
+    drop(db);
+    Peer {
+        started: Instant::now(),
+        engine: open(&dir),
+        dir,
+    }
+}
+
 /// Years of them would go out at once after the update, and the person was told that they would not.
 #[test]
 fn what_an_older_version_gave_up_stays_so() {
@@ -185,26 +204,8 @@ fn what_an_older_version_gave_up_stays_so() {
     days_pass(&mut [&mut a], 8);
     a.say("still being sent");
     let last = a.say_and_find("given up too");
-    // As an older version leaves it.
-    let forget = |p: Peer| {
-        let db = tetherless_store::open(p.dir.path(), None);
-        drop(db);
-        let Peer { engine, dir, .. } = p;
-        drop(engine);
-        let db = tetherless_store::open(dir.path(), None).unwrap();
-        db.execute("DELETE FROM meta WHERE name = 'gave_up'", [])
-            .unwrap();
-        db.execute("UPDATE posts SET body = NULL WHERE id = ?1", [last.0])
-            .unwrap();
-        drop(db);
-        Peer {
-            started: Instant::now(),
-            engine: open(&dir),
-            dir,
-        }
-    };
     let offset = a.engine.clock_offset;
-    let mut a = forget(a);
+    let mut a = as_an_older_version_leaves_it(a, Some(last));
     a.engine.clock_offset = offset;
     a.engine.set_address([1; 32], RELAY.into()).unwrap();
     for text in ["given up", "given up too"] {
@@ -556,4 +557,165 @@ fn a_date_from_a_wrong_clock_does_not_last() {
     assert!(a.engine.quiet_members().is_empty());
     together_for(&mut [&mut a, &mut b, &mut c], 20);
     assert_eq!(a.engine.quiet_members(), [d.id()]);
+}
+
+/// The app was installed and opened ten days before the invite was used.
+#[test]
+fn someone_new_is_not_welcomed_back() {
+    let [mut a, mut b, ..] = four();
+    let mut e = Peer::new(9);
+    e.engine.expire().unwrap();
+    days_pass(&mut [&mut a, &mut b, &mut e], 10);
+    a.say("before Eve");
+    meet(&mut [&mut a, &mut b]);
+    admit(&mut a, &mut [&mut e]);
+    let now = e.engine.now();
+    e.engine.compare_clocks(&[now]).unwrap();
+    e.engine.heard_someone().unwrap();
+    give_steps(&a, &mut b);
+    a.say("welcome Eve");
+    meet(&mut [&mut a, &mut b, &mut e]);
+    later(&mut e, 2 * MINUTE);
+    assert_eq!(e.texts(), ["welcome Eve"]);
+    assert!(
+        e.engine.missed().unwrap().is_empty(),
+        "{:?}",
+        e.engine.missed()
+    );
+}
+
+/// Eve joined, chatted for 20 minutes, and came back after 20 days. Nobody wrote anything meanwhile.
+#[test]
+fn what_came_just_before_they_left_counts_as_seen() {
+    let [mut a, mut b, ..] = four();
+    a.say("before Eve");
+    meet(&mut [&mut a, &mut b]);
+    let mut e = Peer::new(9);
+    e.engine.expire().unwrap();
+    admit(&mut a, &mut [&mut e]);
+    e.engine.heard_someone().unwrap();
+    for p in [&mut a, &mut b, &mut e] {
+        later(p, 20 * MINUTE);
+    }
+    give_steps(&a, &mut b);
+    b.say("hello Eve");
+    meet(&mut [&mut a, &mut b, &mut e]);
+    assert_eq!(e.texts(), ["hello Eve"]);
+    later(&mut e, 2 * MINUTE);
+    assert!(e.engine.missed().unwrap().is_empty());
+    days_pass(&mut [&mut a, &mut b], 20);
+    e.engine.clock_offset = a.engine.clock_offset;
+    meet(&mut [&mut a, &mut b, &mut e]);
+    later(&mut e, 2 * MINUTE);
+    assert!(
+        e.engine.missed().unwrap().is_empty(),
+        "{:?}",
+        e.engine.missed()
+    );
+}
+
+/// Dave's clock was a year ahead for one start. He is there every day, but never with Alice.
+#[test]
+fn a_clock_that_was_ahead_once_does_not_hide_someone() {
+    let [mut a, _b, mut c, mut d] = with_one_admin();
+    together_for(&mut [&mut a, &mut c, &mut d], 3);
+    let right = d.engine.clock_offset;
+    d.engine.clock_offset = right + 365 * DAY;
+    d.engine.set_address([44; 32], RELAY.into()).unwrap();
+    d.engine.clock_offset = right;
+    for _ in 0..100 {
+        days_pass(&mut [&mut a, &mut c, &mut d], 1);
+        meet(&mut [&mut d, &mut c]);
+        meet(&mut [&mut c, &mut a]);
+    }
+    assert!(!a.engine.quiet_members().contains(&d.id()));
+}
+
+/// The notice was not closed, and the next long break had nothing missing.
+#[test]
+fn a_second_time_away_does_not_hide_the_first() {
+    let [mut a, mut b, mut c] = back_after(20);
+    meet(&mut [&mut a, &mut b, &mut c]);
+    later(&mut b, 2 * MINUTE);
+    assert_eq!(b.engine.missed().unwrap().len(), 1);
+    for p in [&mut a, &mut c] {
+        later(p, 2 * MINUTE);
+    }
+    days_pass(&mut [&mut a, &mut c], 8);
+    b.engine.clock_offset = a.engine.clock_offset;
+    meet(&mut [&mut a, &mut b, &mut c]);
+    later(&mut b, 2 * MINUTE);
+    assert_eq!(b.engine.missed().unwrap().len(), 1);
+}
+
+/// Nobody had written in "plans" since before Eve joined, until she was back.
+#[test]
+fn a_channel_that_was_quiet_since_they_joined_misses_nothing() {
+    let [mut a, mut b, ..] = four();
+    let plans = a.engine.make_channel("plans").unwrap();
+    sync(&mut [&mut a, &mut b]);
+    say_in(&mut a, plans, "before Eve");
+    meet(&mut [&mut a, &mut b]);
+    let mut e = Peer::new(9);
+    admit(&mut a, &mut [&mut e]);
+    for _ in 0..3 {
+        for p in [&mut a, &mut b, &mut e] {
+            later(p, 2 * 60 * MINUTE);
+        }
+        meet(&mut [&mut a, &mut b, &mut e]);
+    }
+    days_pass(&mut [&mut a, &mut b], 20);
+    e.engine.clock_offset = a.engine.clock_offset;
+    say_in(&mut a, plans, "after");
+    meet(&mut [&mut a, &mut b, &mut e]);
+    later(&mut e, 2 * MINUTE);
+    assert!(
+        e.engine.missed().unwrap().is_empty(),
+        "{:?}",
+        e.engine.missed()
+    );
+}
+
+/// It was made while Bob was away, so he cannot have seen anything there.
+#[test]
+fn what_is_missing_in_a_channel_made_meanwhile_is_noticed() {
+    let [mut a, mut b, mut c] = back_after(20);
+    let plans = a.engine.make_channel("plans").unwrap();
+    say_in(&mut a, plans, "gone");
+    give_steps(&a, &mut c);
+    meet(&mut [&mut a, &mut c]);
+    days_pass(&mut [&mut a, &mut c], 10);
+    say_in(&mut a, plans, "still there");
+    b.engine.clock_offset = a.engine.clock_offset;
+    meet(&mut [&mut a, &mut b, &mut c]);
+    later(&mut b, 2 * MINUTE);
+    let missed = b.engine.missed().unwrap();
+    assert!(missed.iter().any(|(id, _)| *id == plans), "{missed:?}");
+}
+
+/// Carol had confirmed it when Bob updated. Then that turned out not to count.
+#[test]
+fn what_was_delivered_before_an_update_can_still_be_sent_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    a.engine.set_admins(vec![]).unwrap();
+    b.engine.remove(d.id()).unwrap();
+    b.say("without Dave");
+    give(&b, &mut c);
+    let post = copies(&b)[0];
+    b.confirmed(post);
+    let mut b = as_an_older_version_leaves_it(b, None);
+    b.engine.set_address([2; 32], RELAY.into()).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert_together(&[&a, &b, &c, &d]);
+    days_pass(&mut [&mut a, &mut b, &mut c, &mut d], 8);
+    meet(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(is_waiting(&b, "without Dave") && a.texts().is_empty());
+    a.engine.remove(d.id()).unwrap();
+    meet(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(a.texts(), ["without Dave"]);
 }

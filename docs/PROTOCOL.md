@@ -84,12 +84,12 @@ Every arrow goes through a relay.
 ### Coming back after a long time
 - If an app was without company for 7 days or more, friends may no longer carry what was sent in between. Each message names those before it, so the app can tell that some are missing.
 - The window then says, in each channel where that is so, "Welcome back. Messages before 3 June aren't available." The date is that of the first message that is there again.
-- It says so only if what came in the first day back names a message that the app does not have, and a minute has passed, since that one may still be on its way. What was already missing before the break does not count, such as what was sent before the person joined.
-- It goes away when the missing messages turn up, or when the person closes it. The app still asks for what it knows it could not read.
+- It says so only if what came in the first day back names a message that the app does not have, and a minute has passed, since that one may still be on its way. What was already missing before the break does not count, such as what was sent before the person joined. In a channel that they knew before, but had nothing from, the app cannot tell the two apart and says nothing.
+- It goes away when the missing messages turn up, or when the person closes it. The app remembers the last four times away that still have one. The app still asks for what it knows it could not read.
 
 ### Members who have been away for months
 - About once a week, an app signs its address again with that day's date, if it [believes its clock](#clocks). Members pass that on like any [signed address](#how-two-members-sync), so the others know that someone was there without ever being online at the same time.
-- Each app notes when each member was last there: from that date, from their latest message, or because they were connected. A date in the future counts as now. Changes of less than a day are not saved. Counting starts when the app first hears of someone, or with the update that brought this.
+- Each app notes when each member was last there: from that date, from their latest message, or because they were connected. A date in the future counts as now. If an app finds that its own address has such a date, because its clock was wrong once, it still signs again each week, a day later each time. Changes of less than a day are not saved. Counting starts when the app first hears of someone, or with the update that brought this.
 - After 90 days, the window asks: "Sam hasn't been online for 3 months. Are they still part of the group?" It asks the owner about everyone, and an admin only about those they could remove.
 - **Still here** is saved on that PC only, and the question comes back after another 90 days. **Manage** opens the menu beside that person. Nothing is ever done by itself.
 - Someone who was away themselves may simply not have heard. So the app asks only once it had company on three days since it was last away for 7 days, and heard from someone in the last 7 days. After a start it waits until it has been on a relay for 10 minutes.

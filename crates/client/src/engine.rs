@@ -2444,6 +2444,7 @@ impl Engine {
         self.note_return(last, now)?;
         if last.is_none_or(|last| now.abs_diff(last) >= HEARD_AGAIN) {
             set_meta(&self.db, HEARD, &now.to_le_bytes())?;
+            self.note_channels_then()?;
         }
         Ok(())
     }
@@ -5400,10 +5401,14 @@ impl Engine {
                 if copies.iter().any(|s| ours.contains(&HeaderId(*s))) {
                     continue;
                 }
-                changed += self.db.execute(
+                let lost = self.db.execute(
                     "UPDATE messages SET held = 0 WHERE author = ?1 AND id = ?2 AND held = 1",
                     params![self.me().0, id],
                 )?;
+                if lost > 0 {
+                    self.wait_again(id)?;
+                }
+                changed += lost;
                 self.timings.waiting_again(*id);
             }
         }

@@ -930,13 +930,15 @@ async fn missing_messages_and_quiet_members_reach_the_window() {
         a.admit(vec![asked]).unwrap();
         give(&a, e);
     }
+    a.send("before").unwrap();
     give(&a, &mut b);
     b.heard_someone().unwrap();
     a.send("only for those who were there").unwrap();
     // Someone has it, so it does not wait for Ben.
     let now = Instant::now();
-    a.confirm(a.unconfirmed_posts().unwrap()[0], now, now)
-        .unwrap();
+    for post in a.unconfirmed_posts().unwrap() {
+        a.confirm(post, now, now).unwrap();
+    }
     // The owner is there every day with someone who never gets to Ben, and nobody sees Cara.
     for _ in 0..95 {
         a.clock_offset += DAY;
@@ -962,7 +964,7 @@ async fn missing_messages_and_quiet_members_reach_the_window() {
         Node::start(b, relays()).await.unwrap(),
     ];
     let seen = home(&b).unwrap();
-    let first = chat(&b, None).unwrap().lines[0].sent;
+    let first = chat(&b, None).unwrap().lines[1].sent;
     assert_eq!(seen.channels[0].missed, Some(first));
     assert!(seen.quiet.is_empty(), "nobody asks an ordinary member");
     view::saw_missed(&b, &seen.channels[0].id).unwrap();

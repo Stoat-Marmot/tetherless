@@ -401,3 +401,10 @@ Fix it, add a test, and add a line here.
 | The question about someone who was away for months went away for 10 minutes each time the relay was lost for a moment | Two things at once |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
 | A test that looks for a step with a lower ID gave up after 500 tries, which fails about once in 500 runs | Run it many times |
+| A member could name the same made-up message in thousands of others, and freeze the app of someone who had just come back for a minute at a time | Is hostile |
+| Someone who installed the app a week before they joined was welcomed back, and so was someone who left within an hour of joining | Is old |
+| A message that had been delivered before an update, and then turned out not to be, counted as given up | Is from an older version |
+| One address dated in the future stopped the weekly date, so someone who was there every day looked away | Has the wrong time |
+| A second time away hid what was said about the first | Runs twice |
+| The random group test took a channel that was made and deleted on a losing side for one that was lost | Two things at once |
+| The random group test did not expect that deleting a chat is refused while the removal could not be saved | Stops halfway |
