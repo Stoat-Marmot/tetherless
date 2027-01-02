@@ -80,6 +80,10 @@ pub enum Error {
         "this profile was replaced with an older copy, so an admin's app must add you back before you can send"
     )]
     OldCopy,
+    #[error(
+        "this app's keys do not match the member list, so an admin's app must give it new ones before you can send"
+    )]
+    WrongKeys,
     #[error("this copy of your profile is not in use, because it moved to another PC")]
     Stopped,
     #[error(

@@ -440,6 +440,9 @@ pub enum Event {
     /// A change we made was stopped, because the member list and the encryption did not match.
     /// Reported once. See `Engine::wrong_members`.
     WrongMembers,
+    /// Our keys are for other people than the log lists, so we wait for fresh ones. Reported once. See
+    /// `Engine::has_wrong_keys`.
+    WrongKeys,
     /// This copy of the profile does nothing more, because another one takes its place. See
     /// `Engine::stopped`.
     Stopped,
@@ -649,6 +652,8 @@ pub struct Engine {
     cannot_keep: bool,
     /// Set since a change of ours would have left the encryption with other members than the log.
     wrong_members: bool,
+    /// See `has_wrong_keys`. Only counts while `old_copy` is set.
+    wrong_keys: bool,
     /// When to repair the group again after that.
     repairing: Backoff,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
@@ -751,6 +756,8 @@ fn meta_number(db: &Connection, name: &str) -> Result<Option<u64>, Error> {
 /// How many things we have encrypted for the group, plus a random start that hides the number.
 const ENCRYPTED: &str = "encrypted";
 const OLD_COPY: &str = "old_copy";
+/// Set beside that if it is not an older copy, but has keys for other people than the log lists.
+const WRONG_KEYS: &str = "wrong_keys";
 /// Present while we may have messages that only a losing version of the group was sent. Empty until
 /// `forget_losing_confirmations` has run.
 const RESEND: &str = "resend";
@@ -899,6 +906,7 @@ fn count_encryption(db: &Connection) -> Result<(), Error> {
 /// From now on, this counts as an old copy, until it is added back with fresh keys.
 fn note_old_copy(db: &Connection, marked: u64) -> Result<(), Error> {
     forget_key_packages(db)?;
+    db.execute("DELETE FROM meta WHERE name = ?1", [WRONG_KEYS])?;
     set_meta(db, OLD_COPY, &marked.to_le_bytes())?;
     // We may have chosen a later name or picture than the one in here.
     set_meta(db, KEEP_MY_NAME, &0u64.to_le_bytes())?;
@@ -943,7 +951,10 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
 fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> {
     if let Some(marked) = old_copy {
         set_meta(db, ENCRYPTED, &marked.to_le_bytes())?;
-        db.execute("DELETE FROM meta WHERE name = ?1", [OLD_COPY])?;
+        db.execute(
+            "DELETE FROM meta WHERE name IN (?1, ?2)",
+            [OLD_COPY, WRONG_KEYS],
+        )?;
         // Others may know a later address that we have no record of, so give the next one a new date
         // even if it is the same as this.
         if let Some(Ok(Content::Presence {
@@ -1613,6 +1624,7 @@ impl Engine {
         let mark = marks.claim(&mark_name(&me))?;
         let (marked, old_copy) = check_mark(&db, &mark)?;
         let old_copy = moving::begin(&db, marked, old_copy)?;
+        let wrong_keys = meta(&db, WRONG_KEYS)?.is_some();
 
         let log = load_log(&db, &check)?;
         let mut engine = Self {
@@ -1654,6 +1666,7 @@ impl Engine {
             said_cannot_send: false,
             cannot_keep: false,
             wrong_members: false,
+            wrong_keys,
             repairing: REPAIRING,
             out_of_step: false,
             newer_unread: true,
@@ -1676,6 +1689,7 @@ impl Engine {
         engine.had = engine.last_number()?;
         // Finishes anything left over, such as a step whose keys turned out to be missing.
         let start = |engine: &mut Self| {
+            engine.ask_for_right_keys()?;
             engine.start_counting_new()?;
             engine.note_given_up()?;
             engine.sort_out_old_posts()?;
@@ -1814,6 +1828,7 @@ impl Engine {
             self.db.execute_batch("ROLLBACK")?;
         }
         self.old_copy = meta_number(&self.db, OLD_COPY)?;
+        self.wrong_keys = meta(&self.db, WRONG_KEYS)?.is_some();
         self.rejoins.remove(&self.me.id());
         self.log = load_log(&self.db, &self.check)?;
         self.reload()
@@ -1869,9 +1884,41 @@ impl Engine {
     pub fn keys_match_members(&self) -> Result<bool, Error> {
         let roster = self.position.and_then(|p| self.log.as_ref()?.roster_at(p));
         match (&self.group, roster) {
-            (Some(group), Some(roster)) => Ok(group.members()? == *roster.members()),
+            // An error here means that someone's keys are not their own.
+            (Some(group), Some(roster)) => {
+                Ok(group.members().is_ok_and(|all| all == *roster.members()))
+            }
             _ => Ok(true),
         }
+    }
+
+    /// True if our keys are for other people than the log lists. Only a fault in the app can cause
+    /// that. Everyone checks each change, so the others have the right ones, and nobody can read what
+    /// we send. So we only read until an admin's app adds us back with fresh keys, like an old copy.
+    pub fn has_wrong_keys(&self) -> bool {
+        self.is_old_copy() && self.wrong_keys
+    }
+
+    /// Call before `settle`, which then asks for them. Returns whether it has something to ask.
+    fn ask_for_right_keys(&mut self) -> Result<bool, Error> {
+        if self.old_copy.is_some()
+            || self.stopped().is_some()
+            || self.has_left()
+            || !self.is_in_group()
+            || self.keys_match_members()?
+        {
+            return Ok(false);
+        }
+        // What we encrypted so far counts, or this would look like an older copy once it is over.
+        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        let tx = Nested::begin(&self.db)?;
+        forget_key_packages(&tx)?;
+        set_meta(&tx, OLD_COPY, &count.to_le_bytes())?;
+        set_meta(&tx, WRONG_KEYS, &[1])?;
+        tx.commit()?;
+        (self.old_copy, self.wrong_keys) = (Some(count), true);
+        self.events.push(Event::WrongKeys);
+        Ok(true)
     }
 
     /// Whether we ever encrypted this text for a group that had this member.
@@ -1970,6 +2017,7 @@ impl Engine {
     fn check_may_encrypt(&self) -> Result<(), Error> {
         match self.old_copy {
             _ if self.stopped().is_some() => Err(Error::Stopped),
+            Some(_) if self.wrong_keys => Err(Error::WrongKeys),
             Some(_) => Err(Error::OldCopy),
             None => Ok(()),
         }
@@ -2739,9 +2787,19 @@ impl Engine {
                 if !std::mem::replace(&mut self.wrong_members, true) {
                     self.events.push(Event::WrongMembers);
                 }
+                // If this fails, `catch_up` tries again.
+                let _ = self.check_our_keys();
             }
             Err(_) => {}
         }
+    }
+
+    /// After a change was stopped, looks whether our keys were wrong before it.
+    fn check_our_keys(&mut self) -> Result<(), Error> {
+        self.together(|engine| match engine.ask_for_right_keys()? {
+            true => engine.settle(),
+            false => Ok(()),
+        })
     }
 
     /// If something could not be saved, tries whether something can be now. Nobody may send anything for
@@ -5090,6 +5148,9 @@ impl Engine {
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
         self.stay_out()?;
+        if self.wrong_members && self.old_copy.is_none() {
+            self.check_our_keys()?;
+        }
         let now = self.now();
         // A clock that went back must not make this wait longer.
         if let Some(until) = self.left_out_until

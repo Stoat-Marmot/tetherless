@@ -33,6 +33,10 @@ const ONLINE: &str = "Connected to a relay.";
 const HEARD_NOBODY: &str = "Nobody in the community has answered for over a week. They may just be offline, or you may have been removed. If you were, you need a new invite to come back.";
 const OLD_COPY: &str = "This profile was replaced with an older copy. You can read, but not send until the app of an admin who is online adds you back. That happens by itself.";
 
+const WRONG_KEYS: &str = "This app's keys do not match the member list. This is a fault in Tetherless. You can read, but not send until the app of an admin who is online gives you new keys. That happens by itself.";
+const NOBODY_HELPS: &str =
+    " But your group has no admin, so nobody can do that. You need to make a new group.";
+
 /// Runs until `/quit` or the input ends.
 pub async fn run(
     node: &Node,
@@ -49,7 +53,10 @@ pub async fn run(
         ),
     )
     .await?;
-    if node.with(|e| e.is_old_copy()) {
+    if node.with(|e| e.has_wrong_keys()) {
+        let text = node.with(|e| wrong_keys(e));
+        say(&mut output, &text).await?;
+    } else if node.with(|e| e.is_old_copy()) {
         say(&mut output, OLD_COPY).await?;
     }
     let outdated = node.with(|e| {
@@ -131,6 +138,13 @@ fn cancelled(engine: &mut Engine) -> Option<String> {
     ))
 }
 
+fn wrong_keys(engine: &Engine) -> String {
+    match engine.nobody_could_add_us_back() {
+        true => format!("{WRONG_KEYS}{NOBODY_HELPS}"),
+        false => WRONG_KEYS.into(),
+    }
+}
+
 fn describe(engine: &Engine, event: &Event) -> Option<String> {
     match event {
         Event::Message(m) => Some(format!(
@@ -171,6 +185,7 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
              It keeps trying."
                 .into(),
         ),
+        Event::WrongKeys => Some(wrong_keys(engine)),
         Event::WrongMembers => Some(
             "A change to the group was stopped, because the member list and the encryption did not \
              match. This is a fault in Tetherless. The group is as it was before."

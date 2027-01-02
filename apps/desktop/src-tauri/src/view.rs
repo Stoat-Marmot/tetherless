@@ -34,11 +34,6 @@ const WRONG_MEMBERS: &str = "A change to the group was stopped, because the memb
                              encryption did not match. The group is as it was before. This is a \
                              fault in Tetherless, so please report it.";
 
-const WRONG_KEYS: &str = "The member list and the encryption of this group do not match, so it \
-                          cannot be changed from this PC. Someone who is not on the list may be \
-                          able to read new messages, or someone on it may not. This is a fault in \
-                          Tetherless, so please report it.";
-
 const HEARD_NOBODY: &str = "Nobody in this group has answered for over a week. They may just be \
                             offline, or you may have been removed. If you were, you need a new \
                             invite to come back. You can use one under Settings.";
@@ -599,6 +594,18 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if stopped.is_some() {
             Some("This profile moved to another PC, so this copy is not used any more.")
+        } else if e.has_wrong_keys() && e.nobody_could_add_us_back() {
+            Some(
+                "Because of a fault in Tetherless, this PC does not have the right keys for your \
+                 group. You can read, but not send. Only an admin's app could give you new keys, and \
+                 your group has none, so you need to make a new group. Please report this.",
+            )
+        } else if e.has_wrong_keys() {
+            Some(
+                "Because of a fault in Tetherless, this PC does not have the right keys for your \
+                 group. You can read, but not send until the app of an admin who is online gives you \
+                 new ones. That happens by itself. Please report this.",
+            )
         } else if (e.is_moving() || e.is_old_copy()) && e.nobody_could_add_us_back() {
             Some(
                 "You can read, but not send. Only an admin can let this PC in, and your group has \
@@ -649,9 +656,9 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         if e.cannot_keep() {
             notices.push(CANNOT_KEEP.into());
         }
-        if e.wrong_members() && goes_on && belongs {
-            let fits = e.keys_match_members()?;
-            notices.push(if fits { WRONG_MEMBERS } else { WRONG_KEYS }.into());
+        // If our keys are wrong, they are told that instead.
+        if e.wrong_members() && !e.has_wrong_keys() && goes_on && belongs {
+            notices.push(WRONG_MEMBERS.into());
         }
         // Nothing about a group they are out of is of use to them, or theirs to see.
         let removed = matches!(group, Group::Removed | Group::Left);
