@@ -3,6 +3,7 @@ import { Ask } from "./Ask";
 import { Heard } from "./Heard";
 import { Menu } from "./Menu";
 import { Unclear } from "./Names";
+import { Picture } from "./Picture";
 import { called, letIn } from "./words";
 
 const LINKS = {
@@ -16,14 +17,6 @@ const MENU = {
   demote: "Take away admin role",
   remove: "Remove from group",
 };
-
-export function Picture({ name, small }: { name: string; small?: boolean }) {
-  return (
-    <span className={small ? "picture small" : "picture"} aria-hidden="true">
-      {[...name][0]?.toUpperCase()}
-    </span>
-  );
-}
 
 export type Asked = { id: string; change: MemberChange };
 
@@ -39,7 +32,7 @@ export function Member({ person, ask, name, check }: {
   const by = person.invited_by;
   return (
     <li data-person={person.id}>
-      <Picture name={person.name} small />
+      <Picture id={person.id} name={person.name} small />
       <div className="who">
         <div className="top">
           <span className="name" dir="auto" title={person.name}>
@@ -91,7 +84,7 @@ export function openMenu(id: string) {
 export function Former({ person, name }: { person: Left; name: () => void }) {
   return (
     <li>
-      <Picture name={person.name} small />
+      <Picture id={person.id} name={person.name} small />
       <div className="who">
         <div className="top">
           <span className="name" dir="auto" title={person.name}>

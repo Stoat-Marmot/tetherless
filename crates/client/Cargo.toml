@@ -14,6 +14,9 @@ test-disk = ["tetherless-store/test-disk"]
 
 [dependencies]
 getrandom = "0.4"
+# For people's pictures. Those from others are only read by zune-jpeg, without its unsafe code.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+moxcms = "0.8"
 postcard.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -25,6 +28,7 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 # Which names look alike, from the lists of the Unicode standard.
 unicode-security = "0.1"
+zune-jpeg = "0.5"
 
 [dev-dependencies]
 iroh = { version = "1.7", default-features = false, features = ["test-utils"] }

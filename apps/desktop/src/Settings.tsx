@@ -3,6 +3,7 @@ import { changeSettings, getSettings, type Home, keepRunning, type Look, onChang
 import { BackupSetting, type Kind } from "./Backup";
 import { LeaveSetting } from "./Leave";
 import { PassphraseSetting, type Way } from "./Lock";
+import { PictureSetting } from "./Picture";
 
 /** In the place of the chat. */
 export function SettingsPage({ home, look, restyle, unsaved, note, saved, name, change: open, backUp, again, leave, done }: {
@@ -217,6 +218,7 @@ export function SettingsPage({ home, look, restyle, unsaved, note, saved, name, 
                 </div>
               </fieldset>
             )}
+            {home.group === "in" && <PictureSetting me={home.people.find((one) => one.you)} />}
             <PassphraseSetting home={home} note={note} open={open} />
             {home.group === "in" && <BackupSetting home={home} note={saved} open={backUp} />}
             {home.group === "in" && <fieldset>

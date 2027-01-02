@@ -3,7 +3,7 @@ import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useRef,
 import { type Person, savedEmoji, type SavedEmoji } from "./api";
 import { drawable, naming, search, toned } from "./emoji";
 import { EmojiPanel } from "./EmojiPanel";
-import { Picture } from "./Members";
+import { Picture } from "./Picture";
 import { asking, codeOf, labelOf, matching, type Chosen } from "./mentions";
 import { called, sending } from "./words";
 import type { Draft } from "./write";
@@ -69,7 +69,7 @@ export function Write({ draft, people, type, forget, submit }: {
     : person
       ? matching(people, person.typed).map((one) => ({
           id: `person-${one.id}`,
-          picture: <Picture name={one.name} small />,
+          picture: <Picture id={one.id} name={one.name} small />,
           name: called(one),
           take: () => choose(one),
         }))

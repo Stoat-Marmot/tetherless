@@ -7,6 +7,7 @@ use tetherless_client::{
     Answered, Engine, Error, Message, Node, Unused,
     names::Names,
     node::{self, WrongClock},
+    picture,
     show::{mention, printable, short, with_names},
 };
 use tetherless_core::{
@@ -242,6 +243,8 @@ pub struct Person {
     pub nicknamed: bool,
     /// What they call themselves.
     pub chosen: Option<String>,
+    /// Another text for each picture they choose, or nothing if they have none. See `picture`.
+    pub picture: Option<String>,
     pub role: Option<&'static str>,
     pub you: bool,
     /// They asked to be taken off the list, which an admin's app will do.
@@ -273,6 +276,7 @@ pub struct Left {
     pub unclear: bool,
     pub nicknamed: bool,
     pub chosen: Option<String>,
+    pub picture: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +420,37 @@ pub fn text(e: &Engine, m: &Message) -> Result<String, Error> {
 /// What we want to be called. Everyone in the group is told.
 pub fn set_my_name(node: &Node, name: &str) -> Result<(), Error> {
     node.with(|e| e.set_my_name(name))
+}
+
+/// Reads the part of a picture that the page chose: `x,y,side`.
+pub fn part(text: &str) -> Option<picture::Part> {
+    let mut numbers = text.split(',').map(|n| n.parse().ok());
+    let mut next = || numbers.next().flatten();
+    let part = picture::Part {
+        x: next()?,
+        y: next()?,
+        side: next()?,
+    };
+    numbers.next().is_none().then_some(part)
+}
+
+/// What we look like, as `picture::make` returned it, or nothing. Everyone in the group is told.
+pub fn set_my_picture(node: &Node, image: Option<Vec<u8>>) -> Result<(), Error> {
+    node.with(|e| e.set_my_picture(image))
+}
+
+/// The picture of someone who is or was in the group, drawn again so that nothing they sent reaches
+/// the page as it was. Empty if they have none.
+pub fn picture(node: &Node, id: &str) -> Result<Vec<u8>, Error> {
+    let sent = node.with(|e| {
+        let pictured = e.pictured()?;
+        let mut found = pictured.keys().filter(|m| short(**m) == id);
+        match (found.next(), found.next()) {
+            (Some(who), None) => e.picture(*who),
+            _ => Ok(None),
+        }
+    })?;
+    sent.map_or(Ok(Vec::new()), |sent| picture::redraw(&sent))
 }
 
 /// A private nickname for someone, or none if it is empty. Nobody else is told. They may have left.
@@ -637,6 +672,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             ));
         }
         let mut people = Vec::new();
+        let pictured = e.pictured()?;
         let inviters = e.inviters();
         let maybe = e.maybe_invited();
         if let Some(roster) = e.roster().filter(|_| !removed) {
@@ -652,6 +688,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                     unclear: called.code.is_some(),
                     nicknamed: names.nickname(id).is_some(),
                     chosen: names.chosen(id).map(Into::into),
+                    picture: pictured.get(&id).map(u64::to_string),
                     role: match roster.rank(id) {
                         Rank::OWNER => Some("owner"),
                         Rank::NONE => None,
@@ -699,6 +736,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                     unclear: called.code.is_some(),
                     nicknamed: names.nickname(id).is_some(),
                     chosen: names.chosen(id).map(Into::into),
+                    picture: pictured.get(&id).map(u64::to_string),
                 });
             }
         }
@@ -958,6 +996,16 @@ pub fn why_not(error: &Error) -> String {
                            someone an admin under Members first."
             .into(),
         Error::Stopped => "Your profile moved to another PC, so this copy is not used any more.".into(),
+        Error::BadPicture => {
+            "Tetherless cannot read this file. Choose a JPG, PNG or WebP picture. An iPhone photo \
+             may be a HEIC file, which has to be saved as a JPG first."
+                .into()
+        }
+        Error::LargePicture => {
+            "This picture is too large. It can be up to 25 MB, 30,000 dots wide or high, and about 110 \
+             million dots in all."
+                .into()
+        }
         Error::NameTaken => "There is already a channel with this name.".into(),
         Error::NoChannel => "This channel was deleted.".into(),
         Error::NoMessage => "The message you are answering is not here any more.".into(),

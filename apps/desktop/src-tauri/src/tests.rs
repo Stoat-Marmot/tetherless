@@ -14,7 +14,7 @@ use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
 use tetherless_client::{
-    Engine, ForMe, Item, Marks, Needs, Node, Profile,
+    Engine, ForMe, Item, Marks, Needs, Node, Profile, picture,
     show::{mention, short},
 };
 use tetherless_core::{ChannelId, Header};
@@ -885,6 +885,9 @@ fn the_window_may_do_very_little() {
             "allow-unsent",
             "allow-close",
             "allow-set-my-name",
+            "allow-open-picture",
+            "allow-set-my-picture",
+            "allow-picture",
             "allow-set-nickname",
             "allow-leave-group",
             "allow-delete-kept-chat",
@@ -3134,6 +3137,58 @@ fn the_window_starts_in_the_colours_of_the_page() {
             let line = format!("({small}, {dark}) => Color({}0xff)", parts.concat());
             assert!(code.contains(&line), "{line}");
         }
+    }
+}
+
+/// The page sends the file and the part, and everyone gets the same small picture, also those who
+/// come later. What the page gets is drawn again.
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_reach_everyone() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let a = open(&dirs[0], &relays).await;
+    let b = open(&dirs[1], &relays).await;
+    let c = open(&dirs[2], &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    let draw = |x| {
+        let preview = picture::open(include_bytes!("../icons/icon.png")).unwrap();
+        let part = view::part(&format!("{x},0,300")).unwrap();
+        picture::make(&preview, part).unwrap()
+    };
+    view::set_my_picture(&b, Some(draw(0))).unwrap();
+    a.with(|e| e.create_community()).unwrap();
+    let invite = || a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite()).await.unwrap();
+    let him = b.with(|e| e.me());
+    let key = |n: &Node| {
+        let people = home(n).unwrap().people;
+        people.into_iter().find(|p| p.id == short(him))?.picture
+    };
+    until("his picture", || key(&a).is_some()).await;
+    assert_eq!(key(&a), key(&b));
+    let sent = a.with(|e| e.picture(him)).unwrap();
+    assert_eq!(sent, Some(draw(0)));
+    let shown = view::picture(&a, &short(him)).unwrap();
+    assert!(!shown.is_empty() && Some(&shown) != sent.as_ref());
+    for nobody in [&*short(a.with(|e| e.me())), "", "x"] {
+        assert_eq!(view::picture(&a, nobody).unwrap(), b"");
+    }
+
+    let first = key(&a);
+    view::set_my_picture(&b, Some(draw(200))).unwrap();
+    until("the new one", || key(&a) != first).await;
+    drop(b);
+    c.join(&invite()).await.unwrap();
+    until("his picture, from Ann", || key(&c).is_some()).await;
+    assert_eq!(c.with(|e| e.picture(him)).unwrap(), Some(draw(200)));
+}
+
+#[test]
+fn a_part_has_three_whole_numbers() {
+    let part = view::part("1,20,300").unwrap();
+    assert_eq!((part.x, part.y, part.side), (1, 20, 300));
+    for bad in ["", "1,2", "1,2,3,4", "-1,2,3", "1.5,2,3", "a,b,c"] {
+        assert_eq!(view::part(bad), None, "{bad}");
     }
 }
 

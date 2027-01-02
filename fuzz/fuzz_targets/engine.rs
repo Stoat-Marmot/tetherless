@@ -80,6 +80,13 @@ fuzz_target!(|data: &[u8]| {
                     Err(_) => return,
                 }
             }
+            Item::Picture(signed) => {
+                let bytes = postcard::to_allocvec(&signed).unwrap();
+                match postcard::from_bytes(&damage(rest, &[bytes])) {
+                    Ok(damaged) => Item::Picture(damaged),
+                    Err(_) => return,
+                }
+            }
         };
         // The last step is new to this member, so untouched it rightly changes the group.
         if let (

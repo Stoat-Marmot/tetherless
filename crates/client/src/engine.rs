@@ -5,6 +5,7 @@
 
 mod away;
 mod leaving;
+mod pictures;
 
 use std::{
     cell::{Cell, RefCell},
@@ -23,7 +24,7 @@ use tetherless_core::{
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
-    Payload, Rejoin, SignedAddress, SignedName, Verifier, key_package,
+    Payload, Rejoin, SignedAddress, SignedName, SignedPicture, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -141,6 +142,7 @@ pub enum Item {
     Leave(Leave),
     /// Like `Rejoin`, for a profile that was moved to another PC or restored from a backup.
     Move(Rejoin, Moved),
+    Picture(SignedPicture),
 }
 
 impl Item {
@@ -599,6 +601,10 @@ pub struct Engine {
     moves: BTreeMap<MemberId, (u64, u32)>,
     /// The same for names.
     renames: BTreeMap<MemberId, (u64, u32)>,
+    /// The same for pictures.
+    new_pictures: BTreeMap<MemberId, (u64, u32)>,
+    /// When to ask again for names and pictures that came too fast.
+    left_out_until: Option<u64>,
     /// How often we corrected our own, and when we last did.
     corrected: (u32, u64),
     /// Steps whose encrypted half did not work. Not retried until restart.
@@ -836,7 +842,7 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 17] = [
+const NOT_GROUP: [&str; 19] = [
     away::GAVE_UP,
     "identity",
     ENCRYPTED,
@@ -852,6 +858,8 @@ const NOT_GROUP: [&str; 17] = [
     ANNOUNCED,
     MY_NAME,
     KEEP_MY_NAME,
+    pictures::MINE,
+    pictures::KEEP_MINE,
     BACK_AT,
     moving::COPY,
 ];
@@ -883,8 +891,9 @@ fn count_encryption(db: &Connection) -> Result<(), Error> {
 fn note_old_copy(db: &Connection, marked: u64) -> Result<(), Error> {
     forget_key_packages(db)?;
     set_meta(db, OLD_COPY, &marked.to_le_bytes())?;
-    // We may have chosen a later name than the one in here.
+    // We may have chosen a later name or picture than the one in here.
     set_meta(db, KEEP_MY_NAME, &0u64.to_le_bytes())?;
+    set_meta(db, pictures::KEEP_MINE, &0u64.to_le_bytes())?;
     db.execute("DELETE FROM meta WHERE name = ?1", [BACK_AT])?;
     // People may have learned our address since this copy was made.
     db.execute("DELETE FROM meta WHERE name = ?1", [TOLD_AT])?;
@@ -1626,6 +1635,8 @@ impl Engine {
             go_back_at: None,
             moves: BTreeMap::new(),
             renames: BTreeMap::new(),
+            new_pictures: BTreeMap::new(),
+            left_out_until: None,
             corrected: (0, 0),
             old_copy,
             clock_offset: 0,
@@ -2111,6 +2122,7 @@ impl Engine {
         }
         // If the group changed so that nobody can use the one we signed.
         self.tell_name()?;
+        self.tell_picture()?;
         if self.address.is_some() && (renew || self.signed_address()?.is_none()) {
             self.announce()?;
         }
@@ -3997,7 +4009,8 @@ impl Engine {
         })?;
         self.announced = self.outbox.last().and_then(Item::post_id);
         self.outbox.push(Item::Address(signed));
-        self.tell_name()
+        self.tell_name()?;
+        self.tell_picture()
     }
 
     /// The latest address we have of everyone who is or was a member, for tests.
@@ -4201,9 +4214,9 @@ impl Engine {
         if known.is_some_and(|since| since >= name.since) || !self.check.check_name(&signed) {
             return Ok(());
         }
-        // Whatever we leave out now is offered again when we next connect.
         let now = self.now();
         if !is_within(&mut self.renames, member, now, MAX_RENAMES) {
+            self.ask_in_an_hour(now);
             return Ok(());
         }
         if member == self.me()
@@ -4231,6 +4244,11 @@ impl Engine {
         self.outbox.push(Item::Name(signed));
         self.events.push(Event::MembersChanged);
         Ok(())
+    }
+
+    /// We left out a name or picture since its owner sent too many, and it may be their last one.
+    fn ask_in_an_hour(&mut self, now: u64) {
+        self.left_out_until.get_or_insert(now + 60 * 60);
     }
 
     /// How new the name is that we have of each member.
@@ -4553,7 +4571,11 @@ impl Engine {
         }
         match item {
             // We only go on listening until we hear that we are out.
-            Item::Post { .. } | Item::Rejoin(_) | Item::Move(..) | Item::Name(_)
+            Item::Post { .. }
+            | Item::Rejoin(_)
+            | Item::Move(..)
+            | Item::Name(_)
+            | Item::Picture(_)
                 if self.has_left() =>
             {
                 Ok(None)
@@ -4602,6 +4624,7 @@ impl Engine {
             }
             Item::Address(signed) => self.receive_address(signed).map(|()| None),
             Item::Name(signed) => self.receive_name(signed).map(|()| None),
+            Item::Picture(signed) => self.receive_picture(signed).map(|()| None),
         }
     }
 
@@ -4992,6 +5015,8 @@ impl Engine {
         self.go_back_at = None;
         self.moves.clear();
         self.renames.clear();
+        self.new_pictures.clear();
+        self.left_out_until = None;
         self.corrected = (0, 0);
         let new = tetherless_net::endpoint_id(&self.endpoint_secret()?);
         if let Some((endpoint, _)) = &mut self.address {
@@ -5007,6 +5032,14 @@ impl Engine {
     /// Does what was put off to limit its cost. Call this every second or so.
     pub fn catch_up(&mut self) -> Result<(), Error> {
         self.stay_out()?;
+        let now = self.now();
+        // A clock that went back must not make this wait longer.
+        if let Some(until) = self.left_out_until
+            && (now >= until || until - now > 60 * 60)
+        {
+            self.left_out_until = None;
+            self.compare_again = true;
+        }
         if self.newer_unread {
             self.together(|e| {
                 e.start_counting_new()?;
