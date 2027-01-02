@@ -3420,7 +3420,7 @@ async fn only_a_profile_that_was_never_used_makes_way_for_a_backup() {
     assert!(why.contains("was kept"), "{why}");
     // Nobody can let an owner in who has no admin, so they are not told to wait for that.
     let problem = b.with(home).await.unwrap().problem.unwrap();
-    assert!(problem.contains("your group has none"), "{problem}");
+    assert!(problem.contains("has no admin who is staying"), "{problem}");
     for app in [a, b] {
         quit(app).await;
     }

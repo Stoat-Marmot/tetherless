@@ -549,4 +549,19 @@ async fn wrong_keys_are_explained_once_at_every_start() {
         assert_eq!(said, 1);
         a.stop().await;
     }
+    // It moved away meanwhile, so nobody gives this copy new keys.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch("INSERT INTO meta VALUES ('retired', x'')")
+        .unwrap();
+    drop(db);
+    a.open().await;
+    a.type_in("/help").await;
+    let mut moved = 0;
+    let screen = &mut a.running.as_mut().unwrap().screen;
+    while let Ok(Ok(Some(line))) = timeout(Duration::from_secs(2), screen.next_line()).await {
+        moved += usize::from(line.contains("moved to another PC"));
+        assert!(!line.contains("by itself"), "{line}");
+    }
+    assert_eq!(moved, 1);
+    a.stop().await;
 }

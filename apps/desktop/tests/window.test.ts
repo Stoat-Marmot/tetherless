@@ -1592,7 +1592,11 @@ describe("the window", { concurrency: 4 }, () => {
     await p.press("Settings");
     await p.press("Delete group");
     await p.until(`${text("dialog")}.includes("If an admin comes online")`);
-    await p.press("Cancel");
+    // An admin's app has just repaired it, so there is nothing left to ask.
+    await p.get(`(app.may_start_over = false, app.fire("changed"))`);
+    await p.until(`!document.querySelector("dialog") && ${text(".settings")}.includes("Leave group")`);
+    await p.get(`(app.may_start_over = true, app.fire("changed"))`);
+    await p.until(`${text(".settings")}.includes("Delete group")`);
     await p.get(`(app.is_stuck = true, app.fire("changed"))`);
     await p.until(`${text(".settings")}.includes("can never use it again")`);
     await p.press("Delete group");

@@ -505,5 +505,7 @@ Fix it, add a test, and add a line here.
 | The random group test did not expect an app to hear, just before it sends, that the person a message names is not in the group | Run it many times |
 | The random group test did not expect a request to leave to come first when what it names arrives in another order | Run it many times |
 | The app waited for an admin who had asked to leave, and whose app does nothing for the group any more (found before it was merged) | Leave and come back |
-| A message that waited to go out when another copy took over could still go out with a key that an older copy may use again | Arrives late |
+| A message from just before another copy took over could still go out without being counted outside the profile, so an older copy could use its key again. The first fix closed one of two ways out, and its test looked only at that one | Search for everything that looks at what was changed |
+| After "Use this PC instead" and a restart, an app that was let in again could not send, and then needed to be let in once more | Stops halfway |
+| The text client told a copy that had moved away that it would be added back by itself | Arrives late |
 | An old copy that another PC had replaced was told that its keys were wrong, and could delete the group (found before it was merged) | Arrives late |

@@ -12,10 +12,10 @@ use tetherless_store::rusqlite::{Connection, OptionalExtension, params};
 use super::away::{BACK, CHANNELS, COMPANY, GAVE_UP, SEEN};
 use super::leaving::{ASKED_WITH, CHOSE, COMING_BACK, LEFT, LEFT_TOLD};
 use super::{
-    ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, HEARD, INVITED,
-    KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND, SETTINGS,
-    STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures, random_id,
-    set_meta,
+    ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENCRYPTED, ENDPOINT, Engine, Event, HEARD,
+    INVITED, KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND,
+    SETTINGS, STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, pictures,
+    random_id, set_meta,
 };
 use crate::Error;
 
@@ -269,7 +269,9 @@ impl Engine {
             id: random_id()?,
             earlier: self.copies_so_far(),
         };
-        let marked = self.marked.get();
+        // Messages that are not counted outside the profile yet can still go out, and used our keys.
+        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        let marked = self.marked.get().max(count);
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, COPY, &encode(&mine))?;
         tx.execute("DELETE FROM meta WHERE name = ?1", [STAYS])?;
@@ -277,7 +279,7 @@ impl Engine {
         tx.commit()?;
         (self.old_copy, self.wrong_keys) = (Some(marked), false);
         self.copy = Copy::read(&self.db)?;
-        // It may not have been counted outside the profile, and nobody waits for it from here.
+        // Nobody waits for it from here. Messages are still in the profile.
         self.outbox.clear();
         Ok(())
     }

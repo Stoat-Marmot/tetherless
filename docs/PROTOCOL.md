@@ -321,7 +321,7 @@ A backup is one file. The app writes it where the person chooses, and never send
 - A backup also says that someone is [leaving](#leaving) or coming back, and who else has asked to leave. A profile made from it goes on with that. One from before they left undoes the leaving, like any old copy. If they are out of the group by then, it stays out and needs an invite, as they would.
 - A copy that was replaced cannot leave the group, since that is up to the copy that counts. If it had left before that, "Use this PC instead" takes the leaving back.
 - Everyone sees in their window that someone moved, until they click it away. The log says nothing about the PC, and nothing about an IP address. Someone who joins later is not told of earlier moves.
-- An owner who has no admin cannot move, because nobody could let them back in. They can save a backup, with a warning in red. If they use one all the same, the app says that only an admin can let them in, and that the group has none.
+- An owner who has no admin, or only admins who have asked to leave, cannot move, because nobody could let them back in. They can save a backup, with a warning in red. If they use one all the same, the app says that only an admin can let them in, and that the group has no admin who is staying.
 
 ## Desktop app
 

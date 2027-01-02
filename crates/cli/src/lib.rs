@@ -55,7 +55,7 @@ pub async fn run(
     if node.with(|e| e.has_wrong_keys()) {
         let text = node.with(|e| wrong_keys(e));
         say(&mut output, &text).await?;
-    } else if node.with(|e| e.is_old_copy()) {
+    } else if node.with(|e| e.is_old_copy() && e.stopped().is_none()) {
         say(&mut output, OLD_COPY).await?;
     }
     let outdated = node.with(|e| {

@@ -87,7 +87,7 @@ pub enum Error {
     #[error("this copy of your profile is not in use, because it moved to another PC")]
     Stopped,
     #[error(
-        "only the owner or an admin can add you back, and your group has no admin. Make someone an admin first"
+        "only the owner or an admin can add you back, and your group has no admin who is staying. Make someone an admin first"
     )]
     NoAdmin,
     #[error("not connected to a relay yet")]

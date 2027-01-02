@@ -2010,11 +2010,11 @@ impl Engine {
         if !self.db.is_autocommit() {
             return Err(Error::Damaged);
         }
-        // With wrong keys, there may be messages from before we knew, and those count.
-        if self.old_copy.is_some() && !self.wrong_keys {
+        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
+        // It encrypts nothing any more, but may have done so just before it became one.
+        if self.old_copy.is_some() && count <= self.marked.get() {
             return Ok(());
         }
-        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
         if count < self.marked.get() {
             return Err(Error::OldCopy);
         }

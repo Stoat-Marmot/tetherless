@@ -9516,6 +9516,14 @@ fn wrong_keys_are_still_found_after_a_full_disk_at_the_start() {
     assert!(a.engine.has_wrong_keys());
 }
 
+/// What is written outside the profile.
+fn marks(p: &Peer) -> Vec<Vec<u8>> {
+    let files = std::fs::read_dir(p.dir.path().join("marks")).unwrap();
+    files
+        .filter_map(|f| std::fs::read(f.unwrap().path()).ok())
+        .collect()
+}
+
 /// An older copy of the profile, put back before the repair, would use their keys again.
 #[test]
 fn messages_from_before_wrong_keys_were_found_are_counted_before_they_go_out() {
@@ -9523,12 +9531,6 @@ fn messages_from_before_wrong_keys_were_found_are_counted_before_they_go_out() {
     let stranger = Peer::new(5);
     let package = stranger.package(0, 1, 0);
     a.engine.take_outbox();
-    let marks = |p: &Peer| -> Vec<Vec<u8>> {
-        let files = std::fs::read_dir(p.dir.path().join("marks")).unwrap();
-        files
-            .filter_map(|f| std::fs::read(f.unwrap().path()).ok())
-            .collect()
-    };
     let before = marks(&a);
     a.say("one");
     a.change_only_the_keys(Change::Add(stranger.id()), Some(&package));
@@ -9699,19 +9701,54 @@ fn a_replaced_copy_with_the_wrong_keys_says_only_that_it_was_replaced() {
     assert!(a.engine.delete_group().is_err());
 }
 
-/// It may not have been counted outside the profile, so an older copy could use its key again.
+/// An older copy of the profile would otherwise not be recognised, and use its key again.
 #[test]
-fn what_waited_to_go_out_is_dropped_when_a_copy_is_used_again() {
+fn a_message_from_just_before_a_copy_is_used_again_is_counted_before_it_goes_out() {
     let [mut a, _b, _c, mut d] = with_one_admin();
     let file = d.dir.path().join("backup.tetherless");
     d.engine.save_backup(&file, "a long passphrase").unwrap();
     let _new = put_back_elsewhere(&file, &mut [&mut a]);
     d.engine.take_outbox();
-    d.engine.send("written just before").unwrap();
+    let before = marks(&d);
+    for n in 0..5 {
+        d.engine.send(&format!("just before {n}")).unwrap();
+    }
     d.engine.clock_offset = a.engine.clock_offset;
     give_steps(&a, &mut d);
     assert!(d.engine.stopped().is_some());
     d.engine.use_this_copy().unwrap();
     let out = d.engine.take_outbox();
     assert!(!out.iter().any(|i| matches!(i, Item::Post { .. })));
+    // They can also ask for it.
+    let asked = d.engine.posts_missing_from(&a.engine.post_ids().unwrap());
+    let posts = asked.unwrap().into_iter();
+    let posts = posts.filter(|i| matches!(i, Item::Post { .. }));
+    assert_eq!(posts.count(), 5);
+    assert_ne!(marks(&d), before);
+
+    // The restart must not put the count ahead of where the new keys begin.
+    let mut d = d.restart();
+    d.engine.set_address([4; 32], RELAY.into()).unwrap();
+    for _ in 0..3 {
+        later(&mut [&mut a, &mut d], 4000);
+        a.engine.repair().unwrap();
+    }
+    sync(&mut [&mut a, &mut d]);
+    assert!(d.engine.is_current());
+    d.engine.send("back").unwrap();
+    assert!(!d.engine.take_outbox().is_empty() && !d.engine.cannot_send());
+    let d = d.restart();
+    assert!(d.engine.is_current() && !d.engine.is_old_copy());
+}
+
+/// Nobody could let them in on the other PC.
+#[test]
+fn an_owner_whose_only_admin_is_leaving_cannot_move() {
+    let [mut a, mut b, ..] = with_one_admin();
+    b.engine.leave(true).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    let file = a.dir.path().join("moved.tetherless");
+    let moved = a.engine.move_away(&file, "a long passphrase");
+    assert!(matches!(moved, Err(Error::NoAdmin)));
+    assert!(a.engine.stopped().is_none() && !file.exists());
 }

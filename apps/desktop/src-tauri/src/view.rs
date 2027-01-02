@@ -621,7 +621,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         } else if (e.is_moving() || e.is_old_copy()) && e.nobody_could_add_us_back() {
             Some(
                 "You can read, but not send. Only an admin can let this PC in, and your group has \
-                 none. If you still have your other PC, make someone an admin there.",
+                 no admin who is staying. If you still have your other PC, make someone an admin \
+                 there.",
             )
         } else if e.is_coming_back() {
             Some(
@@ -1026,8 +1027,8 @@ pub fn why_not(error: &Error) -> String {
             "A name needs a letter or number in it, and at most {MAX_CHANNEL_NAME} characters. Some \
              signs that cannot be seen are not allowed, and a few emoji have those in them."
         ),
-        Error::NoAdmin => "Only an admin can let you in on another PC, and your group has none. Make \
-                           someone an admin under Members first."
+        Error::NoAdmin => "Only an admin can let you in on another PC, and your group has no \
+                           admin who is staying. Make someone else an admin under Members first."
             .into(),
         Error::Stopped => "Your profile moved to another PC, so this copy is not used any more.".into(),
         Error::BadPicture => {
