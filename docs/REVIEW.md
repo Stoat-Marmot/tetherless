@@ -399,3 +399,4 @@ Fix it, add a test, and add a line here.
 | Someone alone in a group encrypted their waiting messages again every few seconds | Runs twice |
 | With years of messages that nobody confirmed, looking for those to send again froze the app for half a second every 5 seconds | Is huge |
 | The question about someone who was away for months went away for 10 minutes each time the relay was lost for a moment | Two things at once |
+| Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
