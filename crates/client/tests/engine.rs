@@ -174,22 +174,6 @@ fn give_steps(from: &Peer, to: &mut Peer) {
     }
 }
 
-/// The steps take hours to arrive, so only the usual number of old keys is left when the posts come.
-fn give_slowly(from: &Peer, to: &mut Peer) {
-    give_steps(from, to);
-    hours_pass(to);
-    give(from, to);
-}
-
-/// Since the last changes.
-fn hours_pass(p: &mut Peer) {
-    let db = tetherless_store::open(p.dir.path(), None).unwrap();
-    db.execute("UPDATE epochs SET ended = ended - 7200", [])
-        .unwrap();
-    drop(db);
-    p.engine.expire().unwrap();
-}
-
 fn sync(group: &mut [&mut Peer]) {
     // Enough rounds for a request, its answer, and passing both along.
     for _ in 0..4 {
@@ -381,7 +365,7 @@ fn a_message_from_too_many_changes_ago_is_sent_again() {
             let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
             a.engine.set_admins(admins).unwrap();
         }
-        give_slowly(&a, &mut d);
+        give(&a, &mut d);
         let kept = changes == 30;
         assert_eq!(d.texts().len(), usize::from(kept), "after {changes}");
         // Only Bob can send it again.
@@ -401,7 +385,6 @@ fn a_message_is_asked_for_again_if_its_author_was_away() {
             let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
             a.engine.set_admins(admins).unwrap();
         }
-        give_slowly(&a, &mut d);
         // Bob is away.
         for day in 0..=days {
             for p in [&mut a, &mut b, &mut d] {
@@ -436,7 +419,6 @@ fn an_unreadable_message_is_not_confirmed() {
     {
         d.engine.receive(step).unwrap();
     }
-    hours_pass(&mut d);
     for _ in 0..2 {
         assert_eq!(d.engine.receive(post.clone()).unwrap(), None);
     }
@@ -3330,8 +3312,8 @@ fn a_copy_that_expired_is_no_reason_to_refuse_another() {
         let admins = [b.id(), c.id()][..1 + n % 2].to_vec();
         a.engine.set_admins(admins).unwrap();
     }
-    give_slowly(&a, &mut c);
-    give_slowly(&a, &mut d);
+    give(&a, &mut c);
+    give(&a, &mut d);
     later(&mut [&mut a, &mut b, &mut c], 4000);
     assert_eq!(c.texts(), ["early"]);
     stay_open(&mut [&mut a, &mut b, &mut c], 9);
@@ -3422,7 +3404,7 @@ fn only_the_author_can_say_that_a_request_was_answered() {
         let now = d.engine.now() as i64;
         db.execute(claim, params![post.0, author.0, now]).unwrap();
         drop(db);
-        give_slowly(&a, &mut d);
+        give(&a, &mut d);
         later(&mut [&mut a, &mut b, &mut d], 4000);
         assert_eq!(d.texts(), expected, "claimed by someone else: {liar}");
     }
@@ -3498,7 +3480,7 @@ fn a_request_its_author_could_not_read_is_made_again_soon() {
             let admins = [to.id(), c.id()][..1 + n % 2].to_vec();
             a.engine.set_admins(admins).unwrap();
         }
-        give_slowly(&a, to);
+        give(&a, to);
     };
     change(&mut d);
     assert!(d.texts().is_empty());
@@ -3676,7 +3658,6 @@ fn someone_who_missed_a_message_gets_it_though_someone_new_joined() {
             let lie = "INSERT INTO sent SELECT ?1, message, step FROM sent WHERE post = ?2";
             db.execute(lie, params![missed.0, known.0]).unwrap();
         }
-        give_slowly(&a, &mut d);
         let everyone = &mut [&mut a, &mut b, &mut c, &mut d, &mut e];
         later(everyone, 240);
         let db = tetherless_store::open(everyone[3].dir.path(), None).unwrap();
@@ -3805,7 +3786,7 @@ fn one_missed_and_one_new() -> ([Peer; 5], PostId) {
 fn an_author_who_comes_back_late_can_still_send_what_someone_missed() {
     for (author, asker) in [(33, 36), (33, 38), (34, 36)] {
         let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-        give_slowly(&a, &mut d);
+        give(&a, &mut d);
         stay_open(&mut [&mut a, &mut d, &mut e], author - 1);
         b.engine.clock_offset = author * DAY;
         stay_open(&mut [&mut a, &mut b, &mut e], asker);
@@ -3819,12 +3800,12 @@ fn an_author_who_comes_back_late_can_still_send_what_someone_missed() {
 #[test]
 fn an_author_who_is_hardly_online_can_still_send_what_someone_missed() {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give_slowly(&a, &mut d);
+    give(&a, &mut d);
     for day in [30, 38, 46] {
         stay_open(&mut [&mut a, &mut d, &mut e], day);
         b.engine.clock_offset = day * DAY;
         b.engine.expire().unwrap();
-        give_slowly(&a, &mut b);
+        give(&a, &mut b);
         b.engine.catch_up().unwrap();
         give(&b, &mut a);
     }
@@ -3860,8 +3841,8 @@ fn what_carried_a_message_may_arrive_before_it() {
 #[test]
 fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
     let ([a, mut b, _c, mut d, _e], missed) = one_missed_and_one_new();
-    give_slowly(&a, &mut b);
-    give_slowly(&a, &mut d);
+    give(&a, &mut b);
+    give(&a, &mut d);
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
     // However long this takes, he has sent each request that he wants to by the end of the hour.
     let requests = |d: &mut Peer| -> i64 {
@@ -3900,8 +3881,8 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
 #[test]
 fn a_waiting_request_still_says_that_someone_needs_a_message() {
     let ([a, mut b, _c, mut d, _e], missed) = one_missed_and_one_new();
-    give_slowly(&a, &mut b);
-    give_slowly(&a, &mut d);
+    give(&a, &mut b);
+    give(&a, &mut d);
     d.engine.clock_offset += 60;
     d.engine.catch_up().unwrap();
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
@@ -3931,7 +3912,7 @@ fn a_waiting_request_still_says_that_someone_needs_a_message() {
 /// 36, after his usual requests have ended. Bob has gone by then.
 fn told_late() -> [Peer; 4] {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give_slowly(&a, &mut d);
+    give(&a, &mut d);
     stay_open(&mut [&mut a, &mut d, &mut e], 32);
     b.engine.clock_offset = 33 * DAY;
     stay_open(&mut [&mut a, &mut b, &mut e], 36);
@@ -3969,16 +3950,16 @@ fn an_author_invited_back_is_asked_at_once_for_what_they_told_us_about() {
 #[test]
 fn a_clock_that_was_ahead_does_not_stop_the_weekly_requests() {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give_slowly(&a, &mut d);
+    give(&a, &mut d);
     stay_open(&mut [&mut a, &mut d, &mut e], 29);
     b.engine.clock_offset = 30 * DAY;
     b.engine.expire().unwrap();
-    give_slowly(&a, &mut b);
+    give(&a, &mut b);
     b.engine.catch_up().unwrap();
     give(&b, &mut a);
     a.engine.clock_offset = 30 * DAY;
     d.engine.clock_offset = 395 * DAY;
-    give_slowly(&a, &mut d);
+    give(&a, &mut d);
     d.engine.expire().unwrap();
     d.engine.catch_up().unwrap();
     d.engine.clock_offset = 30 * DAY;
@@ -4009,9 +3990,9 @@ fn many_answers_do_not_crowd_out_a_message_we_still_lack() {
 #[test]
 fn a_message_we_have_read_is_not_asked_for_even_with_many_answers() {
     let ([mut a, mut b, _c, mut d, mut e], _) = one_missed_and_one_new();
-    give_slowly(&a, &mut b);
+    give(&a, &mut b);
     b.engine.catch_up().unwrap();
-    give_slowly(&a, &mut d);
+    give(&a, &mut d);
     d.engine.clock_offset += 60;
     d.engine.catch_up().unwrap();
     give(&d, &mut b);
@@ -4110,7 +4091,6 @@ fn sending_a_message_again_is_announced() {
         let admins = if n % 2 == 0 { vec![b.id()] } else { vec![] };
         a.engine.set_admins(admins).unwrap();
     }
-    give_slowly(&a, &mut d);
     // Bob is away.
     for half_day in 0..=18 {
         for p in [&mut a, &mut b, &mut d] {
@@ -6269,36 +6249,6 @@ fn a_deleted_channel_can_come_back_for_a_week() {
     assert_eq!(c.engine.news(plans, None).unwrap(), None, "still read");
     let again = c.engine.restore_channel(plans);
     assert!(matches!(again, Err(Error::NoChannel)));
-}
-
-/// Someone sets up a group, and a message from before that is still on its way.
-#[test]
-fn many_changes_in_a_row_do_not_hold_up_messages() {
-    let [mut a, mut b, _c, mut d] = four();
-    let say = |d: &mut Peer, text: &str| {
-        let id = d.say_and_find(text);
-        d.engine.carried(id).unwrap().unwrap()
-    };
-    let zero = say(&mut d, "zero");
-    let plans = a.engine.make_channel("plans").unwrap();
-    give_steps(&a, &mut d);
-    let late = ["one", "two"].map(|text| say(&mut d, text));
-    for n in 0..80 {
-        a.engine
-            .rename_channel(plans, &format!("plans {n}"))
-            .unwrap();
-    }
-    give(&a, &mut b);
-    b.engine.receive(late[0].clone()).unwrap();
-    assert_eq!(b.texts(), ["one"]);
-    // More keys make every message slower, so there is an end to them.
-    b.engine.receive(zero).unwrap();
-    assert_eq!(b.texts(), ["one"]);
-    // That is also why it is only for an hour.
-    b.engine.clock_offset = 61 * 60;
-    b.engine.expire().unwrap();
-    b.engine.receive(late[1].clone()).unwrap();
-    assert_eq!(b.texts(), ["one"]);
 }
 
 /// It would otherwise go to the end, where nobody looks for it.

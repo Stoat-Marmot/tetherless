@@ -438,7 +438,6 @@ Fix it, add a test, and add a line here.
 | Six tests allowed between ten seconds and a minute for what they do, which a slow disk can use up | Compared with a fixed time |
 | The nightly run that waits for the disk took longer than its time limit, so 100 of 244 tests never ran | Is huge |
 | Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
-| After many changes in a few minutes, messages from before them could not be read until their author was back | Is huge |
 | With a slow relay, everyone who stayed after a removal was out of reach for a few seconds, and the window said so | Arrives late |
 | A channel that was brought back went to the end of the list | Someone undoes it |
 | A message that came during a short look at the window did not count as new | Two things at once |

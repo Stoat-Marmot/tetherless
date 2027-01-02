@@ -58,11 +58,6 @@ pub(crate) const MAX_LISTED: usize = 200_000;
 /// Most past epochs to keep keys for. They are saved together each time any of them changes, so
 /// many of them would slow down every message.
 const MAX_PAST_EPOCHS: u32 = 30;
-/// The same for those that were replaced in the last hour. Someone can make or rename many channels in
-/// a few minutes, while messages from before that are still on their way. Each one kept makes every
-/// message a little slower, so this is not for longer.
-const MAX_RECENT_EPOCHS: u32 = 80;
-const RECENT_EPOCHS: u64 = 60 * 60;
 /// Most posts named in one request, so the request itself stays under `MAX_BODY`.
 const MAX_MISSING: usize = 500;
 /// Most answers named in one request, for the same reason.
@@ -1119,14 +1114,8 @@ fn count_unknown(db: &Connection, ours: bool, since: u64) -> Result<u64, Error> 
 fn forget_old_keys(db: &Connection, group: &mut Group, now: u64) -> Result<(), Error> {
     let limit = now.saturating_sub(KEEP_EPOCHS.as_secs()) as i64;
     db.execute("DELETE FROM epochs WHERE ended < ?1", [limit])?;
-    let recent = now.saturating_sub(RECENT_EPOCHS) as i64;
-    let (all, recent): (u32, u32) = db.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE ended >= ?1) FROM epochs",
-        [recent],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let keep = all.min(MAX_PAST_EPOCHS).max(recent.min(MAX_RECENT_EPOCHS));
-    Ok(group.keep_past_epochs(&mls(db)?, keep as usize)?)
+    let keep: u32 = db.query_row("SELECT count(*) FROM epochs", [], |r| r.get(0))?;
+    Ok(group.keep_past_epochs(&mls(db)?, keep.min(MAX_PAST_EPOCHS) as usize)?)
 }
 
 /// Someone who was removed may still have an invite, and could use it as a new person. Must be in the
@@ -2210,10 +2199,11 @@ impl Engine {
         if member == self.me() {
             return self.receive_our_address(signed);
         }
-        if !is_relay(&address.relay) || i64::try_from(address.since).is_err() {
-            return Ok(());
-        }
-        if !self.is_member(member) || !self.reach().contains(&address.step) {
+        if !self.is_member(member)
+            || !is_relay(&address.relay)
+            || i64::try_from(address.since).is_err()
+            || !self.reach().contains(&address.step)
+        {
             return Ok(());
         }
         let known = self.address_dates()?.get(&member).copied();

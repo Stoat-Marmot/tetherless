@@ -37,7 +37,7 @@ Status: draft, version 0. Nothing here is stable.
 
 ### Old keys
 - An epoch's keys are deleted 7 days after the next epoch replaced it, or at the next start if the app was closed. If it was closed for over a day, it first [checks its clock](#clocks).
-- At most 30 past epochs are kept, or up to 80 if that many were replaced in the last hour, for example while someone sets up channels. That hour lasts longer while the app [does not trust the PC's clock](#clocks). Someone who missed more changes than that asks for older messages again.
+- At most 30 past epochs are kept, however recent. Someone who missed more changes than that asks for older messages again.
 - If deleting keys fails, the app says so and tries again after a minute, then less often, up to an hour.
 
 ### Messages that arrive out of order
@@ -165,7 +165,7 @@ Everyone in the group can read and write in every text channel. All of them use 
 - If an admin is demoted just as they make a channel, nobody keeps that channel. What was written in it is shown in the first channel instead, for everyone. If the channel is made after all, its messages go back to it. A channel that an altered app made up is treated the same. But if the last thing anyone did with the channel was to delete it, its messages stay hidden, even if that person was demoted too. Everyone keeps the last steps of a demoted admin for this, [up to 32](decisions/0004-community-log.md#which-headers-are-kept), so they all come to the same answer. Someone who made 32 or more does not count for this.
 - A message in a channel that was deleted, and whose messages are gone, is kept hidden in case the channel comes back, and deleted after the same time. An app keeps up to 50 such channels from each person and ignores more.
 - Every change to a channel sends each member about 17 KB in a group of four, and more in a larger one. Making many in a row can slow the connection down for a minute or two.
-- Every change to a channel changes the group's keys, and apps keep the last 30 old ones, or 80 for an hour. So if more than 80 channels are made in a row, a message that was still on its way comes only once its author's app is online and sends it again.
+- Every change to a channel changes the group's keys, and apps keep the last 30 old ones. Known limit: if more than 30 channels are made or renamed in a row, a message that was still on its way comes only once its author's app is online and sends it again. Keeping more keys would fix that, but whoever opens a stolen profile would find them too.
 - Someone who joins sees every channel, but only messages from then on.
 
 ### Messages from a newer version
