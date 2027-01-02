@@ -1772,7 +1772,8 @@ describe("the window", { concurrency: 4 }, () => {
 
   page("the window is shown once there is something to see", { group: "unknown" }, async (p) => {
     // It drew the home page once without knowing anything yet.
-    await p.until(`app.asked.filter((command) => command === "home").length > 1`);
+    await p.until(`app.asked.filter((command) => command === "messages").length > 1`);
+    await sleep(100);
     assert.equal(await p.get("app.ready ?? null"), null);
     await p.get(`(app.hold.add("messages"), app.group = "in", app.people = [app.person("Bob", {})], app.fire("changed"))`);
     await p.until("app.held.length > 0");

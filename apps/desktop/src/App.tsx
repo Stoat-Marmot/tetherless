@@ -91,6 +91,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [deaf, setDeaf] = useState(false);
   /** The first messages are there. */
   const [read, setRead] = useState(false);
+  const grouped = useRef(false);
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   const [members, setMembers] = useState(true);
@@ -145,7 +146,8 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         // They have gone to another channel since, and these messages must not show up there.
         if (from && from === view.current) {
           from.show(chat);
-          setRead(true);
+          // While the profile is being opened, there is nothing yet.
+          if (grouped.current) setRead(true);
         } else void load(true);
       },
       showHome: (home) => {
@@ -162,6 +164,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           const same = left.length === notes.length && left.every((note, i) => note === notes[i]);
           return more.length || !same ? [...left, ...more].slice(-3) : notes;
         });
+        grouped.current = home.group === "in";
         setHome(home);
       },
       showProblem: setFailed,

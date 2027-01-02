@@ -411,3 +411,4 @@ Fix it, add a test, and add a line here.
 | An app hung up before it got an address that was sent after "that was everything" | Stops halfway |
 | Someone who was let in after a split and removed much later was called again by those who came after | Is old |
 | A wait meant for a closing app also held up everyone whose profile something else had open | Fails quietly |
+| The window was shown before the first messages on a slower machine, because "nothing yet" from a profile that was still opening counted as read | Arrives late |
