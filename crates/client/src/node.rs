@@ -1361,12 +1361,19 @@ impl CatchUp {
     }
 }
 
+/// The other members we are connected to.
+fn company(engine: &Engine, links: &Links) -> BTreeSet<MemberId> {
+    let me = engine.me();
+    let members = links.values().map(|p| p.member);
+    members
+        .filter(|m| *m != me && engine.is_member(*m))
+        .collect()
+}
+
 /// Notes that we are connected to another member, or whether that was too long ago. Returns whether we
 /// may have been removed.
 fn note_heard(engine: &mut Engine, links: &Links, catch_up: &CatchUp) -> bool {
-    let me = engine.me();
-    let is_other = |p: &Peer| p.member != me && engine.is_member(p.member);
-    if links.values().any(is_other) {
+    if !company(engine, links).is_empty() {
         // If it cannot be saved, it tries again in a second.
         let _ = engine.heard_someone();
         return false;
@@ -1395,6 +1402,9 @@ fn clocks(engine: &Engine, links: &Links) -> Vec<u64> {
     newest.values().map(Clock::now).collect()
 }
 
+/// How often to look after those who are away, in quarters of a second.
+const LOOK_AFTER: u64 = 20;
+
 /// Admits people, repairs splits, and deletes old data.
 async fn chores(inner: Arc<Inner>, clean: bool) {
     let mut cleaning = Cleaning::new(clean);
@@ -1402,6 +1412,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
     let mut tick = interval(Duration::from_millis(250));
     let mut count = 0u64;
     let mut broken_since: Option<Instant> = None;
+    let mut missed = Vec::new();
     loop {
         tick.tick().await;
         count += 1;
@@ -1498,6 +1509,22 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                     let _ = inner.events.send(Event::HeardNobody);
                 }
                 inner.heard_nobody.store(nobody, Ordering::Relaxed);
+                // Whatever fails here is tried again soon.
+                if count.is_multiple_of(LOOK_AFTER) {
+                    let others = company(&engine, &links);
+                    let told = CatchUp::told(&links);
+                    // Before we know who was removed, we might encrypt it for them too.
+                    if ready && told.iter().any(|who| others.contains(who)) {
+                        let _ = engine.send_waiting();
+                    }
+                    let _ = engine.note_presence(&others);
+                    // It only shows after a moment, and then nothing else may have changed.
+                    let found = engine.missed().unwrap_or_default();
+                    if found != missed {
+                        missed = found;
+                        let _ = inner.events.send(Event::StatusChanged);
+                    }
+                }
             }
             let now = inner.started.elapsed().as_secs();
             cleaning.run(now, heard, &inner.engine, &inner.events);

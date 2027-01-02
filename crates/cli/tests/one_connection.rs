@@ -557,3 +557,44 @@ async fn a_friend_with_another_version_does_not_just_look_offline() {
     until("connected again", || alice.connected().len() == 1).await;
     assert!(alice.cannot_connect().is_empty());
 }
+
+/// Nobody else ever had the keys from then, so it has to be encrypted again once someone is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_someone_wrote_alone_reaches_the_first_who_joins() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let (_dir, owner) = start(&relays).await;
+    owner.with(|e| e.create_community()).unwrap();
+    owner.send("anyone here?").unwrap();
+    let (_friend_dir, friend) = start(&relays).await;
+    let invite = owner.with(|e| e.create_invite()).unwrap();
+    friend.join(&invite).await.unwrap();
+    until("it arrives", || texts(&friend) == ["anyone here?"]).await;
+    until("confirmed", || owner.stats().messages.waiting == 0).await;
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(texts(&friend).len(), 1);
+    assert!(owner.with(|e| e.messages()).unwrap()[0].held);
+}
+
+/// That is how friends know that someone was there, without being online at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_stays_open_says_each_week_that_it_is_there() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let all = group(&relays, 2).await;
+    let id = all[1].1.with(|e| e.me());
+    let before = all[0].1.with(|e| e.address_dates()).unwrap()[&id];
+    let eight_days = 8 * 24 * 60 * 60;
+    let (mut dirs, mut later) = (Vec::new(), Vec::new());
+    for (dir, node) in all {
+        node.stop().await;
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut engine = Engine::open_without_waiting(dir.path(), None, marks).unwrap();
+        engine.clock_offset = eight_days;
+        let node = Node::start(engine, Relays::Test(relays.clone()));
+        later.push(node.await.unwrap());
+        dirs.push(dir);
+    }
+    until("a later date arrives", || {
+        later[0].with(|e| e.address_dates()).unwrap()[&id] >= before + eight_days
+    })
+    .await;
+}

@@ -27,6 +27,9 @@ use tetherless_crypto::{
 use tetherless_net::endpoint_id;
 use tetherless_store::{Marks, rusqlite::params};
 
+#[path = "engine/away.rs"]
+mod away;
+
 const GENERAL: ChannelId = ChannelId::GENERAL;
 const RELAY: &str = "https://relay.example/";
 const DAY: u64 = 24 * 60 * 60;
@@ -2378,9 +2381,9 @@ fn a_message_sent_again_on_request_is_timed_separately() {
     assert_eq!(a.counts(), (0, 1, 1));
 }
 
-/// It is dropped after a week, so saying that it is still waiting would be wrong.
+/// What carries it is dropped after a week, but it is encrypted again once someone is there.
 #[test]
-fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
+fn a_message_that_nobody_has_goes_on_waiting() {
     let [mut a, mut b, ..] = four();
     a.say("nobody was online");
     let state = |p: &Peer| {
@@ -2393,7 +2396,7 @@ fn a_message_that_is_no_longer_sent_does_not_say_it_is_waiting() {
     assert_eq!(state(&a), (false, true), "waiting");
     a.engine.clock_offset = old + 7 * DAY + 60;
     a.engine.expire().unwrap();
-    assert_eq!(state(&a), (false, false), "no longer sent");
+    assert_eq!(state(&a), (false, true), "still waiting");
 
     b.say("read by Alice");
     let post = give(&b, &mut a).remove(0).post_id().unwrap();
@@ -3386,7 +3389,7 @@ fn a_message_reaching_someone_is_announced_once() {
     assert_eq!(a.engine.take_events(), [], "said already");
 }
 
-/// Otherwise the window goes on saying that it is no longer being sent.
+/// Otherwise the window goes on saying that it is waiting for someone, however often it is sent.
 #[test]
 fn sending_a_message_again_is_announced() {
     let [mut a, mut b, _c, mut d] = four();
@@ -3406,7 +3409,7 @@ fn sending_a_message_again_is_announced() {
         sync(&mut [&mut a, &mut d]);
     }
     let carried = |p: &Peer| p.engine.messages().unwrap()[0].carried;
-    assert!(!carried(&b), "no longer being sent");
+    assert!(carried(&b), "waiting");
     b.engine.take_events();
     sync(&mut [&mut a, &mut b, &mut d]);
     assert_eq!(d.texts(), ["early"]);

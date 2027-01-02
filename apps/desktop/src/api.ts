@@ -66,6 +66,8 @@ export type Home = {
   can_change_channels: boolean;
   /** Those that they can bring back. */
   deleted: Deleted[];
+  /** Who has not been online for 3 months, if they could remove them. */
+  quiet: Pick<Person, "id" | "name">[];
   /** When the chat of a group they were removed from is deleted, in seconds since 1970. */
   deletes_at: number | null;
 };
@@ -79,6 +81,8 @@ export type Channel = {
   for_you: number;
   /** They only want to be told about those. */
   muted: boolean;
+  /** When the first message was written that came after those they missed while they were away. */
+  missed: number | null;
 };
 
 export type Deleted = {
@@ -190,6 +194,10 @@ export const deleteChannel = (id: string) => invoke<void>("delete_channel", { id
 export const restoreChannel = (id: string) => invoke<void>("restore_channel", { id });
 /** Nobody else is told. */
 export const muteChannel = (id: string, muted: boolean) => invoke<void>("mute_channel", { id, muted });
+/** They know that messages are missing there. */
+export const sawMissed = (id: string) => invoke<void>("saw_missed", { id });
+/** This person is still part of the group. Nobody else is told. */
+export const stillHere = (id: string) => invoke<void>("still_here", { id });
 /** Everyone in the group is told, now or once they join one. */
 export const setMyName = (name: string) => invoke<void>("set_my_name", { name });
 /** An empty one takes it away. Nobody else is told. */

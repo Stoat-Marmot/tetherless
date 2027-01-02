@@ -25,6 +25,12 @@ export const day = (seconds: number) =>
 export const dayAndTime = (seconds: number) =>
   new Date(seconds * 1000).toLocaleString([], { day: "numeric", month: "long", hour: "numeric", minute: "2-digit" });
 
+/** After being away for so long that nobody carried the messages any more. */
+export const missedNotice = (since: number) => `Welcome back. Messages before ${day(since)} aren\u2019t available.`;
+
+export const quietNotice = (name: string) =>
+  `${name} hasn\u2019t been online for 3 months. Are they still part of the group?`;
+
 /** When an invite stops working, which is never more than a day away. */
 export function until(seconds: number) {
   const date = new Date(seconds * 1000);

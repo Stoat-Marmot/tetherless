@@ -35,7 +35,7 @@ export function Member({ person, ask, name }: {
   const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
   const by = person.invited_by;
   return (
-    <li>
+    <li data-person={person.id}>
       <Picture name={person.name} small />
       <div className="who">
         <div className="top">
@@ -71,6 +71,16 @@ export function Member({ person, ask, name }: {
       </div>
     </li>
   );
+}
+
+/** Opens the menu of someone in the list, once the list is there and has stopped moving. */
+export function openMenu(id: string) {
+  const find = () => document.querySelector<HTMLElement>(`[data-person="${CSS.escape(id)}"] .more`);
+  requestAnimationFrame(() => {
+    find()?.scrollIntoView({ block: "nearest" });
+    // Scrolling would close it.
+    requestAnimationFrame(() => requestAnimationFrame(() => find()?.click()));
+  });
 }
 
 /** They are only here to be given a nickname, which their messages then show. */

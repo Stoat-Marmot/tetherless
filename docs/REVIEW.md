@@ -395,3 +395,7 @@ Fix it, add a test, and add a line here.
 | A demoted admin could make "Invited by" disappear for others | Is hostile |
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
+| A message that nobody had confirmed was no longer sent after 7 days, though nobody had it | Arrives late |
+| Someone alone in a group encrypted their waiting messages again every few seconds | Runs twice |
+| With years of messages that nobody confirmed, looking for those to send again froze the app for half a second every 5 seconds | Is huge |
+| The question about someone who was away for months went away for 10 minutes each time the relay was lost for a moment | Two things at once |

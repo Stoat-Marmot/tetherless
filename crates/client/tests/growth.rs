@@ -307,13 +307,20 @@ fn old_unconfirmed_messages_do_not_slow_down_comparing_lists() {
     let mut group = community(2);
     let a = &mut group[0];
     let many = if full() { 400_000 } else { 80_000 };
-    let measure = |ids| {
+    let mut measure = |ids| {
         add_history(a, ids, false);
         let db = tetherless_store::open(&a.profile.path(), None).unwrap();
         db.execute("UPDATE messages SET held = 0", []).unwrap();
         let mut times = Times::new();
         time(&mut times, "finding unconfirmed ones", || {
             a.engine.unconfirmed_posts().unwrap()
+        });
+        // The first try sends some again, and this is then done every few seconds.
+        for _ in 0..30 {
+            a.engine.send_waiting().unwrap();
+        }
+        time(&mut times, "looking for those to send again", || {
+            a.engine.send_waiting().unwrap()
         });
         times
     };

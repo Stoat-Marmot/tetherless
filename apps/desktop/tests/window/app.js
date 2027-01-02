@@ -25,9 +25,10 @@
   /** The channel that every group has. What is in it is in `app` itself. */
   const FIRST = "0".repeat(32);
   const app = {
-    channels: [{ id: FIRST, name: "general", unread: 0, for_you: 0, muted: false }],
+    channels: [{ id: FIRST, name: "general", unread: 0, for_you: 0, muted: false, missed: null }],
     can_change_channels: false,
     deleted: [],
+    quiet: [],
     /** What is in the other channels, by ID. */
     rooms: {},
     room: (channel) => (channel === FIRST ? app : app.rooms[channel]),
@@ -102,7 +103,7 @@
       const first = app.next();
       const lines = Array.from({ length: count }, (_, i) => line(first + i, { text: `${name} ${i + 1}` }));
       app.rooms[id] ??= { lines, read: more?.read ?? first + count - 1, unseenLate: [] };
-      app.channels.push({ id, name, unread: more?.unread ?? 0, for_you: more?.for_you ?? 0, muted: false });
+      app.channels.push({ id, name, unread: more?.unread ?? 0, for_you: more?.for_you ?? 0, muted: false, missed: null });
       app.fire("changed");
       return id;
     },
@@ -201,6 +202,7 @@
       channels: app.group === "in" ? app.channels : [],
       can_change_channels: app.can_change_channels,
       deleted: app.deleted,
+      quiet: app.quiet,
       deletes_at: app.group === "removed" ? 1893456000 : null,
     }),
     make_profile: ({ passphrase }) => {
@@ -302,6 +304,12 @@
     },
     mute_channel: ({ id, muted }) => {
       app.channels.find((one) => one.id === id).muted = muted;
+    },
+    saw_missed: ({ id }) => {
+      app.channels.find((one) => one.id === id).missed = null;
+    },
+    still_here: ({ id }) => {
+      app.quiet = app.quiet.filter((one) => one.id !== id);
     },
     delete_channel: ({ id }) => app.drop(id),
     restore_channel: ({ id }) => {

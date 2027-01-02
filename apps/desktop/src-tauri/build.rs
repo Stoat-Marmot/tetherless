@@ -17,6 +17,8 @@ fn main() {
         "delete_channel",
         "restore_channel",
         "mute_channel",
+        "saw_missed",
+        "still_here",
         "unsent",
         "close",
         "set_my_name",
