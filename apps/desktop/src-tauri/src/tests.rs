@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -601,7 +601,11 @@ async fn inviting_and_joining() {
     b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
     until("a sees them again", || home(&a).unwrap().people.len() == 2).await;
     a.send("hello again").unwrap();
-    until("it arrives", || texts(&b) == ["hello again"]).await;
+    // "just before" may come too. Nobody was there to get it, so it waited for whoever joins.
+    until("it arrives", || {
+        texts(&b).last().is_some_and(|text| text == "hello again")
+    })
+    .await;
     a.stop().await;
     b.stop().await;
 }
@@ -876,6 +880,8 @@ fn the_window_may_do_very_little() {
             "allow-delete-channel",
             "allow-restore-channel",
             "allow-mute-channel",
+            "allow-saw-missed",
+            "allow-still-here",
             "allow-unsent",
             "allow-close",
             "allow-set-my-name",
@@ -1224,6 +1230,77 @@ async fn a_change_from_a_newer_version_is_explained() {
     let problem = seen.problem.unwrap();
     assert!(problem.contains("newer version") && !problem.contains("by itself"));
     node.stop().await;
+}
+
+/// The rules are tested in the engine. This is what the window gets to see, and what its buttons do.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_messages_and_quiet_members_reach_the_window() {
+    const DAY: u64 = 24 * 60 * 60;
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.set_address([1; 32], "https://relay.example/".into())
+            .unwrap();
+        e.listening = true;
+        e
+    });
+    a.create_community().unwrap();
+    for e in [&mut b, &mut c] {
+        let invite = a.create_invite().unwrap();
+        let package = e.start_join(&invite).unwrap();
+        let asked = a.check_join(e.me(), &invite.secret, &package).unwrap();
+        a.admit(vec![asked]).unwrap();
+        give(&a, e);
+    }
+    a.send("before").unwrap();
+    give(&a, &mut b);
+    b.heard_someone().unwrap();
+    a.send("only for those who were there").unwrap();
+    // Someone has it, so it does not wait for Ben.
+    let now = Instant::now();
+    for post in a.unconfirmed_posts().unwrap() {
+        a.confirm(post, now, now).unwrap();
+    }
+    // The owner is there every day with someone who never gets to Ben, and nobody sees Cara.
+    for _ in 0..95 {
+        a.clock_offset += DAY;
+        a.compare_clocks(&[a.now()]).unwrap();
+        a.heard_someone().unwrap();
+        a.expire().unwrap();
+        a.note_presence(&BTreeSet::from([b.me()])).unwrap();
+    }
+    a.send("welcome back").unwrap();
+    b.clock_offset = a.clock_offset;
+    b.compare_clocks(&[a.now()]).unwrap();
+    b.heard_someone().unwrap();
+    give(&a, &mut b);
+    for e in [&mut a, &mut b] {
+        e.clock_offset += 120;
+    }
+
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let relays = || Relays::Test(relays.clone());
+    let cara = c.me();
+    let [a, b] = [
+        Node::start(a, relays()).await.unwrap(),
+        Node::start(b, relays()).await.unwrap(),
+    ];
+    let seen = home(&b).unwrap();
+    let first = chat(&b, None).unwrap().lines[1].sent;
+    assert_eq!(seen.channels[0].missed, Some(first));
+    assert!(seen.quiet.is_empty(), "nobody asks an ordinary member");
+    view::saw_missed(&b, &seen.channels[0].id).unwrap();
+    assert_eq!(home(&b).unwrap().channels[0].missed, None);
+
+    let quiet = home(&a).unwrap().quiet;
+    assert_eq!(quiet.len(), 1);
+    assert_eq!(quiet[0].id, short(cara));
+    assert_eq!(home(&a).unwrap().channels[0].missed, None);
+    view::still_here(&a, &quiet[0].id).unwrap();
+    assert!(home(&a).unwrap().quiet.is_empty());
+    a.stop().await;
+    b.stop().await;
 }
 
 /// What each person may do about the others, and that it works. The rules are in `Roster`.

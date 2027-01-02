@@ -17,6 +17,8 @@ What works today is a **desktop app for Windows**, still being built, and an old
 | Safety numbers | Works |
 | Warnings about a wrong PC clock and a full disk | Works |
 | Friends carrying messages for people who are offline | Works, for up to 7 days |
+| Messages that wait on your PC until a friend connects | Works, with no time limit |
+| Asking the owner and admins about someone who has not been online for 3 months | Works |
 | The same message order for everyone, with late messages marked | Works |
 | Repairing the group when two admins change it at once | Works |
 | Encrypted profile on disk | Works |
@@ -50,7 +52,7 @@ From M3, friends who have verified each other will connect directly where their 
 
 ### When someone is offline
 
-Members keep each other's encrypted messages for up to 7 days and pass them on. If nobody has confirmed your message by then, the app stops sending it. You still see it in your own history. History stays on your PC, and nothing deletes it by itself, except if you are removed from the group. Then the chat is hidden at once and deleted after 7 to 14 days, unless you are let back in. The same goes for a channel that the owner or an admin deletes, unless one of them brings it back.
+Members keep each other's encrypted messages for up to 7 days and pass them on. A message that nobody has received yet waits on your PC for as long as it takes, and goes out when a friend connects. People who joined in the meantime can read it too. If you were away for longer and something is missing, the app says so. History stays on your PC, and nothing deletes it by itself, except if you are removed from the group. Then the chat is hidden at once and deleted after 7 to 14 days, unless you are let back in. The same goes for a channel that the owner or an admin deletes, unless one of them brings it back.
 
 You can also leave a group yourself, at the end of Settings, and keep the chat to read or delete it. Your friends see that you are leaving until an admin's app is online and takes you out. If you are an admin, only the owner's app can. The owner cannot leave yet, but can delete a group that nobody else is in.
 

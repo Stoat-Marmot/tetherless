@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use tetherless_core::{HeaderId, MemberId, Moved, Rank};
 use tetherless_store::rusqlite::{Connection, OptionalExtension, params};
 
+use super::away::{BACK, CHANNELS, COMPANY, GAVE_UP, SEEN};
 use super::leaving::{ASKED_WITH, CHOSE, COMING_BACK, LEFT, LEFT_TOLD};
 use super::{
-    ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, INVITED,
+    ANNOUNCED, ASKED_AGAIN, Asked, CANCELLED, EMOJI, ENDPOINT, Engine, Event, HEARD, INVITED,
     KEEP_MY_NAME, LATEST, MY_NAME, Nested, OLD_ENDPOINT, READ_TO, REMOVED, RESEND, SETTINGS,
     STARTED_AT, UNDERSTOOD, encode, meta, meta_number, note_old_copy, random_id, set_meta,
 };
@@ -33,19 +34,24 @@ const MOVES_NOTED: &str = "moves_noted";
 
 /// What a backup has of our own notes. Anything that is added later stays out of it, unless it is named
 /// here. Keys that encrypt must not be in it, or two copies could use one twice.
-const IN_BACKUP: [&str; 28] = [
+const IN_BACKUP: [&str; 34] = [
     "identity",
     "position",
     "joined",
     ANNOUNCED,
     ASKED_AGAIN,
     ASKED_WITH,
+    BACK,
     CANCELLED,
+    CHANNELS,
     CHOSE,
     COMING_BACK,
+    COMPANY,
     COPY,
     EMOJI,
     ENDPOINT,
+    GAVE_UP,
+    HEARD,
     INVITED,
     KEEP_MY_NAME,
     LATEST,
@@ -59,6 +65,7 @@ const IN_BACKUP: [&str; 28] = [
     RESEND,
     RESTORED,
     SAVED,
+    SEEN,
     SETTINGS,
     STARTED_AT,
     UNDERSTOOD,
