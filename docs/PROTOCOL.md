@@ -67,12 +67,32 @@ Every arrow goes through a relay.
 ### Confirming
 - A sender sees a message as **waiting** until another member's app confirms it. An app confirms only once it has decrypted the message. That does not mean that everyone has it, or that a person has seen it.
 - After a split, confirmations of a copy on the losing side do not count, however old, since the others ignore that copy.
-- A message written on the losing side is sent again on the winning side. If the group still has someone who had been removed when it was written, it waits until they are gone, and its author sees it as unconfirmed. After a week it is no longer sent by itself, but anyone who missed it and asks for it can still get it once that person is gone.
+- A message written on the losing side is sent again on the winning side. If the group still has someone who had been removed when it was written, it waits until they are gone, and its author sees it as unconfirmed. It goes out once that person is gone.
 - The sender offers unconfirmed messages again when two apps compare lists, in case they were read later.
 
 ### Expiry
-- A message is carried for 7 days. After that, it reaches someone only if they ask for it and its author sends it again.
-- **Known gap:** a message that nobody confirmed is also dropped after 7 days. `/history` then says that nobody confirmed it and it is no longer being sent. The sender keeps the text, and it can still arrive if someone else has a copy.
+- A message is carried for 7 days. After that, it reaches someone only if its author sends it again: because they ask for it, or because nobody has confirmed it.
+
+### Messages nobody has confirmed
+- A message that no other app has confirmed waits on its author's PC, with no time limit. After 7 days nobody carries the encrypted copy any more, and after a removal or a split those who are still there may not be able to read it. So once another member is connected and has said what happened to the group, the author's app encrypts it again with the current keys. Someone who has left sends nothing.
+- It keeps its message ID, so nobody sees it twice. Its date stays the same too, so it comes up in its place and can be marked as late.
+- Anyone who is in the group at that moment can read it. That includes people who joined while it waited, and what someone wrote while they were alone in the group.
+- It is not sent again while someone else could still read a copy that is carried, and not while the group has someone who had been removed when it was written. In a deleted channel it waits until the channel is back.
+- At most 200 go out at once, the oldest first. Once someone's app has sent 5,000 messages in 7 days, new ones included, the rest wait until there is room again.
+- A message that an older version of the app had already stopped sending stays that way, and still says that nobody confirmed it. Otherwise years of them could go out at once.
+
+### Coming back after a long time
+- If an app was without company for 7 days or more, friends may no longer carry what was sent in between. Each message names those before it, so the app can tell that some are missing.
+- The window then says, in each channel where that is so, "Welcome back. Messages before 3 June aren't available." The date is that of the first message that is there again.
+- It says so only if what came in the first day back names a message that the app does not have, and a minute has passed, since that one may still be on its way. What was already missing before the break does not count, such as what was sent before the person joined. In a channel that they knew before, but had nothing from, the app cannot tell the two apart and says nothing.
+- It goes away when the missing messages turn up, or when the person closes it. The app remembers the last four times away that still have one. The app still asks for what it knows it could not read.
+
+### Members who have been away for months
+- About once a week, an app signs its address again with that day's date, if it [believes its clock](#clocks). Members pass that on like any [signed address](#how-two-members-sync), so the others know that someone was there without ever being online at the same time.
+- Each app notes when each member was last there: from that date, from their latest message, or because they were connected. A date in the future counts as now. If an app finds that its own address has such a date, because its clock was wrong once, it still signs again each week, a day later each time. Changes of less than a day are not saved. Counting starts when the app first hears of someone, or with the update that brought this.
+- After 90 days, the window asks: "Sam hasn't been online for 3 months. Are they still part of the group?" It asks the owner about everyone, and an admin only about those they could remove. Nobody is asked about someone who is leaving.
+- **Still here** is saved in that profile only, and the question comes back after another 90 days. **Manage** opens the menu beside that person. Nothing is ever done by itself.
+- Someone who was away themselves may simply not have heard. So the app asks only once it had company on three days since it was last away for 7 days, and heard from someone in the last 7 days. After a start it waits until it has been on a relay for 10 minutes.
 
 ### Asking for a missed message
 - An app that cannot read a message asks for it, up to 500 at a time. The first request goes out at once, and later ones wait from 10 seconds up to an hour.
@@ -205,7 +225,7 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - Anything of a kind that an app does not know is skipped, and the connection stays open. So is a message or the encrypted half of a step that is larger than it takes. Damaged data still ends it, and so does anything over 8 MiB or a step whose readable half is over 1 MiB.
 - The list of messages covers the last 4 weeks and at most 200,000. Older ones are still recognised and refused if someone sends them again. The list of steps is sent in full for now.
 - A new item goes to everyone connected who may have it, except back to whoever it came from.
-- People announce their address when it changes and when someone joins. Each new address has a later date than the one before, so an old one that arrives late is ignored.
+- People announce their address when it changes, when someone joins, and [about once a week](#members-who-have-been-away-for-months). Each new address has a later date than the one before, so an old one that arrives late is ignored.
 - Each address is also signed, with its date and the step its owner was at. Members save the latest one of everyone in the group and pass it on, so whoever was away gets it from anyone. If an app gets a later one of its own than it knows of, because the profile is an old copy, it announces its address again with a later date still. After doing that three times it waits, 5 minutes at first and longer each time, since the other may be a second PC with the same profile. At most 120 new addresses an hour count from one member. An address is ignored until they have that step, or they could pass it on to someone they do not know was removed.
 - If the app cannot save what it needs to before sending, it sends nothing, says so, and keeps trying.
 - Each side answers one list at a time, and sends what is missing in small amounts. If more than 32 MB is waiting to go to one peer, the connection ends, and they catch up when they reconnect.
@@ -283,7 +303,7 @@ Message keys must never be used twice, which an old copy of a profile could do.
 A backup is one file. The app writes it where the person chooses, and never sends it anywhere ([decision](decisions/0006-backup-and-recovery.md)).
 
 - It is a copy of the database, encrypted with SQLCipher and a new random key. That key and a hash of the copy are at the start of the file, locked with the passphrase (Argon2id, 64 MiB, and XChaCha20-Poly1305). So it opens on any PC and with no Windows account.
-- It has the identity key, the community log, contacts and who is verified, nicknames, messages, and settings. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
+- It has the identity key, the community log, contacts and who is verified, nicknames, messages, and settings. It also has which messages still wait for a friend, and when the person and the others were last there. So a profile made from an old backup goes on sending those, and says if messages are missing. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
 - A new file first has `.part` behind its name. It gets its real name only after the app has read it back and found it whole, so a failed backup never damages an earlier one. The app makes the copy first and writes the file after that, so messages still arrive while it writes to a slow drive. Only for a move does everything wait.
 - It is refused if the passphrase is wrong, if anything in it was changed or is missing, if anything is behind it, or if it is from a newer version of the app. The app checks all of that before it asks anything else. Restoring makes a new profile with a new key, only where there is none yet. If that is cut off, there still is none. An open profile that was never in a group makes way for a backup, but only after the file was found good.
 - Saving one also saves the count [that notices an old copy](#noticing-an-old-copy), since messages that wait to be sent leave the PC with the file.
@@ -394,11 +414,8 @@ If two people change the group without knowing of each other, it splits and has 
 
 - For the Linux version, desktops that use Wayland still need work. They do not let an app choose its place, and our window would grow a little each time it opens.
 
-### Messages nobody has confirmed
-- A message that nobody else has stored does not expire. If the group's keys have changed, or 7 days have passed, the sender's app encrypts it again with the current keys, using the same message ID. People who joined in the meantime can then read it.
-
 ### How long messages are kept
-- Messages wait 7 days for someone who is away, as they do today.
+- Friends carry messages for 7 days for someone who is away, as they do today.
 - Each PC will delete readable text history after 60 days. This comes once direct connections and voice work. Until then it is kept for good.
 - Files and GIFs will be deleted after 7 days (M5). Only the app's own copies: whatever someone saved to a folder of their own is never touched.
 - Only the owner will be able to change these times, for the whole group. They may change after testing.

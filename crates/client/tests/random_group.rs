@@ -63,6 +63,8 @@ static MOVED: AtomicUsize = AtomicUsize::new(0);
 static REPLACED: AtomicUsize = AtomicUsize::new(0);
 /// How often someone got a message again that they had deleted, since its author had to send it again.
 static SENT_AGAIN: AtomicUsize = AtomicUsize::new(0);
+/// How often someone got a message that had waited until nobody carried it any more.
+static WAITED: AtomicUsize = AtomicUsize::new(0);
 
 /// What a message answers, by whom, and whom it names.
 type More = (Option<(MemberId, String)>, Option<MemberId>);
@@ -126,6 +128,8 @@ enum Action {
     AddBackUnasked(u8, u8),
     /// Someone makes, renames, deletes or brings back a channel.
     Channel(u8, u8, Make),
+    /// Someone's app sends their messages again that nobody can get otherwise.
+    SendWaiting(u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,6 +201,7 @@ fn action() -> impl Strategy<Value = Action> {
         1 => (who(), who(), any::<u8>()).prop_map(|(a, b, n)| Action::Unusable(a, b, n)),
         1 => (who(), who()).prop_map(|(a, b)| Action::AddBackUnasked(a, b)),
         5 => (who(), any::<u8>(), make()).prop_map(|(a, n, make)| Action::Channel(a, n, make)),
+        3 => who().prop_map(Action::SendWaiting),
     ]
 }
 
@@ -319,6 +324,8 @@ struct Said {
     audience: BTreeSet<MemberId>,
     /// The version of the group it was written for.
     step: HeaderId,
+    /// Its author's app may have sent it again because nobody confirmed it.
+    sent_later: bool,
 }
 
 /// An invite that nobody has used.
@@ -761,6 +768,7 @@ impl World {
             when: self.when,
             audience,
             step,
+            sent_later: false,
         });
     }
 
@@ -899,6 +907,7 @@ impl World {
                     self.set_clock(p);
                 }
             }
+            Action::SendWaiting(p) => self.send_waiting(self.person(p)),
             Action::BackUp(p) => {
                 let p = self.person(p);
                 self.people[p].profile.copy("profile", "saved");
@@ -1411,7 +1420,9 @@ impl World {
             let mut theirs_again = Vec::new();
             for text in once {
                 if deleted.is_some_and(|d| d.texts.contains(text)) {
-                    let sent_again = self.was_on_a_losing_side(who, text);
+                    // To its author's app, they may be the first who can read it.
+                    let waited = self.said.iter().any(|s| s.text == *text && s.sent_later);
+                    let sent_again = waited || self.was_on_a_losing_side(who, text);
                     assert!(sent_again, "{who} got {text:?} back after deleting it");
                     theirs_again.push(text.clone());
                 }
@@ -1508,6 +1519,62 @@ impl World {
             }
         }
         panic!("the group never settles");
+    }
+
+    fn send_waiting(&mut self, who: usize) {
+        if let Err(e) = self.at(who).send_waiting() {
+            assert!(is_refusal(&e), "{e}");
+        }
+        // We cannot tell which ones they were.
+        let sent = self.at(who).take_outbox();
+        if sent.iter().any(|item| matches!(item, Item::Post { .. })) {
+            let theirs = self.said.iter_mut().filter(|said| said.author == who);
+            theirs.for_each(|said| said.sent_later = true);
+        }
+    }
+
+    /// Nobody is online at the same time for so long that nobody carries any message any more. Nobody
+    /// has confirmed one here, so everyone in the group gets them all when they are back.
+    fn check_waiting(&mut self) {
+        for _ in 0..12 {
+            self.clock += 24 * HOUR;
+            for p in 0..self.people.len() {
+                self.set_clock(p);
+                self.at(p).expire().unwrap();
+            }
+        }
+        self.settle();
+        let had: Vec<_> = (0..self.people.len())
+            .map(|p| everything(self.see(p)))
+            .map(|all| all.into_iter().map(|m| m.text).collect::<BTreeSet<_>>())
+            .collect();
+        for p in 0..self.people.len() {
+            self.send_waiting(p);
+        }
+        self.settle();
+        if !self.can_repair() {
+            return;
+        }
+        let headers = self.headers();
+        for said in &self.said {
+            let author = self.see(said.author);
+            let channels: BTreeSet<_> = author.channels().iter().map(|c| c.id).collect();
+            let own = everything(author).into_iter().find(|m| m.text == said.text);
+            let there = own.is_some_and(|m| channels.contains(&m.channel));
+            let waits = headers.contains_key(&said.step) && self.waits(said, &headers);
+            if !author.is_current() || !there || waits {
+                continue;
+            }
+            for (p, had) in had.iter().enumerate() {
+                if p == said.author || !self.see(p).is_current() {
+                    continue;
+                }
+                let all = everything(self.see(p));
+                let times = all.iter().filter(|m| m.text == said.text).count();
+                assert_eq!(times, 1, "{p} has {:?} {times} times", said.text);
+                WAITED.fetch_add((!had.contains(&said.text)).into(), Relaxed);
+            }
+        }
     }
 
     /// Everyone whose copy was replaced uses it all the same.
@@ -1811,7 +1878,70 @@ proptest! {
         }
         world.settle();
         world.check();
+        world.check_waiting();
     }
+}
+
+/// It is still in memory after saving it and undoing that both failed. Nothing may be deleted for it.
+#[test]
+fn a_removal_that_could_not_be_saved_deletes_nothing() {
+    let mut world = World::new();
+    for action in [
+        Action::Say(2),
+        Action::Remove(1, 2),
+        Action::NoSpace(2, 1, 0),
+    ] {
+        world.act(action);
+    }
+    assert!(world.see(2).is_removed());
+    world.act(Action::Delete(2));
+    assert!(!world.see(2).is_removed());
+    assert_eq!(everything(world.see(2)).len(), 1);
+    world.settle();
+    world.check();
+}
+
+/// The owner never followed that side, but can bring it back all the same.
+#[test]
+fn a_channel_made_and_deleted_on_a_losing_side_stays_deleted() {
+    let mut world = World::new();
+    for action in [
+        Action::Remove(0, 2),
+        Action::Channel(1, 0, Make::New),
+        Action::Say(1),
+        Action::Channel(1, 1, Make::Delete),
+    ] {
+        world.act(action);
+    }
+    world.settle();
+    world.check();
+    for p in [0, 1] {
+        let engine = world.see(p);
+        assert_eq!(engine.channels().len(), 1);
+        assert!(engine.messages_in(ChannelId::GENERAL).unwrap().is_empty());
+    }
+    let listed = [0, 1].map(|p| world.see(p).deleted_channels().unwrap().len());
+    assert_eq!(listed, [1, 1]);
+}
+
+/// To its author, they may be the first who can read it. Nobody confirms anything in these tests.
+#[test]
+fn a_deleted_message_can_come_back_if_nobody_confirmed_it() {
+    let mut world = World::new();
+    for action in [
+        Action::Say(0),
+        Action::Remove(1, 2),
+        Action::Settle,
+        Action::Delete(0),
+        Action::InviteBack(0, 0),
+    ] {
+        world.act(action);
+    }
+    world.settle();
+    world.check();
+    assert_eq!(everything(world.see(2)).len(), 0);
+    world.check_waiting();
+    assert_eq!(everything(world.see(2)).len(), 1);
 }
 
 #[test]
@@ -1909,6 +2039,9 @@ fn the_rules_hold_whatever_happens() {
     );
     // Otherwise a pass would say very little.
     assert!(keys > 0 && checked > 0, "too little was checked");
+    let waited = WAITED.load(Relaxed);
+    println!("{waited} messages delivered that nobody had carried any more");
+    assert!(waited > 0, "no message ever waited for long");
     let new = NEW_COMPARED.load(Relaxed);
     let [below, older] = [&SOME_BELOW, &READ_OLDER].map(|n| n.load(Relaxed));
     println!("{new} times something was new, {below} partly below, {older} older ones read");
