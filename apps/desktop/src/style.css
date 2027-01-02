@@ -252,6 +252,22 @@ main.away {
   list-style: disc;
 }
 
+/* Before changing the group, if others may not hear of it. */
+.heard {
+  padding-left: 12px;
+  border-left: 3px solid var(--danger);
+}
+
+/* Groups of five, four in a row, to read out. */
+.digits {
+  display: grid;
+  grid-template-columns: repeat(4, auto);
+  justify-content: center;
+  gap: 8px 20px;
+  font: 600 18px/1.4 Consolas, monospace;
+  user-select: text;
+}
+
 label.field {
   display: block;
   padding: 0;
@@ -649,6 +665,7 @@ fieldset input {
 }
 
 .chat header h2 {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -657,6 +674,7 @@ fieldset input {
 
 .chat header {
   display: flex;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
   padding: 10px 16px;

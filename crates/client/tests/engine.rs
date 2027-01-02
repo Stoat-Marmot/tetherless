@@ -843,6 +843,47 @@ fn a_disk_that_keeps_failing_does_no_lasting_harm() {
     assert_together(&[&a, &b]);
 }
 
+/// Otherwise messages just seem to stop coming.
+#[test]
+fn a_full_disk_while_receiving_is_told_until_something_fits() {
+    let [mut a, mut b, ..] = with_one_admin();
+    b.say("before");
+    give(&b, &mut a);
+    assert!(!a.engine.cannot_keep());
+    b.say("too much");
+    let have = a.engine.post_ids().unwrap();
+    let post = b.engine.posts_missing_from(&have).unwrap().remove(0);
+    a.engine.limit_space(Some(0)).unwrap();
+    // A full page or two may be left.
+    while a.engine.receive(post.clone()).is_ok() {
+        b.say(&"x".repeat(4000));
+        give(&b, &mut a);
+    }
+    assert!(a.engine.cannot_keep());
+    assert!(a.engine.try_to_keep().is_err());
+    assert!(a.engine.cannot_keep());
+    a.engine.limit_space(None).unwrap();
+    // Even if nobody sends anything.
+    a.engine.try_to_keep().unwrap();
+    assert!(!a.engine.cannot_keep(), "the warning goes away");
+    a.engine.limit_space(Some(0)).unwrap();
+    while a.engine.receive(post.clone()).is_ok() {
+        b.say(&"x".repeat(4000));
+        let have = a.engine.post_ids().unwrap();
+        for post in b.engine.posts_missing_from(&have).unwrap() {
+            let _ = a.engine.receive(post);
+        }
+        if a.engine.cannot_keep() {
+            break;
+        }
+    }
+    assert!(a.engine.cannot_keep());
+    a.engine.limit_space(None).unwrap();
+    give(&b, &mut a);
+    assert!(!a.engine.cannot_keep(), "or once something comes");
+    assert_eq!(a.texts(), b.texts());
+}
+
 /// A request for a missed message must not be marked as made if the disk was too full to make it.
 #[test]
 fn requests_are_made_again_after_a_full_disk() {
@@ -1929,6 +1970,9 @@ fn asking_to_be_added_back_repeatedly_does_not_fill_the_log() {
     assert!(a.engine.needs_repair().unwrap());
 }
 
+/// A clock that jumps by more than a day is not believed at once, and real time passes as well.
+const ALMOST_A_DAY: u64 = DAY - 10 * 60;
+
 /// Windows often corrects the clock a little. An invite made just before must still work, but one
 /// made while the clock was far ahead must not last for longer than two days.
 #[test]
@@ -1938,8 +1982,8 @@ fn invites_survive_a_clock_that_is_put_back() {
         a.engine.clock_offset = ahead;
         let invite = a.engine.create_invite().unwrap();
         let mark = invite.secret.fingerprint();
-        for days in [0, 1] {
-            a.engine.clock_offset = days * DAY;
+        for offset in [0, ALMOST_A_DAY] {
+            a.engine.clock_offset = offset;
             assert!(a.engine.invite_is_valid(&mark).unwrap());
             a.engine.expire().unwrap();
         }
@@ -1956,8 +2000,8 @@ fn a_clock_that_was_ahead_does_not_keep_a_full_share() {
     let [_a, _b, mut c, mut d] = four();
     d.engine.clock_offset = 365 * DAY;
     let mut d = d.restart_with_posts(SHARE, Some(c.id()));
-    for days in [0, 1, 9] {
-        d.engine.clock_offset = days * DAY;
+    for offset in [0, ALMOST_A_DAY, 9 * DAY] {
+        d.engine.clock_offset = offset;
         d.engine.expire().unwrap();
     }
     d.engine.receive(c.write("hello")).unwrap();
@@ -2784,10 +2828,10 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
     a.engine.expire().unwrap();
     assert_eq!(count("SELECT count(*) FROM answered"), 1500);
     // Each is asked for once more before it is forgotten, which again takes several requests.
-    a.engine.clock_offset = 49 * DAY;
-    a.engine.expire().unwrap();
-    a.engine.clock_offset = 50 * DAY;
-    a.engine.expire().unwrap();
+    for _ in 0..2 {
+        a.engine.clock_offset += ALMOST_A_DAY;
+        a.engine.expire().unwrap();
+    }
     let kept =
         "SELECT count(*) FROM answered WHERE post NOT IN (SELECT id FROM posts WHERE state = 6)";
     assert_eq!(count(kept), 0);
@@ -4873,6 +4917,10 @@ fn everyone_can_see_who_invited_someone() {
     sync(&mut [&mut a, &mut b, &mut f]);
     assert!(a.engine.is_member(f.id()));
     assert_eq!(a.engine.inviters().get(&f.id()), None);
+    // That could also be on purpose, so it has to show.
+    let maybe = a.engine.maybe_invited();
+    assert_eq!(maybe.get(&b.id()), Some(&BTreeSet::from([f.id()])));
+    assert!(maybe.values().flatten().all(|id| *id == f.id()));
 }
 
 #[test]
@@ -7350,10 +7398,10 @@ fn what_is_left(a: &mut Peer, d: &mut Peer, plans: ChannelId, late: Item) -> [bo
     ]
 }
 
-/// The app runs for that long.
+/// The app runs for that long. In steps of half a day, for the same reason as `ALMOST_A_DAY`.
 fn days_pass(p: &mut Peer, days: u64) {
-    for _ in 0..days {
-        p.engine.clock_offset += DAY;
+    for _ in 0..2 * days {
+        p.engine.clock_offset += DAY / 2;
         tidy(p);
     }
 }
