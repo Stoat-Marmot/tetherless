@@ -811,6 +811,17 @@ impl Log {
         &self.outcome().real_channels
     }
 
+    /// What a channel was called when someone deleted it, also if that was on a losing version.
+    pub fn name_when_deleted(&self, id: ChannelId) -> Option<&str> {
+        let deletes = |node: &&Node| {
+            let changes = &node.signed.header.changes;
+            changes.contains(&Change::DeleteChannel(id))
+        };
+        let before = |node: &Node| node.signed.header.parent.and_then(|p| self.nodes.get(&p));
+        let mut names = self.nodes.values().filter(deletes).filter_map(before);
+        names.find_map(|node| Some(node.roster.channel(id)?.name.as_str()))
+    }
+
     fn find_real_channels(&self, path: &[HeaderId], again: &CarryOver) -> BTreeSet<ChannelId> {
         let winning: BTreeSet<_> = path.iter().copied().collect();
         let mut real = BTreeSet::from([ChannelId::GENERAL]);

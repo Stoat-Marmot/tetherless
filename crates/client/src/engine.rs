@@ -2914,11 +2914,10 @@ impl Engine {
 
     /// Deleted channels whose messages we still have, the latest first.
     pub fn deleted_channels(&self) -> Result<Vec<Deleted>, Error> {
-        // Without a name, we never knew more than that someone wrote in it.
         let mut deleted: Vec<Deleted> = self
             .db
             .prepare_cached(
-                "SELECT id, name, deleted FROM channels WHERE deleted IS NOT NULL AND name != ''
+                "SELECT id, name, deleted FROM channels WHERE deleted IS NOT NULL
                  ORDER BY deleted DESC, name",
             )?
             .query_map([], |r| {
@@ -2929,7 +2928,15 @@ impl Engine {
                 })
             })?
             .collect::<Result<_, _>>()?;
-        deleted.retain(|c| !self.has_channel(c.id));
+        // It may have been deleted on a version that lost, which we never followed.
+        for channel in deleted.iter_mut().filter(|c| c.name.is_empty()) {
+            let log = self.log.as_ref();
+            let log = log.filter(|log| log.real_channels().contains(&channel.id));
+            let name = log.and_then(|log| log.name_when_deleted(channel.id));
+            channel.name = name.unwrap_or_default().into();
+        }
+        // Without a name, we do not know more than that someone wrote in it.
+        deleted.retain(|c| !c.name.is_empty() && !self.has_channel(c.id));
         Ok(deleted)
     }
 

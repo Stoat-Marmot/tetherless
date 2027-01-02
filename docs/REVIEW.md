@@ -412,3 +412,4 @@ Fix it, add a test, and add a line here.
 | The whole app waited while a backup was written to a slow USB stick | Is huge |
 | Junk behind a backup file was copied until the disk was full, and only then refused | Is hostile |
 | A message that could not be sent was lost without a question if the app closed after this PC had stopped | Fails quietly |
+| A channel that was made and deleted while the group was split could not be brought back by whoever had not followed that version. What was written in it was hidden, and they never knew | Two things at once |

@@ -7746,6 +7746,20 @@ fn a_channel_deleted_by_someone_demoted_then_is_the_same_for_everyone() {
             for p in [&a, &b, &c, &d] {
                 assert_eq!(p.texts(), shown, "{returns} {late}");
             }
+            if returns {
+                continue;
+            }
+            // The owner never followed the version on which it was made and deleted. They can bring it
+            // back all the same, by its name.
+            assert_eq!(words_in(&a, plans), ["secret"]);
+            let deleted = a.engine.deleted_channels().unwrap();
+            let names: Vec<_> = deleted.iter().map(|c| (c.id, &*c.name)).collect();
+            assert_eq!(names, [(plans, "plans")], "{late}");
+            a.engine.restore_channel(plans).unwrap();
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            for p in [&a, &b, &c, &d] {
+                assert_eq!(words_in(p, plans), ["secret"], "{late}");
+            }
         }
     }
 }
