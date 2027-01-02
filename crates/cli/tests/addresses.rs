@@ -2,16 +2,23 @@
 
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
-use iroh::{RelayMap, test_utils::run_relay_server};
+use iroh::{RelayMap, RelayUrl, test_utils::run_relay_server};
 use tempfile::TempDir;
 use tetherless_client::{Contact, Engine, Event, Marks, Node};
 use tetherless_core::MemberId;
 use tetherless_net::{Net, Relays, endpoint_id};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
 
 const HOUR: u64 = 60 * 60;
 /// An old address answers for five seconds after it is not needed.
@@ -336,4 +343,95 @@ async fn two_halves_that_both_moved_find_each_other() {
     .await;
     let secret = alice.with(|e| e.endpoint_secret()).unwrap();
     assert_eq!(endpoint_id(&secret), alice.address());
+}
+
+/// Carol is away and has not heard of Bob's new address, so his app goes back to the old one now and then.
+/// The PC that he moves to does that too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_was_moved_does_not_stay_at_an_address_from_before() {
+    let (relays, _url, _server) = run_relay_server().await.unwrap();
+    let [alice, bob, mut carol, dave] = group(&relays).await;
+    let old = dave.knows(&bob)[0].clone();
+    carol.close().await;
+    alice.with(|e| e.remove(dave.me)).unwrap();
+    until("he moved", || bob.address() != old.endpoint).await;
+    let net = Net::start([77; 32], Relays::Test(relays.clone()))
+        .await
+        .unwrap();
+    net.address(None).await;
+    until_silent(&net, &old).await;
+    // Later than any time at which it can be due, also if it went back once before he moved.
+    bob.with(|e| e.clock_offset = 3 * HOUR);
+    let started = Instant::now();
+    while !answers(&net, &old).await {
+        assert!(started.elapsed() < Duration::from_secs(40), "never back");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bob.backup");
+    bob.with(|e| e.move_away(&file, "a long passphrase for this test"))
+        .unwrap();
+    until_silent(&net, &old).await;
+}
+
+/// A way to the relay on this port, where each new connection first waits for `slow` seconds.
+async fn slow_relay(port: u16, slow: Arc<AtomicU64>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let wait = Duration::from_secs(slow.load(Relaxed));
+            tokio::spawn(async move {
+                sleep(wait).await;
+                if let Ok(mut to) = TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    here
+}
+
+/// Otherwise nobody could reach them meanwhile, and the window says that they are not connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_address_answers_until_the_new_one_has_a_relay() {
+    let (_relays, url, _server) = run_relay_server().await.unwrap();
+    let slow = Arc::new(AtomicU64::new(0));
+    let mut at = (*url).clone();
+    let port = slow_relay(url.port().unwrap(), slow.clone()).await;
+    at.set_port(Some(port)).unwrap();
+    let [alice, bob, dave] = group(&RelayMap::from(RelayUrl::from(at))).await;
+    let had = [&alice, &bob].map(App::address);
+    // Longer than an old address waits for anything else.
+    slow.store(9, Relaxed);
+    alice.with(|e| e.remove(dave.me)).unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(16) {
+        for app in [&alice, &bob] {
+            let on = app.node.as_ref().unwrap().on_relay();
+            assert!(on, "no relay after {:?}", started.elapsed());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(had[0] != alice.address() && had[1] != bob.address());
+}
+
+/// The other PC answers at that address, and a relay can only send people to one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_was_moved_gives_up_its_address_without_waiting_for_a_relay() {
+    let (_relays, url, _server) = run_relay_server().await.unwrap();
+    let slow = Arc::new(AtomicU64::new(0));
+    let mut at = (*url).clone();
+    let port = slow_relay(url.port().unwrap(), slow.clone()).await;
+    at.set_port(Some(port)).unwrap();
+    let [_alice, bob, _dave] = group(&RelayMap::from(RelayUrl::from(at))).await;
+    slow.store(60, Relaxed);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bob.backup");
+    bob.with(|e| e.move_away(&file, "a long passphrase for this test"))
+        .unwrap();
+    let started = Instant::now();
+    while bob.node.as_ref().unwrap().on_relay() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        sleep(Duration::from_millis(50)).await;
+    }
 }

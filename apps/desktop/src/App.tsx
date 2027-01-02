@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type Chat,
   close,
@@ -17,6 +17,7 @@ import {
   onShown,
   onUnswitched,
   readUpTo,
+  ready,
   sawCancelled,
   sawMissed,
   sawMove,
@@ -25,7 +26,7 @@ import {
   setUsing,
   stillHere,
 } from "./api";
-import { ALREADY_IN, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
+import { alreadyIn, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
 import { CheckButton, CheckPopup, CodesPopup, others } from "./Check";
 import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
 import { Backdrop } from "./Dunes";
@@ -35,6 +36,7 @@ import { canLeave, DeleteKept, LeavePopup } from "./Leave";
 import { type Asked, Former, Member, MemberPopup, openMenu } from "./Members";
 import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
+import { onPainted } from "./painted";
 import { forgetPictures, Picture, Pictured, pictured } from "./Picture";
 import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
@@ -101,6 +103,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [asked] = useState(() => new WeakMap<Chat, View>());
   const [failed, setFailed] = useState("");
   const [deaf, setDeaf] = useState(false);
+  /** The first messages are there. */
+  const [read, setRead] = useState(false);
+  const grouped = useRef(false);
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
   /** What they just changed about how the window looks, until the app has saved it. */
@@ -224,8 +229,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       showChat(chat) {
         const from = asked.get(chat);
         // They have gone to another channel since, and these messages must not show up there.
-        if (from && from === view.current) from.show(chat);
-        else void load(true);
+        if (from && from === view.current) {
+          from.show(chat);
+          // While the profile is being opened, there is nothing yet.
+          if (grouped.current) setRead(true);
+        } else void load(true);
       },
       showHome: (home) => {
         // The chat does not fit in the small window. `done` reads this again.
@@ -241,6 +249,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           const same = left.length === notes.length && left.every((note, i) => note === notes[i]);
           return more.length || !same ? [...left, ...more].slice(-3) : notes;
         });
+        grouped.current = home.group === "in" || home.group === "left";
         setHome(home);
         const { from } = styling.current;
         if (from !== undefined && turns.of.get(home)! >= from) {
@@ -266,6 +275,23 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       changes.stop();
     };
   }, [load]);
+
+  /** There is more to see than an empty window or group, or it takes too long. */
+  const [late, setLate] = useState(false);
+  const drawn = late || failed !== "" || !!home?.asks || stopped || (home?.group === "in" || reads ? read : !!home && !home.opening);
+  useEffect(() => {
+    const timer = setTimeout(() => setLate(true), 800);
+    return () => clearTimeout(timer);
+  }, []);
+  // Before anything in it gets the keyboard, which nothing that is invisible can have.
+  useInsertionEffect(() => {
+    if (drawn) document.documentElement.classList.add("drawn");
+  }, [drawn]);
+  useLayoutEffect(() => {
+    // The box was there before the messages, and could not have it yet.
+    if (drawn && document.activeElement === document.body) document.querySelector("textarea")?.focus();
+  }, [drawn]);
+  useEffect(() => (drawn ? onPainted(() => void ready().catch(() => undefined)) : undefined), [drawn]);
 
   /** What they may be looking at, and whether they are using the window. */
   const showing = useRef<string | null>(null);
@@ -492,7 +518,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     const next = document.querySelector<HTMLElement>(".notice.problem button");
     if (next) next.focus({ preventScroll: true });
     else view.current?.focus();
-  }, [elsewhere]);
+  }, [elsewhere, drawn]);
 
   // The browser's own menu can reload the page, which would lose the draft. Copy and paste stay.
   useEffect(() => {
@@ -542,7 +568,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           backup={() => setRestoring(true)}
           enters={setEntering}
           done={(joined) => {
-            if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
+            if (again && joined && !heard.current) setNotes(alreadyIn);
             setAgain(false);
             setMoving(false);
             void load(true);

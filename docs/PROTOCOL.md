@@ -165,7 +165,7 @@ Everyone in the group can read and write in every text channel. All of them use 
 - If an admin is demoted just as they make a channel, nobody keeps that channel. What was written in it is shown in the first channel instead, for everyone. If the channel is made after all, its messages go back to it. A channel that an altered app made up is treated the same. But if the last thing anyone did with the channel was to delete it, its messages stay hidden, even if that person was demoted too. Everyone keeps the last steps of a demoted admin for this, [up to 32](decisions/0004-community-log.md#which-headers-are-kept), so they all come to the same answer. Someone who made 32 or more does not count for this.
 - A message in a channel that was deleted, and whose messages are gone, is kept hidden in case the channel comes back, and deleted after the same time. An app keeps up to 50 such channels from each person and ignores more.
 - Every change to a channel sends each member about 17 KB in a group of four, and more in a larger one. Making many in a row can slow the connection down for a minute or two.
-- Every change to a channel changes the group's keys, and apps keep the last 30 old ones. So if more than 30 channels are made in a row, a message that was still on its way comes only once its author's app is online and sends it again.
+- Every change to a channel changes the group's keys, and apps keep the last 30 old ones. Known limit: if more than 30 channels are made or renamed in a row, a message that was still on its way comes only once its author's app is online and sends it again. Keeping more keys would fix that, but whoever opens a stolen profile would find them too.
 - Someone who joins sees every channel, but only messages from then on.
 
 ### Messages from a newer version
@@ -237,8 +237,8 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - The old address answers until another member has the new one, and 5 seconds longer. That member can then tell the rest.
 - Two members can both have moved while they were apart, and then neither knows where the other is. So for 30 days, or until every member has shown that they have the new address, the app goes back to an old one for 2 minutes, at random times every 1 to 2 hours.
 - Apps keep a few earlier addresses of each member and try those too, up to four at a time, since someone who put back an old copy of their profile answers there.
-- The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then every 4 to 8 minutes, until they know, for at most 14 days. Someone who is not there sees nothing of that. Once a call is answered, the next is about an hour later, and there are at most 20 of those. Each tries their latest address and an earlier one.
-- Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way.
+- The app that removed someone tells them. If they are not connected, it calls them from an address that is made for this one call: first after a minute, then every 4 to 8 minutes, until they know, for at most 14 days. Someone who is not there sees nothing of that. Once a call is answered, the next is about an hour later, and there are at most 20 of those. After either, it has given up for good, also if others are removed later. Each tries their latest address and an earlier one.
+- Someone who was let in just as that admin's change lost to another is out too, though nobody removed them. The app that let them in tells them in the same way, once. Nobody else does, [even if that admin was removed](THREAT_MODEL.md#known-weaknesses).
 - Someone who was never told still thinks that they are a member, and finds nobody. Once their app has been without anyone for a week, and was online for 10 minutes on at least three days of it, it says that the others may be offline or that they may have been removed. If the app is not opened every day, that can take a few days longer, until it [believes the clock](#clocks). A new invite to the same group works for them: their app first hears what happened, then they are let back in. If they still are a member, nothing changes.
 
 ### Leaving
@@ -342,7 +342,7 @@ A backup is one file. The app writes it where the person chooses, and never send
 - The channels are on the left, each with how many messages are unread. The owner and admins also get a button to make one, and a menu beside each to rename or delete it. Deleting asks first.
 - What someone was writing stays in its channel while they are in another. If a message could not be sent, its channel says "Not sent", and closing the window asks first and goes there.
 - If the channel on the screen is deleted, the window goes to the first one and says so.
-- Channels are in the order they were made. They cannot be moved yet.
+- Channels are in the order they were first made, also if one was deleted and brought back. They cannot be moved yet.
 
 ### Names
 There are no accounts: a person is their identity key. Each person chooses what they want to be called.
@@ -394,6 +394,7 @@ If two people change the group without knowing of each other, it splits and has 
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
 - If that monitor is gone, the window opens fully in sight on another one, at the size it seemed to have. What was saved stays until the person moves the window, so it goes back once the monitor does. A move that Windows makes because a monitor was turned off is not saved.
 - A minimised window counts as being where it was last seen.
+- The window is hidden until the chat, or the question about a passphrase, has been drawn. Nothing tells the app when that picture is really on the screen, so it waits a third of a second longer, and shows the window after 1.5 seconds whatever happens. Known limit: if the picture takes longer than that, a plain colour still comes first for a moment.
 - Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
 
 ### How it looks
@@ -401,7 +402,7 @@ If two people change the group without knowing of each other, it splits and has 
 - These choices are saved in the encrypted profile. So the small window that asks for a passphrase always follows Windows.
 
 ### Starting with Windows
-- A setting starts the app when the person signs in to Windows. It is off at first. The app then starts by the clock, without a window. If the profile has a passphrase, the small window asks for it first. If the app cannot start, the window opens and says why. If it is already running, nothing happens, and if the folder has no profile any more, it ends at once.
+- A setting starts the app when the person signs in to Windows. It is off at first. The app then starts by the clock, without a window, and does not take the keyboard. If the profile has a passphrase, the small window asks for it first. If the app cannot start, the window opens and says why. If it is already running, nothing happens, and if the folder has no profile any more, it ends at once.
 - The window opens where it was left, going by the monitors that are there when the person opens it.
 - Windows keeps this in the registry, in its own list of programs to start (`Software\Microsoft\Windows\CurrentVersion\Run`). The entry holds where the app and the profile folder are, and each profile has its own. If the app was moved, the entry is corrected the next time the profile opens.
 - If someone turned it off in Windows' own settings, the app shows it as off and leaves it that way.
@@ -409,6 +410,7 @@ If two people change the group without knowing of each other, it splits and has 
 
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
+- Opening the app while it runs shows that window instead. The new copy lets only the running one come to the front. The app never presses keys for the person. If Windows keeps the window behind others, its button on the taskbar flashes.
 - A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, or takes longer than 5 seconds, the window opens and says so.
 - A notification names the channel, and clicking it opens that one. What comes in another channel than the one on the screen also counts as unseen.
 - If a message mentions or answers the person, the notification says so, and keeps saying it while more messages come. In a muted channel, only those messages have a notification and count on the taskbar.

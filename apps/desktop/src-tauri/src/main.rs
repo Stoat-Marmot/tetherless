@@ -21,7 +21,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool,
+            Ordering::{Relaxed, SeqCst},
+        },
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -100,6 +103,8 @@ struct App {
     saving: tokio::sync::Mutex<()>,
     /// The profile's folder, if it is ours.
     profile: Option<PathBuf>,
+    /// The page is there, or took too long.
+    drawn: AtomicBool,
 }
 
 /// How large the window is.
@@ -145,8 +150,8 @@ struct Notices {
     /// Our window's number in Windows.
     #[cfg(windows)]
     window: OnceLock<isize>,
-    /// Whether the page has the keyboard. On Windows it can be wrong about that.
-    #[cfg(not(windows))]
+    /// Whether the page has the keyboard. On Windows it can be wrong about that, so only tests use it.
+    #[cfg(any(not(windows), test))]
     focus: AtomicBool,
     settings: Mutex<Settings>,
     /// Whether the settings are what was saved.
@@ -172,7 +177,7 @@ impl Default for Notices {
             using: Mutex::default(),
             #[cfg(windows)]
             window: OnceLock::new(),
-            #[cfg(not(windows))]
+            #[cfg(any(not(windows), test))]
             focus: AtomicBool::default(),
             settings: Mutex::new(Settings::UNKNOWN),
             loaded: AtomicBool::default(),
@@ -205,12 +210,12 @@ impl Notices {
 
     /// Whether they are using our window. Always asked again, since nothing says when that ends.
     fn in_front(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         let front = self
             .window
             .get()
             .is_some_and(|window| tetherless_front::in_front(*window));
-        #[cfg(not(windows))]
+        #[cfg(any(not(windows), test))]
         let front = self.focus.load(Relaxed);
         front
     }
@@ -337,6 +342,7 @@ async fn home(app: State<'_, App>) -> Result<view::Home, String> {
     Ok(match &*app.stage.read().await {
         Stage::Starting => view::Home {
             look,
+            opening: true,
             ..problem("Opening your profile…")
         },
         Stage::Asks(asks) => view::Home {
@@ -662,15 +668,39 @@ fn show(app: &AppHandle) {
 
 /// Without a channel, it shows the one they were in.
 fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
+    // Or they would see it empty. Whoever sets this shows it then. That can happen between these two, so
+    // this looks again once it is covered.
+    let drawn = || app.state::<App>().drawn.load(SeqCst);
+    if !drawn() {
+        cover(app, true);
+    }
+    if drawn() {
+        reveal(app);
+    }
     if let Some(window) = app.get_webview_window("main") {
         appear(&window);
         let _ = window.show();
         let _ = window.unminimize();
-        let _ = window.set_focus();
+        to_front(&window);
     }
     let _ = app.emit("shown", channel.map(view::channel_id));
     // The taskbar forgot the count.
     app.state::<App>().notices.look.notify_one();
+}
+
+/// Never `set_focus` on Windows: if it is refused, it presses the Alt key for them, and another program
+/// may have the keyboard then.
+fn to_front(window: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(handle) = window.hwnd() {
+        let handle = handle.0 as isize;
+        // In turn, since showing it happens there too.
+        let _ = window.run_on_main_thread(move || {
+            tetherless_front::bring_to_front(handle);
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = window.set_focus();
 }
 
 /// Puts the window in its place, if Windows started the app and it was never shown.
@@ -698,10 +728,12 @@ fn appear(window: &WebviewWindow) {
 
 /// They opened the app again, and expect to see it.
 fn show_when_asked(app: &AppHandle, profile: &Path) {
-    // One that a crash left behind.
+    // Those that a crash left behind.
     again::asked(profile);
+    again::closing(profile, false);
     while !*lock(&app.state::<App>().notices.ended) {
-        if again::asked(profile) {
+        // Once it is gone, the app is closing. Then the new copy has to open one itself.
+        if app.get_webview_window("main").is_some() && again::asked(profile) {
             show(app);
         }
         std::thread::sleep(again::EVERY);
@@ -844,7 +876,10 @@ async fn tell(app: &App, draw: impl Fn(u64), changed: impl Fn()) {
             tokio::time::sleep(AGAIN).await;
             continue;
         };
-        let step = watch.step(&unread, notices.using(), notices.settings(), Instant::now());
+        // Noted, or `check_using` would not see that they left if it never saw them come.
+        let using = notices.using();
+        *lock(&notices.using) = using;
+        let step = watch.step(&unread, using, notices.settings(), Instant::now());
         if step.clear {
             notices.clear();
         }
@@ -1412,9 +1447,13 @@ fn monitors(app: &AppHandle) -> Vec<Monitor> {
     main.iter().chain(&all).map(monitor).collect()
 }
 
+/// How long the page may take to draw the chat before they see the window without it. It gives up waiting
+/// for the chat before this.
+const DRAWN: Duration = Duration::from_millis(1500);
+
 /// Opens the window where they left it, wherever the mouse is. If it has to ask something first, it is
-/// small and in the middle of the main monitor: only an open profile says where it was left. With
-/// `quietly`, it stays hidden.
+/// small and in the middle of the main monitor: only an open profile says where it was left. Nobody sees
+/// it until `reveal`. With `quietly`, it stays hidden.
 fn open_window(
     app: &tauri::App,
     files: PathBuf,
@@ -1430,7 +1469,12 @@ fn open_window(
     if asks.is_some() {
         *lock(&app.state::<App>().places.size) = Size::Small;
     }
-    window(app, files, &settings(to, asks.is_some()))?;
+    let settings = WindowConfig {
+        // Or what they type elsewhere would go to a chat that they cannot see. `show_channel` asks for it.
+        focus: !quietly,
+        ..settings(to, asks.is_some())
+    };
+    window(app, files, &settings)?;
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
@@ -1455,8 +1499,46 @@ fn open_window(
         }
         (None, _, _) => placed(&window, to, saved),
     }
+    cover(app.handle(), true);
     // Never `set_focus`: they may be using another window by now.
     window.show()
+}
+
+/// The page is there, or takes too long. Nothing happens if they see the window already. Gives whether
+/// it can be seen now, or is gone.
+fn reveal(app: &AppHandle) -> bool {
+    cover(app, false)
+}
+
+/// Tries again until it works. Windows should never refuse to show the window, but nobody could see it
+/// then.
+async fn insist(works: impl Fn() -> bool, every: Duration) {
+    for _ in 0..60 {
+        if works() {
+            return;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(windows)]
+fn cover(app: &AppHandle, is: bool) -> bool {
+    match app.get_webview_window("main").map(|w| w.hwnd()) {
+        Some(Ok(window)) => tetherless_front::cover(window.0 as isize, is),
+        _ => true,
+    }
+}
+
+#[cfg(not(windows))]
+fn cover(_app: &AppHandle, _is: bool) -> bool {
+    true
+}
+
+/// The page has drawn the chat, or what it has to ask. Before that, they would see an empty window.
+#[tauri::command]
+fn ready(app: AppHandle) {
+    app.state::<App>().drawn.store(true, SeqCst);
+    reveal(&app);
 }
 
 /// What the window shows until the page is there. The page starts with the same colour, see `style.css`.
@@ -1787,9 +1869,11 @@ fn main() {
         return;
     }
     let claim = |folder: &PathBuf| {
-        let patience = (!quietly).then_some(again::PATIENCE);
-        again::open(folder, patience, || {
+        let waits = (!quietly).then_some((again::PATIENCE, again::CLOSES));
+        again::open(folder, waits, || {
             let profile = Profile::claim(folder)?;
+            // Before it takes its time to open, since another copy may ask by then.
+            again::runs(folder);
             let needs = profile.needs()?;
             let access = Access::new(profile, Marks::system()?, Relays::Public);
             Ok(match needs {
@@ -1821,6 +1905,7 @@ fn main() {
     }
     let files = browser_files(ours.as_deref());
     let window_files = files.clone();
+    let closes = ours.clone();
     tauri::Builder::default()
         .manage(App {
             access,
@@ -1833,6 +1918,7 @@ fn main() {
             picked: Mutex::default(),
             saving: tokio::sync::Mutex::default(),
             profile: ours.clone(),
+            drawn: AtomicBool::new(false),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Moved(_) | WindowEvent::Resized(_) = event {
@@ -1906,6 +1992,7 @@ fn main() {
             copy_link,
             using,
             keep_running,
+            ready,
             fit,
             blank,
             quit
@@ -1940,6 +2027,12 @@ fn main() {
                 std::thread::spawn(move || show_when_asked(&handle, &folder));
                 std::thread::spawn(move || clear(&profile, &window_files));
             }
+            let handle = app.handle().clone();
+            async_runtime::spawn(async move {
+                tokio::time::sleep(DRAWN).await;
+                handle.state::<App>().drawn.store(true, SeqCst);
+                insist(|| reveal(&handle), Duration::from_secs(1)).await;
+            });
             if let Some(engine) = engine {
                 async_runtime::spawn(start(app.handle().clone(), engine));
             }
@@ -1949,7 +2042,13 @@ fn main() {
         .expect("the window can be made")
         .run(move |app, event| {
             if let RunEvent::Exit = event {
+                if let Some(profile) = &closes {
+                    again::closing(profile, true);
+                }
                 stop(app, &files);
+                if let Some(profile) = &closes {
+                    again::closing(profile, false);
+                }
             }
         });
 }

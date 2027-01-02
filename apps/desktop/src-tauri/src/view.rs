@@ -52,6 +52,8 @@ pub struct Home {
     /// The profile is not open yet, and they have to say how. Nothing else is known then.
     pub asks: Option<Asks>,
     pub passphrase: Passphrase,
+    /// The profile is still opening, so there will be more to see in a moment.
+    pub opening: bool,
     /// This copy of the profile is not used any more. The page then shows nothing else.
     pub stopped: Option<Stopped>,
     /// They have a profile that was never in a group, so a backup can take its place.
@@ -774,6 +776,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         Ok(Home {
             asks: None,
             passphrase: Passphrase::default(),
+            opening: false,
             stopped: stopped.filter(|_| group == Group::In),
             unused: group == Group::None && e.is_unused(),
             can_back_up: problem.is_none() && group == Group::In,

@@ -14,7 +14,7 @@ use std::{
 };
 
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 pub use backup::{Copied, copy_for_backup};
 use key::DatabaseKey;
@@ -42,8 +42,12 @@ pub enum Error {
     Upgrade,
     #[error("the database could not be prepared")]
     Migration,
-    #[error("the passphrase is wrong, or this profile belongs to another Windows account")]
+    #[error(
+        "the passphrase is wrong, or this profile is damaged or belongs to another Windows account"
+    )]
     Locked,
+    #[error("this profile is damaged, so it cannot be read")]
+    Damaged,
     #[error("this profile needs a passphrase")]
     PassphraseNeeded,
     #[error("this profile has no passphrase, so it cannot be opened with one")]
@@ -196,7 +200,11 @@ fn open_with(folder: &Path, key: &DatabaseKey, waits: bool) -> Result<Connection
     let mut db = connect(folder, DATABASE, key, true)?;
     let tables: i64 = db
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-        .map_err(|_| Error::Locked)?;
+        .map_err(|e| match e.sqlite_error_code() {
+            // The key was right, or we would not have it.
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Error::Damaged,
+            _ => e.into(),
+        })?;
     // Before anything is changed, so the version that made it can still use it.
     let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match format {

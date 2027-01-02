@@ -438,6 +438,37 @@ Fix it, add a test, and add a line here.
 | Six tests allowed between ten seconds and a minute for what they do, which a slow disk can use up | Compared with a fixed time |
 | The nightly run that waits for the disk took longer than its time limit, so 100 of 244 tests never ran | Is huge |
 | Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
+| With a slow relay, everyone who stayed after a removal was out of reach for a few seconds, and the window said so | Arrives late |
+| A channel that was brought back went to the end of the list | Someone undoes it |
+| A message that came during a short look at the window did not count as new | Two things at once |
+| Opening the app again right after quitting it showed nothing for three seconds | Runs twice |
+| A double click on a link brought the window back in front of the browser | Runs twice |
+| After a double click on a link, the next click on it did nothing | Runs twice |
+| The menu of a link stayed where it was when a message moved the link | Two things at once |
+| Using an invite to a group they were already in said so twice | Runs twice |
+| The window showed a plain colour and then an empty group before the chat | Try the window in the real app too |
+| Someone who was let in after a split and removed much later was called by the admin who let them in, and whoever had been told was called again after every later removal | Is old |
+| A wait meant for a closing app also held up everyone whose profile something else had open | Fails quietly |
+| The window was shown before the first messages on a slower machine, because "nothing yet" from a profile that was still opening counted as read | Arrives late |
+| The page said that it was drawn before its picture was on the screen, so an older one still came first | Try the window in the real app too |
+| What was typed right after the start was lost, since the message box asked for the keyboard while the page was still invisible | Try the window in the real app too |
+| An app that started by the clock could take the keyboard, so what was typed went to a chat that nobody saw | Try the window in the real app too |
+| Tauri pressed the Alt key for people when Windows did not let the window come to the front | Try the window in the real app too |
+| A restored or moved profile forgot who had been told that they are out, and called them again after the next removal (found before it was merged) | Is old |
+| Someone who never said that they know they are out got up to 20 more calls after each later removal | Is hostile |
+| The reason why the app could not start was hidden for most of a second, behind an empty window (found before it was merged) | Fails quietly |
+| A copy of the app opened just as a slow one closed said that the profile was in use (found before it was merged) | Two things at once |
+| A PC that someone had moved away from could go on answering at the address of the new one while the relay was slow (found before it was merged) | Arrives late |
+| Which copy of the app runs was taken from the time in a folder's name, so one from when the clock was ahead counted as the latest (found before it was merged) | Has the wrong time |
+| If Windows refused to uncover the window, nothing noticed (found before it was merged) | Fails quietly |
+| A copy of the app that was still opening had not noted yet that it runs, so a second one let an older program come to the front (found before it was merged) | Two things at once |
+| A PC that someone had moved away from could stay at an address from before a removal for 2 minutes | Arrives late |
+| A test for how soon a message shows compared it with a fixed time, and failed on a busy machine (found before it was merged) | Compared with a fixed time |
+| A damaged profile was said to have a wrong passphrase, or to belong to another Windows account | Try the window in the real app too |
+| Opening the app twice within half a second, or just after Windows started it, showed an empty window first | Try the window in the real app too |
+| A PC that someone had moved away from kept its old address if it could not start another one | Fails quietly |
+| A test moved a clock by less than the longest time that it waits for, so it could fail on a very slow machine (found before it was merged) | Run it many times |
+| The small window for a new profile had two scrollbars at a scaling of 125%, because the page rounded its height down | Try the window in the real app too |
 | Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
 | Someone whose group had been deleted by its owner could not make or join another | Arrives late |
 | Someone who left and came straight back could be taken out by an admin's app that had only heard of the leaving | Arrives late |

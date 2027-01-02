@@ -11,7 +11,14 @@
 //!   trembles.
 //! - It becomes maximised, and learns what to go back to, in one go. Otherwise it has to stop there first.
 //! - Windows does not play its own animation for it meanwhile. That would start again from the small one.
+//!
+//! As the app starts, the page is drawn before anyone sees the window.
+//!
+//! Bringing the window to the front: Tauri presses the Alt key for them if Windows refuses. Nothing of ours
+//! may press keys on someone's PC.
 #![cfg(windows)]
+
+use windows::Win32::Graphics::Dwm;
 
 /// Whether this window is the one they are using.
 #[must_use]
@@ -22,6 +29,29 @@ pub fn in_front(window: isize) -> bool {
     let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     // There is none while they change windows, or while the PC is locked.
     !front.is_invalid() && front.0 as isize == window
+}
+
+/// Brings a window that is shown to the front, with the keyboard. Windows refuses if they did not just do
+/// something in this app, unless whoever they did it in allowed it. Then the button in the taskbar flashes.
+#[allow(unsafe_code)]
+pub fn bring_to_front(window: isize) -> bool {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
+    // SAFETY: it only takes a number. If that names no window, it fails.
+    unsafe { SetForegroundWindow(HWND(window as *mut _)) }.as_bool()
+}
+
+/// Lets this program come to the front, until they press or click something. They just opened this copy of
+/// the app, and the one that already runs should show its window instead.
+#[allow(unsafe_code)]
+pub fn let_in_front(program: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // That would be every program.
+    if program == ASFW_ANY {
+        return;
+    }
+    // SAFETY: it only takes a number. If we may not allow it, or that names no program, it fails, and the
+    // window only flashes.
+    let _ = unsafe { AllowSetForegroundWindow(program) };
 }
 
 /// What a window goes back to when it is no longer maximised.
@@ -127,23 +157,31 @@ impl Drop for Still {
 }
 
 /// If it fails, the window only looks less smooth.
-#[allow(unsafe_code)]
 fn no_animation(window: isize, off: bool) {
-    use windows::Win32::{
-        Foundation::HWND,
-        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
-    };
-    let off = i32::from(off);
-    // SAFETY: Windows only reads `off`, which has the size that we say and outlives the call. If the
+    let _ = set(window, Dwm::DWMWA_TRANSITIONS_FORCEDISABLED, off);
+}
+
+/// Keeps a window that is shown from being seen, until it is uncovered. Its page is drawn meanwhile, which
+/// does not happen while it is hidden.
+///
+/// Gives whether Windows did it. If not, the window stays as it was.
+pub fn cover(window: isize, is: bool) -> bool {
+    set(window, Dwm::DWMWA_CLOAK, is).is_ok()
+}
+
+#[allow(unsafe_code)]
+fn set(window: isize, what: Dwm::DWMWINDOWATTRIBUTE, on: bool) -> windows::core::Result<()> {
+    let on = i32::from(on);
+    // SAFETY: both of these take a number of this size. Windows only reads `on`, which has the size that we say and outlives the call. If the
     // number names no window, it fails.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            HWND(window as *mut _),
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            (&raw const off).cast(),
+    unsafe {
+        Dwm::DwmSetWindowAttribute(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            what,
+            (&raw const on).cast(),
             size_of::<i32>() as u32,
         )
-    };
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +190,7 @@ mod tests {
     #[test]
     fn no_window_is_never_in_front() {
         assert!(!super::in_front(0));
+        assert!(!super::bring_to_front(0));
     }
 
     #[test]
@@ -170,5 +209,6 @@ mod tests {
         assert!(!super::put(0, to));
         assert!(!super::maximise(0, to));
         drop(super::Still::new(0));
+        assert!(!super::cover(0, true));
     }
 }

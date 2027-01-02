@@ -6303,6 +6303,30 @@ fn a_deleted_channel_can_come_back_for_a_week() {
     assert!(matches!(again, Err(Error::NoChannel)));
 }
 
+/// It would otherwise go to the end, where nobody looks for it.
+#[test]
+fn a_channel_that_is_brought_back_is_where_it_was() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let one = a.engine.make_channel("one").unwrap();
+    let two = a.engine.make_channel("two").unwrap();
+    a.engine.delete_channel(one).unwrap();
+    a.engine.make_channel("three").unwrap();
+    a.engine.delete_channel(two).unwrap();
+    assert_eq!(names(&a), ["general", "three"]);
+    a.engine.restore_channel(two).unwrap();
+    a.engine.restore_channel(one).unwrap();
+    a.engine.rename_channel(two, "zwei").unwrap();
+    a.engine.rename_channel(GENERAL, "lobby").unwrap();
+    let mut e = Peer::new(5);
+    admit(&mut a, &mut [&mut e]);
+    sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut e]);
+    // Also for someone who was not there when it was deleted.
+    for p in [&a, &b, &c, &d, &e] {
+        assert_eq!(names(p), ["lobby", "one", "zwei", "three"]);
+    }
+    assert_eq!(names(&b.restart()), ["lobby", "one", "zwei", "three"]);
+}
+
 #[test]
 fn a_deleted_channels_messages_are_gone_after_a_week() {
     let [mut a, mut b, mut c, mut d] = four();
@@ -6362,7 +6386,7 @@ fn a_deleted_channels_messages_are_gone_after_a_week() {
     }
     b.engine.restore_channel(plans).unwrap();
     give_steps(&b, &mut a);
-    assert_eq!(names(&a), ["general", "games", "plans"]);
+    assert_eq!(names(&a), ["general", "plans", "games"]);
     assert!(a.engine.messages_in(plans).unwrap().is_empty());
     assert_eq!(b.engine.messages_in(plans).unwrap().len(), 2);
 }
@@ -7597,17 +7621,7 @@ fn someone_who_was_never_told_can_use_a_new_invite() {
 /// nobody removed her, and she only knows where everyone was before.
 #[test]
 fn someone_let_in_by_a_demoted_admin_is_told() {
-    let [mut a, mut b, mut c, mut d] = four();
-    let mut n = Peer::new(5);
-    admit(&mut b, &mut [&mut n]);
-    give(&n, &mut b);
-    a.engine.set_admins(vec![c.id()]).unwrap();
-    for _ in 0..3 {
-        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
-        if a.engine.needs_repair().unwrap() {
-            a.engine.repair().unwrap();
-        }
-    }
+    let ([mut a, mut b, mut c, d], mut n) = nina_is_left_out();
     assert!(b.engine.is_current() && !b.engine.is_member(n.id()));
     assert_eq!(calls(&n, &b), Some([2; 32]));
     assert_ne!(endpoint(&b), [2; 32]);
@@ -7621,6 +7635,64 @@ fn someone_let_in_by_a_demoted_admin_is_told() {
     assert!(!n.engine.is_removed());
     give_steps(&b, &mut n);
     assert!(n.engine.is_removed());
+    b.engine.was_told(n.id()).unwrap();
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap(), "only once");
+}
+
+/// An altered app can answer each call and never say that it knows.
+#[test]
+fn someone_who_was_called_often_enough_is_not_called_after_a_later_removal() {
+    let ([mut a, mut b, mut c, d], n) = nina_is_left_out();
+    for _ in 0..20 {
+        assert!(b.engine.is_to_be_told(n.id()).unwrap());
+        b.engine.reached(n.id()).unwrap();
+    }
+    assert_eq!(b.engine.next_to_tell().unwrap(), None);
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
+}
+
+fn nina_is_left_out() -> ([Peer; 4], Peer) {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut n = Peer::new(5);
+    admit(&mut b, &mut [&mut n]);
+    give(&n, &mut b);
+    a.engine.set_admins(vec![c.id()]).unwrap();
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    ([a, b, c, d], n)
+}
+
+/// Bob lets Nina in just as Alice changes something, so she is added once more. Much later, she is removed
+/// like anyone else.
+#[test]
+fn someone_who_was_let_in_after_all_is_told_only_by_whoever_removes_them() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let mut n = Peer::new(5);
+    admit(&mut b, &mut [&mut n]);
+    give_addresses(&mut n, &mut b);
+    a.engine.make_channel("plans").unwrap();
+    for _ in 0..4 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d, &mut n]);
+        for p in [&mut a, &mut b] {
+            if p.engine.needs_repair().unwrap() {
+                p.engine.repair().unwrap();
+            }
+        }
+    }
+    assert!(a.engine.is_member(n.id()));
+    a.engine.remove(n.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(a.engine.is_to_be_told(n.id()).unwrap());
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap());
 }
 
 /// A copy of Bob's profile runs on a second PC. Each picks its own new address after a removal, and

@@ -505,6 +505,22 @@ describe("the window", { concurrency: 4 }, () => {
     assert.equal(await p.get(notice("says that you are in the group.")), false);
   });
 
+  page("someone who uses an invite again sees one note that they are in", { group: "none", height: 900 }, async (p) => {
+    await p.press("Join a group");
+    await p.type("tetherless0:x");
+    await p.key("Enter", 13);
+    await p.until(notice("You are in the group."));
+    for (let time = 0; time < 2; time++) {
+      await p.press("Settings");
+      await p.press("Use a new invite");
+      await p.until(shows("If you were removed, this lets you back in."));
+      await p.type("tetherless0:x");
+      await p.key("Enter", 13);
+      await p.until(notice("says that you are in the group."));
+      assert.equal((await p.get(`document.querySelector(".chat").innerText.match(/you are in the group/gi)`)).length, 1);
+    }
+  });
+
   page("someone who was removed sees no chat, and gets it back if they are let in", { read: 299 }, async (p) => {
     await p.until(on(300));
     await p.get(`document.querySelector("main textarea").focus()`);
@@ -1347,6 +1363,16 @@ describe("the window", { concurrency: 4 }, () => {
       return height;
     }
     const open = await fits();
+    // With another scale or font, its height is not a whole number.
+    for (const more of [0.2, 0.4, 0.6]) {
+      const before = await p.get("app.fits.length");
+      await p.get(`(document.querySelector(".card form").lastElementChild.style.marginBottom = "${more}px", 0)`);
+      await p.until(`app.fits.length > ${before}`);
+      const needs = `48 + document.querySelector(".card form").getBoundingClientRect().height`;
+      assert.ok(await p.get(`app.fits.at(-1).height >= ${needs}`), `${more} more`);
+    }
+    await p.get(`(document.querySelector(".card form").lastElementChild.style.marginBottom = "", 0)`);
+    await sleep(100);
     const asked = await p.get("app.fits.length");
     await p.size(120, 480);
     await sleep(150);
@@ -2322,6 +2348,66 @@ describe("the window", { concurrency: 4 }, () => {
     assert.ok(await p.get(AT_END));
   });
 
+  page("a double click on a link does not hide their browser, or stop the next click", {}, async (p) => {
+    await p.get(`app.add(1, { text: "see https://a.com/b or www.b.org" })`);
+    await p.until(`${LINKS}.length === 2`);
+    const asked = `app.asked.filter((command) => command === "open_link").length`;
+    await p.get(`(app.at = [], document.body.addEventListener("click", ({ detail }) => app.at.push([detail, ${asked}])), 1)`);
+    // A browser that opens between the clicks would go behind this window again at the second one.
+    await p.click(`${LINKS}[0]`);
+    await p.click(`${LINKS}[0]`, "left", 2);
+    await p.until("app.at.length === 2 && app.opened.length === 1");
+    assert.equal(await p.get("app.at.join(' ')"), "1,0 2,1");
+    // The double click selected a part of the link.
+    await p.until("getSelection().toString().length > 0");
+    await p.click(`${LINKS}[0]`);
+    await p.until("app.opened.length === 2");
+    // Who moves the mouse away will not click again.
+    await p.click(`${LINKS}[0]`);
+    await p.click(`${LINKS}[1]`, "middle");
+    await p.until("app.opened.length === 4");
+    assert.equal(await p.get("app.opened.slice(2).join(' ')"), "https://a.com/b https://www.b.org/");
+  });
+
+  page("the window is shown once there is something to see", { group: "unknown", patient: true }, async (p) => {
+    // It drew the home page once without knowing anything yet.
+    await p.until(`app.asked.filter((command) => command === "messages").length > 1`);
+    await sleep(100);
+    assert.equal(await p.get("app.ready ?? null"), null);
+    await p.get(`(app.hold.add("messages"), app.group = "in", app.can_write = true, app.people = [app.person("Bob", {})], app.fire("changed"))`);
+    await p.until("app.held.length > 0");
+    await sleep(50);
+    assert.equal(await p.get("app.ready ?? null"), null, "a group without its messages");
+    const painted = `performance.getEntriesByName("first-contentful-paint").length`;
+    assert.equal(await p.get(painted), 0, "nothing of it can be seen");
+    await p.get("app.answer()");
+    await p.until("app.ready");
+    assert.equal(await p.get(painted), 1);
+    // What they type at once is not lost.
+    assert.equal(await p.get("document.activeElement.tagName"), "TEXTAREA");
+    assert.match(String(await p.get("app.ready")), /message \d+[^]*Members, [1-9]/);
+  });
+
+  page("a chat that was kept after leaving also comes with its messages", { group: "unknown", patient: true }, async (p) => {
+    await p.until(`app.asked.filter((command) => command === "messages").length > 1`);
+    await p.get(`(app.hold.add("messages"), app.group = "left", app.parting = { keep: true, told: true, done: true, by_owner: false }, app.fire("changed"))`);
+    await p.until("app.held.length > 0");
+    await sleep(50);
+    assert.equal(await p.get("document.documentElement.matches('.drawn')"), false);
+    await p.get("app.answer()");
+    await p.until("app.ready && document.querySelector('li[data-number]')");
+  });
+
+  page("why the app could not start is shown at once", { group: "unknown", broken: "It could not start.", patient: true }, async (p) => {
+    await p.until("app.ready !== undefined");
+    assert.match(String(await p.get("app.ready")), /It could not start/);
+    assert.ok(Number(await p.get("document.querySelector('.notice.problem').getBoundingClientRect().height")) > 0);
+  });
+
+  page("the window is not kept back for long", { group: "unknown" }, async (p) => {
+    await p.until("app.ready !== undefined && document.documentElement.matches('.drawn')");
+  });
+
   page("the arrow keys reach a link where nobody can answer", {}, async (p) => {
     await p.get(`(app.add(2, { text: "https://a.com/b" }), app.can_write = false, app.fire("changed"))`);
     await p.until(`${LINKS}.length === 1 && !document.querySelector(".reply")`);
@@ -2357,6 +2443,26 @@ describe("the window", { concurrency: 4 }, () => {
     await p.wheel(-60);
     await p.until(`!document.querySelector(".menu.at") && document.activeElement === ${LINKS}[0]`);
   });
+
+  // A short chat does not scroll when something comes.
+  for (const [what, comes] of [
+    ["a message", "app.add(1)"],
+    ["a late message above it", "app.add(1, { at: 2, late: true })"],
+  ] as const) {
+    page(`the menu of a link goes away when ${what} moves the link`, { count: 2 }, async (p) => {
+      await p.get(`app.add(1, { text: "https://a.com/b" })`);
+      const link = `document.querySelector("li[data-number] a")`;
+      await p.until(link);
+      await p.click(link, "right");
+      await p.until(LINK_MENU);
+      const top = await p.get(`${link}.getBoundingClientRect().top`);
+      await sleep(300);
+      assert.ok(await p.get(`Boolean(${LINK_MENU})`), "it stays while nothing moves");
+      await p.get(`(${comes}, 0)`);
+      await p.until(`${link}.getBoundingClientRect().top !== ${top}`);
+      await p.until(`!document.querySelector(".menu.at") && document.activeElement === ${link}`);
+    });
+  }
 
   page("they are told if a link does not open, until the next one does", {}, async (p) => {
     await p.get(`(app.fail.add("open_link"), app.add(1, { text: "https://a.com/b" }))`);

@@ -37,6 +37,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2027-01-02 | Messages wait for a friend with no time limit, someone who was away is told if messages are missing, and the owner and admins are asked about members who have not been online for 3 months ([53](https://github.com/Stoat-Marmot/tetherless/pull/53)) |
 | 2027-01-02 | People can choose a picture ([52](https://github.com/Stoat-Marmot/tetherless/pull/52)) |
 | 2027-01-02 | The app no longer thinks that its clock went back when a second begins at the wrong moment ([55](https://github.com/Stoat-Marmot/tetherless/pull/55)) |
+| 2027-01-02 | Fixes for small faults, in links, channels, opening the window and reaching friends after a removal ([54](https://github.com/Stoat-Marmot/tetherless/pull/54)) |
 | 2027-01-02 | Messages that someone deleted with a chat stay gone if they come back to the group ([56](https://github.com/Stoat-Marmot/tetherless/pull/56)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).

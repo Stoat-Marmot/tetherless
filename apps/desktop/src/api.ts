@@ -62,6 +62,8 @@ export type Home = {
   asks: "choice" | "passphrase" | null;
   /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
   passphrase: { on: boolean; always: boolean };
+  /** The profile is still opening. If it cannot be opened, `problem` says why. */
+  opening: boolean;
   /** This copy of the profile is not used any more: they moved it, or the group lets another one in now. */
   stopped: "moved" | "replaced" | null;
   /** The open profile was never in a group, so a backup can take its place. */
@@ -329,6 +331,8 @@ export const onUnswitched = (work: (why: string) => void) =>
 /** They clicked the X for the first time, and the app will keep running. */
 export const onKeeping = (work: () => void) => listen("keeping", work);
 export const keepRunning = () => invoke<void>("keep_running");
+/** The page is drawn, so they can see the window. */
+export const ready = () => invoke<void>("ready");
 /** Says how much room the page needs while the window is small, in real pixels. */
 export const fit = (width: number, height: number) => invoke<void>("fit", { width, height });
 /** The window is about to grow. Until `blank`, it waits a moment. */

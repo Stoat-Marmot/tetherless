@@ -66,6 +66,7 @@
     rolled: 0,
     asks: setup.asks ?? null,
     stopped: setup.stopped ?? null,
+    broken: setup.broken ?? null,
     unused: setup.group === "none",
     backed_up: null,
     needs_admin: setup.needs_admin ?? false,
@@ -179,7 +180,8 @@
   document.hasFocus = () => app.focus;
   // It gives up after 20 seconds, which is long for a test.
   const wait = window.setTimeout;
-  window.setTimeout = (work, time, ...rest) => wait(work, time === 20_000 ? 2000 : time, ...rest);
+  const times = { 20_000: 2000, ...(setup.patient && { 800: 60_000 }) };
+  window.setTimeout = (work, time, ...rest) => wait(work, times[time] ?? time, ...rest);
 
   function messages({ channel, around, read }) {
     const room = app.room(channel);
@@ -219,13 +221,14 @@
     home: () => ({
       asks: app.asks,
       passphrase: { on: !app.asks && app.secret !== null, always: app.always },
+      opening: !app.asks && app.group === "unknown" && !app.broken,
       stopped: app.asks ? null : app.stopped,
       unused: !app.asks && app.unused,
       can_back_up: app.can_write && !app.stopped,
       backed_up: app.backed_up,
       needs_admin: app.needs_admin,
       moves: app.moves,
-      problem: { removed: "You are no longer in this group.", left: "You left this group." }[app.group] ?? null,
+      problem: { removed: "You are no longer in this group.", left: "You left this group." }[app.group] ?? app.broken,
       notices: [],
       on_relay: true,
       group: app.asks ? "unknown" : app.group,
@@ -442,6 +445,9 @@
     },
     blank: ({ still }) => {
       app.still = still;
+    },
+    ready: () => {
+      app.ready ??= document.querySelector("#root").innerText;
     },
     fit: (size) => {
       app.fits.push(size);

@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    channel::{ChannelId, MAX_CHANNELS},
+    channel::{Channel, ChannelId, MAX_CHANNELS},
     header::{Change, Header, HeaderId, Later, Leave, MemberId, SignatureCheck, SignedHeader},
     roster::{Denied, Rank, Roster},
 };
@@ -55,6 +55,7 @@ struct Node {
 /// The answers that depend on every header, worked out once after each change.
 struct Outcome {
     path: Vec<HeaderId>,
+    channels: Vec<Channel>,
     carry_over: CarryOver,
     let_in: LetIn,
     not_made: Removals,
@@ -813,8 +814,10 @@ impl Log {
             let (carry_over, let_in, not_made) = self.find_carry_over(&path);
             let real_channels = self.find_real_channels(&path, &carry_over);
             let beyond_us = self.find_beyond(&path);
+            let channels = self.find_channels(&path);
             Outcome {
                 path,
+                channels,
                 carry_over,
                 let_in,
                 not_made,
@@ -855,6 +858,31 @@ impl Log {
     /// version to have honest admins act for them.
     pub fn carry_over(&self) -> &CarryOver {
         &self.outcome().carry_over
+    }
+
+    /// The channels there are now, in the order they were first made. One that was brought back is where
+    /// it was before.
+    pub fn channels(&self) -> &[Channel] {
+        &self.outcome().channels
+    }
+
+    fn find_channels(&self, path: &[HeaderId]) -> Vec<Channel> {
+        let mut channels = self.nodes[path.last().unwrap_or(&self.first)]
+            .roster
+            .channels()
+            .to_vec();
+        let mut first = BTreeMap::new();
+        for id in path {
+            for change in &self.nodes[id].signed.header.changes {
+                if let Change::SetChannel(made) = change {
+                    let next = first.len();
+                    first.entry(made.id).or_insert(next);
+                }
+            }
+        }
+        // Nobody makes the first one, though it can get another name.
+        channels.sort_by_key(|c| (c.id != ChannelId::GENERAL, first.get(&c.id).copied()));
+        channels
     }
 
     /// Every channel that the winning version has or had, those that are about to be made again, and

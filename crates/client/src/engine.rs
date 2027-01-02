@@ -760,6 +760,10 @@ const EARLIER_ADDRESSES: i64 = 8;
 /// reaches them that we are online, so there are only a few of those. They see nothing of the others.
 const TELL_FOR: u64 = 14 * 24 * 60 * 60;
 const MAX_KNOCKS: i64 = 20;
+/// Whom we let in on a version that lost, and who know by now that they are out or were called often
+/// enough, each with the step that let them in. Without this, they would be called again after every later
+/// removal.
+const LEFT_OUT: &str = "left_out";
 const FIRST_KNOCK: u64 = 60;
 /// The time until the next try if they are not there, in seconds. Their PC may not be on for long.
 const TRY_AGAIN: Range<u64> = 4 * 60..8 * 60;
@@ -2042,21 +2046,6 @@ impl Engine {
         }))
     }
 
-    /// Whom we let in on a version that lost, if they are not coming back. Nobody removed them, and the
-    /// others may never have heard of them.
-    fn left_out(&self, log: &Log, welcome: &BTreeSet<MemberId>) -> BTreeSet<MemberId> {
-        let path: BTreeSet<_> = log.winning_path().iter().collect();
-        let ours = log
-            .iter()
-            .filter(|(id, signed, _)| signed.header.author == self.me.id() && !path.contains(id));
-        let added = ours.flat_map(|(_, signed, _)| &signed.header.changes);
-        let added = added.filter_map(|c| match c {
-            Change::Add(id) => Some(*id),
-            _ => None,
-        });
-        added.filter(|id| !welcome.contains(id)).collect()
-    }
-
     /// Takes a new address once someone who may know ours is not a member any more. They could go on
     /// seeing when we are online. Only those who are still in the group hear of the new one.
     fn renew_address(&mut self) -> Result<(), Error> {
@@ -2108,7 +2097,11 @@ impl Engine {
                 )?;
             }
             let (now, date) = (self.now(), self.date()?);
-            for member in self.left_out(log, &welcome) {
+            let known = left_out_before(&tx)?;
+            for (at, member) in let_in_elsewhere(log, self.me.id()) {
+                if welcome.contains(&member) || known.contains(&(at, member)) {
+                    continue;
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO to_tell (member, since, next) VALUES (?1, ?2, ?3)",
                     params![member.0, date as i64, (now + FIRST_KNOCK) as i64],
@@ -2385,9 +2378,22 @@ impl Engine {
 
     /// They know now, or could.
     pub fn was_told(&mut self, member: MemberId) -> Result<(), Error> {
-        self.db
-            .execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
-        Ok(())
+        self.stop_telling(&[member])
+    }
+
+    fn stop_telling(&mut self, members: &[MemberId]) -> Result<(), Error> {
+        if members.is_empty() {
+            return Ok(());
+        }
+        let ours = self.log.as_ref().map(|l| let_in_elsewhere(l, self.me.id()));
+        let ours = ours.into_iter().flatten();
+        let ours = ours.filter(|(_, id)| members.contains(id));
+        let tx = Nested::begin(&self.db)?;
+        for member in members {
+            tx.execute("DELETE FROM to_tell WHERE member = ?1", [member.0])?;
+        }
+        note_left_out(&tx, left_out_before(&tx)?, ours)?;
+        Ok(tx.commit()?)
     }
 
     /// They answered a call, so they know that we are online.
@@ -2407,10 +2413,13 @@ impl Engine {
             return Ok(None);
         }
         let now = self.now();
-        self.db.execute(
-            "DELETE FROM to_tell WHERE since < ?1 OR knocks >= ?2",
-            params![self.trusted()?.saturating_sub(TELL_FOR) as i64, MAX_KNOCKS],
-        )?;
+        let since = self.trusted()?.saturating_sub(TELL_FOR) as i64;
+        let over: Vec<_> = self
+            .db
+            .prepare_cached("SELECT member FROM to_tell WHERE since < ?1 OR knocks >= ?2")?
+            .query_map(params![since, MAX_KNOCKS], |r| r.get(0).map(MemberId))?
+            .collect::<Result<_, _>>()?;
+        self.stop_telling(&over)?;
         // A clock that was ahead would otherwise put it off for years.
         self.db.execute(
             "UPDATE to_tell SET next = ?1 WHERE next > ?2",
@@ -3007,9 +3016,9 @@ impl Engine {
 
     // Channels
 
-    /// The channels there are now. The first one is always there.
+    /// The channels there are now, in the order to show them. The first one is always there.
     pub fn channels(&self) -> &[Channel] {
-        self.roster().map_or(&[], Roster::channels)
+        self.log.as_ref().map_or(&[], Log::channels)
     }
 
     fn has_channel(&self, id: ChannelId) -> bool {
@@ -6246,6 +6255,56 @@ fn ask_whoever_is_back(db: &Connection, now: u64) -> Result<(), Error> {
         params![ASK_ONCE_MORE, REQUESTED, oldest_to_ask_for(now)],
     )?;
     Ok(())
+}
+
+/// Everyone `by` added on a version that lost, with the step that did it. Not those who were let in
+/// after all, whatever happened to them then: whoever removes them tells them.
+fn let_in_elsewhere(log: &Log, by: MemberId) -> BTreeSet<(HeaderId, MemberId)> {
+    let path: BTreeSet<_> = log.winning_path().iter().copied().collect();
+    let adds = |signed: &SignedHeader| -> Vec<MemberId> {
+        let added = signed.header.changes.iter().filter_map(|c| match c {
+            Change::Add(id) => Some(*id),
+            _ => None,
+        });
+        added.collect()
+    };
+    let mut found = BTreeSet::new();
+    for (id, signed, _) in log.iter() {
+        if signed.header.author != by || path.contains(&id) {
+            continue;
+        }
+        let added = adds(signed);
+        if added.is_empty() {
+            continue;
+        }
+        let before: BTreeSet<_> = log.ancestors(id).collect();
+        let since = path.iter().filter(|at| !before.contains(at));
+        let later: BTreeSet<_> = since.filter_map(|at| log.get(*at)).flat_map(adds).collect();
+        let out = added.into_iter().filter(|who| !later.contains(who));
+        found.extend(out.map(|who| (id, who)));
+    }
+    found
+}
+
+fn left_out_before(db: &Connection) -> Result<BTreeSet<(HeaderId, MemberId)>, Error> {
+    let known = meta(db, LEFT_OUT)?;
+    known.map_or(Ok(BTreeSet::new()), |bytes| {
+        postcard::from_bytes(&bytes).map_err(|_| Error::Damaged)
+    })
+}
+
+fn note_left_out(
+    db: &Connection,
+    mut known: BTreeSet<(HeaderId, MemberId)>,
+    new: impl IntoIterator<Item = (HeaderId, MemberId)>,
+) -> Result<(), Error> {
+    let had = known.len();
+    known.extend(new);
+    if known.len() == had {
+        return Ok(());
+    }
+    let bytes = postcard::to_allocvec(&known).expect("steps always encode");
+    set_meta(db, LEFT_OUT, &bytes)
 }
 
 /// Notes that everyone in this version of the group may know our address.

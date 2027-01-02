@@ -39,6 +39,11 @@
   --plain: light-dark(#dcd5ec, #0c0819);
 }
 
+/* Nobody should see an empty group first. `onPainted` counts on this too. */
+:root:not(.drawn) #root {
+  visibility: hidden;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;

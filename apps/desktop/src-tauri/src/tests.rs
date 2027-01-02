@@ -14,7 +14,7 @@ use iroh::{RelayMap, test_utils::run_relay_server};
 use serde_json::Value;
 use tempfile::TempDir;
 use tetherless_client::{
-    Engine, ForMe, Item, Marks, Needs, Node, Profile, picture,
+    Engine, Event, ForMe, Item, Marks, Needs, Node, Profile, picture,
     show::{mention, short},
 };
 use tetherless_core::{ChannelId, Header};
@@ -910,6 +910,7 @@ fn the_window_may_do_very_little() {
             "allow-copy-link",
             "allow-using",
             "allow-keep-running",
+            "allow-ready",
             "allow-fit",
             "allow-blank",
             "allow-quit",
@@ -2069,6 +2070,7 @@ fn stands_for(access: Option<Access>, stage: crate::Stage) -> crate::App {
         picked: Default::default(),
         saving: Default::default(),
         profile: None,
+        drawn: Default::default(),
     }
 }
 
@@ -2309,6 +2311,49 @@ async fn a_message_pops_up_until_it_is_read() {
     assert!(include_str!("main.rs").contains("tell(&teller.state::<App>(), draw, changed).await"));
 }
 
+/// They looked at the window for less than the time between two questions of the page, and a message
+/// came meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_a_short_look_still_counts_afterwards() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (at_a, at_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (a, b) = (open(&at_a, &relays).await, open(&at_b, &relays).await);
+    a.with(|e| e.create_community()).unwrap();
+    until("on a relay", || a.on_relay() && b.on_relay()).await;
+    let invite = a.with(|e| e.create_invite()).unwrap();
+    b.join(&invite).await.unwrap();
+    let mut events = a.events();
+    let app = Arc::new(app(a));
+    let looks = Arc::new(AtomicU64::new(0));
+    let count = Arc::new(AtomicU64::new(99));
+    let telling = tokio::spawn({
+        let (app, looks, count) = (app.clone(), looks.clone(), count.clone());
+        let draw = move |now| {
+            count.store(now, Relaxed);
+            looks.fetch_add(1, Relaxed);
+        };
+        async move { crate::tell(&app, draw, || {}).await }
+    });
+    until("the first look", || count.load(Relaxed) == 0).await;
+    *crate::lock(&app.notices.chat) = Some(GENERAL);
+    app.notices.check_using();
+    assert_eq!(*crate::lock(&app.notices.using), None, "not in front yet");
+
+    // The page has not asked since.
+    app.notices.focus.store(true, Relaxed);
+    b.send("hi").unwrap();
+    while !matches!(events.recv().await.unwrap(), Event::Message(_)) {}
+    let before = looks.load(Relaxed);
+    app.notices.look.notify_one();
+    until("it looked", || looks.load(Relaxed) > before).await;
+    assert_eq!(count.load(Relaxed), 0, "they are looking at it");
+    app.notices.focus.store(false, Relaxed);
+    app.notices.check_using();
+    until("it counts", || count.load(Relaxed) == 1).await;
+    telling.abort();
+    b.stop().await;
+}
+
 /// Nothing else may happen for a long time, so it has to try again by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_look_is_tried_again() {
@@ -2349,7 +2394,7 @@ fn opening_it_again_shows_the_one_that_runs() {
             }
             started.elapsed() < Duration::from_secs(10)
         });
-        assert!(again::open(at, Some(Duration::from_secs(20)), busy).is_none());
+        assert!(again::open(at, Some((Duration::from_secs(20), SHORT)), busy).is_none());
         answers.join().unwrap()
     });
     assert!(runs, "it was asked");
@@ -2360,17 +2405,58 @@ fn opening_it_again_shows_the_one_that_runs() {
         tries.set(tries.get() + 1);
         if tries.get() == 1 { busy() } else { Ok(()) }
     };
-    assert!(matches!(again::open(at, Some(SHORT), closed), Some(Ok(()))));
-    assert!(matches!(again::open(at, Some(SHORT), busy), Some(Err(e)) if e.in_use()));
+    assert!(matches!(
+        again::open(at, Some((SHORT, SHORT)), closed),
+        Some(Ok(()))
+    ));
+    assert!(
+        matches!(again::open(at, Some((SHORT, again::CLOSES)), busy), Some(Err(e)) if e.in_use())
+    );
     assert!(!again::asked(at), "it leaves nothing behind");
     // Windows started it, and the running copy must not show up because of that.
     assert!(again::open(at, None, busy).is_none() && !again::asked(at));
+
+    // It was quit a moment ago, and takes longer to close than it may take to answer.
+    again::closing(at, true);
+    let began = Instant::now();
+    let closing = || match began.elapsed() < Duration::from_secs(5) {
+        true => busy(),
+        false => Ok(()),
+    };
+    assert!(matches!(
+        again::open(at, Some((again::PATIENCE, again::CLOSES)), closing),
+        Some(Ok(()))
+    ));
+    assert!(
+        began.elapsed() < Duration::from_secs(7),
+        "at once after that"
+    );
+    assert!(
+        !again::asked(at),
+        "or the new one would think that it was asked"
+    );
+    again::closing(at, false);
+    assert_eq!(std::fs::read_dir(at).unwrap().count(), 0);
+
+    // It says that it has closed a moment before the profile is free.
+    again::closing(at, true);
+    let began = Instant::now();
+    let nearly = || match began.elapsed().as_millis() {
+        0..900 => busy(),
+        900..1200 => {
+            again::closing(at, false);
+            busy()
+        }
+        _ => Ok(()),
+    };
+    let waits = Some((Duration::from_millis(800), again::CLOSES));
+    assert!(matches!(again::open(at, waits, nearly), Some(Ok(()))));
 
     // Other problems are not the running copy's.
     let damaged = || Err::<(), _>(Error::Damaged);
     let began = Instant::now();
     assert!(matches!(
-        again::open(at, Some(Duration::from_secs(20)), damaged),
+        again::open(at, Some((Duration::from_secs(20), SHORT)), damaged),
         Some(Err(Error::Damaged))
     ));
     assert!(began.elapsed() < Duration::from_secs(5));
@@ -2967,8 +3053,9 @@ fn the_window_uses_the_saved_place() {
          lock(&state.places.track).settle();save_place(&state.places,&node);node.stop()",
         "None=>saved.and_then(|place|place.fit(&monitors)),};\
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
-         window(app,files,&settings(to,asks.is_some()))?;",
-        "(None,_,_)=>placed(&window,to,saved),}window.show()}",
+         letsettings=WindowConfig{focus:!quietly,..settings(to,asks.is_some())};\
+         window(app,files,&settings)?;",
+        "(None,_,_)=>placed(&window,to,saved),}cover(app.handle(),true);window.show()}",
         // Windows started it, so nobody sees it until they open it.
         "(None,_,_)ifquietly=>{*lock(&app.state::<App>().places.size)=Size::Hidden(saved);returnOk(());}",
         // The monitors may be others by then.
@@ -2978,7 +3065,7 @@ fn the_window_uses_the_saved_place() {
         // Nobody would see why it did not start.
         "iffailed&&hidden{show(&app);}",
         "ifquietly&&!folder.as_deref().is_some_and(Profile::is_in){return;}",
-        "letpatience=(!quietly).then_some(again::PATIENCE);again::open(folder,patience,",
+        "letwaits=(!quietly).then_some((again::PATIENCE,again::CLOSES));again::open(folder,waits,",
         "appear(&window);let_=window.show();",
         ".opened(at.or(saved),saved.is_some(),exact);\
          ifmaximised&&!already{let_=window.maximize();}\
@@ -3067,6 +3154,79 @@ fn the_small_window_is_never_the_place_to_go_back_to() {
     for never in ["window.hide()", "window.show()", "window.set_focus()"] {
         assert!(!grow.contains(never), "{never}");
     }
+}
+
+/// Only that one may come to the front when the app is opened again.
+#[test]
+fn a_second_copy_knows_which_one_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path();
+    assert_eq!(again::runs_with(at), None);
+    // A crash left this behind.
+    std::fs::write(at.join("tetherless-runs"), "900").unwrap();
+    again::runs(at);
+    assert_eq!(again::runs_with(at), Some(std::process::id()));
+    std::fs::write(at.join("tetherless-runs"), "x").unwrap();
+    assert_eq!(again::runs_with(at), None);
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    // At once, or another copy opened meanwhile would find an older number.
+    let claims = "letprofile=Profile::claim(folder)?;";
+    let (_, then) = code.split_once(claims).unwrap();
+    let (comment, _) = then.split_once("again::runs(folder);").unwrap();
+    assert!(comment.starts_with("//") && !comment.contains(';'));
+}
+
+/// Someone who clicks twice opens a second copy, which asks the first one to show its window. That one may
+/// not have drawn anything yet.
+#[test]
+fn opening_it_twice_does_not_show_an_empty_window() {
+    let code = include_str!("main.rs").lines();
+    let code = code.filter(|line| !line.trim_start().starts_with("//"));
+    let code: String = code.flat_map(str::split_whitespace).collect();
+    let (_, shows) = code.split_once("fnshow_channel(").unwrap();
+    let (shows, _) = shows.split_once("fnto_front(").unwrap();
+    // A window that Windows started out of sight was never covered.
+    assert!(shows.contains(
+        "letdrawn=||app.state::<App>().drawn.load(SeqCst);\
+         if!drawn(){cover(app,true);}ifdrawn(){reveal(app);}ifletSome(window)"
+    ));
+    assert_eq!(shows.matches("reveal(").count(), 1);
+    // Whoever is late has to show it, or nobody would.
+    for late in [
+        "fnready(app:AppHandle){app.state::<App>().drawn.store(true,SeqCst);reveal(&app);}",
+        "sleep(DRAWN).await;handle.state::<App>().drawn.store(true,SeqCst);insist(",
+    ] {
+        assert!(code.contains(late), "{late}");
+    }
+}
+
+/// Nobody could see the window if Windows refused once and nothing tried again.
+#[tokio::test]
+async fn it_tries_again_to_show_the_window() {
+    let tries = Cell::new(0);
+    let works = || {
+        tries.set(tries.get() + 1);
+        tries.get() == 3
+    };
+    crate::insist(works, Duration::from_millis(1)).await;
+    assert_eq!(tries.get(), 3, "until it works, and no more");
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    assert!(code.contains("insist(||reveal(&handle),"));
+}
+
+/// Tauri presses Alt if Windows does not let the window come to the front, and its menus press keys for
+/// copying and pasting.
+#[test]
+fn nothing_presses_keys_for_them() {
+    let code: String = include_str!("main.rs").split_whitespace().collect();
+    assert_eq!(code.matches("window.set_focus()").count(), 1);
+    assert!(code.contains("#[cfg(not(windows))]let_=window.set_focus();}"));
+    assert!(code.contains("let_=window.unminimize();to_front(&window);"));
+    for never in ["PredefinedMenuItem", "fullscreen", "SendInput"] {
+        assert!(!code.contains(never), "{never}");
+    }
+    let again: String = include_str!("again.rs").split_whitespace().collect();
+    assert!(again.contains("tetherless_front::let_in_front(program);}letasks=fs::write("));
 }
 
 #[test]
