@@ -1614,17 +1614,17 @@ fn a_removed_persons_chat_is_deleted_after_a_week() {
     let [mut a, _b, _c, mut d] = one_removed();
     let until = d.engine.deletes_at().unwrap().unwrap();
     d.engine.delete_when_due(true).unwrap();
-    d.engine.clock_offset += 7 * DAY - 60;
+    d.engine.clock_offset += 7 * DAY - 10 * 60;
     // Restarting does not start the week again.
     let mut d = d.restart();
-    d.engine.clock_offset = 7 * DAY - 60;
+    d.engine.clock_offset = 7 * DAY - 10 * 60;
     assert_eq!(d.engine.deletes_at().unwrap(), Some(until));
     d.engine.delete_when_due(true).unwrap();
     assert_eq!(d.texts(), ["before"]);
     assert!(!is_empty(&d));
 
     d.engine.take_events();
-    d.engine.clock_offset += 120;
+    d.engine.clock_offset += 20 * 60;
     d.engine.delete_when_due(true).unwrap();
     assert_eq!(d.engine.take_events(), [Event::Deleted]);
     assert!(d.texts().is_empty() && is_empty(&d));
@@ -2456,10 +2456,10 @@ fn a_chat_is_not_deleted_before_hearing_from_the_others() {
 #[test]
 fn a_chat_is_deleted_later_if_nobody_is_heard() {
     let [_a, _b, _c, mut d] = one_removed();
-    d.engine.clock_offset += 14 * DAY - 60;
+    d.engine.clock_offset += 14 * DAY - 10 * 60;
     d.engine.delete_when_due(false).unwrap();
     assert_eq!(d.texts(), ["before"]);
-    d.engine.clock_offset += 120;
+    d.engine.clock_offset += 20 * 60;
     d.engine.delete_when_due(false).unwrap();
     assert!(is_empty(&d));
 }
@@ -3841,12 +3841,19 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
     give(&a, &mut b);
     give(&a, &mut d);
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
-    let state = "SELECT state FROM posts WHERE id = ?1";
-    let state = || -> i64 { dave.query_row(state, [missed.0], |r| r.get(0)).unwrap() };
-    for expected in [6, 3] {
+    // However long this takes, he has sent each request that he wants to by the end of the hour.
+    let requests = |d: &mut Peer| -> i64 {
+        d.engine.clock_offset += 60 * 60;
+        d.engine.catch_up().unwrap();
+        let count = "SELECT count(*) FROM sent
+                     WHERE hex(substr(message, 2, 1)) IN ('02', '04') AND instr(message, ?1)";
+        dave.query_row(count, [missed.0], |r| r.get(0)).unwrap()
+    };
+    for expected in [1, 0] {
         // He has asked.
         let asked = "UPDATE posts SET state = 3 WHERE id = ?1";
         dave.execute(asked, [missed.0]).unwrap();
+        let before = requests(&mut d);
         let db = tetherless_store::open(b.dir.path(), None).unwrap();
         // As if what Bob said before had expired.
         let expire = "UPDATE posts SET body = NULL WHERE id IN (
@@ -3863,7 +3870,7 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
         for item in items {
             d.engine.receive(item).unwrap();
         }
-        assert_eq!(state(), expected);
+        assert_eq!(requests(&mut d) - before, expected);
     }
 }
 

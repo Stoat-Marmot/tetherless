@@ -407,7 +407,7 @@ Fix it, add a test, and add a line here.
 | Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |
 | If a second began while the app looked at its clock, it counted as a clock that went back, and a wrong clock was believed up to three days too late or a day too early | Has the wrong time |
 | One more test moved the clock by exactly the day that it may jump | Compared with a fixed time |
-| Two tests allowed about a minute for everything they do, which a slow disk can use up | Compared with a fixed time |
+| Five tests allowed between ten seconds and a minute for what they do, which a slow disk can use up | Compared with a fixed time |
 | The nightly run that waits for the disk took longer than its time limit, so 100 of 244 tests never ran | Is huge |
 | Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
 | Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
