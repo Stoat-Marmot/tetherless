@@ -424,6 +424,7 @@ Fix it, add a test, and add a line here.
 | Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |
 | If a second began while the app looked at its clock, it counted as a clock that went back. The days counted so far were lost, and so was that friends had disagreed, so a wrong clock could be believed days too late or too early | Has the wrong time |
 | One more test moved the clock by exactly the day that it may jump | Compared with a fixed time |
+| The random group test did not expect a message that someone had deleted to come back because another person, who was let in again too, still needed it | Arrives late |
 | Six tests allowed between ten seconds and a minute for what they do, which a slow disk can use up | Compared with a fixed time |
 | The nightly run that waits for the disk took longer than its time limit, so 100 of 244 tests never ran | Is huge |
 | Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
