@@ -31,8 +31,13 @@ fn restore(backup: &std::path::Path, endpoint: u8) -> Peer {
     }
 }
 
+pub(super) fn to_another_pc(mut from: Peer, endpoint: u8) -> Peer {
+    let backup = back_up(&mut from);
+    restore(&backup, endpoint)
+}
+
 /// Items go round for a few hours, and admins repair what needs it, as the app does by itself.
-fn settle(group: &mut [&mut Peer]) {
+pub(super) fn settle(group: &mut [&mut Peer]) {
     for _ in 0..6 {
         let now = group.iter().map(|p| p.engine.clock_offset).max().unwrap() + 30 * 60;
         for p in group.iter_mut() {

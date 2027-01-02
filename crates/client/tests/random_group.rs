@@ -75,8 +75,8 @@ static ANSWERS: AtomicUsize = AtomicUsize::new(0);
 /// How often someone was let in on another PC, and how often the group had already let in a later copy.
 static MOVED: AtomicUsize = AtomicUsize::new(0);
 static REPLACED: AtomicUsize = AtomicUsize::new(0);
-/// How often someone got a message again that they had deleted, since its author had to send it again.
-static SENT_AGAIN: AtomicUsize = AtomicUsize::new(0);
+/// How often a message that someone had deleted was sent to them again, and stayed gone.
+static STAYED_GONE: AtomicUsize = AtomicUsize::new(0);
 /// How often someone got a message that had waited until nobody carried it any more.
 static WAITED: AtomicUsize = AtomicUsize::new(0);
 
@@ -338,8 +338,6 @@ struct Said {
     audience: BTreeSet<MemberId>,
     /// The version of the group it was written for.
     step: HeaderId,
-    /// Its author's app may have sent it again because nobody confirmed it.
-    sent_later: bool,
 }
 
 /// An invite that nobody has used.
@@ -636,14 +634,16 @@ impl World {
         }
         let mut state = trouble.map_or(1, |t| t.seed);
         let lose_one_in = trouble.map_or(0, |t| t.lose_one_in);
+        let shuffled = trouble.is_some_and(|t| t.shuffle);
         let mut leaves = self.see(from).leaves_missing_from(&self.see(to).leaves());
         leaves.retain(|_| lose_one_in == 0 || !next(&mut state).is_multiple_of(lose_one_in.into()));
         for item in leaves {
             assert!(self.see(from).may_send(me, &item));
             match self.at(to).receive(item) {
                 Ok(_) => {}
-                // The latest step they knew was lost on the way. It is asked for again.
-                Err(Error::OutOfOrder) if lose_one_in > 0 => {}
+                // The latest step they knew was lost on the way, or came before the one it builds on.
+                // It is asked for again.
+                Err(Error::OutOfOrder) if lose_one_in > 0 || shuffled => {}
                 Err(e) => panic!("{e}"),
             }
         }
@@ -723,6 +723,9 @@ impl World {
         let to = last.as_ref().map(|m| m.number);
         match self.at(who).answer(channel, &text, to, Instant::now()) {
             Ok(()) => {
+                // Before it sends, the app may hear that they are not in the group after all.
+                let roster = self.see(who).roster().unwrap();
+                let named = named.filter(|id| roster.members().contains(id));
                 let more = (last.map(|m| (m.author, m.text)), named);
                 self.more.insert(text.clone(), more);
                 self.remember(who, text);
@@ -788,7 +791,6 @@ impl World {
             when: self.when,
             audience,
             step,
-            sent_later: false,
         });
     }
 
@@ -1439,15 +1441,9 @@ impl World {
             let once: BTreeSet<_> = texts.iter().map(|m| &m.text).collect();
             assert_eq!(once.len(), texts.len(), "a message was shown twice");
             let deleted = self.people[who].deleted[0].as_ref();
-            let mut theirs_again = Vec::new();
             for text in once {
-                if deleted.is_some_and(|d| d.texts.contains(text)) {
-                    // To its author's app, they may be the first who can read it.
-                    let waited = self.said.iter().any(|s| s.text == *text && s.sent_later);
-                    let sent_again = waited || self.was_on_a_losing_side(who, text);
-                    assert!(sent_again, "{who} got {text:?} back after deleting it");
-                    theirs_again.push(text.clone());
-                }
+                let gone = deleted.is_some_and(|d| d.texts.contains(text));
+                assert!(!gone, "{who} got {text:?} back after deleting it");
                 assert!(!text.starts_with("lost"), "{who} has a message that failed");
             }
             let (Some(roster), Some(tip)) = (engine.roster(), engine.log_tip()) else {
@@ -1459,30 +1455,10 @@ impl World {
             for id in members {
                 self.counted.insert((who, id), self.when);
             }
-            if let Some(deleted) = &mut self.people[who].deleted[0] {
-                deleted.texts.retain(|text| !theirs_again.contains(text));
-                SENT_AGAIN.fetch_add(theirs_again.len(), Relaxed);
-            }
             if rank != Rank::NONE && self.power.last() != Some(&(who, tip)) {
                 self.power.push((who, tip));
             }
         }
-    }
-
-    /// Whether a message was written on a version of the group that lost, as far as someone who came back
-    /// after deleting the chat knows. Its author sends it again to everyone who is in the group by then.
-    fn was_on_a_losing_side(&self, who: usize, text: &str) -> bool {
-        let Some(said) = self.said.iter().find(|said| said.text == text) else {
-            return false;
-        };
-        let headers = self.headers();
-        let back = self.people[who].deleted[0].as_ref().and_then(|d| d.back);
-        let mut versions = back.into_iter().chain(self.see(who).log_tip());
-        versions.any(|version| {
-            let mut path =
-                std::iter::successors(Some(version), |id| headers.get(id).and_then(|h| h.parent));
-            path.all(|id| id != said.step)
-        })
     }
 
     /// Nobody can go on after a step that no app understands or can use, until the owner does.
@@ -1547,12 +1523,7 @@ impl World {
         if let Err(e) = self.at(who).send_waiting() {
             assert!(is_refusal(&e), "{e}");
         }
-        // We cannot tell which ones they were.
-        let sent = self.at(who).take_outbox();
-        if sent.iter().any(|item| matches!(item, Item::Post { .. })) {
-            let theirs = self.said.iter_mut().filter(|said| said.author == who);
-            theirs.for_each(|said| said.sent_later = true);
-        }
+        self.at(who).take_outbox();
     }
 
     /// Nobody is online at the same time for so long that nobody carries any message any more. Nobody
@@ -1593,8 +1564,12 @@ impl World {
                 }
                 let all = everything(self.see(p));
                 let times = all.iter().filter(|m| m.text == said.text).count();
-                assert_eq!(times, 1, "{p} has {:?} {times} times", said.text);
-                WAITED.fetch_add((!had.contains(&said.text)).into(), Relaxed);
+                // What they had and deleted stays gone. What they never had still comes.
+                let deleted = self.people[p].deleted[0].as_ref();
+                let gone = deleted.is_some_and(|d| d.texts.contains(&said.text));
+                let expected = usize::from(!gone);
+                assert_eq!(times, expected, "{p} has {:?} {times} times", said.text);
+                WAITED.fetch_add((times > 0 && !had.contains(&said.text)).into(), Relaxed);
             }
         }
     }
@@ -1848,27 +1823,32 @@ impl World {
                 let me = engine.me();
                 let has = everything(engine).iter().any(|m| m.text == said.text);
                 let entitled = said.audience.contains(&me);
+                let began = self.people[p].deleted[0].as_ref();
+                let gone = began.is_some_and(|d| d.texts.contains(&said.text));
+                if gone && self.see(said.author).times_sent_to(&said.text, me).unwrap() > 1 {
+                    STAYED_GONE.fetch_add(1, Relaxed);
+                }
                 if entitled && p != said.author && roster.members().contains(&me) {
                     if has {
                         DELIVERIES_CHECKED.fetch_add(1, Relaxed);
                     } else {
                         DELIVERIES_EXCUSED.fetch_add(1, Relaxed);
                         // Those who deleted everything are like someone new.
-                        let began = self.people[p].deleted[0].as_ref();
                         let before = began.is_some_and(|d| {
                             let mut path = std::iter::successors(Some(said.step), |id| {
                                 headers.get(id).and_then(|h| h.parent)
                             });
                             path.all(|id| Some(id) != d.back)
                         });
-                        let fair = !author_can_help || waits || before;
+                        let fair = !author_can_help || waits || before || gone;
                         assert!(fair, "{p} never got {:?}", said.text);
                     }
                 }
                 let counted = self.counted.get(&(said.author, me));
                 if has && !entitled {
                     let later = counted.is_some_and(|when| *when >= said.when);
-                    let sent_again = self.see(said.author).was_sent_to(&said.text, me).unwrap();
+                    let sent = self.see(said.author).times_sent_to(&said.text, me);
+                    let sent_again = sent.unwrap() > 0;
                     // An old profile has no record of what was sent again after it was saved.
                     assert!(
                         later && (sent_again || lost),
@@ -1950,7 +1930,7 @@ fn a_channel_made_and_deleted_on_a_losing_side_stays_deleted() {
 
 /// To its author, they may be the first who can read it. Nobody confirms anything in these tests.
 #[test]
-fn a_deleted_message_can_come_back_if_nobody_confirmed_it() {
+fn a_deleted_message_stays_gone_if_nobody_confirmed_it() {
     let mut world = World::new();
     for action in [
         Action::Say(0),
@@ -1965,7 +1945,9 @@ fn a_deleted_message_can_come_back_if_nobody_confirmed_it() {
     world.check();
     assert_eq!(everything(world.see(2)).len(), 0);
     world.check_waiting();
-    assert_eq!(everything(world.see(2)).len(), 1);
+    let (text, id) = (&world.said[0].text, world.see(2).me());
+    assert!(world.see(0).times_sent_to(text, id).unwrap() > 1);
+    assert_eq!(everything(world.see(2)).len(), 0);
 }
 
 #[test]
@@ -2101,8 +2083,8 @@ fn the_rules_hold_whatever_happens() {
     assert!(changed > 0 && kept > 0 && elsewhere > 0, "too few channels");
     let loose = MOST_LOOSE_ENDS.load(Relaxed);
     println!("at most {loose} loose ends");
-    let again = SENT_AGAIN.load(Relaxed);
-    println!("{again} deleted messages sent again after a split");
+    let gone = STAYED_GONE.load(Relaxed);
+    println!("{gone} deleted messages stayed gone though they were sent again");
     let answers = ANSWERS.load(Relaxed);
     println!("{answers} answers seen with what they answer");
     assert!(answers > 0, "nobody saw one");
@@ -2205,10 +2187,10 @@ fn someone_who_needs_an_update_can_be_invited_back() {
 }
 
 /// An admin makes a channel before hearing that the owner removed them. What someone wrote on that losing
-/// side is sent again to everyone, also to the admin, who has deleted the chat and is back by then. What
-/// was written before the split stays gone.
+/// side is sent again to everyone, also to the admin, who has deleted the chat and is back by then. It
+/// stays gone for the admin, like what was written before the split.
 #[test]
-fn a_deleted_message_comes_back_only_if_it_has_to_be_sent_again() {
+fn a_deleted_message_stays_gone_after_a_split() {
     let mut world = World::new();
     world.act(Action::Say(2));
     world.settle();
@@ -2229,8 +2211,57 @@ fn a_deleted_message_comes_back_only_if_it_has_to_be_sent_again() {
     world.act(Action::InviteBack(0, 0));
     world.settle();
     world.check();
-    assert!(has(&world, 0, &after) && has(&world, 1, &after));
-    assert!(has(&world, 0, &before) && !has(&world, 1, &before));
+    let id = world.see(1).me();
+    assert!(world.see(2).times_sent_to(&after, id).unwrap() > 1);
+    assert!(has(&world, 0, &before) && has(&world, 0, &after));
+    assert!(!has(&world, 1, &before) && !has(&world, 1, &after));
+}
+
+/// Bob is out when Alice writes, and Carol leaves before anyone confirms it. Once Bob is back, he is the
+/// only one there. He counts as new, so what still waits goes to him, as it would to anyone who joins.
+#[test]
+fn a_message_goes_to_whoever_is_there_if_nobody_it_was_for_is_left() {
+    let mut world = World::new();
+    for action in [
+        Action::Remove(0, 1),
+        Action::Leave(2, true),
+        Action::Say(0),
+        Action::InviteBack(0, 0),
+        Action::Settle,
+    ] {
+        world.act(action);
+    }
+    assert!(everything(world.see(1)).is_empty());
+    world.act(Action::SendWaiting(0));
+    world.settle();
+    world.check();
+    assert_eq!(everything(world.see(1)).len(), 1);
+}
+
+/// Bob was out before he got the message, and asks for it once he is back. By then Carol is back too, and
+/// it is sent to everyone. She had it and deleted it.
+#[test]
+fn a_deleted_message_stays_gone_if_someone_else_still_needs_it() {
+    let mut world = World::new();
+    for action in [
+        Action::Say(0),
+        Action::Meet(0, 2, CALM),
+        Action::Remove(0, 1),
+        Action::Settle,
+        Action::InviteBack(0, 0),
+        Action::Remove(0, 2),
+        Action::Meet(0, 2, CALM),
+        Action::Delete(2),
+        Action::InviteBack(0, 0),
+    ] {
+        world.act(action);
+    }
+    assert!((1..3).all(|p| everything(world.see(p)).is_empty()));
+    world.settle();
+    world.check();
+    let (text, id) = (&world.said[0].text, world.see(2).me());
+    assert!(world.see(0).times_sent_to(text, id).unwrap() > 1);
+    assert_eq!([1, 2].map(|p| everything(world.see(p)).len()), [1, 0]);
 }
 
 /// The owner and an admin both remove someone, and the admin invites them back before hearing from
@@ -2404,18 +2435,20 @@ fn a_copy_that_could_not_save_that_it_was_replaced_hears_it_again() {
     world.check();
 }
 
-/// The step is lost on the way, and only the request to leave, which names it, arrives.
+/// The step is lost on the way, or comes before the one it builds on. Only the request to leave, which
+/// names it, arrives.
 #[test]
 fn a_request_to_leave_can_come_before_the_step_that_it_names() {
-    for seed in 1..20 {
+    for (seed, shuffle) in (1..20).flat_map(|seed| [(seed, false), (seed, true)]) {
         let mut world = World::new();
         world.act(Action::SetAdmins(vec![1]));
         world.settle();
         world.act(Action::Channel(1, 0, Make::New));
+        world.act(Action::Channel(1, 0, Make::New));
         world.act(Action::Leave(1, false));
         let trouble = Trouble {
-            lose_one_in: 2,
-            shuffle: false,
+            lose_one_in: if shuffle { 0 } else { 2 },
+            shuffle,
             seed,
         };
         world.act(Action::Meet(2, 1, trouble));
@@ -2423,7 +2456,7 @@ fn a_request_to_leave_can_come_before_the_step_that_it_names() {
         world.check();
         let id = world.see(1).me();
         assert!(!world.see(0).is_member(id));
-        assert_eq!(world.see(0).channels().len(), 2);
+        assert_eq!(world.see(0).channels().len(), 3);
     }
 }
 

@@ -125,7 +125,7 @@ These steps need version 4 of the header. An app from before that keeps them, an
 - If a demoted admin adds someone new before hearing of the demotion, and then puts back an old profile before meeting anyone, nobody has a record of the new person, so nobody can tell them they are not in the group.
 - If the owner loses their keys, the remaining admins can keep running the community but nobody can change the admin list. A named successor is planned ([0008](0008-named-successor.md)).
 - A device that has not yet heard about a removal or demotion can briefly follow that admin's version.
-- A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written.
+- A message sent again goes to everyone in the group at that moment, including anyone who joined after it was first written. Someone who had it and deleted it with the chat does not see it again.
 - For up to 7 days, a removed member can write messages that look as if they were sent before their removal. Members refuse them from that person directly, but one passed on by someone else is accepted.
 - A current member can store up to 10,000 readable and 10,000 unreadable messages a week on each device, of up to 32 KB each, and another 10,000 on a device whose owner joined recently. That is up to about 960 MB. Readable text is kept in the history. The answer is to remove them.
 - While unreadable junk fills its limit, a real message that cannot be read is not asked for. Messages that can be read are not affected.

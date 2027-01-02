@@ -1594,8 +1594,10 @@ fn is_empty(peer: &Peer) -> bool {
     let find = "SELECT name FROM sqlite_schema WHERE type = 'table'";
     let mut find = db.prepare(find).unwrap();
     let tables = find.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    // `deleted` only has hashes, so that what they deleted stays gone if they come back.
     let kept = [
         "meta",
+        "deleted",
         "sqlite_sequence",
         "openmls_sqlite_storage_migrations",
     ];
@@ -2194,6 +2196,49 @@ fn what_they_deleted_does_not_come_back_while_they_wait_to_be_let_in() {
     settle(&mut [&mut a, &mut b, &mut c, &mut d]);
     assert!(d.engine.reused_keys.is_empty());
     assert_eq!(d.texts(), ["welcome"]);
+}
+
+/// Bob was out before he got a message that Dave had, and asks for it once he is back. It is sent to
+/// everyone, and Dave is back too by then. He deleted it, was in another group, and moved to another PC.
+#[test]
+fn what_they_deleted_does_not_come_back_if_someone_else_needs_it() {
+    for moves in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        a.say("before");
+        give(&a, &mut d);
+        assert_eq!(d.texts(), ["before"]);
+        a.engine.remove(b.id()).unwrap();
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(b.texts().is_empty());
+        admit(&mut a, &mut [&mut b]);
+        sync(&mut [&mut a, &mut c, &mut d]);
+        a.engine.remove(d.id()).unwrap();
+        give(&a, &mut d);
+        d.engine.delete_group().unwrap();
+
+        let mut other = Peer::new(8);
+        other.engine.create_community().unwrap();
+        admit(&mut other, &mut [&mut d]);
+        other.engine.remove(d.id()).unwrap();
+        give(&other, &mut d);
+        d.engine.delete_group().unwrap();
+        let mut d = d.restart();
+        d.engine.set_address([4; 32], RELAY.into()).unwrap();
+        // While he was out. He never had this.
+        c.say("meanwhile");
+        give(&c, &mut a);
+        admit(&mut a, &mut [&mut d]);
+        if moves {
+            d = moving::to_another_pc(d, 9);
+        }
+        moving::settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(a.engine.times_sent_to("before", d.id()).unwrap() > 1);
+        assert_eq!(sorted(b.texts()), ["before", "meanwhile"]);
+        assert!(d.texts().is_empty());
+        b.say("welcome");
+        moving::settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert_eq!(d.texts(), ["welcome"]);
+    }
 }
 
 /// They came back with an invite and regret it at once. The inviter's app, which was waiting for them, must
