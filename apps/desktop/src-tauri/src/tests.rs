@@ -3293,7 +3293,7 @@ async fn someone_moves_to_another_pc() {
     let file = at_a.path().join("moved.tetherless");
     a.pick(file.clone());
     let why = a.save_backup("correct horse", true).await.unwrap_err();
-    assert!(why.contains("Make someone an admin"), "{why}");
+    assert!(why.contains("Make someone else an admin"), "{why}");
     assert!(!file.exists());
 
     assert!(
