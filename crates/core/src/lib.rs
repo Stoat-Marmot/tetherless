@@ -10,7 +10,7 @@ pub use channel::{
     is_person_name,
 };
 pub use header::{
-    Change, Header, HeaderId, Later, MemberId, Request, SignatureCheck, SignedHeader, Step,
+    Change, Header, HeaderId, Later, Leave, MemberId, Request, SignatureCheck, SignedHeader, Step,
 };
 pub use log::{InsertError, Log, takes_power_from};
 pub use roster::{Denied, Rank, Roster};

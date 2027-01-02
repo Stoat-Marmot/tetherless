@@ -60,6 +60,11 @@ impl Profile {
         })
     }
 
+    /// Whether someone has made one in this folder, without making anything there.
+    pub fn is_in(folder: &Path) -> bool {
+        folder.join(KEY).exists() || folder.join(DATABASE).exists()
+    }
+
     /// Makes saves quick, from the making of the profile on. A power cut could then damage it, so the
     /// real app is built without this.
     #[cfg(feature = "test-disk")]

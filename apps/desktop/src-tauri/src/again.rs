@@ -19,14 +19,16 @@ pub const EVERY: Duration = Duration::from_millis(200);
 /// How long the new copy waits. The running one may be closing, and then it never answers.
 pub const PATIENCE: Duration = Duration::from_secs(3);
 
-/// Opens the profile, or has the copy that has it open show itself. Then this gives nothing.
+/// Opens the profile, or has the copy that has it open show itself. Then this gives nothing. Without
+/// `patience`, that copy is left alone: Windows started us, and nobody asked to see anything.
 pub fn open<T>(
     profile: &Path,
-    patience: Duration,
+    patience: Option<Duration>,
     open: impl Fn() -> Result<T, Error>,
 ) -> Option<Result<T, Error>> {
     match open() {
-        Err(e) if e.in_use() && ask(profile, patience) => None,
+        Err(e) if e.in_use() && patience.is_none() => None,
+        Err(e) if e.in_use() && patience.is_some_and(|long| ask(profile, long)) => None,
         // It may have closed by now.
         Err(e) if e.in_use() => Some(open()),
         opened => Some(opened),

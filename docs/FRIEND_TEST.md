@@ -76,6 +76,8 @@ Quit Tetherless from the icon by the clock. The X is not enough. Then delete the
 
 **Do not delete a `Tetherless` folder in `%LOCALAPPDATA%`.** It is not part of this test, and may hold a real profile.
 
+If you turned on **Start with Windows**, turn it off in Settings before you quit. Otherwise Windows goes on trying to start the app from the folder you deleted.
+
 Two things stay in the Windows registry, under `HKEY_CURRENT_USER\Software`. Leave them there:
 
 - A number in `Tetherless\Profiles`. It does not show whose profile it was.

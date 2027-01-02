@@ -72,7 +72,20 @@
     /** Whether the window says that they are looking at the chat. */
     using: null,
     emoji: { tone: 0, recent: [] },
-    settings: { on: true, sound: true, shows: "who", on_x: "keep", knows_x: false },
+    settings: {
+      on: true,
+      sound: true,
+      shows: "who",
+      on_x: "keep",
+      knows_x: false,
+      colours: "windows",
+      background: "dunes",
+      dim: 0,
+      members: true,
+      starts: false,
+    },
+    /** What is left of a group that they left. */
+    parting: setup.group === "left" ? { keep: true, told: false, done: false, by_owner: false } : null,
     /** "hidden" or "quit", once the window asked for that. */
     ended: null,
     /** What joining says: true, false, or why not. */
@@ -121,6 +134,7 @@
       chosen: null,
       role: null,
       you: false,
+      leaving: false,
       checked: false,
       number: more?.you ? null : Array.from({ length: 12 }, (_, i) => `${id.charCodeAt(0)}${i}`.padStart(5, "0")).join(" "),
       invited: [],
@@ -155,7 +169,7 @@
   function messages({ channel, around, read }) {
     const room = app.room(channel);
     const known = Math.max(room.read, read);
-    if (app.group === "removed") return { lines: [], older: false, newer: false, late: null, read: known, news: null };
+    if (app.group === "removed" || (app.parting && !app.parting.keep)) return { lines: [], older: false, newer: false, late: null, read: known, news: null };
     const middle = around === null ? -1 : room.lines.findIndex((l) => l.number === around);
     const from = Math.max(0, (middle < 0 ? room.lines.length : middle) - PAGE);
     const to = middle < 0 ? room.lines.length : Math.min(room.lines.length, middle + PAGE + 1);
@@ -190,7 +204,7 @@
     home: () => ({
       asks: app.asks,
       passphrase: { on: !app.asks && app.secret !== null, always: app.always },
-      problem: app.group === "removed" ? "You are no longer in this group." : null,
+      problem: { removed: "You are no longer in this group.", left: "You left this group." }[app.group] ?? null,
       notices: [],
       on_relay: true,
       group: app.asks ? "unknown" : app.group,
@@ -203,10 +217,13 @@
       invites: app.invites,
       cancelled: app.cancelled,
       rolled: app.rolled,
-      channels: app.group === "in" ? app.channels : [],
+      channels: app.group === "in" || app.parting?.keep ? app.channels : [],
       can_change_channels: app.can_change_channels,
       deleted: app.deleted,
       deletes_at: app.group === "removed" ? 1893456000 : null,
+      parting: app.parting,
+      is_alone: app.group === "in" && app.people.length === 1 && app.people[0].role === "owner",
+      look: app.asks ? null : { background: app.settings.background, dim: app.settings.dim, members: app.settings.members },
     }),
     make_profile: ({ passphrase }) => {
       Object.assign(app, { asks: null, secret: passphrase });
@@ -236,11 +253,20 @@
       Object.assign(person, { name: name || (person.chosen ?? id), nicknamed: name !== "" });
       app.fire("changed");
     },
+    leave_group: ({ keep }) => {
+      Object.assign(app, { group: "left", can_write: false, people: [], parting: { keep, told: false, done: false, by_owner: false } });
+      if (!keep) app.lines = [];
+      app.fire("changed");
+    },
+    delete_kept_chat: () => {
+      Object.assign(app, { lines: [], parting: { ...app.parting, keep: false } });
+      app.fire("changed");
+    },
     delete_group: () => {
-      Object.assign(app, { group: "none", lines: [] });
+      Object.assign(app, { group: "none", lines: [], parting: null, people: [] });
     },
     make_group: () => {
-      Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true })] });
+      Object.assign(app, { group: "in", can_write: true, can_invite: true, people: [app.person("me", { you: true, role: "owner" })] });
     },
     invite: () => {
       const number = app.invites.length + 1;
@@ -275,7 +301,7 @@
       if (app.joins === "wait") return new Promise((done) => (app.joined = done, app.stop = () => done(false)));
       if (app.joins !== true) throw app.joins;
       const people = [app.person("me", { you: true }), app.person("sam", { role: "owner" })];
-      Object.assign(app, { group: "in", can_write: true, people });
+      Object.assign(app, { group: "in", can_write: true, people, parting: null });
       return true;
     },
     stop_joining: () => app.stop?.(),
@@ -335,6 +361,9 @@
     saved_settings: () => app.settings,
     change_settings: ({ change }) => {
       app.settings = { ...app.settings, ...change };
+    },
+    start_with_windows: ({ on }) => {
+      app.settings.starts = on;
     },
     open_link: ({ url }) => {
       app.opened.push(url);
