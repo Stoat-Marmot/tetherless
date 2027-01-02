@@ -31,7 +31,7 @@ What was built when, and ideas we turned down. Dates are in UTC.
 | 2027-01-01 | People choose a name, and can give others private nicknames ([42](https://github.com/Stoat-Marmot/tetherless/pull/42)) |
 | 2027-01-02 | A wrong PC clock no longer deletes things early, and the app says why it may not reach a friend ([44](https://github.com/Stoat-Marmot/tetherless/pull/44)) |
 | 2027-01-02 | The app says so if turning notifications on or off by the clock takes long ([48](https://github.com/Stoat-Marmot/tetherless/pull/48)) |
-| 2027-01-02 | People can choose a picture ([PRNUM](https://github.com/Stoat-Marmot/tetherless/pull/PRNUM)) |
+| 2027-01-02 | People can choose a picture ([52](https://github.com/Stoat-Marmot/tetherless/pull/52)) |
 
 The bugs found along the way are listed in the [review checklist](REVIEW.md#when-something-slips-through).
 
