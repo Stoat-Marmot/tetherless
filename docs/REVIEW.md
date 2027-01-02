@@ -405,3 +405,4 @@ Fix it, add a test, and add a line here.
 | Nothing tested that the warning about a full disk reaches the window | Break the code and see if a test fails |
 | A new test failed about once in six runs, because the relay made for it sometimes kept its connections after it was shut down | Two things at once |
 | Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |
+| Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
