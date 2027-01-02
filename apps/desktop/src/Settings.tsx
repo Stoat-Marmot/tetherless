@@ -1,11 +1,17 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, type Settings } from "./api";
+import { changeSettings, getSettings, type Home, keepRunning, type Look, onChange, quit, type Settings, startWithWindows } from "./api";
+import { LeaveSetting } from "./Leave";
 import { PassphraseSetting, type Way } from "./Lock";
 import { PictureSetting } from "./Picture";
 
 /** In the place of the chat. */
-export function SettingsPage({ home, note, name, change: open, again, done }: {
+export function SettingsPage({ home, look, restyle, unsaved, note, name, change: open, again, leave, done }: {
   home?: Home;
+  /** How the window looks now, which may not be saved yet. */
+  look: Look | null;
+  restyle: (part: Partial<Look>) => void;
+  /** Why that could not be saved. */
+  unsaved: string;
   /** What just happened to the passphrase. */
   note: string;
   /** They want to change their name. */
@@ -13,6 +19,8 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
   change: (way: Way) => void;
   /** They want to use a new invite to this group. */
   again: () => void;
+  /** They want to leave the group, or delete it. */
+  leave: () => void;
   done: () => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -40,14 +48,16 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
     return () => void stop.then((end) => end?.());
   }, []);
 
-  async function change(part: Partial<Settings>) {
+  const change = (part: Partial<Settings>) => save(part, () => changeSettings(part));
+
+  async function save(part: Partial<Settings>, work: () => Promise<void>) {
     if (!settings) return;
     turn.current++;
     saving.current++;
     setSettings((now) => now && { ...now, ...part });
     setError("");
     try {
-      await changeSettings(part);
+      await work();
     } catch (why) {
       setError(`This could not be saved: ${why}`);
     }
@@ -61,7 +71,7 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
       <span>{words}</span>
     </label>
   );
-  function pick<K extends "shows" | "on_x">(name: K, value: Settings[K], words: string, more?: ReactNode) {
+  function pick<K extends "shows" | "on_x" | "colours">(name: K, value: Settings[K], words: string, more?: ReactNode) {
     return (
       <label>
         <input
@@ -87,7 +97,7 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
         </button>
       </header>
       <p className="error" role="alert">
-        {error}
+        {error || unsaved}
       </p>
       {settings && (
         <>
@@ -112,6 +122,77 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
             {pick("on_x", "keep", "Keep running by the clock")}
             {pick("on_x", "quit", "Quit Tetherless", "You get no messages or notifications until you open it again.")}
           </fieldset>
+          {settings.starts !== null && (
+            <fieldset>
+              <legend>When I turn on my PC</legend>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={settings.starts}
+                  onChange={({ target: { checked } }) => void save({ starts: checked }, () => startWithWindows(checked))}
+                />
+                <span>
+                  Start Tetherless with Windows
+                  <span className="role">
+                    {home?.passphrase.on
+                      ? "It asks for your passphrase first. Until you type it, you get no messages."
+                      : "It starts by the clock, without opening its window."}
+                  </span>
+                </span>
+              </label>
+            </fieldset>
+          )}
+          <fieldset>
+            <legend>Colours</legend>
+            {pick("colours", "windows", "The same as Windows")}
+            {pick("colours", "light", "Always light")}
+            {pick("colours", "dark", "Always dark")}
+          </fieldset>
+          {look && (
+            <fieldset>
+              <legend>Background</legend>
+              <label>
+                <input
+                  type="radio"
+                  name="background"
+                  checked={look.background === "dunes"}
+                  onChange={() => restyle({ background: "dunes" })}
+                />
+                <span>Dunes</span>
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="background"
+                  checked={look.background === "plain"}
+                  onChange={() => restyle({ background: "plain" })}
+                />
+                <span>None</span>
+              </label>
+              <label className={look.background === "plain" ? "slider off" : "slider"}>
+                <span>Dim it</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="80"
+                  step="5"
+                  aria-valuetext={`${look.dim} percent`}
+                  disabled={look.background === "plain"}
+                  value={look.dim}
+                  onChange={(e) => restyle({ dim: Number(e.target.value) })}
+                />
+              </label>
+            </fieldset>
+          )}
+          {look && (
+            <fieldset>
+              <legend>Member list</legend>
+              <label>
+                <input type="checkbox" checked={look.members} onChange={(e) => restyle({ members: e.target.checked })} />
+                <span>Show it beside the chat</span>
+              </label>
+            </fieldset>
+          )}
         </>
       )}
       {home?.group === "unknown" ? (
@@ -135,7 +216,7 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
             )}
             {home.group === "in" && <PictureSetting me={home.people.find((one) => one.you)} />}
             <PassphraseSetting home={home} note={note} open={open} />
-            <fieldset>
+            {home.group === "in" && <fieldset>
               <legend>Can't reach anyone?</legend>
               <div className="line">
                 <p>You may have been removed while your PC was off. A new invite to this group sorts it out.</p>
@@ -145,7 +226,8 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
                   </button>
                 </div>
               </div>
-            </fieldset>
+            </fieldset>}
+            {home.group === "in" && <LeaveSetting home={home} leave={leave} />}
           </>
         )
       )}

@@ -23,7 +23,7 @@ const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javas
 const root = join(import.meta.dirname, "../..");
 const RULES: string = JSON.parse(readFileSync(join(root, "src-tauri/tauri.conf.json"), "utf8")).app.security.csp;
 
-export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; my_name?: string | null; group?: "none" | "removed"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean };
+export type Setup = { count?: number; read?: number; front?: boolean; focus?: boolean; fail?: string[]; height?: number; my_name?: string | null; group?: "none" | "removed" | "left"; asks?: "choice" | "passphrase"; secret?: string; always?: boolean };
 export type Page = Awaited<ReturnType<Awaited<ReturnType<typeof start>>["open"]>>;
 
 export async function start(place?: string) {
@@ -161,7 +161,7 @@ export async function start(place?: string) {
           await sleep(25);
         }
       }
-      await until(`document.querySelector("${setup.group || setup.asks ? ".start" : "li[data-number]"}")`);
+      await until(`document.querySelector("${(setup.group && setup.group !== "left") || setup.asks ? ".start" : "li[data-number]"}")`);
       return {
         get,
         until,
@@ -181,6 +181,8 @@ export async function start(place?: string) {
           // A notice that has just come moves the messages a moment later, and a click would miss.
           const at = await get<{ x: number; y: number }>(
             `(async () => {
+              // The settings are longer than the window.
+              if (${what}.closest(".settings")) ${what}.scrollIntoView({ block: "nearest" });
               const find = () => { const r = ${what}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; };
               let at = find();
               for (let still = 0, frames = 0; still < 3 && frames < 60; frames++) {

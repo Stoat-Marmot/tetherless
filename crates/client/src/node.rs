@@ -43,6 +43,8 @@ const QUICK_ANSWERS: u32 = 4;
 /// How often old data is deleted, in seconds, and how soon to try again if that fails.
 const CLEAN_EVERY: u64 = 60 * 60;
 const CLEAN_AGAIN: u64 = 60;
+/// How long what is left of a group that we left stays after we hear that we are out.
+const DELETE_LEFT_AFTER: Duration = Duration::from_secs(10);
 /// How often to ask one peer for what we lack, in seconds.
 const ASKING_AGAIN: Backoff = Backoff::new(1, 60);
 /// How long to give the other members to connect before letting someone in. Well under `JOIN_WAIT`, or
@@ -147,6 +149,8 @@ enum Frame {
     HaveAddresses(BTreeMap<MemberId, u64>),
     /// How new the name is that we have of each member.
     HaveNames(BTreeMap<MemberId, u64>),
+    /// Who is leaving, and the hash of what they signed.
+    HaveLeaves(BTreeMap<MemberId, [u8; 32]>),
     /// How new the picture is that we have of each member.
     HavePictures(BTreeMap<MemberId, u64>),
 }
@@ -155,10 +159,10 @@ fn encode(frame: &Frame) -> Vec<u8> {
     postcard::to_allocvec(frame).expect("frames always encode")
 }
 
-const FRAMES: u8 = 11;
+const FRAMES: u8 = 12;
 /// Where `Frame::Item` is in the list, and how many kinds of `Item` there are.
 const ITEM: u8 = 6;
-const ITEMS: u8 = 6;
+const ITEMS: u8 = 7;
 
 /// Nothing if it is of a kind that only a newer version of the app knows.
 fn decode_frame(bytes: &[u8]) -> Result<Option<Frame>, Error> {
@@ -192,6 +196,7 @@ struct Asked {
     posts: Option<BTreeSet<PostId>>,
     addresses: Option<BTreeMap<MemberId, u64>>,
     names: Option<BTreeMap<MemberId, u64>>,
+    leaves: Option<BTreeMap<MemberId, [u8; 32]>>,
     pictures: Option<BTreeMap<MemberId, u64>>,
 }
 
@@ -220,6 +225,8 @@ struct Peer {
     behind: Arc<AtomicBool>,
     /// They have sent every step that we lacked when they connected.
     told_steps: Arc<AtomicBool>,
+    /// They have said on this connection that they left.
+    left: Arc<AtomicBool>,
     /// When they last did. Unlike `told_steps`, it stays when we lose the relay for a moment.
     compared: Arc<Mutex<Option<Instant>>>,
     asking: Arc<Mutex<Backoff>>,
@@ -242,6 +249,7 @@ impl Peer {
             waiting: Arc::default(),
             behind: Arc::default(),
             told_steps: Arc::default(),
+            left: Arc::default(),
             compared: Arc::default(),
             asking: Arc::new(Mutex::new(ASKING_AGAIN)),
             asked: Arc::default(),
@@ -442,12 +450,11 @@ impl Node {
             e.start_join(invite).map(|package| (is_in, package))
         })?;
         // They may think that they are in only because nobody could tell them otherwise. After the
-        // inviter has said what happened, it is true.
-        let is_in = || {
-            let mut links = lock(&self.inner.links).clone().into_values();
-            let told = |p: Peer| p.member == invite.inviter && p.told_steps.load(Ordering::Relaxed);
-            (!thought_so || links.any(told)) && self.with(|e| e.is_in())
-        };
+        // inviter has said what happened, it is true. Only on this connection, where they have looked at
+        // the invite first. There may be an older one.
+        let told = Arc::new(AtomicBool::new(false));
+        let is_told = || told.load(Ordering::Relaxed);
+        let is_in = || (!thought_so || is_told()) && self.with(|e| e.is_in());
         let contact = Contact {
             member: invite.inviter,
             endpoint: invite.relay_only_endpoint,
@@ -465,7 +472,11 @@ impl Node {
             })?;
         self.with(|e| e.save_contact(&contact))?;
         let monitor = link.monitor.clone();
-        let join = Some((invite.secret.clone(), package));
+        let join = Some(Joining {
+            secret: invite.secret.clone(),
+            package,
+            told: told.clone(),
+        });
         let run = dialled(self.inner.clone(), link, contact.member, join);
         tokio::pin!(run);
         let started = Instant::now();
@@ -490,6 +501,11 @@ impl Node {
             }
             if self.with(|e| e.cannot_join_yet()) {
                 return Err(Error::NeedsUpdate);
+            }
+            // Someone who left changes their mind only if the invite works. The inviter would otherwise
+            // have ended the connection before this.
+            if is_told() {
+                self.with(Engine::come_back)?;
             }
             if is_in() {
                 // The connection ends here. The dial loop makes a normal one straight away.
@@ -690,6 +706,7 @@ impl Inner {
             invited,
             version: about.version(),
             clock: about.clock(),
+            told: Arc::default(),
         };
         Ok((greeted, ready))
     }
@@ -702,6 +719,8 @@ struct Greeted {
     invited: bool,
     version: Option<u32>,
     clock: Option<Clock>,
+    /// See `Peer::told_steps`.
+    told: Arc<AtomicBool>,
 }
 
 /// Only the item that arrived is left out for whoever sent it. There may be others waiting, such as
@@ -955,15 +974,19 @@ async fn accept_loop(inner: Arc<Inner>, net: Net) {
     }
 }
 
+/// What someone who uses an invite sends first.
+struct Joining {
+    secret: InviteSecret,
+    package: Vec<u8>,
+    /// Set once the inviter has accepted it, and sent every step that we lacked.
+    told: Arc<AtomicBool>,
+}
+
 /// Greets a peer we dialled, checks they are who we expected, then exchanges items.
-async fn dialled(
-    inner: Arc<Inner>,
-    mut link: Link,
-    expected: MemberId,
-    join: Option<(InviteSecret, Vec<u8>)>,
-) {
+async fn dialled(inner: Arc<Inner>, mut link: Link, expected: MemberId, join: Option<Joining>) {
+    let told = join.as_ref().map(|j| j.told.clone()).unwrap_or_default();
     let greeting = async {
-        let hello = inner.channel_hello(&link, join.as_ref().map(|(s, _)| s.fingerprint()))?;
+        let hello = inner.channel_hello(&link, join.as_ref().map(|j| j.secret.fingerprint()))?;
         link.writer.write(&encode(&hello)).await?;
         let Frame::Ready { proof, about } = decode(&link.reader.read(MAX_HELLO).await?)? else {
             return Err(Error::BadItem);
@@ -976,7 +999,15 @@ async fn dialled(
         if member != expected {
             return Err(Error::BadItem);
         }
-        if let Some((secret, package)) = join {
+        if let Some(Joining {
+            secret, package, ..
+        }) = join
+        {
+            // So that they know whether a used invite is a second try, or a person who left.
+            let left = lock_engine(&inner.engine).our_leave();
+            if let Some(left) = left {
+                link.writer.write(&encode(&Frame::Item(left))).await?;
+            }
             link.writer
                 .write(&encode(&Frame::Join { secret, package }))
                 .await?;
@@ -989,6 +1020,7 @@ async fn dialled(
             invited: false,
             version,
             clock,
+            told,
         };
         run_link(inner, link, who).await;
     }
@@ -1024,12 +1056,14 @@ async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
         invited,
         version,
         clock,
+        told,
     } = who;
     let (queue, outgoing) = mpsc::unbounded_channel();
     let peer = Peer {
         monitor: Some(link.monitor),
         version,
         clock,
+        told_steps: told,
         ..Peer::new(member, queue)
     };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
@@ -1086,10 +1120,17 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             posts,
             addresses,
             names,
+            leaves,
             pictures,
         } = std::mem::take(&mut *lock(&peer.asked));
-        let nothing = steps.is_none() && posts.is_none() && addresses.is_none();
-        if nothing && !list && names.is_none() && pictures.is_none() {
+        let nothing = steps.is_none()
+            && !list
+            && posts.is_none()
+            && addresses.is_none()
+            && names.is_none()
+            && leaves.is_none()
+            && pictures.is_none();
+        if nothing {
             peer.wake.notified().await;
             continue;
         }
@@ -1116,10 +1157,21 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
             if engine.may_post(peer.member) {
                 peer.send(&Frame::HavePosts(engine.post_ids()?));
             }
-            if engine.is_member(peer.member) {
+            if engine.shares_with(peer.member) {
                 peer.send(&Frame::HaveAddresses(engine.address_dates()?));
                 peer.send(&Frame::HaveNames(engine.name_dates()?));
                 peer.send(&Frame::HavePictures(engine.picture_dates()?));
+            }
+            if engine.hears_of_leaving(peer.member) {
+                peer.send(&Frame::HaveLeaves(engine.leaves()));
+            }
+        }
+        if let Some(have) = leaves {
+            let engine = lock_engine(engine);
+            for item in engine.leaves_missing_from(&have) {
+                if engine.may_send(peer.member, &item) {
+                    peer.send(&Frame::Item(item));
+                }
             }
         }
         if let Some(have) = addresses {
@@ -1206,10 +1258,27 @@ async fn read_all(
             // We let them in, but the connection ended before they knew. Everything we have includes
             // what lets them in.
             Frame::Join { secret, .. } if lock_engine(&inner.engine).is_member(peer.member) => {
-                // It may be a new one, and nobody else may use it after them.
-                let used = lock_engine(&inner.engine).cancel_invite(&secret.fingerprint());
-                if used.is_err() {
-                    peer.refuse(Refusal::NotNow);
+                let used = {
+                    let mut engine = lock_engine(&inner.engine);
+                    let mark = secret.fingerprint();
+                    let works = engine.invite_is_valid(&mark);
+                    works.and_then(|works| {
+                        // Someone who left needs one that works, like anyone else.
+                        if !works && peer.left.load(Ordering::Relaxed) {
+                            return Err(Error::BadInvite);
+                        }
+                        // It may be a new one, and nobody else may use it after them.
+                        engine.cancel_invite(&mark)?;
+                        if works {
+                            engine.expect_back(peer.member);
+                        }
+                        Ok(())
+                    })
+                };
+                match &used {
+                    Ok(()) => {}
+                    Err(Error::BadInvite) => peer.refuse(Refusal::BadInvite),
+                    Err(_) => peer.refuse(Refusal::NotNow),
                 }
                 used?;
                 peer.ask(|a| a.steps = Some(BTreeSet::new()));
@@ -1258,6 +1327,18 @@ async fn read_all(
                     peer.ask(|a| a.names = Some(have));
                 }
             }
+            Frame::HaveLeaves(have) => {
+                let mut engine = lock_engine(&inner.engine);
+                if engine.hears_of_leaving(peer.member) {
+                    if have.contains_key(&engine.me()) && !engine.has_left() {
+                        send_own_request(&engine, peer);
+                    }
+                    engine.others_have_leaves(&have)?;
+                    peer.ask(|a| a.leaves = Some(have));
+                }
+                drop(engine);
+                inner.pump(None);
+            }
             Frame::HavePictures(have) => {
                 if lock_engine(&inner.engine).is_member(peer.member) {
                     peer.ask(|a| a.pictures = Some(have));
@@ -1268,6 +1349,20 @@ async fn read_all(
             Frame::Item(item) => {
                 let result = lock_engine(&inner.engine).receive(item.clone());
                 inner.pump(Some((link, &item)));
+                if let Item::Leave(leave) = &item {
+                    let engine = lock_engine(&inner.engine);
+                    if leave.member() == peer.member {
+                        peer.left.store(true, Ordering::Relaxed);
+                    }
+                    if leave.member() == engine.me() && !engine.has_left() {
+                        send_own_request(&engine, peer);
+                    }
+                    // So that whoever leaves knows that we have it. If it does not count, an answer would
+                    // make them send it again, for ever.
+                    if engine.has_leave(leave) && engine.hears_of_leaving(peer.member) {
+                        peer.send(&Frame::HaveLeaves(engine.leaves()));
+                    }
+                }
                 match result {
                     Ok(Some(id)) => peer.send(&Frame::Stored(id)),
                     Ok(None) => {}
@@ -1281,6 +1376,17 @@ async fn read_all(
                 stored(&inner.engine, peer, id, || inner.pump(None))?;
             }
             Frame::Hello { .. } | Frame::Ready { .. } => return Err(Error::BadItem),
+        }
+    }
+}
+
+/// They still think that we are leaving. This says that we changed our mind. They send us no list of
+/// posts until they know, which is what usually makes us send it.
+fn send_own_request(engine: &Engine, peer: &Peer) {
+    let own = engine.rejoin_requests().into_iter();
+    for item in own.filter(|item| matches!(item, Item::Rejoin(r) if r.member() == engine.me())) {
+        if engine.may_send(peer.member, &item) {
+            peer.send(&Frame::Item(item));
         }
     }
 }
@@ -1406,6 +1512,8 @@ struct CatchUp {
     /// Since when the PC has been awake with this app open.
     awake_since: Option<Instant>,
     looked: Option<Instant>,
+    /// Since when we have known that we are out of the group that we left.
+    out_since: Option<Instant>,
 }
 
 impl CatchUp {
@@ -1446,7 +1554,15 @@ impl CatchUp {
     /// `Engine::delete_when_due`. Someone with a deleted channel has to hear from the owner or an
     /// admin, since others may not know either that it was brought back. Nothing while that may
     /// still come.
-    fn heard(&self, done: bool, engine: &Engine, links: &Links) -> Option<bool> {
+    fn heard(&mut self, done: bool, engine: &Engine, links: &Links) -> Option<bool> {
+        let left = engine.parting().ok().flatten();
+        if left.is_none_or(|left| !left.done) {
+            self.out_since = None;
+        } else if left.is_some_and(|left| !left.keep) {
+            // Whoever took us out first hears that we know, or their app would go on trying to tell us.
+            let since = *self.out_since.get_or_insert_with(Instant::now);
+            return (since.elapsed() >= DELETE_LEFT_AFTER).then_some(true);
+        }
         if !engine.has_something_to_delete() {
             return None;
         }

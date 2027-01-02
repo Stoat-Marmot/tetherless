@@ -4,7 +4,9 @@ import {
   close,
   forgetInvite,
   getHome,
+  changeSettings,
   type Home,
+  type Look,
   type Made,
   makeInvite,
   muteChannel,
@@ -23,9 +25,10 @@ import {
 import { ALREADY_IN, arrivals, isOver, wasDeleted, withNames } from "./arrivals";
 import { CheckButton, CheckPopup, CodesPopup, others } from "./Check";
 import { ChannelPopup, Channels, FIRST, possible, type Wanted } from "./Channels";
-import { Dunes } from "./Dunes";
+import { Backdrop } from "./Dunes";
 import { front } from "./front";
 import { InvitePopup, Invites } from "./Invites";
+import { canLeave, DeleteKept, LeavePopup } from "./Leave";
 import { type Asked, Former, Member, MemberPopup } from "./Members";
 import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
@@ -96,13 +99,66 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [deaf, setDeaf] = useState(false);
   /** They tried to close the window while a message was unsent. */
   const [closing, setClosing] = useState(false);
-  const [members, setMembers] = useState(true);
+  /** What they just changed about how the window looks, until the app has saved it. */
+  const [restyled, setRestyled] = useState<Partial<Look>>({});
+  const look = home?.look ? { ...home.look, ...restyled } : null;
+  const members = look?.members ?? true;
+  const [unstyled, setUnstyled] = useState("");
+  const styling = useRef<{
+    part: Partial<Look>;
+    timer?: ReturnType<typeof setTimeout>;
+    /** It is saved, and every answer from this one on has it. */
+    from?: number;
+  }>({ part: {} });
+  /** How often the app was asked for everything about the group, and which answer is which. */
+  const [turns] = useState(() => ({ last: 0, of: new WeakMap<Home, number>() }));
+  /** Shows at once, and is saved once they stop moving the slider. */
+  function restyle(part: Partial<Look>) {
+    const now = styling.current;
+    now.part = { ...now.part, ...part };
+    now.from = undefined;
+    setRestyled(now.part);
+    setUnstyled("");
+    clearTimeout(now.timer);
+    now.timer = setTimeout(async () => {
+      const saved = now.part;
+      try {
+        await changeSettings(saved);
+        // Unless they changed something again since. An answer that is on its way may be from before.
+        if (now.part === saved) now.from = turns.last + 1;
+        void load(false);
+      } catch (why) {
+        const text = `This could not be saved: ${why}`;
+        // The notes are behind the settings.
+        if (inSettings.current) setUnstyled(text);
+        else setNotes((notes) => [...notes, text].slice(-3));
+        if (now.part !== saved) return;
+        now.part = {};
+        setRestyled({});
+      }
+    }, 300);
+  }
   /** They use an invite to the group that they are in, as far as their app knows. */
   const [again, setAgain] = useState(false);
+  /** They left the group and read what they kept of it, but now want another one. */
+  const [moving, setMoving] = useState(false);
+  /** They want to leave the group, or delete what they kept of it, until they say yes or no. */
+  const [going, setGoing] = useState<"leave" | "delete">();
   /** Their app has heard since then that they were removed, so it also says when they are back. */
   const heard = useRef(false);
   /** The chat is behind the page for opening the profile, or for making or joining a group. */
-  const away = again || !!home?.asks || home?.group === "none" || home?.group === "removed";
+  const parted = home?.group === "left";
+  /** They kept the chat, and can only read it. */
+  const reads = parted && !!home.parting?.keep;
+  // Who is in it now is no longer theirs to know.
+  const listing = members && !parted;
+  /** They are being let in. The app may say that they are in the group before they can write. */
+  const [entering, setEntering] = useState(false);
+  const page = useRef("");
+  if (!entering) page.current = again ? "again" : (home?.group ?? "");
+  const away =
+    again ||
+    entering || !!home?.asks || home?.group === "none" || home?.group === "removed" || (parted && (!reads || moving));
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -138,7 +194,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [wanted, setWanted] = useState<Wanted>();
   const [load] = useState(() =>
     refresher({
-      getHome,
+      async getHome() {
+        const turn = ++turns.last;
+        const home = await getHome();
+        turns.of.set(home, turn);
+        return home;
+      },
       async getMessages() {
         const from = view.current!;
         const chat = await from.get();
@@ -166,6 +227,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           return more.length || !same ? [...left, ...more].slice(-3) : notes;
         });
         setHome(home);
+        const { from } = styling.current;
+        if (from !== undefined && turns.of.get(home)! >= from) {
+          styling.current.part = {};
+          styling.current.from = undefined;
+          setRestyled({});
+        }
       },
       showProblem: setFailed,
     }),
@@ -268,6 +335,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setNaming(undefined);
       setChecking(undefined);
       setWanted(undefined);
+      setGoing(undefined);
       setKeeping(true);
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
@@ -310,6 +378,17 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     if (wanted && home && !change) setWanted(undefined);
   }, [wanted, home, change]);
 
+  useEffect(() => {
+    if (!parted) setMoving(false);
+    // What came of it is said there.
+    else setSettings(false);
+  }, [parted]);
+  const leaves = going === "leave" && !!home && canLeave(home);
+  const deletes = going === "delete" && reads;
+  useEffect(() => {
+    if (going && home && !leaves && !deletes) setGoing(undefined);
+  }, [going, home, leaves, deletes]);
+
   async function invite() {
     const made = await makeInvite();
     if (asking.current) {
@@ -330,13 +409,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   // Nothing can be sent to a group they are not in, and the question would be behind that page.
   const isLost = (id: string) => !!kept[id] && isUnsent(kept[id].draft);
   /** The channel with something unsent, first of all the one on the screen. */
-  const lost = away ? undefined : [current, ...channels.map(({ id }) => id)].find(isLost);
+  const lost = away || parted ? undefined : [current, ...channels.map(({ id }) => id)].find(isLost);
   // In a deleted channel, it is still being sent.
-  const unsent = !away && Object.keys(kept).some(isLost);
+  const unsent = !away && !parted && Object.keys(kept).some(isLost);
   const latest = useRef({ lost });
   const hadGroup = useRef(false);
   useLayoutEffect(() => {
-    if (home?.group === "in" || home?.group === "removed") hadGroup.current = true;
+    if (home?.group === "in" || home?.group === "removed" || home?.group === "left") hadGroup.current = true;
     if (home?.group === "none" && hadGroup.current) over(home);
   }, [home]);
   /** The question about closing is on the screen, and a popup would cover it. */
@@ -362,6 +441,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setNaming(undefined);
       setChecking(undefined);
       setWanted(undefined);
+      setGoing(undefined);
       const lost = latest.current.lost;
       if (lost) setPicked(lost);
       if (!working.current) setChanging(undefined);
@@ -401,18 +481,20 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const problem = failed || home?.problem;
   return (
     <Pictured value={pictures}>
-      <Dunes />
+      <Backdrop look={look} />
       {home?.asks && <Lock key={home.asks} home={home} failed={failed} opening={opening} done={() => void load(true)} />}
       {away && home && !home.asks && (
         <Start
           // Hearing that they were removed must not stop what they are doing about it.
-          key={again ? "again" : home.group}
+          key={page.current}
           home={home}
           failed={failed}
           again={again}
+          enters={setEntering}
           done={(joined) => {
             if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
             setAgain(false);
+            setMoving(false);
             void load(true);
           }}
         />
@@ -444,6 +526,23 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           done={() => {
             setChosen(undefined);
             void load(false);
+          }}
+        />
+      )}
+      {leaves && (
+        <LeavePopup
+          home={home}
+          done={() => {
+            setGoing(undefined);
+            void load(true);
+          }}
+        />
+      )}
+      {deletes && (
+        <DeleteKept
+          done={() => {
+            setGoing(undefined);
+            void load(true);
           }}
         />
       )}
@@ -492,7 +591,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
         />
       )}
       {made && <InvitePopup key={made.id} made={made} done={forget} />}
-      <main className={`${members ? "" : "no-members"} ${away ? "away" : ""}`}>
+      <main className={`${listing ? "" : "no-members"} ${away ? "away" : ""}`}>
         <nav className="panel side">
           <h1>Your group</h1>
           <Channels
@@ -527,6 +626,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
 
         {settings && <SettingsPage
             home={home}
+            look={look}
+            restyle={restyle}
+            unsaved={unstyled}
+            leave={() => setGoing("leave")}
             note={changed}
             name={() => setNaming({})}
             change={(way) => {
@@ -538,15 +641,20 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               heard.current = false;
               setAgain(true);
             }}
-            done={() => setSettings(false)}
+            done={() => {
+              setSettings(false);
+              setUnstyled("");
+            }}
           />}
         <section className={settings ? "panel chat behind" : "panel chat"}>
           <header>
             <h2 dir="auto"># {channel?.name ?? "general"}</h2>
             {home?.group === "in" && <CheckButton people={people} open={(id) => setChecking({ id })} />}
-            <button className="toggle" aria-pressed={members} onClick={() => setMembers(!members)}>
-              Members
-            </button>
+            {!parted && (
+              <button className="toggle" aria-pressed={members} onClick={() => restyle({ members: !members })}>
+                Members
+              </button>
+            )}
           </header>
           {home?.notices.map((notice, i) => (
             <p className="notice" key={i}>
@@ -604,8 +712,14 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           {kept[current]?.unsaved && <p className="notice">{kept[current].unsaved}</p>}
           {deaf && <p className="notice">New messages may take a few seconds to show up here.</p>}
           {problem && (
-            <p className="notice problem">
+            <p className={reads && !failed ? "notice problem unnamed" : "notice problem"}>
               {problem}
+              {reads && !failed && (
+                <span>
+                  <button onClick={() => setMoving(true)}>Join or make a group</button>
+                  <button onClick={() => setGoing("delete")}>Delete this chat</button>
+                </span>
+              )}
             </p>
           )}
           {closing && unsent && (
@@ -638,7 +752,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
           )}
         </section>
 
-        {members && (
+        {listing && (
           <aside className="panel members">
             <h2>Members, {people.length}</h2>
             <ul>

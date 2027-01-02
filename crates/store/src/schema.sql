@@ -175,6 +175,13 @@ CREATE TABLE IF NOT EXISTS signed_names (
     record BLOB NOT NULL
 ) STRICT;
 
+-- Who asked to be taken out of the group, as they signed it, to pass on. Our own is among them. It may
+-- be from before they came back. See `Engine::is_leaving`.
+CREATE TABLE IF NOT EXISTS leaves (
+    member BLOB PRIMARY KEY,
+    record BLOB NOT NULL
+) STRICT;
+
 -- The picture each member chose, as they signed it, to pass on. Our own is among them. The record is
 -- last, so that reading the dates does not read the pictures.
 CREATE TABLE IF NOT EXISTS signed_pictures (

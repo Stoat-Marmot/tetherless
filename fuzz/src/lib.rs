@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use tempfile::TempDir;
 use tetherless_client::{Engine, Error, Item, Marks, picture, show::mention};
+use tetherless_core::{Change, Header, HeaderId, Leave, SignedHeader};
 use tetherless_crypto::Side;
 
 /// A file that someone could choose their picture from, and all of it.
@@ -61,7 +62,7 @@ impl Community {
         let mut folders = Vec::new();
         let mut owner = open(&mut folders);
         owner.create_community().unwrap();
-        let mut others = [0; 3].map(|_| open(&mut folders));
+        let mut others = [0; 4].map(|_| open(&mut folders));
         let (mut packages, mut invites, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
         for joiner in &mut others {
             let invite = owner.create_invite().unwrap();
@@ -76,12 +77,20 @@ impl Community {
         }
         owner.admit(waiting).unwrap();
         let mut frames = vec![variant(2, &([7u8; 32], &packages[0]))];
-        let [mut member, admin, gone] = others;
+        let [mut member, admin, gone, mut leaves] = others;
         give(&owner, &mut member);
         owner.set_admins(vec![admin.me()]).unwrap();
         owner.send("before").unwrap();
         owner.remove(gone.me()).unwrap();
         owner.send("after").unwrap();
+        // A step that takes out someone who asked for it.
+        give(&owner, &mut leaves);
+        leaves.leave(true).unwrap();
+        for leave in leaves.leaves_missing_from(&Default::default()) {
+            owner.receive(leave).unwrap();
+        }
+        owner.repair().unwrap();
+        assert!(!owner.is_member(leaves.me()));
         // One channel that is there, and one that was deleted.
         let [plans, old] = ["plans", "old"].map(|name| owner.make_channel(name).unwrap());
         owner.rename_channel(plans, "games").unwrap();
@@ -120,12 +129,42 @@ impl Community {
             .sign_rejoin(member.log_tip().unwrap(), packages[0].clone())
             .unwrap();
         items.push(Item::Rejoin(rejoin));
+        // Someone who wants to leave.
+        let adds = |step: &Vec<u8>| {
+            let header = SignedHeader::decode(step)?.header;
+            header.adds(admin.me()).then(|| header.id())
+        };
+        let leave = Leave {
+            community: owner.community().unwrap(),
+            tip: owner.log_tip().unwrap(),
+            added: steps.iter().filter_map(adds).collect(),
+            requests: vec![[7; 32]],
+            public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        let leave = Item::Leave(admin.identity().sign_leave(leave).unwrap());
+        owner.receive(leave.clone()).unwrap();
+        assert!(owner.is_leaving(admin.me()));
+        items.push(leave);
         items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
         owner.set_my_name("Owner").unwrap();
         items.extend(owner.names_missing_from(&Default::default()).unwrap());
         let face = picture::make(&picture::open(ICON).unwrap(), WHOLE).unwrap();
         owner.set_my_picture(Some(face)).unwrap();
         items.extend(owner.signed_picture(owner.me()).unwrap());
+        // The step that takes them out holds what they signed.
+        let before = owner.step_ids().unwrap();
+        owner.repair().unwrap();
+        assert!(!owner.is_member(admin.me()));
+        items.extend(owner.steps_missing_from(&before).unwrap());
+        // One that lets them in again, though another step had removed them.
+        let forgives = vec![
+            Change::Forgive(admin.me(), vec![HeaderId([7; 32])]),
+            Change::Add(admin.me()),
+        ];
+        let header = Header::child(owner.log_tip().unwrap(), owner.me(), forgives, [7; 32]);
+        let signed = owner.identity().sign_header(header).unwrap();
+        steps.push(signed.encode());
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
             variant(
@@ -142,7 +181,8 @@ impl Community {
             variant(5, &member.post_ids().unwrap()),
             variant(8, &owner.address_dates().unwrap()),
             variant(9, &owner.name_dates().unwrap()),
-            variant(10, &owner.picture_dates().unwrap()),
+            variant(10, &owner.leaves()),
+            variant(11, &owner.picture_dates().unwrap()),
             variant(7, &member.post_ids().unwrap().first().unwrap()),
         ]);
         frames.extend(items.iter().map(|item| variant(6, item)));

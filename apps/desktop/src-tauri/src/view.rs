@@ -16,7 +16,10 @@ use tetherless_core::{
 use tetherless_crypto::safety_number;
 use tetherless_net::Error as NetError;
 
-use crate::{locked::Asks, notify::Count};
+use crate::{
+    locked::Asks,
+    notify::{Background, Count, Settings},
+};
 
 const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the disk full? It \
                               keeps trying.";
@@ -80,6 +83,42 @@ pub struct Home {
     pub deleted: Vec<Deleted>,
     /// When the chat of the group they were removed from is deleted, in seconds since 1970.
     pub deletes_at: Option<u64>,
+    /// What is left of a group that they left.
+    pub parting: Option<Parting>,
+    /// They are the only one in the group, so they can delete it.
+    pub is_alone: bool,
+    /// How the window looks. Nothing until the settings could be read.
+    pub look: Option<Look>,
+}
+
+/// See `tetherless_client::Parting`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Parting {
+    /// The chat is still here to read.
+    pub keep: bool,
+    /// Another member's app knows that they left.
+    pub told: bool,
+    /// They are off the member list.
+    pub done: bool,
+    /// They were an admin, so only the owner's app can take them off it.
+    pub by_owner: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Look {
+    pub background: Background,
+    pub dim: u8,
+    pub members: bool,
+}
+
+impl From<Settings> for Look {
+    fn from(settings: Settings) -> Self {
+        Self {
+            background: settings.background,
+            dim: settings.dim,
+            members: settings.members,
+        }
+    }
 }
 
 /// See `tetherless_client::node::Company`.
@@ -133,6 +172,8 @@ pub enum Group {
     /// They were removed. The chat is hidden, and deleted at `Home::deletes_at`. Until then, they get
     /// it back if they are let in again.
     Removed,
+    /// They left it themselves. See `Home::parting`.
+    Left,
 }
 
 /// An unused invite. What is in it never goes to the page.
@@ -165,6 +206,8 @@ pub struct Person {
     pub picture: Option<String>,
     pub role: Option<&'static str>,
     pub you: bool,
+    /// They asked to be taken off the list, which an admin's app will do.
+    pub leaving: bool,
     /// They compared codes.
     pub checked: bool,
     /// The digits to compare. None for ourselves.
@@ -447,6 +490,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         let changed;
         let belongs = e.is_member(me) || e.will_be_added_back();
         let caught;
+        let parting = e.parting()?;
         let blocks = e.held_up_by();
         let mut suspects = Vec::new();
         for who in &blocks {
@@ -456,6 +500,23 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         let problem = if is_out(e) {
             group = Group::None;
             Some("You are not in a group yet.")
+        } else if let Some(parting) = parting {
+            group = Group::Left;
+            Some(match (parting.done, parting.told) {
+                (true, _) => "You left this group, and are off its member list.",
+                (false, true) if e.my_rank() != Rank::NONE => {
+                    "You left this group. Your friends' apps know, and the owner's app will take you \
+                     off the member list."
+                }
+                (false, true) => {
+                    "You left this group. Your friends' apps know, and an admin's app will take you \
+                     off the member list."
+                }
+                (false, false) => {
+                    "You left this group, but nobody's app has heard it yet. Keep Tetherless open \
+                     until a friend is online."
+                }
+            })
         } else if let Some(who) = e.cannot_follow()
             && belongs
         {
@@ -481,6 +542,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         } else if e.is_removed() {
             group = Group::Removed;
             Some("You are no longer in this group. You need a new invite to come back.")
+        } else if e.is_coming_back() {
+            Some(
+                "You are coming back to this group. You can read, but not send until the app of an \
+                 admin who is online adds you back. That happens by itself.",
+            )
         } else if e.is_old_copy() {
             Some(
                 "This profile was replaced with an older copy. You can read, but not send until \
@@ -514,8 +580,8 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         if e.cannot_keep() {
             notices.push(CANNOT_KEEP.into());
         }
-        // Nothing about a group they were removed from is of use to them, or theirs to see.
-        let removed = group == Group::Removed;
+        // Nothing about a group they are out of is of use to them, or theirs to see.
+        let removed = matches!(group, Group::Removed | Group::Left);
         let outdated = match removed {
             true => Vec::new(),
             false => e.needs_update_for()?,
@@ -569,6 +635,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                         _ => Some("admin"),
                     },
                     you: id == me,
+                    leaving: e.is_leaving(id),
                     checked: e.is_verified(id)?,
                     number: (id != me).then(|| safety_number(me, id)),
                     invited: inviters
@@ -616,6 +683,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         let can_invite = problem.is_none() && e.my_rank() != Rank::NONE;
         let channels = match group {
             Group::In => e.channels(),
+            Group::Left if parting.is_some_and(|p| p.keep) => e.channels(),
             _ => &[],
         };
         let deleted = match can_invite {
@@ -667,6 +735,14 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                 })
                 .collect(),
             deletes_at: e.deletes_at()?,
+            parting: parting.map(|p| Parting {
+                keep: p.keep,
+                told: p.told,
+                done: p.done,
+                by_owner: e.my_rank() != Rank::NONE,
+            }),
+            is_alone: e.is_alone(),
+            look: None,
         })
     })
 }
@@ -876,8 +952,8 @@ pub fn why_not_joined(error: &Error, on_relay: bool) -> String {
             "This invite uses a relay that this app does not trust, so it cannot be used."
         }
         Error::AlreadyInCommunity => {
-            "This invite is for a different group. For now, the app can only be in one. If you were \
-             removed from the other one, go back and choose Delete now first."
+            "This invite is for a different group. For now, the app can only be in one. If you left \
+             the other one or were removed from it, go back and delete what is left of it first."
         }
         other => return why_not(other),
     };
@@ -920,7 +996,11 @@ pub fn chat(
         let me = e.me();
         let read = read.max(e.read(channel)?);
         // It may have been deleted just now. The page leaves it once it hears that.
-        if e.is_removed() || !e.channels().iter().any(|c| c.id == channel) {
+        let hidden = match e.parting()? {
+            Some(parting) => !parting.keep,
+            None => e.is_removed(),
+        };
+        if hidden || !e.channels().iter().any(|c| c.id == channel) {
             return Ok(Chat {
                 read,
                 ..Chat::default()
