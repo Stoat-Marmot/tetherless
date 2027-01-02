@@ -12,7 +12,10 @@ static REAL: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let preview = open(ICON).unwrap();
     let sent = make(&preview, WHOLE).unwrap();
     assert!(is_sound(&sent));
-    vec![sent, ICON.to_vec()]
+    // Small ones, so that more can be tried.
+    let webp = include_bytes!("../../crates/client/tests/pictures/moving.webp");
+    let png = include_bytes!("../../crates/client/tests/pictures/moving.png");
+    vec![sent, webp.to_vec(), png.to_vec()]
 });
 
 fuzz_target!(init: LazyLock::force(&REAL), |data: &[u8]| {

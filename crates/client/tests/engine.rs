@@ -2759,7 +2759,8 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
     }
 
     a.engine.expire().unwrap();
-    a.engine.clock_offset = 48 * DAY;
+    // Each jump stays under a day even if this PC is slow, or the clock would not be believed.
+    a.engine.clock_offset = 48 * DAY + 60;
     let now = a.engine.now();
     a.engine.expire().unwrap();
     assert!(a.engine.compare_clocks(&[now]).unwrap(), "it was closed");
@@ -2768,7 +2769,7 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
     // Each is asked for once more before it is forgotten, which again takes several requests.
     a.engine.clock_offset = 49 * DAY;
     a.engine.expire().unwrap();
-    a.engine.clock_offset = 50 * DAY;
+    a.engine.clock_offset = 50 * DAY - 60;
     a.engine.expire().unwrap();
     let kept =
         "SELECT count(*) FROM answered WHERE post NOT IN (SELECT id FROM posts WHERE state = 6)";

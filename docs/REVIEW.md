@@ -397,3 +397,4 @@ Fix it, add a test, and add a line here.
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
 | A picture that was cut off halfway counted as a whole one (found while building pictures) | Is hostile |
+| A test failed now and then on a busy PC, since its clock jumped by a day and a second, which the app rightly did not believe (found while building pictures) | Compared with a fixed time |

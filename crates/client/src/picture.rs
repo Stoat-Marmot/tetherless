@@ -203,6 +203,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_image_of_a_moving_file_is_used() {
+        // Eight by eight dots, first red and then blue.
+        let webp = include_bytes!("../tests/pictures/moving.webp");
+        let png = include_bytes!("../tests/pictures/moving.png");
+        for moving in [&webp[..], &png[..]] {
+            let made = make(&open(moving).unwrap(), WHOLE).unwrap();
+            assert_eq!(colour(&made, 128, 128), "red");
+        }
+    }
+
+    #[test]
     fn every_kind_of_file_becomes_a_small_square() {
         for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
             for (width, height) in [(3000, 2000), (40, 90), (1, 1)] {
