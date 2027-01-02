@@ -825,6 +825,29 @@ fn a_disk_that_keeps_failing_does_no_lasting_harm() {
     assert_together(&[&a, &b]);
 }
 
+/// Otherwise messages just seem to stop coming.
+#[test]
+fn a_full_disk_while_receiving_is_told_until_something_fits() {
+    let [mut a, mut b, ..] = with_one_admin();
+    b.say("before");
+    give(&b, &mut a);
+    assert!(!a.engine.cannot_keep());
+    b.say("too much");
+    let have = a.engine.post_ids().unwrap();
+    let post = b.engine.posts_missing_from(&have).unwrap().remove(0);
+    a.engine.limit_space(Some(0)).unwrap();
+    // A full page or two may be left.
+    while a.engine.receive(post.clone()).is_ok() {
+        b.say(&"x".repeat(4000));
+        give(&b, &mut a);
+    }
+    assert!(a.engine.cannot_keep());
+    a.engine.limit_space(None).unwrap();
+    give(&b, &mut a);
+    assert!(!a.engine.cannot_keep(), "the warning goes away");
+    assert_eq!(a.texts(), b.texts());
+}
+
 /// A request for a missed message must not be marked as made if the disk was too full to make it.
 #[test]
 fn requests_are_made_again_after_a_full_disk() {

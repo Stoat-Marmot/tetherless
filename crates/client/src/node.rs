@@ -217,6 +217,8 @@ struct Peer {
     behind: Arc<AtomicBool>,
     /// They have sent every step that we lacked when they connected.
     told_steps: Arc<AtomicBool>,
+    /// The same, but never taken back while this connection lasts.
+    compared: Arc<AtomicBool>,
     asking: Arc<Mutex<Backoff>>,
     asked: Arc<Mutex<Asked>>,
     telling: Arc<Mutex<Telling>>,
@@ -237,6 +239,7 @@ impl Peer {
             waiting: Arc::default(),
             behind: Arc::default(),
             told_steps: Arc::default(),
+            compared: Arc::default(),
             asking: Arc::new(Mutex::new(ASKING_AGAIN)),
             asked: Arc::default(),
             telling: Arc::default(),
@@ -318,6 +321,49 @@ struct Inner {
     /// Those whose app connects in another way than ours, since we last tried.
     other_version: Mutex<BTreeSet<MemberId>>,
     heard_nobody: AtomicBool,
+    /// Everyone who has told us what happened in the group since we started.
+    reached: Mutex<BTreeSet<MemberId>>,
+    /// Since when the PC has been awake with this app open. See `CatchUp`.
+    awake_since: Mutex<Option<Instant>>,
+}
+
+/// Whom we have heard from, before a person changes the group. If two change it without knowing of each
+/// other, it splits and has to be repaired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Company {
+    /// Nobody knows something that we should have heard first, as far as we can tell.
+    Enough,
+    /// Of the owner and the admins, we have reached no other since we started.
+    NoAdmin,
+    /// We are not connected to any other member, or have not heard yet what they know.
+    Nobody,
+}
+
+/// How far the clocks of two PCs may be apart, in seconds, before we say so.
+const CLOCKS_APART: u64 = 10 * 60;
+
+/// Whose clock seems to be wrong. It only warns, and nothing is ever dated or deleted by it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WrongClock {
+    /// Several others have the same time, and we have another.
+    Ours,
+    /// We and these people have different times, and nobody else is there to say who is right.
+    Someones(BTreeSet<MemberId>),
+}
+
+/// What to say about clocks, from what everyone we are connected to has. One that is wrong among many
+/// gets its own warning, so the others say nothing.
+fn compare(ours: u64, theirs: &BTreeMap<MemberId, u64>) -> Option<WrongClock> {
+    let same = |a: u64, b: u64| a.abs_diff(b) <= CLOCKS_APART;
+    let with = |time: u64| theirs.values().filter(|t| same(**t, time)).count();
+    let apart: Vec<_> = theirs.values().filter(|t| !same(**t, ours)).collect();
+    let agree = |time: u64| apart.iter().filter(|t| same(***t, time)).count();
+    let most = apart.iter().map(|t| agree(**t)).max()?;
+    // We count too, and so does whoever agrees with us.
+    if most > 1 && most > with(ours) + 1 && 2 * most > theirs.len() {
+        return Some(WrongClock::Ours);
+    }
+    (with(ours) == 0).then(|| WrongClock::Someones(theirs.keys().copied().collect()))
 }
 
 /// A running client. Dropping it stops everything.
@@ -359,6 +405,8 @@ impl Node {
             cannot_clean: AtomicBool::new(false),
             other_version: Mutex::default(),
             heard_nobody: AtomicBool::new(false),
+            reached: Mutex::default(),
+            awake_since: Mutex::default(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(keep_addresses(inner.clone(), net));
@@ -467,6 +515,27 @@ impl Node {
     /// Whether nobody in the group has answered for so long that we may have been removed.
     pub fn heard_nobody(&self) -> bool {
         self.inner.heard_nobody.load(Ordering::Relaxed)
+    }
+
+    /// Whom we have heard from, before a person changes the group. Someone who is not a member yet does
+    /// not count.
+    pub fn company(&self) -> Company {
+        let links = lock(&self.inner.links);
+        let compared = links.values();
+        let compared = compared.filter(|p| p.compared.load(Ordering::Relaxed));
+        let compared: BTreeSet<_> = compared.map(|p| p.member).collect();
+        drop(links);
+        let reached = lock(&self.inner.reached).clone();
+        company(&lock_engine(&self.inner.engine), &compared, &reached)
+    }
+
+    /// Whose clock seems to be wrong, going by everyone we are connected to.
+    pub fn wrong_clock(&self) -> Option<WrongClock> {
+        let awake = *lock(&self.inner.awake_since);
+        let engine = lock_engine(&self.inner.engine);
+        // What someone said before this PC slept may be off by as long as that took.
+        let clocks = clocks(&engine, &lock(&self.inner.links), awake);
+        compare(engine.now(), &clocks)
     }
 
     pub fn connected(&self) -> BTreeSet<MemberId> {
@@ -1133,6 +1202,8 @@ async fn read_all(
             Frame::HaveSteps(have) => peer.ask(|a| a.steps = Some(have)),
             Frame::StepsDone => {
                 peer.told_steps.store(true, Ordering::Relaxed);
+                peer.compared.store(true, Ordering::Relaxed);
+                lock(&inner.reached).insert(peer.member);
                 lock(&peer.telling).answers += 1;
                 peer.ask(|a| a.list = true);
             }
@@ -1378,13 +1449,41 @@ fn note_heard(engine: &mut Engine, links: &Links, catch_up: &CatchUp) -> bool {
     engine.heard_nobody().unwrap_or(false)
 }
 
-/// What the clocks of the members we are connected to say now, one for each.
-fn clocks(engine: &Engine, links: &Links) -> Vec<u64> {
+/// See `Node::company`. `compared` is who is connected and has told us what they know, and `reached` who
+/// has since we started.
+fn company(
+    engine: &Engine,
+    compared: &BTreeSet<MemberId>,
+    reached: &BTreeSet<MemberId>,
+) -> Company {
+    let Some(roster) = engine.roster() else {
+        return Company::Enough;
+    };
+    let me = engine.me();
+    let others = roster.members().iter().filter(|m| **m != me);
+    let mut admins = others
+        .clone()
+        .filter(|m| roster.rank(**m) != Rank::NONE)
+        .peekable();
+    if others.clone().next().is_none() {
+        Company::Enough
+    } else if !others.clone().any(|m| compared.contains(m)) {
+        Company::Nobody
+    } else if admins.peek().is_some() && !admins.any(|m| reached.contains(m)) {
+        Company::NoAdmin
+    } else {
+        Company::Enough
+    }
+}
+
+/// What the clocks of the members we are connected to say now. Leaves out what they said before `since`.
+fn clocks(engine: &Engine, links: &Links, since: Option<Instant>) -> BTreeMap<MemberId, u64> {
     let me = engine.me();
     let mut newest: BTreeMap<MemberId, Clock> = BTreeMap::new();
     for peer in links.values() {
         let Some(clock) = peer.clock else { continue };
-        if peer.member == me || !engine.is_member(peer.member) {
+        let old = since.is_some_and(|since| clock.at < since);
+        if old || peer.member == me || !engine.is_member(peer.member) {
             continue;
         }
         let known = newest.entry(peer.member).or_insert(clock);
@@ -1392,7 +1491,7 @@ fn clocks(engine: &Engine, links: &Links) -> Vec<u64> {
             *known = clock;
         }
     }
-    newest.values().map(Clock::now).collect()
+    newest.iter().map(|(id, c)| (*id, c.now())).collect()
 }
 
 /// Admits people, repairs splits, and deletes old data.
@@ -1412,6 +1511,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
             let engine = lock_engine(&inner.engine);
             let links = lock(&inner.links);
             let ready = catch_up.is_done(Instant::now(), on_relay, &engine, &links);
+            *lock(&inner.awake_since) = catch_up.awake_since;
             (ready, catch_up.heard(ready, &engine, &links))
         };
         let waiting = match ready {
@@ -1488,7 +1588,7 @@ async fn chores(inner: Arc<Inner>, clean: bool) {
                 // If this fails, it tries again next time.
                 let _ = engine.catch_up();
                 let links = lock(&inner.links);
-                let clocks = clocks(&engine, &links);
+                let clocks: Vec<_> = clocks(&engine, &links, None).into_values().collect();
                 engine.listening = catch_up.would_have_heard();
                 if engine.compare_clocks(&clocks).unwrap_or(false) {
                     cleaning.soon();
@@ -1898,7 +1998,7 @@ mod tests {
             ..Peer::new(member, mpsc::unbounded_channel().0)
         };
         let mut links = Links::from([(1, with(MemberId([9; 32]), 5)), (2, with(a.me(), 6))]);
-        assert!(clocks(&a, &links).is_empty());
+        assert!(clocks(&a, &links, None).is_empty());
         let about = About::us(1234);
         assert_eq!(about.version(), Some(APP_VERSION));
         let said = about.clock().unwrap();
@@ -1909,8 +2009,13 @@ mod tests {
         };
         links.insert(3, with(b.me(), 7));
         links.insert(4, later);
-        let now = clocks(&a, &links);
-        assert!(now.len() == 1 && now[0] >= 1234, "the newest of theirs");
+        let now = clocks(&a, &links, None);
+        assert!(
+            now.len() == 1 && now[&b.me()] >= 1234,
+            "the newest of theirs"
+        );
+        let awake = Some(start + Duration::from_secs(3600));
+        assert!(clocks(&a, &links, awake).is_empty(), "the PC slept since");
 
         let online = |seconds| CatchUp {
             online_since: Some(start),
@@ -1934,6 +2039,73 @@ mod tests {
         a.expire().unwrap();
         assert!(note_heard(&mut a, &links, &online(700)));
         assert!(!note_heard(&mut a, &links, &CatchUp::default()), "offline");
+    }
+
+    /// One wrong clock must not make everyone think that theirs is.
+    #[test]
+    fn a_wrong_clock_is_blamed_on_the_right_person() {
+        let people = |times: &[u64]| -> BTreeMap<_, _> {
+            let each = times.iter().enumerate();
+            each.map(|(n, t)| (MemberId([n as u8; 32]), *t)).collect()
+        };
+        let now = 1_000_000;
+        let (near, edge) = (now + 5, now + CLOCKS_APART);
+        let (far, farther) = (edge + 1, now + 90_000);
+        let all = |n: u8| WrongClock::Someones((0..n).map(|n| MemberId([n; 32])).collect());
+        for (theirs, expected) in [
+            (&[][..], None),
+            (&[near], None),
+            (&[edge], None),
+            (&[far], Some(all(1))),
+            (&[now - CLOCKS_APART - 1], Some(all(1))),
+            (&[far, far], Some(WrongClock::Ours)),
+            (&[far, near], None),
+            (&[far, farther], Some(all(2))),
+            (&[far, far, near], None),
+            (&[far, far, far, near], Some(WrongClock::Ours)),
+            (&[0, u64::MAX], Some(all(2))),
+        ] {
+            assert_eq!(compare(now, &people(theirs)), expected, "{theirs:?}");
+        }
+    }
+
+    #[test]
+    fn who_was_heard_before_the_group_is_changed() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+            let marks = Marks::Folder(dir.path().join("marks"));
+            let mut engine = Engine::open_with(dir.path(), None, marks).unwrap();
+            let relay = "https://relay.example/".into();
+            engine.set_address([1; 32], relay).unwrap();
+            engine
+        });
+        let of = |ids: &[MemberId]| -> BTreeSet<_> { ids.iter().copied().collect() };
+        let none = of(&[]);
+        assert_eq!(company(&a, &none, &none), Company::Enough, "no group");
+        a.create_community().unwrap();
+        assert_eq!(company(&a, &none, &none), Company::Enough, "nobody else");
+        for joiner in [&mut b, &mut c] {
+            let stranger = of(&[joiner.me()]);
+            let expected = match a.roster().unwrap().members().len() {
+                1 => Company::Enough,
+                _ => Company::Nobody,
+            };
+            assert_eq!(company(&a, &stranger, &stranger), expected);
+            let invite = a.create_invite().unwrap();
+            let package = joiner.start_join(&invite).unwrap();
+            let asked = a.check_join(joiner.me(), &invite.secret, &package);
+            a.admit(vec![asked.unwrap()]).unwrap();
+        }
+        let (bob, cara) = (b.me(), c.me());
+        let (only_bob, only_cara) = (of(&[bob]), of(&[cara]));
+        let stranger = of(&[MemberId([9; 32]), a.me()]);
+        assert_eq!(company(&a, &none, &only_bob), Company::Nobody, "he left");
+        assert_eq!(company(&a, &stranger, &stranger), Company::Nobody);
+        assert_eq!(company(&a, &only_bob, &only_bob), Company::Enough);
+        a.set_admins(vec![cara]).unwrap();
+        assert_eq!(company(&a, &only_bob, &only_bob), Company::NoAdmin);
+        assert_eq!(company(&a, &only_bob, &of(&[bob, cara])), Company::Enough);
+        assert_eq!(company(&a, &only_cara, &only_cara), Company::Enough);
     }
 
     /// They may have been let back in while the app was closed or the PC asleep.

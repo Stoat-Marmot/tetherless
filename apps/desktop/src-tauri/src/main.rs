@@ -413,7 +413,8 @@ async fn mute_channel(app: State<'_, App>, id: String, muted: bool) -> Result<()
 /// Returns how the page calls it.
 #[tauri::command]
 async fn make_channel(app: State<'_, App>, name: String) -> Result<String, String> {
-    let made = app.with(|node| node.with(|e| e.make_channel(&name))).await;
+    let make = |node: &Node| node.with(|e| e.make_channel(&name));
+    let made = app.with(|node| view::change_group(node, make)).await;
     made.map(view::channel_id)
 }
 
@@ -421,7 +422,7 @@ async fn make_channel(app: State<'_, App>, name: String) -> Result<String, Strin
 async fn rename_channel(app: State<'_, App>, id: String, name: String) -> Result<(), String> {
     app.with(|node| {
         let id = view::channel(&id)?;
-        node.with(|e| e.rename_channel(id, &name))
+        view::change_group(node, |node| node.with(|e| e.rename_channel(id, &name)))
     })
     .await
 }
@@ -431,7 +432,7 @@ async fn rename_channel(app: State<'_, App>, id: String, name: String) -> Result
 async fn delete_channel(app: State<'_, App>, id: String) -> Result<(), String> {
     app.with(|node| {
         let id = view::channel(&id)?;
-        node.with(|e| e.delete_channel(id))
+        view::change_group(node, |node| node.with(|e| e.delete_channel(id)))
     })
     .await
 }
@@ -440,7 +441,7 @@ async fn delete_channel(app: State<'_, App>, id: String) -> Result<(), String> {
 async fn restore_channel(app: State<'_, App>, id: String) -> Result<(), String> {
     app.with(|node| {
         let id = view::channel(&id)?;
-        node.with(|e| e.restore_channel(id))
+        view::change_group(node, |node| node.with(|e| e.restore_channel(id)))
     })
     .await
 }
@@ -858,7 +859,19 @@ async fn change_member(
     change: view::MemberChange,
     undoes: bool,
 ) -> Result<(), String> {
-    app.with(|node| view::change_member(node, &id, change, undoes))
+    let work = |node: &Node| view::change_member(node, &id, change, undoes);
+    app.with(|node| view::change_group(node, work)).await
+}
+
+/// They compared the safety number with someone, or take that back. Nobody else is told.
+#[tauri::command]
+async fn set_checked(
+    app: State<'_, App>,
+    id: String,
+    number: String,
+    checked: bool,
+) -> Result<(), String> {
+    app.with(|node| view::set_checked(node, &id, &number, checked))
         .await
 }
 
@@ -1612,6 +1625,7 @@ fn main() {
             forget_invite,
             cancel_invite,
             change_member,
+            set_checked,
             saw_cancelled,
             join,
             stop_joining,

@@ -622,6 +622,8 @@ pub struct Engine {
     pub reused_keys: BTreeSet<[u8; 32]>,
     /// Set while nothing can be sent, once we have said so.
     said_cannot_send: bool,
+    /// Something that arrived could not be saved, and nothing has been since.
+    cannot_keep: bool,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
     out_of_step: bool,
     /// Set until what an older version kept for us has been read. A full disk can prevent that.
@@ -1563,6 +1565,7 @@ impl Engine {
             listening: false,
             reused_keys: BTreeSet::new(),
             said_cannot_send: false,
+            cannot_keep: false,
             out_of_step: false,
             newer_unread: true,
             newer_group: false,
@@ -2587,6 +2590,11 @@ impl Engine {
     /// Whether `Event::CannotSend` still holds.
     pub fn cannot_send(&self) -> bool {
         self.said_cannot_send
+    }
+
+    /// Whether what others send cannot be saved now. It is asked for again, so nothing is lost yet.
+    pub fn cannot_keep(&self) -> bool {
+        self.cannot_keep
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
@@ -4348,7 +4356,15 @@ impl Engine {
     /// Takes in an item from anyone. New ones are queued to pass on. Returns a post's ID if we
     /// have read it, whether now or earlier.
     pub fn receive(&mut self, item: Item) -> Result<Option<PostId>, Error> {
-        self.together(|engine| engine.take_in(item))
+        let before = self.db.total_changes();
+        let result = self.together(|engine| engine.take_in(item));
+        match &result {
+            Err(e) if e.is_storage() => self.cannot_keep = true,
+            // Something we had already says nothing about the disk.
+            Ok(_) if self.db.total_changes() != before => self.cannot_keep = false,
+            _ => {}
+        }
+        result
     }
 
     fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {

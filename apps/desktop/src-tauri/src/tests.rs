@@ -32,7 +32,7 @@ use crate::notify::{
 };
 use crate::place::{self, Area, Monitor, Place, Track};
 use crate::view::{
-    self, Chat, Group, Link,
+    self, Chat, Company, Group, Link,
     MemberChange::{Demote, Promote, Remove},
     PAGE, State, home,
 };
@@ -273,6 +273,194 @@ async fn a_warning_is_shown_once_and_goes_away() {
         until("it works again", || home(&a).unwrap().notices.is_empty()).await;
     }
     a.stop().await;
+}
+
+/// Someone else may be changing the group too, and neither would hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_group_is_not_changed_while_nobody_is_there() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let a = open(&dirs[0], &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    let make = |node: &Node, name: &str| {
+        view::change_group(node, |node| node.with(|e| e.make_channel(name)))
+    };
+    make(&a, "alone in the group").unwrap();
+    assert_eq!(home(&a).unwrap().company, Company::Enough);
+
+    let b = open(&dirs[1], &relays).await;
+    let c = open(&dirs[2], &relays).await;
+    // The second one gets in while only the inviter is there.
+    for (node, stays) in [(&b, false), (&c, true)] {
+        let (_, text) = view::invite(&a).unwrap();
+        node.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+        until("both know each other", || {
+            [&a, node]
+                .iter()
+                .all(|n| home(n).unwrap().company == Company::Enough)
+        })
+        .await;
+        if !stays {
+            // So that the one who joins now has to do without them.
+            a.with(|e| e.set_admins(vec![b.with(|e| e.me())])).unwrap();
+        }
+    }
+    until("b knows c", || home(&b).unwrap().people.len() == 3).await;
+    make(&a, "together").unwrap();
+    until("they hear of it", || {
+        [&b, &c]
+            .iter()
+            .all(|n| home(n).unwrap().channels.len() == 3)
+    })
+    .await;
+    c.stop().await;
+    b.stop().await;
+    until("a is alone", || {
+        home(&a).unwrap().company == Company::Nobody
+    })
+    .await;
+    let before = a.with(|e| e.log_tip());
+    let refused = make(&a, "too early").unwrap_err();
+    assert!(view::why_not(&refused).starts_with("You are not connected to anyone"));
+    let cara = home(&a).unwrap().people.pop().unwrap().id;
+    let remove = |n: &Node| view::change_member(n, &cara, Remove, false);
+    assert!(view::change_group(&a, remove).is_err());
+    assert_eq!(a.with(|e| e.log_tip()), before, "nothing was changed");
+
+    // Only after a start, since those they have heard from before have told them what they know.
+    a.stop().await;
+    let a = open(&dirs[0], &relays).await;
+    let c = open(&dirs[2], &relays).await;
+    until("no admin yet", || {
+        home(&a).unwrap().company == Company::NoAdmin
+    })
+    .await;
+    make(&a, "it may be urgent").unwrap();
+    let b = open(&dirs[1], &relays).await;
+    until("the admin is there", || {
+        home(&a).unwrap().company == Company::Enough
+    })
+    .await;
+    b.stop().await;
+    until("b is gone", || a.connected().len() == 1).await;
+    assert_eq!(home(&a).unwrap().company, Company::Enough);
+    a.stop().await;
+    c.stop().await;
+}
+
+/// What a person clicks goes through that, and what the app does by itself does not.
+#[test]
+fn every_button_that_changes_the_group_asks_who_is_there() {
+    let main: String = include_str!("main.rs").split_whitespace().collect();
+    for name in ["make", "rename", "delete", "restore"] {
+        let command = main.split(&format!("asyncfn{name}_channel(")).nth(1);
+        let command = command.unwrap().split("asyncfn").next().unwrap();
+        assert!(command.contains("view::change_group("), "{name}");
+    }
+    let member = main.split("asyncfnchange_member(").nth(1).unwrap();
+    let member = member.split("asyncfn").next().unwrap();
+    assert!(member.contains("view::change_group("));
+}
+
+/// A wrong clock can delete things too early, so it must not go unnoticed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_clock_is_noticed() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let a = open(&dirs[0], &relays).await;
+    let b = open(&dirs[1], &relays).await;
+    until("an address", || a.with(|e| e.is_online())).await;
+    a.with(|e| e.create_community()).unwrap();
+    let (_, text) = view::invite(&a).unwrap();
+    b.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("a friend", || home(&a).unwrap().company == Company::Enough).await;
+    assert!(home(&a).unwrap().notices.is_empty());
+    a.with(|e| e.clock_offset = 3600);
+    let bob = b.with(|e| short(e.me()));
+    until("a warning that names him", || {
+        let notices = home(&a).unwrap().notices;
+        notices.len() == 1
+            && notices[0].contains(&bob)
+            && notices[0].contains("One of the two clocks")
+    })
+    .await;
+
+    let c = open(&dirs[2], &relays).await;
+    let (_, text) = view::invite(&a).unwrap();
+    c.join(&Invite::from_text(&text).unwrap()).await.unwrap();
+    until("two friends agree", || {
+        let notices = home(&a).unwrap().notices;
+        notices.len() == 1 && notices[0].starts_with("Your PC\u{2019}s clock looks wrong")
+    })
+    .await;
+    // It goes as soon as they put it right.
+    a.with(|e| e.clock_offset = 0);
+    assert!(home(&a).unwrap().notices.is_empty());
+    a.stop().await;
+    b.stop().await;
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_safety_numbers() {
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let [mut a, mut b, mut c] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let mut e = Engine::open_with(dir.path(), None, marks).unwrap();
+        e.set_address([1; 32], "https://relay.example/".into())
+            .unwrap();
+        e
+    });
+    a.create_community().unwrap();
+    let join = |by: &mut Engine, who: &mut Engine| {
+        let invite = by.create_invite().unwrap();
+        let package = who.start_join(&invite).unwrap();
+        let asked = by.check_join(who.me(), &invite.secret, &package).unwrap();
+        by.admit(vec![asked]).unwrap();
+        for step in by.steps_missing_from(&who.step_ids().unwrap()).unwrap() {
+            who.receive(step).unwrap();
+        }
+    };
+    join(&mut a, &mut b);
+    a.set_admins(vec![b.me()]).unwrap();
+    for step in a.steps_missing_from(&b.step_ids().unwrap()).unwrap() {
+        b.receive(step).unwrap();
+    }
+    join(&mut b, &mut c);
+    for step in b.steps_missing_from(&a.step_ids().unwrap()).unwrap() {
+        a.receive(step).unwrap();
+    }
+    let (bob, cara) = (short(b.me()), short(c.me()));
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let person = |node: &Node, id: &str| {
+        let people = home(node).unwrap().people;
+        people.into_iter().find(|p| p.id == id).unwrap()
+    };
+    let node = Node::start(b, Relays::Test(relays.clone())).await.unwrap();
+    let alice = home(&node).unwrap().people.into_iter().find(|p| !p.you);
+    let theirs = alice.unwrap().number;
+    node.stop().await;
+
+    let node = Node::start(a, Relays::Test(relays)).await.unwrap();
+    assert_eq!(person(&node, &bob).number, theirs, "both see the same");
+    let (number, other) = (theirs.unwrap(), person(&node, &cara).number.unwrap());
+    assert!(number.len() == 71 && number != other);
+    let me = home(&node).unwrap().people.remove(0);
+    assert!(me.you && me.number.is_none());
+    let check = |id: &str, number: &str, is| view::set_checked(&node, id, number, is);
+    assert!(check(&bob, &other, true).is_err(), "not what was compared");
+    assert!(check(&me.id, &number, true).is_err());
+    assert!(check("nobody", &number, true).is_err());
+    assert!(!person(&node, &bob).checked);
+    for is in [true, true, false] {
+        check(&bob, &number, is).unwrap();
+        assert_eq!(person(&node, &bob).checked, is);
+        assert!(!person(&node, &cara).checked);
+    }
+    assert_eq!(person(&node, &bob).invited, [cara]);
+    assert!(me.invited.is_empty() || me.invited == [bob]);
+    node.stop().await;
 }
 
 /// Keys that should be gone but are not must never go unnoticed.
@@ -575,6 +763,7 @@ fn the_window_may_do_very_little() {
             "allow-forget-invite",
             "allow-cancel-invite",
             "allow-change-member",
+            "allow-set-checked",
             "allow-saw-cancelled",
             "allow-join",
             "allow-stop-joining",

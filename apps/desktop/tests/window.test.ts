@@ -647,6 +647,97 @@ describe("the window", { concurrency: 4 }, () => {
     assert.deepEqual(await p.get("app.changes"), [["Cara", "promote"], ["Bob", "demote"], ["Cara", "remove"]]);
   });
 
+  /** Above the chat. */
+  const codes = `document.querySelector(".codes")`;
+
+  page("people compare safety numbers, and can take that back", {}, async (p) => {
+    await p.until(`document.querySelector(".chat header")`);
+    assert.equal(await p.get(codes), null, "there is nobody else");
+    await p.get(`(app.people = ${members}, app.fire("changed"))`);
+    await p.until(`${codes}?.innerText === "3 codes to check"`);
+    await p.click(codes);
+    await p.until(shows("Safety numbers"));
+    await p.click(`document.querySelector('[aria-label="Check the number with Bob"]')`);
+    await p.until(shows("Safety number with Bob"));
+    const number = await p.get(`app.people[1].number`);
+    assert.equal(await p.get(`[...document.querySelectorAll(".digits span")].map((s) => s.innerText).join(" ")`), number);
+    assert.equal(await p.get("document.activeElement.innerText"), "Cancel", "Enter alone says nothing");
+    await p.press("Cancel");
+    await p.until(`!document.querySelector("dialog")`);
+    assert.equal(await p.get("app.people.some((one) => one.checked)"), false);
+
+    await choose(p, "Bob", "Check safety number");
+    await p.press("They match");
+    await p.until(`!document.querySelector("dialog") && ${codes}.innerText === "2 codes to check"`);
+    assert.deepEqual(await p.get("app.people.filter((one) => one.checked).map((one) => one.id)"), ["Bob"]);
+    await choose(p, "Bob", "Show safety number");
+    await p.until(shows("You have checked this"));
+    await p.press("Mark as not checked");
+    await p.until(`!document.querySelector("dialog") && ${codes}.innerText === "3 codes to check"`);
+
+    // With one left, it goes straight there.
+    await p.get(`(app.people[1].checked = app.people[2].checked = true, app.fire("changed"))`);
+    await p.until(`${codes}.innerText === "1 code to check"`);
+    await p.click(codes);
+    await p.until(shows("Safety number with Dan"));
+    await p.get('app.fail.add("set_checked")');
+    await p.press("They match");
+    await p.until(shows("the disk is full"));
+    await p.get('app.fail.delete("set_checked")');
+    await p.press("They match");
+    await p.until(`!document.querySelector("dialog") && ${codes}.innerText === "All codes checked"`);
+
+    // They leave while the question is open.
+    await choose(p, "Dan", "Show safety number");
+    await p.get(`(app.people.pop(), app.fire("changed"))`);
+    await p.until(`!document.querySelector("dialog")`);
+  });
+
+  page("nobody changes the group while nobody would hear of it", {}, async (p) => {
+    await p.get(`(Object.assign(app, { people: ${members}, company: "nobody", can_change_channels: true }), app.fire("changed"))`);
+    const off = `document.querySelector("dialog button.main").disabled`;
+    await choose(p, "Cara", "Remove from group");
+    await p.until(shows("You are not connected to anyone"));
+    assert.equal(await p.get(off), true);
+    // Someone comes while they read that.
+    await p.get(`(app.company = "no_admin", app.fire("changed"))`);
+    await p.until(shows("Neither the owner nor another admin"));
+    assert.equal(await p.get(off), false, "it may be urgent");
+    await p.get(`(app.company = "enough", app.fire("changed"))`);
+    await p.until(`!document.querySelector("dialog .heard")`);
+    await p.press("Cancel");
+
+    await p.get(`(app.company = "nobody", app.channel("m", "movies"), app.channel("o", "old"), app.drop("o".repeat(32)))`);
+    await p.click(`document.querySelector('[aria-label="Make a channel"]')`);
+    await p.until(shows("You are not connected to anyone"));
+    await p.type("plans");
+    assert.equal(await p.get(off), true);
+    await p.press("Cancel");
+    for (const what of ["Rename", "Delete"]) {
+      await p.until(`!document.querySelector("dialog")`);
+      await choose(p, "# movies", what);
+      await p.until(shows("You are not connected to anyone"));
+      if (what === "Rename") await p.type("films");
+      assert.equal(await p.get(off), true, what);
+      await p.press("Cancel");
+    }
+    await p.until(`!document.querySelector("dialog")`);
+    await p.click(`document.querySelector(".toggle.deleted")`);
+    await p.until(shows("You are not connected to anyone"));
+    assert.equal(await p.get(`document.querySelector('[aria-label="Bring back # old"]').disabled`), true);
+  });
+
+  page("whom a former admin let in is said once they are out", {}, async (p) => {
+    await p.get(`(app.people = ${members}, app.people[1].invited = ["Cara", "Dan"], app.fire("changed"))`);
+    await choose(p, "Bob", "Remove from group");
+    await p.press("Cancel");
+    await p.until(`!document.querySelector("dialog")`);
+    assert.ok(!(await p.get(notice("had invited"))), "nothing happened");
+    await choose(p, "Bob", "Remove from group");
+    await p.press("Remove");
+    await p.until(notice("Bob had invited Cara, Dan. Make sure that you know who each of them is."));
+  });
+
   page("everyone else has the button, and the menu fits", { height: 420 }, async (p) => {
     await p.get(`(app.people = ${members}, app.fire("changed"))`);
     await p.until(more("Bob"));

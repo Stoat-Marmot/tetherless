@@ -15,6 +15,10 @@ export type Person = {
   you: boolean;
   /** They compared codes. */
   checked: boolean;
+  /** The digits to compare. Null for ourselves. */
+  number: string | null;
+  /** What those in the group whom this person let in are called, without ourselves. */
+  invited: string[];
   /** Who let them in, if the app knows for certain. */
   invited_by: string | null;
   link: "off" | "relay" | "direct";
@@ -27,6 +31,12 @@ export type Person = {
 
 /** Someone who is no longer in the group, but whose messages or invites are still seen here. */
 export type Left = Pick<Person, "id" | "name" | "unclear" | "nicknamed" | "chosen">;
+
+/**
+ * Whom the app has heard from, before this person changes the group. With "nobody", the app refuses, and
+ * with "no_admin", no other admin nor the owner has been there since it started.
+ */
+export type Company = "enough" | "no_admin" | "nobody";
 
 export type MemberChange = "promote" | "demote" | "remove";
 
@@ -51,6 +61,7 @@ export type Home = {
   notices: string[];
   can_write: boolean;
   on_relay: boolean;
+  company: Company;
   people: Person[];
   left: Left[];
   /** What they want to be called, if they chose that. */
@@ -206,6 +217,9 @@ export const cancelInvite = (id: string) => invoke<void>("cancel_invite", { id }
 /** Does nothing if it is already so. `undoes` is whether they were told that it undoes something. */
 export const changeMember = (id: string, change: MemberChange, undoes: boolean) =>
   invoke<void>("change_member", { id, change, undoes });
+/** `number` is what they compared. Nobody else is told. */
+export const setChecked = (id: string, number: string, checked: boolean) =>
+  invoke<void>("set_checked", { id, number, checked });
 export const sawCancelled = () => invoke<void>("saw_cancelled");
 /** Can take a minute. Says whether they are in, which is no after `stopJoining`. */
 export const join = (text: string) => invoke<boolean>("join", { text });
