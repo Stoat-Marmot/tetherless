@@ -496,6 +496,7 @@ Fix it, add a test, and add a line here.
 | Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |
 | Two builds gave the same name to a style, so once they were put together a warning could not be seen (found before it was merged) | Two things at once |
 | Someone who deleted the chat and came back saw a message again that they had deleted, because someone else still needed it | Leave and come back |
+| Someone who had deleted the chat and come back was told, after some days away, that messages were missing, though they had only deleted them (found before it was merged) | Search for everything that looks at what was changed |
 | The random group test called it needless when a message that nobody had confirmed went to someone new, though nobody it was for was left | Run it many times |
 | The random group test did not expect an app to hear, just before it sends, that the person a message names is not in the group | Run it many times |
 | The random group test did not expect a request to leave to come first when what it names arrives in another order | Run it many times |

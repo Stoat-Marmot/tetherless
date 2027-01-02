@@ -370,6 +370,23 @@ fn what_arrives_after_all_is_no_longer_missing() {
     assert!(b.engine.missed().unwrap().is_empty());
 }
 
+/// They deleted it with the chat, before they came back to the group.
+#[test]
+fn what_someone_deleted_is_not_missing() {
+    let [mut a, mut b, mut c] = back_after(20);
+    meet(&mut [&mut a, &mut b, &mut c]);
+    later(&mut b, 2 * MINUTE);
+    assert_eq!(b.engine.missed().unwrap().len(), 1);
+    let theirs = tetherless_store::open(a.dir.path(), None).unwrap();
+    let find = "SELECT tag FROM messages WHERE text LIKE 'while%'";
+    let tag: [u8; 32] = theirs.query_row(find, [], |r| r.get(0)).unwrap();
+    let ours = tetherless_store::open(b.dir.path(), None).unwrap();
+    ours.execute("INSERT INTO deleted VALUES (?1)", [tag])
+        .unwrap();
+    later(&mut b, 2 * MINUTE);
+    assert!(b.engine.missed().unwrap().is_empty());
+}
+
 /// A long time after they are back, a gap has another cause.
 #[test]
 fn only_what_comes_soon_after_they_are_back_counts() {

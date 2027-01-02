@@ -2202,7 +2202,7 @@ fn what_they_deleted_does_not_come_back_while_they_wait_to_be_let_in() {
 /// everyone, and Dave is back too by then. He deleted it, was in another group, and moved to another PC.
 #[test]
 fn what_they_deleted_does_not_come_back_if_someone_else_needs_it() {
-    for moves in [false, true] {
+    for (leaves, moves) in [(false, false), (false, true), (true, false)] {
         let [mut a, mut b, mut c, mut d] = four();
         a.say("before");
         give(&a, &mut d);
@@ -2212,7 +2212,14 @@ fn what_they_deleted_does_not_come_back_if_someone_else_needs_it() {
         assert!(b.texts().is_empty());
         admit(&mut a, &mut [&mut b]);
         sync(&mut [&mut a, &mut c, &mut d]);
-        a.engine.remove(d.id()).unwrap();
+        if leaves {
+            d.engine.leave(false).unwrap();
+            assert!(d.texts().is_empty());
+            a.engine.receive(leave_of(&d)).unwrap();
+            a.engine.repair().unwrap();
+        } else {
+            a.engine.remove(d.id()).unwrap();
+        }
         give(&a, &mut d);
         d.engine.delete_group().unwrap();
 
@@ -6580,8 +6587,8 @@ fn a_mute_goes_with_its_channel_and_its_group() {
 }
 
 /// What someone wrote in a channel, as an app that did not know channels saved it.
-#[test]
-fn an_update_puts_messages_in_the_right_channel() {
+/// Alice has "one", "two" and "three", and only the label of "two".
+fn from_before_channels() -> (Peer, ChannelId) {
     let [mut a, mut b, ..] = four();
     a.say("one");
     let plans = a.engine.make_channel("plans").unwrap();
@@ -6625,7 +6632,12 @@ fn an_update_puts_messages_in_the_right_channel() {
     .unwrap();
     // An app from before this was noted.
     db.execute("DELETE FROM real_channels", []).unwrap();
-    drop(db);
+    (a, plans)
+}
+
+#[test]
+fn an_update_puts_messages_in_the_right_channel() {
+    let (a, plans) = from_before_channels();
     let a = a.restart();
     assert_eq!(a.texts(), ["one", "three"]);
     let two = a.engine.messages_in(plans).unwrap();
@@ -6633,6 +6645,22 @@ fn an_update_puts_messages_in_the_right_channel() {
     assert_eq!((two[1].partly, two[1].late), (false, false));
     assert_eq!(two[1].for_me, Some(ForMe::Answers));
     assert!(a.engine.needs_update_for().unwrap().is_empty());
+}
+
+/// The update gives it another tag, and it is still the message that they deleted.
+#[test]
+fn a_label_that_was_deleted_before_an_update_stays_gone() {
+    let (a, plans) = from_before_channels();
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch(
+        "INSERT INTO deleted SELECT tag FROM messages WHERE text = 'two';
+         DELETE FROM messages WHERE text = 'two';",
+    )
+    .unwrap();
+    drop(db);
+    let a = a.restart();
+    assert_eq!(a.texts(), ["one", "three"]);
+    assert_eq!(words_in(&a, plans), ["zero"]);
 }
 
 /// The ID stands for where a message was said. An altered app cannot show one message in different
