@@ -70,7 +70,7 @@ export type Home = {
   can_back_up: boolean;
   /** When they last did, in seconds since 1970. */
   backed_up: number | null;
-  /** They own the group and it has no admin, so nobody could let them in on another PC. */
+  /** They own the group and it has no admin who is staying, so nobody could let them in on another PC. */
   needs_admin: boolean;
   /** Those who moved to another PC, until `sawMove`. */
   moves: Move[];

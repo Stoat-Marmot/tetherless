@@ -549,6 +549,16 @@ async fn wrong_keys_are_explained_once_at_every_start() {
         assert_eq!(said, 1);
         a.stop().await;
     }
+    // Without the fault, it is an older copy, and the owner has no admin.
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    db.execute_batch("DELETE FROM meta WHERE name = 'wrong_keys'")
+        .unwrap();
+    drop(db);
+    a.open().await;
+    let line = a.see("older copy").await;
+    assert!(line.contains("no admin who is staying") && !line.contains("by itself"));
+    a.stop().await;
+
     // It moved away meanwhile, so nobody gives this copy new keys.
     let db = tetherless_store::open(a.dir.path(), None).unwrap();
     db.execute_batch("INSERT INTO meta VALUES ('retired', x'')")
@@ -564,4 +574,34 @@ async fn wrong_keys_are_explained_once_at_every_start() {
     }
     assert_eq!(moved, 1);
     a.stop().await;
+}
+
+/// They deleted the profile, for example after forgetting a passphrase, and this PC keeps its count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_restored_on_the_same_pc_is_let_in() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let (mut a, _) = Client::new(&relays).await;
+    let (mut b, _) = Client::new(&relays).await;
+    a.type_in("/create").await;
+    a.see("You are the owner").await;
+    invite(&mut a, &mut b).await;
+    b.stop().await;
+    let marks = b.dir.path().join("marks");
+    let file = b.dir.path().join("b.tetherless");
+    let mut engine =
+        Engine::open_without_waiting(b.dir.path(), None, Marks::Folder(marks.clone())).unwrap();
+    engine.save_backup(&file, "a long passphrase").unwrap();
+    drop(engine);
+    let dir = tempfile::tempdir().unwrap();
+    let profile = tetherless_client::Profile::claim(dir.path()).unwrap();
+    profile.restore(&file, "a long passphrase", None).unwrap();
+    drop(profile);
+    std::fs::rename(marks, dir.path().join("marks")).unwrap();
+    b.dir = dir;
+    b.open().await;
+    b.until("here again", |answer| !answer.contains("Error"))
+        .await;
+    a.see("here again").await;
+    a.stop().await;
+    b.stop().await;
 }

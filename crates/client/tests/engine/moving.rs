@@ -848,3 +848,114 @@ fn a_copy_that_has_stopped_does_not_say_that_it_is_here_or_ask_about_others() {
     a.engine.note_presence(&BTreeSet::new()).unwrap();
     assert!(a.engine.take_outbox().is_empty());
 }
+
+/// Opens a backup on the PC it came from, after the profile there was deleted. Its mark stays.
+fn restore_at_home(backup: &std::path::Path, from: Peer, endpoint: u8) -> Peer {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::claim(dir.path()).unwrap();
+    profile.restore(backup, PHRASE, None).unwrap();
+    drop(profile);
+    let old = from.dir.path().join("marks");
+    let marks = dir.path().join("marks");
+    std::fs::create_dir(&marks).unwrap();
+    for mark in std::fs::read_dir(old).unwrap() {
+        let mark = mark.unwrap();
+        std::fs::copy(mark.path(), marks.join(mark.file_name())).unwrap();
+    }
+    let mut engine = open(&dir);
+    engine.set_address([endpoint; 32], RELAY.into()).unwrap();
+    Peer {
+        started: Instant::now(),
+        engine,
+        dir,
+    }
+}
+
+fn assert_can_send(p: &mut Peer) {
+    assert!(p.engine.is_current() && !p.engine.is_old_copy());
+    p.engine.take_outbox();
+    p.engine.send("back").unwrap();
+    let out = p.engine.take_outbox();
+    assert!(out.iter().any(|i| matches!(i, Item::Post { .. })));
+    assert!(!p.engine.cannot_send());
+}
+
+#[test]
+fn a_backup_restored_on_the_same_pc_is_let_in() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut d = restore_at_home(&backup, d, 14);
+    assert!(d.engine.is_old_copy());
+    // It asks to be let in.
+    assert!(!d.engine.take_outbox().is_empty() && !d.engine.cannot_send());
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_can_send(&mut d);
+    let mut d = d.restart();
+    assert_can_send(&mut d);
+}
+
+#[test]
+fn a_backup_restored_on_the_same_pc_can_take_over_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut other = restore(&backup, 15);
+    let mut home = restore_at_home(&backup, d, 14);
+    settle(&mut [&mut a, &mut b, &mut c, &mut other]);
+    assert!(other.engine.is_current());
+    home.engine.clock_offset = a.engine.clock_offset;
+    give_steps(&a, &mut home);
+    assert!(home.engine.stopped().is_some());
+    home.engine.use_this_copy().unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut home]);
+    assert_can_send(&mut home);
+}
+
+fn number(p: &Peer, name: &str) -> u64 {
+    let db = tetherless_store::open(p.dir.path(), None).unwrap();
+    let get = "SELECT value FROM meta WHERE name = ?1";
+    let value: Vec<u8> = db.query_row(get, [name], |r| r.get(0)).unwrap();
+    u64::from_le_bytes(value.try_into().unwrap())
+}
+
+fn set_number(p: &Peer, name: &str, to: u64) {
+    let db = tetherless_store::open(p.dir.path(), None).unwrap();
+    let set = "INSERT OR REPLACE INTO meta VALUES (?1, ?2)";
+    db.execute(set, params![name, to.to_le_bytes()]).unwrap();
+}
+
+/// Dave's old PC after his profile went on elsewhere, and the group.
+fn replaced() -> ([Peer; 3], Peer) {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut other = restore(&backup, 15);
+    settle(&mut [&mut a, &mut b, &mut c, &mut other]);
+    d.engine.clock_offset = a.engine.clock_offset;
+    give_steps(&a, &mut d);
+    assert!(d.engine.stopped().is_some());
+    ([a, b, c], d)
+}
+
+/// The mark was lost, but the profile still knows that a newer one had got further.
+#[test]
+fn a_copy_that_is_used_again_keeps_the_highest_count_it_knows() {
+    let (_group, d) = replaced();
+    let newer = number(&d, "encrypted") + 7;
+    set_number(&d, "old_copy", newer);
+    let mut d = d.restart();
+    d.engine.use_this_copy().unwrap();
+    assert_eq!(number(&d, "old_copy"), newer);
+}
+
+/// Earlier versions could note a count from before the last messages.
+#[test]
+fn fresh_keys_do_not_set_the_count_back() {
+    let ([mut a, mut b, mut c], mut d) = replaced();
+    d.engine.use_this_copy().unwrap();
+    let count = number(&d, "encrypted");
+    set_number(&d, "encrypted", count + 50);
+    let mut d = d.restart();
+    d.engine.set_address([16; 32], RELAY.into()).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert!(number(&d, "encrypted") >= count + 50);
+    assert_can_send(&mut d);
+}

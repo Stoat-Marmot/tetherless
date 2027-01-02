@@ -9,7 +9,7 @@ const OWNER = {
   is: ["You own this group", "If you forget your passphrase, the group has no owner for good."],
   /** They make a group, and have a passphrase. */
   becomes: ["You will own this group", "If you forget your passphrase, the group has no owner for good."],
-  /** They save a backup or move, and the group has no admin. */
+  /** They save a backup or move, and the group has no admin who is staying. */
   alone: ["Choose an admin first", "Only an admin can let you in on another PC. Without one, the group has no owner for good if this PC is lost."],
   /** They delete the profile. While it is locked, the app cannot know whether they are the owner. */
   maybe: ["Do you own your group?", "If you delete this profile, the group has no owner for good."],

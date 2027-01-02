@@ -14,7 +14,7 @@ Date: 2026-12-26. Status: approved by the project owner. Moving to another PC wa
 - **Move to another PC** saves an encrypted backup ([0006](0006-backup-and-recovery.md)) and retires that copy.
 - Each move has a signed number that only goes up. A copy that sees a higher one stops, and says that the profile has moved. It can go on only if the person asks for that, which is a move of its own. Using a new invite on that PC counts as asking. Its messages can still be read.
 - "Use this PC again" undoes a move that nobody finished. It uses up the number too, so that the file cannot be used to finish that move later with what was asked for before. Using the file anew is still a move of its own, which everyone sees.
-- An owner who has no admin cannot move, since nobody could let them back in.
+- An owner who has no admin, or only admins who have asked to leave, cannot move, since nobody could let them back in.
 - A restored copy knows which copies it takes the place of. One that it does not know came later, so it stops for that one.
 - If one backup is restored on two PCs, the first one that the group accepts wins. Each has a random ID, so that everyone can tell them apart.
 - Everyone sees a notice of the move, since a thief could make one too. Friends' apps learn nothing about the hardware or IP address.

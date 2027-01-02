@@ -950,7 +950,9 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
 /// Saves that we now have keys no other copy of this profile has ever had.
 fn save_fresh_keys(db: &Connection, old_copy: Option<u64>) -> Result<(), Error> {
     if let Some(marked) = old_copy {
-        set_meta(db, ENCRYPTED, &marked.to_le_bytes())?;
+        // Never back. What was counted here may be in the mark already.
+        let count = meta_number(db, ENCRYPTED)?.unwrap_or(0).max(marked);
+        set_meta(db, ENCRYPTED, &count.to_le_bytes())?;
         db.execute(
             "DELETE FROM meta WHERE name IN (?1, ?2)",
             [OLD_COPY, WRONG_KEYS],
@@ -2010,11 +2012,13 @@ impl Engine {
         if !self.db.is_autocommit() {
             return Err(Error::Damaged);
         }
-        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
-        // It encrypts nothing any more, but may have done so just before it became one.
-        if self.old_copy.is_some() && count <= self.marked.get() {
+        let count = meta_number(&self.db, ENCRYPTED)?;
+        // It encrypts nothing any more, but may have done so just before it became one. A restored backup
+        // has no count until it is let in.
+        if self.old_copy.is_some() && count.is_none_or(|c| c <= self.marked.get()) {
             return Ok(());
         }
+        let count = count.ok_or(Error::Damaged)?;
         if count < self.marked.get() {
             return Err(Error::OldCopy);
         }

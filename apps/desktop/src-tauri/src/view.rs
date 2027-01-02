@@ -64,7 +64,7 @@ pub struct Home {
     pub can_back_up: bool,
     /// When they last did, in seconds since 1970.
     pub backed_up: Option<u64>,
-    /// They own the group and it has no admin, so nobody could add them back on another PC.
+    /// They own the group and it has no admin who is staying, so nobody could add them back on another PC.
     pub needs_admin: bool,
     /// Those who moved to another PC, until this person has seen that.
     pub moves: Vec<Move>,

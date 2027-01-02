@@ -509,3 +509,5 @@ Fix it, add a test, and add a line here.
 | After "Use this PC instead" and a restart, an app that was let in again could not send, and then needed to be let in once more | Stops halfway |
 | The text client told a copy that had moved away that it would be added back by itself | Arrives late |
 | An old copy that another PC had replaced was told that its keys were wrong, and could delete the group (found before it was merged) | Arrives late |
+| A backup that was restored on the PC it came from could not get back into the group. A fix had expected a count that a backup does not have, and every test restored it somewhere else (found before it was merged) | Is old |
+| The text client told an owner with no admin that being added back happens by itself | Fails quietly |

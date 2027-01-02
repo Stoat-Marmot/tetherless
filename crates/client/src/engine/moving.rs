@@ -270,8 +270,12 @@ impl Engine {
             earlier: self.copies_so_far(),
         };
         // Messages that are not counted outside the profile yet can still go out, and used our keys.
-        let count = meta_number(&self.db, ENCRYPTED)?.ok_or(Error::Damaged)?;
-        let marked = self.marked.get().max(count);
+        // A restored backup has no count.
+        let counts = [meta_number(&self.db, ENCRYPTED)?, self.old_copy];
+        let marked = counts
+            .into_iter()
+            .flatten()
+            .fold(self.marked.get(), u64::max);
         let tx = Nested::begin(&self.db)?;
         set_meta(&tx, COPY, &encode(&mine))?;
         tx.execute("DELETE FROM meta WHERE name = ?1", [STAYS])?;
