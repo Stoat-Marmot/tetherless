@@ -311,6 +311,7 @@ If two people change the group without knowing of each other, it splits and has 
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
 - If that monitor is gone, the window opens fully in sight on another one, at the size it seemed to have. What was saved stays until the person moves the window, so it goes back once the monitor does. A move that Windows makes because a monitor was turned off is not saved.
 - A minimised window counts as being where it was last seen.
+- The window is hidden until the chat, or the question about a passphrase, has been drawn. Nothing tells the app when that picture is really on the screen, so it waits a quarter of a second longer. Known limit: on a slow start, a plain colour can still come first for a moment. On a test PC that was 1 of 10 starts, for 0.05 seconds.
 - Before a profile with a passphrase is open, the app cannot know its place. So a small window opens in the middle of the main monitor and asks for the passphrase. Once that is right, it becomes the whole window, where it was left. It stays behind another window if the person is using that one by then. A new user is asked in the same small window whether they want a passphrase. Closing it quits the app.
 
 ### Closing and notifications
