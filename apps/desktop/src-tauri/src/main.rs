@@ -1367,7 +1367,12 @@ fn open_window(
     if asks.is_some() {
         *lock(&app.state::<App>().places.size) = Size::Small;
     }
-    window(app, files, &settings(to, asks.is_some()))?;
+    let settings = WindowConfig {
+        // Or what they type elsewhere would go to a chat that they cannot see. `show_channel` asks for it.
+        focus: !quietly,
+        ..settings(to, asks.is_some())
+    };
+    window(app, files, &settings)?;
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };

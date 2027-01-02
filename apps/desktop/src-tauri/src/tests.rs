@@ -2950,7 +2950,8 @@ fn the_window_uses_the_saved_place() {
          lock(&state.places.track).settle();save_place(&state.places,&node);node.stop()",
         "None=>saved.and_then(|place|place.fit(&monitors)),};\
          ifasks.is_some(){*lock(&app.state::<App>().places.size)=Size::Small;}\
-         window(app,files,&settings(to,asks.is_some()))?;",
+         letsettings=WindowConfig{focus:!quietly,..settings(to,asks.is_some())};\
+         window(app,files,&settings)?;",
         "(None,_,_)=>placed(&window,to,saved),}cover(app.handle(),true);window.show()}",
         // Windows started it, so nobody sees it until they open it.
         "(None,_,_)ifquietly=>{*lock(&app.state::<App>().places.size)=Size::Hidden(saved);returnOk(());}",

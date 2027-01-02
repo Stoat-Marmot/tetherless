@@ -349,7 +349,7 @@ If two people change the group without knowing of each other, it splits and has 
 - These choices are saved in the encrypted profile. So the small window that asks for a passphrase always follows Windows.
 
 ### Starting with Windows
-- A setting starts the app when the person signs in to Windows. It is off at first. The app then starts by the clock, without a window. If the profile has a passphrase, the small window asks for it first. If the app cannot start, the window opens and says why. If it is already running, nothing happens, and if the folder has no profile any more, it ends at once.
+- A setting starts the app when the person signs in to Windows. It is off at first. The app then starts by the clock, without a window, and does not take the keyboard. If the profile has a passphrase, the small window asks for it first. If the app cannot start, the window opens and says why. If it is already running, nothing happens, and if the folder has no profile any more, it ends at once.
 - The window opens where it was left, going by the monitors that are there when the person opens it.
 - Windows keeps this in the registry, in its own list of programs to start (`Software\Microsoft\Windows\CurrentVersion\Run`). The entry holds where the app and the profile folder are, and each profile has its own. If the app was moved, the entry is corrected the next time the profile opens.
 - If someone turned it off in Windows' own settings, the app shows it as off and leaves it that way.
