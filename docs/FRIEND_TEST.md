@@ -42,7 +42,8 @@ This keeps the test profile in a `Profile` folder beside the app, away from any 
 | 7 | Friend | Open the app again | The message arrives |
 | 8 | Friend | Turn the internet off for a minute. Both send a message. Turn it back on | Both messages arrive, in the same order for both of you. Note how long it takes |
 | 9 | Either | Optional: turn on a passphrase in Settings, quit, and open the app again | It asks for the passphrase, and your messages are still there |
-| 10 | Host | Last of all, after part 2 if you do that. Under **Members**, click the three dots beside your friend, choose **Remove from group** and confirm. Then send a message | The friend's chat disappears, and the window says that they were removed |
+| 10 | Both | Under **Members**, click the three dots beside your friend and choose **Check safety number**. Read the digits out on a call. If they match, both click **They match** | You both see the same 60 digits. Above the chat, it then says `All codes checked` |
+| 11 | Host | Last of all, after part 2 if you do that. Both open the window again and wait until the other shows as connected. Under **Members**, click the three dots beside your friend, choose **Remove from group** and confirm. Then send a message | The friend's chat disappears, and the window says that they were removed |
 
 ## Part 2: what still needs the command line
 
@@ -54,10 +55,7 @@ Quit the app first, from the icon by the clock, because only one program can use
 
 If you turned on a passphrase, add `--passphrase`. Wait for `Connected to a relay.`
 
-`WHO` below means the start of the other person's ID, which `/members` shows.
-
-1. **Speed.** Both type `/stats`. It should list the other person as `relay`. Take turns sending short messages, one at a time, until each of you has sent about 100. Both type `/stats` again before closing the program, because it forgets everything when it closes.
-2. **Safety number.** Both type `/verify WHO`. You both see the same 60 digits. Read them out on the call. If they match, both type `/verified WHO`.
+**Speed.** Both type `/stats`. It should list the other person as `relay`. Take turns sending short messages, one at a time, until each of you has sent about 100. Both type `/stats` again before closing the program, because it forgets everything when it closes.
 
 Times count from pressing Enter until the other person's app confirms the message. The relay's delay is included. `/stats` shows no messages, invites or IP addresses, but it does show the names and IDs you see in `/members`.
 

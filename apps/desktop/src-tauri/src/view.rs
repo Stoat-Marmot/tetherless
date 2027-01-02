@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 use tetherless_client::{
     Answered, Engine, Error, Message, Node, Unused,
     names::Names,
+    node::{self, WrongClock},
     show::{mention, printable, short, with_names},
 };
 use tetherless_core::{
     ChannelId, Denied, MAX_CHANNEL_NAME, MAX_CHANNELS, MemberId, Rank, Roster, is_person_name,
 };
+use tetherless_crypto::safety_number;
 use tetherless_net::Error as NetError;
 
 use crate::{
@@ -23,9 +25,20 @@ const CLEANUP_FAILED: &str = "Old messages and keys could not be deleted. Is the
 const CANNOT_SEND: &str = "Nothing can be sent, because this PC could not save it first. Is the \
                            disk full? It keeps trying.";
 
+const CANNOT_KEEP: &str = "Messages from your friends cannot be saved on this PC, so some may be \
+                           missing here. Is the disk full? Free some space, and they come by \
+                           themselves.";
+
 const HEARD_NOBODY: &str = "Nobody in this group has answered for over a week. They may just be \
                             offline, or you may have been removed. If you were, you need a new \
                             invite to come back. You can use one under Settings.";
+
+const OUR_CLOCK: &str = "Your PC\u{2019}s clock looks wrong. Your friends\u{2019} PCs have another \
+                         time, more than 10 minutes from yours. Check the time, date and time zone \
+                         in Windows.";
+
+const ALONE: &str = "You are not connected to anyone in the group yet, or still hearing what changed. \
+                     So nothing was changed. Try again once a friend is connected.";
 
 /// How many messages the window loads at a time.
 pub const PAGE: usize = 100;
@@ -45,6 +58,8 @@ pub struct Home {
     pub group: Group,
     pub can_write: bool,
     pub on_relay: bool,
+    /// Whom the app has heard from, before this person changes the group.
+    pub company: Company,
     /// Us first, then by rank.
     pub people: Vec<Person>,
     /// Those who are no longer in the group, but whose messages or invites are still seen here.
@@ -103,6 +118,17 @@ impl From<Settings> for Look {
             members: settings.members,
         }
     }
+}
+
+/// See `tetherless_client::node::Company`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Company {
+    #[default]
+    Enough,
+    NoAdmin,
+    Nobody,
+    NobodyForLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -181,6 +207,12 @@ pub struct Person {
     pub leaving: bool,
     /// They compared codes.
     pub checked: bool,
+    /// The digits to compare. None for ourselves.
+    pub number: Option<String>,
+    /// What those in the group whom this person let in are called, without ourselves.
+    pub invited: Vec<String>,
+    /// The same for those whom they may have let in. The app cannot tell, but it might be no accident.
+    pub maybe_invited: Vec<String>,
     /// Who let them in, if we know for certain.
     pub invited_by: Option<String>,
     pub link: Link,
@@ -408,6 +440,13 @@ pub fn home(node: &Node) -> Result<Home, Error> {
     let cannot_clean = node.cannot_clean();
     let heard_nobody = node.heard_nobody();
     let cannot_connect = node.cannot_connect();
+    let company = match node.company() {
+        node::Company::Enough => Company::Enough,
+        node::Company::NoAdmin => Company::NoAdmin,
+        node::Company::Nobody => Company::Nobody,
+        node::Company::NobodyForLong => Company::NobodyForLong,
+    };
+    let wrong_clock = node.wrong_clock();
     node.with(|e| {
         let me = e.me();
         let names = Names::load(e)?;
@@ -503,6 +542,9 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         if cannot_clean {
             notices.push(CLEANUP_FAILED.into());
         }
+        if e.cannot_keep() {
+            notices.push(CANNOT_KEEP.into());
+        }
         // Nothing about a group they are out of is of use to them, or theirs to see.
         let removed = matches!(group, Group::Removed | Group::Left);
         let outdated = match removed {
@@ -511,6 +553,14 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         };
         if heard_nobody && !removed && belongs {
             notices.push(HEARD_NOBODY.into());
+        }
+        match &wrong_clock {
+            Some(WrongClock::Ours) if !removed => notices.push(OUR_CLOCK.into()),
+            Some(WrongClock::Someones(who)) if !removed => {
+                let who: Vec<_> = who.iter().map(|id| name(*id)).collect();
+                notices.push(clocks_apart(&who));
+            }
+            _ => {}
         }
         for who in cannot_connect.iter().filter(|_| !removed) {
             notices.push(format!(
@@ -528,6 +578,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         }
         let mut people = Vec::new();
         let inviters = e.inviters();
+        let maybe = e.maybe_invited();
         if let Some(roster) = e.roster().filter(|_| !removed) {
             let mut ids: Vec<_> = roster.members().iter().copied().collect();
             ids.sort_by_key(|id| (*id != me, roster.rank(*id), *id));
@@ -549,6 +600,19 @@ pub fn home(node: &Node) -> Result<Home, Error> {
                     you: id == me,
                     leaving: e.is_leaving(id),
                     checked: e.is_verified(id)?,
+                    number: (id != me).then(|| safety_number(me, id)),
+                    invited: inviters
+                        .iter()
+                        .filter(|(them, by)| **by == id && **them != me)
+                        .map(|(them, _)| name(*them))
+                        .collect(),
+                    maybe_invited: maybe
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|them| **them != me && **them != id)
+                        .map(|them| name(*them))
+                        .collect(),
                     invited_by: inviters.get(&id).map(|by| name(*by)),
                     link: match (link, quality) {
                         (None, _) => Link::Off,
@@ -606,6 +670,7 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             problem: problem.map(Into::into),
             notices,
             on_relay,
+            company,
             people,
             left,
             my_name: names.chosen(me).map(Into::into),
@@ -680,6 +745,47 @@ fn changes_to(roster: &Roster, me: MemberId, id: MemberId) -> Vec<MemberChange> 
     can
 }
 
+/// Two clocks differ, and nobody can tell whose is wrong. `who` is everyone else who is connected.
+fn clocks_apart(who: &[String]) -> String {
+    match who {
+        [one] => format!(
+            "Your PC and {one}\u{2019}s have different times, more than 10 minutes apart. One of the \
+             two clocks is wrong. Check the time, date and time zone on both."
+        ),
+        _ => format!(
+            "Nobody who is connected has the same time as your PC, give or take 10 minutes, and they do \
+             not agree with each other either. Check the time, date and time zone on your PC, and on \
+             those of {}.",
+            who.join(" and ")
+        ),
+    }
+}
+
+/// Changes who is in the group, who is an admin or which channels there are, as a person asked for. Not
+/// while nobody else would hear of it, since someone may be changing the group at the same time. What
+/// the app does by itself, such as letting in someone with an invite, does not go through this.
+pub fn change_group<T>(
+    node: &Node,
+    work: impl FnOnce(&Node) -> Result<T, Error>,
+) -> Result<T, Error> {
+    match node.company() {
+        node::Company::Nobody => Err(Error::Alone),
+        _ => work(node),
+    }
+}
+
+/// Notes whether they compared the digits with someone, and those were the same. `number` is what the
+/// page showed, so this can only be about that person. Nobody else is told.
+pub fn set_checked(node: &Node, id: &str, number: &str, checked: bool) -> Result<(), Error> {
+    node.with(|e| {
+        let who = member(e, id)?.ok_or(Error::UnknownPerson)?;
+        if who == e.me() || safety_number(e.me(), who) != number {
+            return Err(Error::UnknownPerson);
+        }
+        e.set_verified(who, checked)
+    })
+}
+
 /// Does nothing if it is already so, as when someone else was faster. `undoes` is whether they were
 /// told that it undoes something.
 pub fn change_member(
@@ -727,6 +833,7 @@ pub fn why_not(error: &Error) -> String {
                            in a moment."
                 .into()
         }
+        Error::Alone => ALONE.into(),
         Error::NotAdmin => "Only the owner and admins can invite people.".into(),
         Error::OldGroup => {
             "Nobody new can join this group, because an older version of Tetherless changed it in a \
