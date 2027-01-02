@@ -315,7 +315,7 @@ If two people change the group without knowing of each other, it splits and has 
 
 ### Closing and notifications
 - Once the profile is open, the X hides the window and the app keeps running by the clock. The first time, the app says so. A setting makes the X quit instead. If there is no icon by the clock, the X always quits.
-- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, the window opens and says so.
+- A notification comes for a new message when the person is not looking at the chat. Notifications and their sound are on at first, and can be turned off. If turning them on or off from the icon by the clock cannot be saved, or takes longer than 5 seconds, the window opens and says so.
 - A notification names the channel, and clicking it opens that one. What comes in another channel than the one on the screen also counts as unseen.
 - If a message mentions or answers the person, the notification says so, and keeps saying it while more messages come. In a muted channel, only those messages have a notification and count on the taskbar.
 - At first they show who wrote and where, or how many messages there are if several are unread. A person can choose to show less, or the message too. An invite is never shown.

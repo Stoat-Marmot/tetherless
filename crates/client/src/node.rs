@@ -2160,7 +2160,9 @@ mod tests {
     /// Connections from before the PC slept may be dead, and those without a relay are.
     #[tokio::test(flavor = "multi_thread")]
     async fn what_was_heard_before_a_sleep_is_old() {
-        let (relays, _url, relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        // With QUIC, shutting this relay down sometimes leaves its connections open.
+        let relay = iroh::test_utils::run_relay_server_with(false).await;
+        let (relays, _url, relay) = relay.unwrap();
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let mut nodes = Vec::new();
         for dir in &dirs {
