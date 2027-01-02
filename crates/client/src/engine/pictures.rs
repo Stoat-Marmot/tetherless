@@ -66,7 +66,7 @@ impl Engine {
             return Ok(());
         };
         let me = self.me();
-        if !self.is_member(me) {
+        if !self.is_member(me) || self.stopped().is_some() {
             return Ok(());
         }
         if let Some(saved) = self.saved_picture(me)?.map(|s| s.picture)

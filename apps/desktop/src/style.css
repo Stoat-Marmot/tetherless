@@ -799,6 +799,13 @@ fieldset label.off {
   text-decoration: underline;
 }
 
+.notice .wrote {
+  max-height: 8em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
 .notice p + button {
   margin-left: 0;
   padding: 4px 0 0;

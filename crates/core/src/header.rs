@@ -20,10 +20,11 @@ pub const MAX_CHANGES: usize = 256;
 ///
 /// Every version starts with the version, parent and author, and ends with the commit. Apps that do
 /// not know the version rely on that. See `Later`.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MEMBER_DOMAIN: &[u8] = b"tetherless/member-id/0\0";
 const HEADER_DOMAIN: &[u8] = b"tetherless/header/0\0";
 const REQUEST_DOMAIN: &[u8] = b"tetherless/rejoin/1\0";
+const MOVE_DOMAIN: &[u8] = b"tetherless/move/0\0";
 const LEAVE_DOMAIN: &[u8] = b"tetherless/leave/0\0";
 
 macro_rules! id_type {
@@ -87,13 +88,17 @@ pub enum Change {
     /// Lets someone in although these steps on losing versions removed them, so that the removals are not
     /// made again. Goes with an `Add`. One that its author has not heard of still counts. Needs version 3.
     Forgive(MemberId, Vec<HeaderId>),
+    /// Like `AddBack`, for a profile that was moved to another PC or restored from a backup. Every
+    /// other copy of it then stops. If the copy stays as it is, nobody gets new keys. Needs version 4.
+    Move(Request, Moved),
 }
 
 impl Change {
-    /// Whose group keys this changes.
+    /// Whom this is about, if it is about their place in the group or their profile.
     pub fn member(&self) -> Option<MemberId> {
         match self {
             Self::Add(id) => Some(*id),
+            Self::Move(request, _) => Some(request.member()),
             _ => self.taken_out().or_else(|| self.added_back()),
         }
     }
@@ -112,6 +117,7 @@ impl Change {
         match self {
             Self::Readd(id) => Some(*id),
             Self::AddBack(request) => Some(request.member()),
+            Self::Move(request, moved) if !moved.stays => Some(request.member()),
             _ => None,
         }
     }
@@ -124,12 +130,20 @@ impl Change {
         }
     }
 
-    /// The keys that whoever is added back asked with.
-    pub fn asked_with(&self) -> Option<[u8; 32]> {
+    /// What the member signed to get fresh group keys, and which copy of their profile it is for, if
+    /// that changes.
+    pub fn request(&self) -> Option<(&Request, Option<Moved>)> {
         match self {
-            Self::AddBack(request) => Some(request.keys),
+            Self::AddBack(request) => Some((request, None)),
+            Self::Move(request, moved) => Some((request, Some(*moved))),
             _ => None,
         }
+    }
+
+    /// The keys that whoever is added back asked with.
+    pub fn asked_with(&self) -> Option<[u8; 32]> {
+        self.added_back()?;
+        Some(self.request()?.0.keys)
     }
 
     /// Which channel this changes.
@@ -143,12 +157,25 @@ impl Change {
 
     fn version(&self) -> u8 {
         match self {
+            Self::Move(..) => 4,
             Self::Depart(_) | Self::Forgive(..) => 3,
             Self::SetChannel(_) | Self::DeleteChannel(_) => 2,
             Self::AddBack(_) => 1,
             _ => 0,
         }
     }
+}
+
+/// Which copy of a profile counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    /// One more than that of the copy before it. The first one never moved, and has 0.
+    pub number: u64,
+    /// Random, so that two copies made from one backup can be told apart. Says nothing about the PC.
+    pub copy: [u8; 16],
+    /// The copy that counted already goes on, with the keys it has. That uses up the number, so that
+    /// what another copy asked for before does not work any more.
+    pub stays: bool,
 }
 
 /// A member's signed wish to be added back with these joining keys. Everyone checks it.
@@ -168,13 +195,24 @@ impl Request {
         MemberId::from_public_key(&self.public_key)
     }
 
-    /// The bytes the member signs.
-    pub fn signing_bytes(tip: HeaderId, keys: &[u8; 32]) -> Vec<u8> {
-        [REQUEST_DOMAIN, &tip.0, keys].concat()
+    /// The bytes the member signs. A request to move never counts as one to only be added back, or
+    /// nobody would be told of the move.
+    pub fn signing_bytes(tip: HeaderId, keys: &[u8; 32], moved: Option<Moved>) -> Vec<u8> {
+        match moved {
+            None => [REQUEST_DOMAIN, &tip.0, keys].concat(),
+            Some(Moved {
+                number,
+                copy,
+                stays,
+            }) => {
+                let number = number.to_le_bytes();
+                [MOVE_DOMAIN, &tip.0, keys, &number, &copy, &[stays.into()]].concat()
+            }
+        }
     }
 
-    pub fn is_authentic(&self, check: &impl SignatureCheck) -> bool {
-        let message = Self::signing_bytes(self.tip, &self.keys);
+    pub fn is_authentic(&self, moved: Option<Moved>, check: &impl SignatureCheck) -> bool {
+        let message = Self::signing_bytes(self.tip, &self.keys, moved);
         check.verify(&self.public_key, &message, &self.signature)
     }
 }

@@ -9,17 +9,16 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use tetherless_core::{Change, Header, HeaderId, Leave, Log, MemberId, Rank};
-use tetherless_crypto::Rejoin;
 use tetherless_store::rusqlite::{Connection, params};
 
 use super::{
-    EMOJI, Engine, Error, Event, Item, JOINING, Nested, encode, meta, meta_number, set_meta,
+    Asked, EMOJI, Engine, Error, Event, Item, JOINING, Nested, encode, meta, meta_number, set_meta,
 };
 
 /// That we left the group, and whether we keep the chat. Gone once we are back in it.
-const LEFT: &str = "left";
+pub(super) const LEFT: &str = "left";
 /// Someone else has what we signed, so the group will hear of it without us.
-const LEFT_TOLD: &str = "left_told";
+pub(super) const LEFT_TOLD: &str = "left_told";
 /// We left, but nobody had taken us out when we changed our mind. Holds whether we had deleted the chat.
 pub(super) const COMING_BACK: &str = "coming_back";
 /// When we last used an invite after we had left. A step that lets us in is then what we want, also if
@@ -177,6 +176,10 @@ impl Engine {
         if self.has_left() {
             return Ok(());
         }
+        // The copy that took the place of this one decides that.
+        if self.stopped().is_some() {
+            return Err(Error::Stopped);
+        }
         let me = self.me();
         // Nothing has come since they deleted it, if they were not let in yet.
         let keep = keep && !self.had_deleted()?;
@@ -288,6 +291,8 @@ impl Engine {
         let before = self.log.as_ref().map(|log| log.let_in_by(member));
         let now = (Instant::now(), before.unwrap_or_default());
         self.leaving.returning.insert(member, now);
+        // They are waiting for it, however lately they were added back before.
+        self.adding_back.remove(&member);
     }
 
     /// Whether they are doing that now. What they ask for has to reach us.
@@ -391,9 +396,9 @@ impl Engine {
     }
 
     /// Whether they asked to be added back before they left, so that it does not count any more.
-    pub(super) fn is_void(&self, request: &Rejoin) -> bool {
+    pub(super) fn is_void(&self, request: &Asked) -> bool {
         let signed = self.leaving.all.get(&request.member());
-        signed.is_some_and(|leave| leave.requests.contains(&request.request.keys))
+        signed.is_some_and(|leave| leave.requests.contains(&request.rejoin.request.keys))
     }
 
     /// Those whom we can take out now because they asked for it.
@@ -404,7 +409,9 @@ impl Engine {
         let (roster, rank) = (log.roster(), self.my_rank());
         let stays = |id: &MemberId| {
             let request = self.rejoins.get(id);
-            let asks = request.is_some_and(|r| self.rejoin_still_applies(r) && !self.is_void(r));
+            let wants_keys = |r: &Asked| r.moved.is_none_or(|m| !m.stays);
+            let counts = |r: &Asked| self.rejoin_still_applies(r) && !self.is_void(r);
+            let asks = request.is_some_and(|r| wants_keys(r) && counts(r));
             asks || self.comes_back(*id)
         };
         let all = self.leaving.all.iter().filter(|(id, _)| {

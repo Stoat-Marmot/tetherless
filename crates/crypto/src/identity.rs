@@ -6,7 +6,9 @@ use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, types::SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use tetherless_core::{Header, HeaderId, Leave, MemberId, Request, SignatureCheck, SignedHeader};
+use tetherless_core::{
+    Header, HeaderId, Leave, MemberId, Moved, Request, SignatureCheck, SignedHeader,
+};
 use zeroize::Zeroizing;
 
 use crate::{Error, group::package_hash};
@@ -77,12 +79,31 @@ impl Identity {
 
     /// Asks to be added back after ending up on a losing version of the group.
     pub fn sign_rejoin(&self, tip: HeaderId, key_package: Vec<u8>) -> Result<Rejoin, Error> {
+        self.ask(tip, key_package, None)
+    }
+
+    /// The same, for a copy of the profile that is to take the place of every other.
+    pub fn sign_move(
+        &self,
+        tip: HeaderId,
+        key_package: Vec<u8>,
+        moved: Moved,
+    ) -> Result<Rejoin, Error> {
+        self.ask(tip, key_package, Some(moved))
+    }
+
+    fn ask(
+        &self,
+        tip: HeaderId,
+        key_package: Vec<u8>,
+        moved: Option<Moved>,
+    ) -> Result<Rejoin, Error> {
         let keys = package_hash(&key_package);
         let request = Request {
             tip,
             keys,
             public_key: self.public_key().to_vec(),
-            signature: self.sign(&Request::signing_bytes(tip, &keys))?,
+            signature: self.sign(&Request::signing_bytes(tip, &keys, moved))?,
         };
         Ok(Rejoin {
             request,
@@ -290,8 +311,8 @@ impl Verifier {
         CryptoProvider::new().map(Self).map_err(|_| Error::Crypto)
     }
 
-    pub fn check_rejoin(&self, r: &Rejoin) -> bool {
-        r.request.keys == package_hash(&r.key_package) && r.request.is_authentic(self)
+    pub fn check_rejoin(&self, r: &Rejoin, moved: Option<Moved>) -> bool {
+        r.request.keys == package_hash(&r.key_package) && r.request.is_authentic(moved, self)
     }
 
     pub fn check_address(&self, a: &SignedAddress) -> bool {

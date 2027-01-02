@@ -41,6 +41,15 @@ impl Profile {
         Engine::open_without_waiting(&self.path(), None, marks)
     }
 
+    /// Starts again on another PC, which has only the backup.
+    pub fn restore_on_new_pc(&self, backup: &str, passphrase: &str) {
+        for folder in ["profile", "marks"] {
+            fs::remove_dir_all(self.folder(folder)).unwrap();
+        }
+        let new = tetherless_client::Profile::claim(&self.path()).unwrap();
+        new.restore(&self.folder(backup), passphrase, None).unwrap();
+    }
+
     pub fn copy(&self, from: &str, to: &str) {
         let (from, to) = (self.folder(from), self.folder(to));
         let _ = fs::remove_dir_all(&to);

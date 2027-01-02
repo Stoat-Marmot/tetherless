@@ -162,7 +162,7 @@ fn encode(frame: &Frame) -> Vec<u8> {
 const FRAMES: u8 = 12;
 /// Where `Frame::Item` is in the list, and how many kinds of `Item` there are.
 const ITEM: u8 = 6;
-const ITEMS: u8 = 7;
+const ITEMS: u8 = 8;
 
 /// Nothing if it is of a kind that only a newer version of the app knows.
 fn decode_frame(bytes: &[u8]) -> Result<Option<Frame>, Error> {
@@ -405,7 +405,7 @@ fn lock_engine(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 
 impl Node {
     pub async fn start(mut engine: Engine, relays: Relays) -> Result<Self, Error> {
-        let net = Net::start(engine.endpoint_secret()?, relays.clone()).await?;
+        let net = Net::start(engine.secret_to_answer_at()?, relays.clone()).await?;
         // A full disk must not stop us connecting. `chores` tries again and reports it.
         let clean = engine.expire().is_ok();
         engine.take_outbox();
@@ -650,17 +650,24 @@ impl Inner {
         let mut engine = lock_engine(&self.engine);
         send_new(&mut engine, &lock(&self.links), from);
         for event in engine.take_events() {
-            if event == Event::Deleted {
+            if matches!(event, Event::Deleted) {
                 // We have nothing to do with these people any more.
                 lock(&self.links).clear();
             }
             // Nobody listening is fine. Everything is in the database.
             let _ = self.events.send(event);
         }
+        if engine.stopped().is_some() {
+            // Another copy of us has to do with them now.
+            lock(&self.links).clear();
+        }
     }
 
     fn channel_hello(&self, link: &Link, invite: Option<[u8; 32]>) -> Result<Frame, Error> {
         let engine = lock_engine(&self.engine);
+        if engine.stopped().is_some() {
+            return Err(Error::Stopped);
+        }
         Ok(Frame::Hello {
             community: engine.community().ok_or(Error::NotMember)?,
             proof: engine
@@ -683,6 +690,9 @@ impl Inner {
             return Err(Error::BadItem);
         };
         let engine = lock_engine(&self.engine);
+        if engine.stopped().is_some() {
+            return Err(Error::Stopped);
+        }
         let member = engine
             .verifier()
             .check_connection(&proof, Side::Dialler, &link.channel)?;
@@ -763,7 +773,7 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
     let mut tick = interval(Duration::from_millis(250));
     let mut closing = JoinSet::new();
     let mut retry = Instant::now();
-    let first = lock_engine(&inner.engine).endpoint_secret();
+    let first = lock_engine(&inner.engine).secret_to_answer_at();
     let mut listening: Vec<Listening> = Vec::new();
     let mut go_back = None;
     // The engine may have moved on already.
@@ -780,8 +790,8 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
         while closing.try_join_next().is_some() {}
         let (current, old, back) = {
             let mut engine = lock_engine(&inner.engine);
-            let (Ok(current), Ok(old)) = (engine.endpoint_secret(), engine.old_endpoint_secret())
-            else {
+            let current = engine.secret_to_answer_at();
+            let (Ok(current), Ok(old)) = (current, engine.old_endpoint_secret()) else {
                 continue;
             };
             (current, old, engine.time_to_go_back().ok().flatten())
@@ -1067,7 +1077,14 @@ async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
         ..Peer::new(member, queue)
     };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
-    add_link(&mut lock(&inner.links), id, peer.clone());
+    {
+        // This copy may have stopped while we said hello.
+        let engine = lock_engine(&inner.engine);
+        if engine.stopped().is_some() {
+            return;
+        }
+        add_link(&mut lock(&inner.links), id, peer.clone());
+    }
     let _registered = Registered {
         inner: inner.clone(),
         id,
@@ -1384,7 +1401,9 @@ async fn read_all(
 /// posts until they know, which is what usually makes us send it.
 fn send_own_request(engine: &Engine, peer: &Peer) {
     let own = engine.rejoin_requests().into_iter();
-    for item in own.filter(|item| matches!(item, Item::Rejoin(r) if r.member() == engine.me())) {
+    for item in own.filter(
+        |item| matches!(item, Item::Rejoin(r) | Item::Move(r, _) if r.member() == engine.me()),
+    ) {
         if engine.may_send(peer.member, &item) {
             peer.send(&Frame::Item(item));
         }
