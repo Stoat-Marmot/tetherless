@@ -10,18 +10,30 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
 use common::Profile;
 use proptest::prelude::*;
-use tetherless_client::{Answered, Engine, Error, ForMe, Item, Message, show::mention};
+use tetherless_client::{Answered, Engine, Error, ForMe, Item, Message, picture, show::mention};
 use tetherless_core::{Change, ChannelId, Header, HeaderId, MemberId, Rank, SignedHeader, Step};
 use tetherless_crypto::Payload;
 use tetherless_store::Error as StoreError;
 
 const HOUR: u64 = 60 * 60;
+
+/// A picture for each person. Nobody has to look at them, so any will do.
+static FACES: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    let icon = include_bytes!("../../../apps/desktop/src-tauri/icons/icon.png");
+    let preview = picture::open(icon).unwrap();
+    let part = |x| picture::Part { x, y: 0, side: 300 };
+    let face = |who: u32| picture::make(&preview, part(who * 8)).unwrap();
+    (0..8u32).map(face).collect()
+});
 const MOST_PEOPLE: usize = 6;
 /// Messages expire after 7 days, which is a fair way to lose one. Stay well inside that.
 const LONGEST: u64 = 4 * 24 * HOUR;
@@ -412,6 +424,8 @@ impl World {
         });
         self.open(who);
         self.at(who).set_my_name(&format!("Person {who}")).unwrap();
+        let face = FACES[who % FACES.len()].clone();
+        self.at(who).set_my_picture(Some(face)).unwrap();
         who
     }
 
@@ -549,6 +563,10 @@ impl World {
         let mut items = self.see(from).addresses_missing_from(&have).unwrap();
         let names = self.see(to).name_dates().unwrap();
         items.extend(self.see(from).names_missing_from(&names).unwrap());
+        let pictures = self.see(to).picture_dates().unwrap();
+        for who in self.see(from).pictures_missing_from(&pictures).unwrap() {
+            items.extend(self.see(from).signed_picture(who).unwrap());
+        }
         if let Some(t) = trouble.filter(|t| t.lose_one_in > 0) {
             let mut state = t.seed;
             items.retain(|_| !next(&mut state).is_multiple_of(t.lose_one_in.into()));
@@ -975,7 +993,9 @@ impl World {
             }
             Item::Step { signed, .. } => signed,
             Item::Rejoin(request) => &mut request.key_package,
-            Item::Address(_) | Item::Name(_) => unreachable!("not in either list"),
+            Item::Address(_) | Item::Name(_) | Item::Picture(_) => {
+                unreachable!("not in either list")
+            }
         };
         let at = n as usize * 31 % bytes.len();
         bytes[at] ^= x;
@@ -1453,6 +1473,8 @@ impl World {
                     ADDRESSES_KNOWN.fetch_add(1, Relaxed);
                     let names = p.chosen_names().unwrap();
                     assert_eq!(names.get(&q.me()), Some(&format!("Person {j}")));
+                    let face = p.picture(q.me()).unwrap();
+                    assert!(face.as_ref() == Some(&FACES[j % FACES.len()]));
                 }
             }
             let mut dials = q.to_dial().unwrap().into_iter().flatten();

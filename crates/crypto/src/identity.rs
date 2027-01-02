@@ -15,6 +15,7 @@ const SCHEME: SignatureScheme = SignatureScheme::MLDSA44;
 const CONNECTION_DOMAIN: &[u8] = b"tetherless/connection/0\0";
 const ADDRESS_DOMAIN: &[u8] = b"tetherless/address/0\0";
 const NAME_DOMAIN: &[u8] = b"tetherless/name/0\0";
+const PICTURE_DOMAIN: &[u8] = b"tetherless/picture/0\0";
 const SAFETY_DOMAIN: &[u8] = b"tetherless/safety-number/0\0";
 
 /// A person's or bot's private identity. Never printed or logged.
@@ -104,6 +105,16 @@ impl Identity {
         let signature = self.sign(&name.signing_bytes())?;
         Ok(SignedName {
             name,
+            public_key: self.public_key().to_vec(),
+            signature,
+        })
+    }
+
+    /// Says what picture we chose, so that others can pass it on.
+    pub fn sign_picture(&self, picture: Picture) -> Result<SignedPicture, Error> {
+        let signature = self.sign(&picture.signing_bytes())?;
+        Ok(SignedPicture {
+            picture,
             public_key: self.public_key().to_vec(),
             signature,
         })
@@ -228,6 +239,40 @@ impl SignedName {
     }
 }
 
+/// The picture that someone chose for one community.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// The same as for a name.
+    pub community: HeaderId,
+    /// A small JPEG, or nothing if they took their picture away.
+    pub image: Vec<u8>,
+    /// When they chose it. Only the latest one counts.
+    pub since: u64,
+    /// The same as for a name.
+    pub step: HeaderId,
+}
+
+impl Picture {
+    fn signing_bytes(&self) -> Vec<u8> {
+        let picture = postcard::to_allocvec(self).expect("pictures always encode");
+        [PICTURE_DOMAIN, &picture].concat()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPicture {
+    pub picture: Picture,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl SignedPicture {
+    /// Whose it claims to be. Proven only by `Verifier::check_picture`.
+    pub fn member(&self) -> MemberId {
+        MemberId::from_public_key(&self.public_key)
+    }
+}
+
 /// Checks ML-DSA-44 signatures.
 pub struct Verifier(CryptoProvider);
 
@@ -246,6 +291,10 @@ impl Verifier {
 
     pub fn check_name(&self, n: &SignedName) -> bool {
         self.verify(&n.public_key, &n.name.signing_bytes(), &n.signature)
+    }
+
+    pub fn check_picture(&self, p: &SignedPicture) -> bool {
+        self.verify(&p.public_key, &p.picture.signing_bytes(), &p.signature)
     }
 
     /// Returns who is at the other end. `side` is the end the proof should speak for.

@@ -16,13 +16,13 @@ use openmls_traits::signatures::Signer;
 use sha2::Digest as _;
 use tempfile::TempDir;
 use tetherless_client::{
-    Answered, Contact, Engine, Error, Event, ForMe, Item, PostId, engine::MAX_TEXT, show::mention,
-    stats::Times,
+    Answered, Contact, Engine, Error, Event, ForMe, Item, PostId, engine::MAX_TEXT, picture,
+    show::mention, stats::Times,
 };
 use tetherless_core::log::MAX_LOST_EACH;
 use tetherless_core::{Change, ChannelId, Denied, Header, HeaderId, MemberId, SignedHeader};
 use tetherless_crypto::{
-    Address, Group, Invite, Mls, Name, Newcomer, Payload, Rejoin, key_package,
+    Address, Group, Invite, Mls, Name, Newcomer, Payload, Picture, Rejoin, key_package,
 };
 use tetherless_net::endpoint_id;
 use tetherless_store::{Marks, rusqlite::params};
@@ -5028,7 +5028,9 @@ fn what_came_before_an_update_is_read_after_it() {
                 db.execute(insert, params![id.unwrap().0, step.0, body, now])
                     .unwrap();
             }
-            Item::Rejoin(_) | Item::Address(_) | Item::Name(_) => unreachable!(),
+            Item::Rejoin(_) | Item::Address(_) | Item::Name(_) | Item::Picture(_) => {
+                unreachable!()
+            }
         }
     }
     drop(db);
@@ -7125,6 +7127,194 @@ fn a_name_from_a_version_that_lost_is_signed_again() {
     assert_eq!(chosen(&a, &b).as_deref(), Some("Ben"));
 }
 
+/// A picture of one shade, as `picture::make` returns it.
+fn drawn(shade: u8) -> Vec<u8> {
+    let dots = image::RgbImage::from_pixel(300, 300, image::Rgb([shade; 3]));
+    let mut file = std::io::Cursor::new(Vec::new());
+    dots.write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let whole = picture::Part {
+        x: 0,
+        y: 0,
+        side: 300,
+    };
+    picture::make(&picture::open(file.get_ref()).unwrap(), whole).unwrap()
+}
+
+/// Passes on what they know of everyone's pictures, as a connection does.
+fn give_pictures(from: &Peer, to: &mut Peer) {
+    let have = to.engine.picture_dates().unwrap();
+    for member in from.engine.pictures_missing_from(&have).unwrap() {
+        let item = from.engine.signed_picture(member).unwrap().unwrap();
+        if from.engine.may_send(to.id(), &item) {
+            to.engine.receive(item).unwrap();
+        }
+    }
+}
+
+fn seen(p: &Peer, who: &Peer) -> Option<Vec<u8>> {
+    let image = p.engine.picture(who.id()).unwrap();
+    let listed = p.engine.pictured().unwrap().contains_key(&who.id());
+    assert_eq!(image.is_some(), listed);
+    image
+}
+
+/// Carol hears of Bob's picture from Alice, also that he took it away. Nobody who is out does.
+#[test]
+fn pictures_are_passed_on_by_others() {
+    let [mut a, mut b, mut c] = [1, 2, 3].map(Peer::new);
+    let (dark, light) = (drawn(0), drawn(200));
+    a.engine.create_community().unwrap();
+    // Before he is in a group.
+    b.engine.set_my_picture(Some(dark.clone())).unwrap();
+    admit(&mut a, &mut [&mut b]);
+    give_pictures(&b, &mut a);
+    assert_eq!(seen(&a, &b).as_ref(), Some(&dark));
+    assert!(a.engine.take_events().contains(&Event::MembersChanged));
+    admit(&mut a, &mut [&mut c]);
+    give_pictures(&a, &mut c);
+    assert_eq!(seen(&c, &b).as_ref(), Some(&dark), "he was away");
+
+    b.engine.take_outbox();
+    b.engine.set_my_picture(Some(light.clone())).unwrap();
+    b.engine.set_my_picture(Some(light.clone())).unwrap();
+    let sent = b.engine.take_outbox();
+    let [item @ Item::Picture(_)] = &sent[..] else {
+        panic!("{} items", sent.len())
+    };
+    a.engine.take_outbox();
+    a.engine.receive(item.clone()).unwrap();
+    assert!(a.engine.take_outbox() == sent, "passed on once");
+    a.engine.receive(item.clone()).unwrap();
+    assert!(a.engine.take_outbox().is_empty());
+    give_pictures(&c, &mut a);
+    assert_eq!(
+        seen(&a, &b).as_ref(),
+        Some(&light),
+        "the older one is ignored"
+    );
+
+    b.engine.set_my_picture(None).unwrap();
+    assert_eq!(b.engine.my_picture().unwrap(), None);
+    give_pictures(&b, &mut a);
+    give_pictures(&a, &mut c);
+    assert_eq!((seen(&a, &b), seen(&c, &b)), (None, None));
+    b.engine.set_my_picture(Some(dark.clone())).unwrap();
+    give_pictures(&b, &mut a);
+
+    // His old messages keep his picture, and he hears of no new ones.
+    a.engine.remove(b.id()).unwrap();
+    a.engine.set_my_picture(Some(light)).unwrap();
+    let item = a.engine.signed_picture(a.id()).unwrap().unwrap();
+    assert!(!a.engine.may_send(b.id(), &item));
+    assert_eq!(a.engine.picture_dates().unwrap().len(), 1);
+    assert_eq!(seen(&a, &b).as_ref(), Some(&dark));
+    for bad in [Vec::new(), b"GIF89a".to_vec(), vec![0; 70_000]] {
+        let refused = a.engine.set_my_picture(Some(bad));
+        assert!(matches!(refused, Err(Error::BadPicture)));
+    }
+}
+
+#[test]
+fn nobody_can_send_a_wrong_picture_or_one_for_someone_else() {
+    let [mut a, b, mut c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    give_steps(&a, &mut c);
+    let real = Picture {
+        community: a.engine.community().unwrap(),
+        image: drawn(0),
+        since: 5,
+        step: a.engine.log_tip().unwrap(),
+    };
+    let sign = |by: &Peer, change: &dyn Fn(&mut Picture)| {
+        let mut picture = real.clone();
+        change(&mut picture);
+        by.engine.identity().sign_picture(picture).unwrap()
+    };
+    let mut altered = sign(&b, &|_| {});
+    altered.picture.image = drawn(200);
+    let mut removed = sign(&b, &|_| {});
+    removed.picture.image.clear();
+    let mut later = sign(&b, &|_| {});
+    later.picture.since += 1;
+    for (what, bad) in [
+        ("another picture", altered),
+        ("no picture", removed),
+        ("another date", later),
+        ("someone who is out", sign(&d, &|_| {})),
+        (
+            "another group",
+            sign(&b, &|p| p.community = HeaderId([9; 32])),
+        ),
+        ("not a picture", sign(&b, &|p| p.image = b"hello".to_vec())),
+        ("half of one", sign(&b, &|p| p.image.truncate(300))),
+        ("a large one", sign(&b, &|p| p.image.resize(65_537, 0))),
+        ("no such step", sign(&b, &|p| p.step = HeaderId([9; 32]))),
+        ("no such date", sign(&b, &|p| p.since = u64::MAX)),
+    ] {
+        c.engine.take_outbox();
+        c.engine.receive(Item::Picture(bad)).unwrap();
+        assert!(c.engine.picture_dates().unwrap().is_empty(), "{what}");
+        assert!(c.engine.take_outbox().is_empty(), "{what}");
+    }
+    let good = sign(&b, &|_| {});
+    c.engine.receive(Item::Picture(good)).unwrap();
+    assert_eq!(seen(&c, &b), Some(real.image));
+}
+
+/// Everyone keeps and passes on each, and they are large.
+#[test]
+fn one_member_cannot_change_their_picture_without_end() {
+    let [mut a, mut b, ..] = four();
+    let shades = [drawn(0), drawn(200)];
+    let mut change = |a: &mut Peer, times: usize| {
+        a.engine.take_outbox();
+        for n in 0..times {
+            b.engine
+                .set_my_picture(Some(shades[n % 2].clone()))
+                .unwrap();
+            give_pictures(&b, a);
+        }
+        a.engine.take_outbox().len()
+    };
+    assert_eq!(change(&mut a, 15), 10);
+    a.engine.clock_offset = 3700;
+    assert_eq!(change(&mut a, 2), 2);
+}
+
+/// Carol does not know yet that Dave is out, and would pass it on to him.
+#[test]
+fn a_picture_waits_until_it_is_known_who_was_removed() {
+    let [mut a, mut b, mut c, d] = four();
+    a.engine.remove(d.id()).unwrap();
+    give_steps(&a, &mut b);
+    b.engine.set_my_picture(Some(drawn(0))).unwrap();
+    give_pictures(&b, &mut c);
+    assert_eq!(seen(&c, &b), None);
+    give_steps(&b, &mut c);
+    give_pictures(&b, &mut c);
+    assert!(seen(&c, &b).is_some());
+}
+
+/// Bob chose it on a version of the group that lost, which the others never use.
+#[test]
+fn a_picture_from_a_version_that_lost_is_signed_again() {
+    let [mut a, mut b, mut c, mut d] = four();
+    b.engine.remove(d.id()).unwrap();
+    b.engine.set_my_picture(Some(drawn(0))).unwrap();
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    give_pictures(&b, &mut a);
+    assert_eq!(seen(&a, &b), None);
+    for _ in 0..3 {
+        sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+        if a.engine.needs_repair().unwrap() {
+            a.engine.repair().unwrap();
+        }
+    }
+    assert!(b.engine.is_current());
+    give_pictures(&b, &mut a);
+    assert!(seen(&a, &b).is_some());
+}
+
 /// Everything that a clock could delete: a message nobody has, a deleted channel, and old keys.
 fn with_things_to_lose() -> ([Peer; 4], ChannelId, Item) {
     let [mut a, mut b, mut c, mut d] = four();
@@ -7843,6 +8033,49 @@ fn a_name_chosen_after_an_old_copy_was_put_back_stays() {
         assert!(!b.engine.is_old_copy());
         give_names(&a, &mut b);
         assert_eq!(b.engine.my_name().unwrap().as_deref(), Some("Robert"));
+    }
+}
+
+/// He put back his old profile, and the picture he chose since comes back from the others, unless he
+/// chose again. It also goes with him to another group.
+#[test]
+fn a_picture_outlives_an_old_copy_and_the_group() {
+    let [old, lost, new] = [0, 100, 200].map(drawn);
+    for (chooses, expected) in [(Some(&new), Some(&new)), (None, Some(&lost))] {
+        let [mut a, mut b, mut c, mut d] = four();
+        b.engine.set_my_picture(Some(old.clone())).unwrap();
+        b = reopen(b, "profile.db", "old.db");
+        // His clock was ahead then.
+        b.engine.clock_offset = 400 * DAY;
+        b.engine.set_my_picture(Some(lost.clone())).unwrap();
+        b.engine.send("hello").unwrap();
+        b.engine.take_outbox();
+        give_pictures(&b, &mut a);
+
+        b = reopen(b, "old.db", "profile.db");
+        assert!(b.engine.is_old_copy());
+        if let Some(image) = chooses {
+            b.engine.set_my_picture(Some(image.clone())).unwrap();
+        }
+        for _ in 0..3 {
+            sync(&mut [&mut a, &mut b, &mut c, &mut d]);
+            a.engine.repair().unwrap();
+        }
+        assert!(!b.engine.is_old_copy());
+        give_pictures(&a, &mut b);
+        assert_eq!(b.engine.my_picture().unwrap().as_ref(), expected);
+        give_pictures(&b, &mut a);
+        assert_eq!(seen(&a, &b).as_ref(), expected);
+
+        a.engine.remove(b.id()).unwrap();
+        give_steps(&a, &mut b);
+        b.engine.delete_group().unwrap();
+        assert!(b.engine.pictured().unwrap().is_empty());
+        let mut other = Peer::new(9);
+        other.engine.create_community().unwrap();
+        admit(&mut other, &mut [&mut b]);
+        give_pictures(&b, &mut other);
+        assert_eq!(seen(&other, &b).as_ref(), expected);
     }
 }
 

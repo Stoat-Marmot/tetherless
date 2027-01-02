@@ -2,6 +2,7 @@ import { changeMember, type Left, type MemberChange, type Person } from "./api";
 import { Ask } from "./Ask";
 import { Menu } from "./Menu";
 import { Unclear } from "./Names";
+import { Picture } from "./Picture";
 import { called } from "./words";
 
 const LINKS = {
@@ -16,14 +17,6 @@ const MENU = {
   remove: "Remove from group",
 };
 
-export function Picture({ name, small }: { name: string; small?: boolean }) {
-  return (
-    <span className={small ? "picture small" : "picture"} aria-hidden="true">
-      {[...name][0]?.toUpperCase()}
-    </span>
-  );
-}
-
 export type Asked = { id: string; change: MemberChange };
 
 export function Member({ person, ask, name }: {
@@ -36,7 +29,7 @@ export function Member({ person, ask, name }: {
   const by = person.invited_by;
   return (
     <li>
-      <Picture name={person.name} small />
+      <Picture id={person.id} name={person.name} small />
       <div className="who">
         <div className="top">
           <span className="name" dir="auto" title={person.name}>
@@ -77,7 +70,7 @@ export function Member({ person, ask, name }: {
 export function Former({ person, name }: { person: Left; name: () => void }) {
   return (
     <li>
-      <Picture name={person.name} small />
+      <Picture id={person.id} name={person.name} small />
       <div className="who">
         <div className="top">
           <span className="name" dir="auto" title={person.name}>

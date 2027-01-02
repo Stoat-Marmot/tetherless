@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { changeSettings, getSettings, type Home, keepRunning, onChange, quit, type Settings } from "./api";
 import { PassphraseSetting, type Way } from "./Lock";
+import { PictureSetting } from "./Picture";
 
 /** In the place of the chat. */
 export function SettingsPage({ home, note, name, change: open, again, done }: {
@@ -132,6 +133,7 @@ export function SettingsPage({ home, note, name, change: open, again, done }: {
                 </div>
               </fieldset>
             )}
+            {home.group === "in" && <PictureSetting me={home.people.find((one) => one.you)} />}
             <PassphraseSetting home={home} note={note} open={open} />
             <fieldset>
               <legend>Can't reach anyone?</legend>

@@ -1,6 +1,7 @@
 // Runs the real page in a browser, with made-up messages. The other tests here only try its parts.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type Page, type Setup, start } from "./window/browser.ts";
 
@@ -1481,6 +1482,72 @@ describe("the window", { concurrency: 4 }, () => {
     await p.until(`!document.querySelector("dialog") && app.my_name === "Ann"`);
     await p.press("Edit name");
     await p.until(`${NAME}.value === "Ann"`);
+  });
+
+  const PHOTO = join(import.meta.dirname, "../src-tauri/icons/icon.png");
+  const PART = `document.querySelector(".part")`;
+  const PICTURES = (where: string) => `[...document.querySelectorAll("${where} .picture img")].filter((i) => i.naturalWidth === 512).length`;
+  /** In the settings, they choose a real file. The app behind the page sends it back as it is. */
+  async function choosing(p: Page) {
+    await p.get(`app.people = [app.person("me", { you: true, chosen: "Robin" }), app.person("sam")], app.fire("changed")`);
+    await p.press("Settings");
+    await p.until(`document.querySelector(".settings").innerText.includes("Your friends see a letter.")`);
+    await p.choose(PHOTO);
+    await p.until(`${PART}?.querySelector("img").naturalWidth === 512 && ${PART}.querySelector("img").style.width`);
+  }
+
+  page("someone chooses a part of a picture, and it shows wherever their letter was", {}, async (p) => {
+    await p.get(`app.lines.at(-1).author = "me"`);
+    await choosing(p);
+    await p.get(`(() => {
+      const zoom = document.querySelector("dialog input[type=range]");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(zoom, "2");
+      zoom.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await p.until(`${PART}.querySelector("img").style.width === "480px"`);
+    // To the left edge, and then back a little with the keyboard.
+    await p.drag(PART, 200);
+    await p.until(`${PART}.querySelector("img").style.left === "0px"`);
+    await p.get(`${PART}.focus()`);
+    await p.key("ArrowLeft", 37);
+    await p.until(`${PART}.querySelector("img").style.left === "-8px"`);
+    await p.press("Save");
+    await p.until(`!document.querySelector("dialog")`);
+    assert.deepEqual(await p.get("app.parts"), ["9,128,256"]);
+    await p.until(`${PICTURES(".me")} === 1 && ${PICTURES(".settings")} === 1 && ${PICTURES(".members")} === 1`);
+    await p.press("Back to chat");
+    await p.until(`${PICTURES(".chat")} === 1`);
+    assert.equal(await p.get(`app.asked.filter((name) => name === "picture").length`), 1, "it is loaded once");
+
+    await p.press("Settings");
+    await p.press("Remove picture");
+    await p.press("Yes, remove it");
+    await p.until(`${PICTURES("main")} === 0 && document.querySelector(".me .picture").innerText === "R"`);
+  });
+
+  page("a friend's new picture takes the place of the old one", {}, async (p) => {
+    await choosing(p);
+    await p.press("Save");
+    await p.until(`${PICTURES(".members")} === 1`);
+    const show = (key: string) =>
+      p.get(`(app.pictures.sam = ${key ? "app.pictures.me" : "new Uint8Array([1, 2, 3])"}, app.people[1].picture = "${key || "bad"}", app.fire("changed"))`);
+    await show("1");
+    await p.until(`${PICTURES(".members")} === 2`);
+    await show("");
+    await p.until(`${PICTURES(".members")} === 1 && document.querySelectorAll(".members .picture")[1].innerText === "S"`);
+    await show("3");
+    await p.until(`${PICTURES(".members")} === 2`);
+  });
+
+  page("a picture that cannot be used says why", { fail: ["set_my_picture"] }, async (p) => {
+    await choosing(p);
+    await p.press("Save");
+    await p.until(`document.querySelector("dialog .error").innerText.includes("the disk is full")`);
+    await p.press("Cancel");
+    await p.get(`app.fail.add("open_picture")`);
+    await p.choose(PHOTO);
+    await p.until(`[...document.querySelectorAll(".settings .error")].some((e) => e.innerText.includes("the disk is full"))`);
+    assert.equal(await p.get(`document.querySelector("dialog")`), null);
   });
 
   page("the keyboard is in the box after choosing a name from the notice", { my_name: null }, async (p) => {

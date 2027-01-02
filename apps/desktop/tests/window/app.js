@@ -80,6 +80,9 @@
     /** What was copied last. */
     copied: null,
     stop: null,
+    /** The picture of each person, by ID, and each part that they chose for their own. */
+    pictures: {},
+    parts: [],
     /** The links that were opened. */
     opened: [],
 
@@ -118,6 +121,7 @@
       unclear: false,
       nicknamed: false,
       chosen: null,
+      picture: null,
       role: null,
       you: false,
       checked: false,
@@ -226,6 +230,18 @@
       app.my_name = name.trim();
       app.fire("changed");
     },
+    open_picture: (file) => {
+      if (file.length < 50) throw "Tetherless cannot read this file.";
+      return file.slice().buffer;
+    },
+    set_my_picture(file, { headers } = {}) {
+      const me = app.people.find((one) => one.you);
+      app.parts.push(headers?.part ?? null);
+      me.picture = file.length ? `${app.parts.length}` : null;
+      app.pictures[me.id] = file;
+      app.fire("changed");
+    },
+    picture: ({ id }) => (app.pictures[id] ?? new Uint8Array()).slice().buffer,
     set_nickname: ({ id, name }) => {
       const person = [...app.people, ...app.left].find((one) => one.id === id);
       Object.assign(person, { name: name || (person.chosen ?? id), nicknamed: name !== "" });
@@ -356,13 +372,13 @@
       window[`_${next}`] = work;
       return next++;
     },
-    async invoke(command, args) {
+    async invoke(command, args, options) {
       if (command === "read_up_to") app.tries += 1;
       app.asked.push(command);
       await new Promise((done) => wait(done, 10));
       if (app.hold.has(command)) await new Promise((done) => app.held.push(done));
       if (app.fail.has(command)) throw "the disk is full";
-      return structuredClone(await commands[command](args)) ?? null;
+      return structuredClone(await commands[command](args, options)) ?? null;
     },
   };
 })();

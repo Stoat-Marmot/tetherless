@@ -6,7 +6,7 @@ import { isFew } from "./emoji";
 import { type Asked, LinkMenu, LinkText } from "./LinkText";
 import { links, MOST } from "./links";
 import { pieces } from "./mentions";
-import { Picture } from "./Members";
+import { Picture } from "./Picture";
 import { Unclear } from "./Names";
 import { atEnd, below, NEAR, pager, stayed } from "./pages";
 import { reader, SEEN_AFTER, type saver } from "./reader";
@@ -47,7 +47,7 @@ function Message({ line, found, stop, answer, go, open, ask }: {
   const plain = () => text.map((part) => (typeof part === "string" ? part : `@${part.name}`)).join("");
   return (
     <li data-number={number} className={[found && "found", line.for_you && "for-you"].filter(Boolean).join(" ") || undefined}>
-      <Picture name={line.name} />
+      <Picture id={line.author} name={line.name} />
       <div className="body">
         {answers && answers.number !== null && (
           <button className="quote" tabIndex={stop ? 0 : -1} onClick={() => go(answers.number!)}>

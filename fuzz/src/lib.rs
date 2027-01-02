@@ -3,8 +3,16 @@
 use std::time::Instant;
 
 use tempfile::TempDir;
-use tetherless_client::{Engine, Error, Item, Marks, show::mention};
+use tetherless_client::{Engine, Error, Item, Marks, picture, show::mention};
 use tetherless_crypto::Side;
+
+/// A file that someone could choose their picture from, and all of it.
+pub const ICON: &[u8] = include_bytes!("../../apps/desktop/src-tauri/icons/icon.png");
+pub const WHOLE: picture::Part = picture::Part {
+    x: 0,
+    y: 0,
+    side: u32::MAX,
+};
 
 /// Everything a small community has sent, and the engine of one member who has it all.
 pub struct Community {
@@ -115,6 +123,9 @@ impl Community {
         items.extend(owner.addresses_missing_from(&Default::default()).unwrap());
         owner.set_my_name("Owner").unwrap();
         items.extend(owner.names_missing_from(&Default::default()).unwrap());
+        let face = picture::make(&picture::open(ICON).unwrap(), WHOLE).unwrap();
+        owner.set_my_picture(Some(face)).unwrap();
+        items.extend(owner.signed_picture(owner.me()).unwrap());
         let proof = me.prove_connection(Side::Dialler, &[7; 32]).unwrap();
         frames.extend([
             variant(
@@ -131,6 +142,7 @@ impl Community {
             variant(5, &member.post_ids().unwrap()),
             variant(8, &owner.address_dates().unwrap()),
             variant(9, &owner.name_dates().unwrap()),
+            variant(10, &owner.picture_dates().unwrap()),
             variant(7, &member.post_ids().unwrap().first().unwrap()),
         ]);
         frames.extend(items.iter().map(|item| variant(6, item)));

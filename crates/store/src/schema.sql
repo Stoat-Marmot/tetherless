@@ -175,6 +175,16 @@ CREATE TABLE IF NOT EXISTS signed_names (
     record BLOB NOT NULL
 ) STRICT;
 
+-- The picture each member chose, as they signed it, to pass on. Our own is among them. The record is
+-- last, so that reading the dates does not read the pictures.
+CREATE TABLE IF NOT EXISTS signed_pictures (
+    member BLOB PRIMARY KEY,
+    since  INTEGER NOT NULL,
+    -- Not if they took it away.
+    has_image INTEGER NOT NULL,
+    record BLOB NOT NULL
+) STRICT;
+
 -- Others who may know our own address, besides everyone in the group since we told it. Once one of
 -- them is not a member, we need another.
 CREATE TABLE IF NOT EXISTS knows_address (

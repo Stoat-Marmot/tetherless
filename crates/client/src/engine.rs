@@ -3,6 +3,8 @@
 //! Items arrive from anyone, in any order. The engine checks them, stores them, reads what it
 //! can, and says what else needs doing. `docs/PROTOCOL.md` describes the rules.
 
+mod pictures;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +22,7 @@ use tetherless_core::{
 };
 use tetherless_crypto::{
     Address, Group, Identity, Invite, InviteSecret, KEEP_EPOCHS, MAX_PAYLOAD, Mls, Name, Newcomer,
-    Payload, Rejoin, SignedAddress, SignedName, Verifier, key_package,
+    Payload, Rejoin, SignedAddress, SignedName, SignedPicture, Verifier, key_package,
 };
 use tetherless_store::{
     Held, Mark, Marks, MlsStorage, Profile, forget_key_packages, mls_storage, rusqlite,
@@ -132,6 +134,7 @@ pub enum Item {
     Rejoin(Rejoin),
     Address(SignedAddress),
     Name(SignedName),
+    Picture(SignedPicture),
 }
 
 impl Item {
@@ -587,6 +590,8 @@ pub struct Engine {
     moves: BTreeMap<MemberId, (u64, u32)>,
     /// The same for names.
     renames: BTreeMap<MemberId, (u64, u32)>,
+    /// The same for pictures.
+    new_pictures: BTreeMap<MemberId, (u64, u32)>,
     /// How often we corrected our own, and when we last did.
     corrected: (u32, u64),
     /// Steps whose encrypted half did not work. Not retried until restart.
@@ -776,7 +781,7 @@ const STARTED_AT: &str = "started_at";
 /// What is not about a group, or stops us from using a key or a message number twice, or others from taking
 /// our next address for an old one. Everything else
 /// goes when a group is deleted, so what is added later does too, unless it is named here.
-const NOT_GROUP: [&str; 15] = [
+const NOT_GROUP: [&str; 17] = [
     "identity",
     ENCRYPTED,
     OLD_COPY,
@@ -791,6 +796,8 @@ const NOT_GROUP: [&str; 15] = [
     ANNOUNCED,
     MY_NAME,
     KEEP_MY_NAME,
+    pictures::MINE,
+    pictures::KEEP_MINE,
     BACK_AT,
 ];
 
@@ -828,8 +835,9 @@ fn check_mark(db: &Connection, mark: &Mark) -> Result<(u64, Option<u64>), Error>
                 let tx = Nested::begin(db)?;
                 forget_key_packages(&tx)?;
                 set_meta(&tx, OLD_COPY, &marked.to_le_bytes())?;
-                // We may have chosen a later name than the one in here.
+                // We may have chosen a later name or picture than the one in here.
                 set_meta(&tx, KEEP_MY_NAME, &0u64.to_le_bytes())?;
+                set_meta(&tx, pictures::KEEP_MINE, &0u64.to_le_bytes())?;
                 tx.execute("DELETE FROM meta WHERE name = ?1", [BACK_AT])?;
                 // People may have learned our address since this copy was made.
                 tx.execute("DELETE FROM meta WHERE name = ?1", [TOLD_AT])?;
@@ -1557,6 +1565,7 @@ impl Engine {
             go_back_at: None,
             moves: BTreeMap::new(),
             renames: BTreeMap::new(),
+            new_pictures: BTreeMap::new(),
             corrected: (0, 0),
             old_copy,
             clock_offset: 0,
@@ -2021,6 +2030,7 @@ impl Engine {
         }
         // If the group changed so that nobody can use the one we signed.
         self.tell_name()?;
+        self.tell_picture()?;
         if self.address.is_some() && (renew || self.signed_address()?.is_none()) {
             self.announce()?;
         }
@@ -3829,7 +3839,8 @@ impl Engine {
         })?;
         self.announced = self.outbox.last().and_then(Item::post_id);
         self.outbox.push(Item::Address(signed));
-        self.tell_name()
+        self.tell_name()?;
+        self.tell_picture()
     }
 
     /// The latest address we have of everyone who is or was a member, for tests.
@@ -4389,6 +4400,7 @@ impl Engine {
             }
             Item::Address(signed) => self.receive_address(signed).map(|()| None),
             Item::Name(signed) => self.receive_name(signed).map(|()| None),
+            Item::Picture(signed) => self.receive_picture(signed).map(|()| None),
         }
     }
 
@@ -4746,6 +4758,7 @@ impl Engine {
         self.go_back_at = None;
         self.moves.clear();
         self.renames.clear();
+        self.new_pictures.clear();
         self.corrected = (0, 0);
         let new = tetherless_net::endpoint_id(&self.endpoint_secret()?);
         if let Some((endpoint, _)) = &mut self.address {

@@ -276,6 +276,17 @@ There are no accounts: a person is their identity key. Each person chooses what 
 - Names are not unique, and a name never proves who someone is. If two look alike, such as the same letters from another alphabet, both are shown with the start of their ID. The same goes for a name that looks like yours, like "You" or like an ID. What looks alike goes by the [lists of the Unicode standard](https://www.unicode.org/reports/tr39/), and capitals, accents, spaces and signs do not count.
 - The member list shows whose safety number was not checked.
 
+### Pictures
+Each person can choose a picture, which shows beside their name and their messages. Without one, they have the first letter of their name.
+
+- It comes from a JPG, PNG or WebP file of up to 25 MB on the person's own PC, never from a web address. If the file moves, only its first image is used. The person chooses which part shows.
+- The app draws that part again as a JPEG of 256 by 256 dots and at most 64 KB, and lowers the quality until it fits. Only what can be seen is in the copy, so hidden details like the place where a photo was taken are left out. The file itself is not changed.
+- A picture is signed and dated, and goes to members in the same way as a [name](#names). What is said there about dates, steps, leaving and old copies of a profile is the same here. Taking a picture away is a change like any other, and those who get that delete the picture.
+- When two apps connect, each says how new the pictures are that it has, and gets only newer ones. An app takes at most 10 new ones an hour from each person. An older app ignores them all and shows letters.
+- A picture from someone else may have been made to do harm. An app takes only a whole JPEG of exactly that size, and no more than 64 KB. It checks that before it saves the picture or passes it on. What reaches the window is never the file that was sent, but what our own app drew from it. The parts that read pictures are written in Rust, and [damaged pictures are tried on them](../fuzz).
+- A picture never proves who someone is, since anyone can copy one. Nobody can take away someone else's.
+- Notifications do not have pictures, since Windows would keep a copy outside the encrypted profile.
+
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
@@ -312,11 +323,6 @@ There are no accounts: a person is their identity key. Each person chooses what 
 - Files and GIFs will be deleted after 7 days (M5). Only the app's own copies: whatever someone saved to a folder of their own is never touched.
 - Only the owner will be able to change these times, for the whole group. They may change after testing.
 - A modified app could keep everything for longer.
-
-### Pictures
-- Each person can pick a small picture. It is sent encrypted, and only to their communities.
-- A picture comes from a file on the person's own PC. The app shrinks it and removes hidden details such as location before sending. It never loads one from a web address.
-- Received pictures are treated as unsafe: a fixed size limit, and still images only.
 
 ### Profiles and versions
 - Encrypted backups, and moving to another PC ([decision](decisions/0006-backup-and-recovery.md)).
