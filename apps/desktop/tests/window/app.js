@@ -56,6 +56,7 @@
     can_write: setup.group === undefined,
     can_invite: false,
     people: [],
+    company: "enough",
     left: [],
     my_name: setup.my_name === undefined ? "Robin" : setup.my_name,
     /** What was done about members, in order. */
@@ -122,6 +123,9 @@
       role: null,
       you: false,
       checked: false,
+      number: more?.you ? null : Array.from({ length: 12 }, (_, i) => `${id.charCodeAt(0)}${i}`.padStart(5, "0")).join(" "),
+      invited: [],
+      maybe_invited: [],
       invited_by: null,
       link: "off",
       ping: null,
@@ -194,6 +198,7 @@
       can_write: app.can_write,
       can_invite: app.can_invite,
       people: app.people,
+      company: app.company,
       left: app.left,
       my_name: app.my_name,
       invites: app.invites,
@@ -259,6 +264,11 @@
       const person = app.people.find((one) => one.id === id);
       if (change === "remove") app.people = app.people.filter((one) => one !== person);
       else person.role = change === "promote" ? "admin" : null;
+    },
+    set_checked: ({ id, number, checked }) => {
+      const person = app.people.find((one) => one.id === id);
+      if (person?.number !== number) throw "no such person";
+      person.checked = checked;
     },
     saw_cancelled: () => {
       app.cancelled = 0;

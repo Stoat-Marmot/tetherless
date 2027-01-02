@@ -30,6 +30,7 @@ fn main() {
         "forget_invite",
         "cancel_invite",
         "change_member",
+        "set_checked",
         "saw_cancelled",
         "join",
         "stop_joining",
