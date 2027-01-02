@@ -103,7 +103,7 @@ fn turning_it_on_changing_it_and_turning_it_off_lose_nothing() {
         assert_ne!(mixed[KEY], old[KEY]);
         mixed.insert(KEY.into(), old[KEY].clone());
         let mixed = put(&mixed);
-        assert!(matches!(read(mixed.path(), before), Err(Error::Locked)));
+        assert!(matches!(read(mixed.path(), before), Err(Error::Damaged)));
         // Control: together with the old database it still works.
         assert_eq!(read(put(&old).path(), before).unwrap(), saved);
         before = next;
@@ -249,6 +249,17 @@ fn a_change_that_cannot_be_saved_changes_nothing() {
     assert_eq!(read(dir.path(), NEW).unwrap(), saved);
 }
 
+/// They might delete it if they thought that they forgot the passphrase.
+#[test]
+fn a_damaged_profile_is_not_a_wrong_passphrase() {
+    let (dir, _) = made(OLD);
+    let mut broken = files(dir.path());
+    broken.get_mut(DATABASE).unwrap()[..64].fill(7);
+    let broken = put(&broken);
+    assert!(matches!(open(broken.path(), OLD), Err(Error::Damaged)));
+    assert!(matches!(open(broken.path(), NEW), Err(Error::Locked)));
+}
+
 /// Two copies of the app, or something still saving, would lose what the other one writes.
 #[test]
 fn nothing_can_be_changed_while_it_is_open() {
@@ -294,7 +305,7 @@ fn deleting_it_leaves_nothing_that_can_be_read() {
     assert_eq!(read(at, OLD).unwrap(), []);
     let mut mixed = files(at);
     mixed.insert(DATABASE.into(), copy[DATABASE].clone());
-    assert!(matches!(open(put(&mixed).path(), OLD), Err(Error::Locked)));
+    assert!(matches!(open(put(&mixed).path(), OLD), Err(Error::Damaged)));
 }
 
 #[test]

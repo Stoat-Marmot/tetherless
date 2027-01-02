@@ -360,7 +360,8 @@ async fn a_copy_that_was_moved_does_not_stay_at_an_address_from_before() {
         .unwrap();
     net.address(None).await;
     until_silent(&net, &old).await;
-    bob.with(|e| e.clock_offset = HOUR);
+    // Later than any time at which it can be due, also if it went back once before he moved.
+    bob.with(|e| e.clock_offset = 3 * HOUR);
     let started = Instant::now();
     while !answers(&net, &old).await {
         assert!(started.elapsed() < Duration::from_secs(40), "never back");

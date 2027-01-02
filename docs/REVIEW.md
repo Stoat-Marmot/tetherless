@@ -464,7 +464,10 @@ Fix it, add a test, and add a line here.
 | A copy of the app that was still opening had not noted yet that it runs, so a second one let an older program come to the front (found before it was merged) | Two things at once |
 | A PC that someone had moved away from could stay at an address from before a removal for 2 minutes | Arrives late |
 | A test for how soon a message shows compared it with a fixed time, and failed on a busy machine (found before it was merged) | Compared with a fixed time |
-| A damaged profile was said to have another passphrase or Windows account, and nothing said that it may be damaged | Try the window in the real app too |
+| A damaged profile was said to have a wrong passphrase, or to belong to another Windows account | Try the window in the real app too |
+| Opening the app twice within half a second showed an empty window first | Try the window in the real app too |
+| A PC that someone had moved away from kept its old address if it could not start another one | Fails quietly |
+| A test moved a clock by less than the longest time that it waits for, so it could fail on a very slow machine (found before it was merged) | Run it many times |
 | The small window for a new profile had two scrollbars at a scaling of 125%, because the page rounded its height down | Try the window in the real app too |
 | Someone who left and used a new invite before they were taken out could not come back, because nobody took anything from them any more | Arrives late |
 | Someone whose group had been deleted by its owner could not make or join another | Arrives late |

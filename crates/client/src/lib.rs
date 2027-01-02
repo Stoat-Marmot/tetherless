@@ -118,8 +118,8 @@ impl Error {
         matches!(self, Self::Store(tetherless_store::Error::InUse))
     }
 
-    /// True if the passphrase is wrong, or the profile is damaged or belongs to another Windows account.
-    /// Nothing can tell these apart.
+    /// True if the key could not be unlocked: the passphrase is wrong, or its file is damaged or belongs to
+    /// another Windows account. This does not say which.
     pub fn is_locked(&self) -> bool {
         matches!(self, Self::Store(tetherless_store::Error::Locked))
     }

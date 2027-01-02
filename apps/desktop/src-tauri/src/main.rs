@@ -21,7 +21,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool,
+            Ordering::{Relaxed, SeqCst},
+        },
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -100,6 +103,8 @@ struct App {
     saving: tokio::sync::Mutex<()>,
     /// The profile's folder, if it is ours.
     profile: Option<PathBuf>,
+    /// The page is there, or took too long.
+    drawn: AtomicBool,
 }
 
 /// How large the window is.
@@ -663,7 +668,10 @@ fn show(app: &AppHandle) {
 
 /// Without a channel, it shows the one they were in.
 fn show_channel(app: &AppHandle, channel: Option<ChannelId>) {
-    reveal(app);
+    // Or they would see it empty. Whatever sets this shows it then.
+    if app.state::<App>().drawn.load(SeqCst) {
+        reveal(app);
+    }
     if let Some(window) = app.get_webview_window("main") {
         appear(&window);
         let _ = window.show();
@@ -1524,6 +1532,7 @@ fn cover(_app: &AppHandle, _is: bool) -> bool {
 /// The page has drawn the chat, or what it has to ask. Before that, they would see an empty window.
 #[tauri::command]
 fn ready(app: AppHandle) {
+    app.state::<App>().drawn.store(true, SeqCst);
     reveal(&app);
 }
 
@@ -1904,6 +1913,7 @@ fn main() {
             picked: Mutex::default(),
             saving: tokio::sync::Mutex::default(),
             profile: ours.clone(),
+            drawn: AtomicBool::new(false),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Moved(_) | WindowEvent::Resized(_) = event {
@@ -2015,6 +2025,7 @@ fn main() {
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
                 tokio::time::sleep(DRAWN).await;
+                handle.state::<App>().drawn.store(true, SeqCst);
                 insist(|| reveal(&handle), Duration::from_secs(1)).await;
             });
             if let Some(engine) = engine {

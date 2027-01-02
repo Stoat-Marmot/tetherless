@@ -160,8 +160,9 @@ impl Net {
 
     /// Whether a relay is connected to us right now.
     pub fn on_relay(&self) -> bool {
+        // Once it is closed, it goes on giving the last status that it had.
         let relays = self.endpoint.home_relay_status().get();
-        relays.iter().any(|r| r.is_connected())
+        !self.endpoint.is_closed() && relays.iter().any(|r| r.is_connected())
     }
 
     /// Uses only relays we already trust. A relay sees our IP address, so a member who could

@@ -339,6 +339,8 @@ struct Inner {
     reached: Mutex<BTreeMap<MemberId, Instant>>,
     /// Since when the PC has been awake with this app open. See `CatchUp`.
     awake_since: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    no_new_nets: AtomicBool,
 }
 
 /// Whom we have heard from, before a person changes the group. If two change it without knowing of each
@@ -426,6 +428,8 @@ impl Node {
             heard_nobody: AtomicBool::new(false),
             reached: Mutex::default(),
             awake_since: Mutex::default(),
+            #[cfg(test)]
+            no_new_nets: AtomicBool::default(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(keep_addresses(inner.clone(), net));
@@ -641,6 +645,14 @@ impl Inner {
         nets.last().expect("there is always one").clone()
     }
 
+    async fn start_net(&self, secret: [u8; 32]) -> Result<Net, tetherless_net::Error> {
+        #[cfg(test)]
+        if self.no_new_nets.load(Ordering::Relaxed) {
+            return Err(tetherless_net::Error::Bind);
+        }
+        Net::start(secret, self.relays.clone()).await
+    }
+
     /// Whether a relay is connected to any of our addresses. After a removal, the latest one takes a
     /// moment to connect, and until then the one before it still works.
     fn on_relay(&self) -> bool {
@@ -832,7 +844,7 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
             if now < retry {
                 continue;
             }
-            match Net::start(secret, inner.relays.clone()).await {
+            match inner.start_net(secret).await {
                 Ok(net) => {
                     let mut new = Listening::new(&inner, secret, net);
                     new.until = now + stay;
@@ -844,18 +856,24 @@ async fn keep_addresses(inner: Arc<Inner>, net: Net) {
         if go_back.is_some_and(|b| listening.iter().any(|l| l.secret == b)) {
             go_back = None;
         }
-        // Until the new one works, the one before it is better than none.
-        if !listening.iter().any(|l| l.secret == current) {
-            continue;
-        }
         listening.sort_by_key(|l| l.secret == current);
-        let latest = listening.last_mut().expect("it was just found");
-        latest.was_latest = true;
         // Once we have moved to another PC, that one answers at the address before.
-        let works = latest.net.on_relay() || stopped;
+        let mut works = stopped;
+        match listening.last_mut().filter(|l| l.secret == current) {
+            Some(latest) => {
+                latest.was_latest = true;
+                works |= latest.net.on_relay();
+            }
+            // Until the new one works, the one before it is better than none.
+            None if !stopped => continue,
+            None => {}
+        }
         let (keep, end) = listening.into_iter().partition(|l| l.stays(now, works));
         listening = keep;
-        *lock(&inner.nets) = listening.iter().map(|l| l.net.clone()).collect();
+        // If none is left, the last one stays here, closed. There is nothing to do with it.
+        if !listening.is_empty() {
+            *lock(&inner.nets) = listening.iter().map(|l| l.net.clone()).collect();
+        }
         for Listening { net, .. } in end {
             closing.spawn(async move { net.close().await });
         }
@@ -2590,5 +2608,31 @@ mod tests {
         let kept: Vec<_> = open().messages().unwrap();
         assert_eq!(kept.len(), 1, "what we sent is still there after a restart");
         assert_eq!(kept[0].text, "kept");
+    }
+
+    /// The other PC answers there now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_moved_copy_goes_silent_even_if_it_gets_no_other_address() {
+        let relay = iroh::test_utils::run_relay_server_with(false).await;
+        let (relays, _url, _server) = relay.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Marks::Folder(dir.path().join("marks"));
+        let engine = Engine::open_with(dir.path(), None, marks).unwrap();
+        let node = Node::start(engine, Relays::Test(relays)).await.unwrap();
+        let until = async |on: bool| {
+            let started = Instant::now();
+            while node.on_relay() != on {
+                assert!(started.elapsed() < Duration::from_secs(30), "never {on}");
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        until(true).await;
+        node.inner.no_new_nets.store(true, Ordering::Relaxed);
+        node.with(Engine::stop_for_test);
+        until(false).await;
+        // It gets one as soon as it can.
+        node.inner.no_new_nets.store(false, Ordering::Relaxed);
+        until(true).await;
+        node.stop().await;
     }
 }

@@ -2070,6 +2070,7 @@ fn stands_for(access: Option<Access>, stage: crate::Stage) -> crate::App {
         picked: Default::default(),
         saving: Default::default(),
         profile: None,
+        drawn: Default::default(),
     }
 }
 
@@ -3175,6 +3176,26 @@ fn a_second_copy_knows_which_one_runs() {
     assert!(comment.starts_with("//") && !comment.contains(';'));
 }
 
+/// Someone who clicks twice opens a second copy, which asks the first one to show its window. That one may
+/// not have drawn anything yet.
+#[test]
+fn opening_it_twice_does_not_show_an_empty_window() {
+    let code = include_str!("main.rs").lines();
+    let code = code.filter(|line| !line.trim_start().starts_with("//"));
+    let code: String = code.flat_map(str::split_whitespace).collect();
+    let (_, shows) = code.split_once("fnshow_channel(").unwrap();
+    let (shows, _) = shows.split_once("fnto_front(").unwrap();
+    assert!(shows.contains("ifapp.state::<App>().drawn.load(SeqCst){reveal(app);}"));
+    assert_eq!(shows.matches("reveal(").count(), 1);
+    // Whoever is late has to show it, or nobody would.
+    for late in [
+        "fnready(app:AppHandle){app.state::<App>().drawn.store(true,SeqCst);reveal(&app);}",
+        "sleep(DRAWN).await;handle.state::<App>().drawn.store(true,SeqCst);insist(",
+    ] {
+        assert!(code.contains(late), "{late}");
+    }
+}
+
 /// Nobody could see the window if Windows refused once and nothing tried again.
 #[tokio::test]
 async fn it_tries_again_to_show_the_window() {
@@ -3186,7 +3207,7 @@ async fn it_tries_again_to_show_the_window() {
     crate::insist(works, Duration::from_millis(1)).await;
     assert_eq!(tries.get(), 3, "until it works, and no more");
     let code: String = include_str!("main.rs").split_whitespace().collect();
-    assert!(code.contains("sleep(DRAWN).await;insist(||reveal(&handle),"));
+    assert!(code.contains("insist(||reveal(&handle),"));
 }
 
 /// Tauri presses Alt if Windows does not let the window come to the front, and its menus press keys for

@@ -407,6 +407,11 @@ impl Engine {
         self.note_backup(&backup)
     }
 
+    #[cfg(test)]
+    pub fn stop_for_test(&mut self) {
+        self.copy.retired = true;
+    }
+
     /// The same, and stops this copy, since the profile goes on elsewhere.
     pub fn move_away(&mut self, to: &Path, passphrase: &str) -> Result<(), Error> {
         if self.nobody_could_add_us_back() {
