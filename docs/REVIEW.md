@@ -407,7 +407,6 @@ Fix it, add a test, and add a line here.
 | Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |
 | Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
 | After many changes in a few minutes, messages from before them could not be read until their author was back | Is huge |
-| Someone let in by an admin who was removed at that moment was told only if that admin's app did it | Fails quietly |
 | With a slow relay, everyone who stayed after a removal was out of reach for a few seconds, and the window said so | Arrives late |
 | A channel that was brought back went to the end of the list | Someone undoes it |
 | A message that came during a short look at the window did not count as new | Two things at once |
@@ -417,9 +416,7 @@ Fix it, add a test, and add a line here.
 | The menu of a link stayed where it was when a message moved the link | Two things at once |
 | Using an invite to a group they were already in said so twice | Runs twice |
 | The window showed a plain colour and then an empty group before the chat | Try the window in the real app too |
-| Two people named by a removed admin could have everyone's app call them without end, by naming each other | Is hostile |
-| An app hung up before it got an address that was sent after "that was everything" | Stops halfway |
-| Someone who was let in after a split and removed much later was called again by those who came after | Is old |
+| Someone who was let in after a split and removed much later was called by the admin who let them in, and whoever had been told was called again after every later removal | Is old |
 | A wait meant for a closing app also held up everyone whose profile something else had open | Fails quietly |
 | The window was shown before the first messages on a slower machine, because "nothing yet" from a profile that was still opening counted as read | Arrives late |
 | The page said that it was drawn before its picture was on the screen, so an older one still came first | Try the window in the real app too |

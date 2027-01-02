@@ -1116,15 +1116,6 @@ async fn answer(engine: &Mutex<Engine>, peer: &Peer) -> Result<(), Error> {
                     peer.send(&Frame::Item(item));
                 }
             }
-            {
-                // Before they know that we have heard everything. They may hang up then.
-                let engine = lock_engine(engine);
-                if engine.is_member(peer.member) {
-                    for item in engine.addresses_left_out()? {
-                        peer.send(&Frame::Item(item));
-                    }
-                }
-            }
             peer.send(&Frame::StepsDone);
             lock(&peer.telling).caught_up = true;
         }
@@ -1265,7 +1256,7 @@ async fn read_all(
             Frame::Item(Item::Post { .. }) if !lock_engine(&inner.engine).may_post(peer.member) => {
             }
             Frame::Item(item) => {
-                let result = lock_engine(&inner.engine).receive_from(peer.member, item.clone());
+                let result = lock_engine(&inner.engine).receive(item.clone());
                 inner.pump(Some((link, &item)));
                 match result {
                     Ok(Some(id)) => peer.send(&Frame::Stored(id)),

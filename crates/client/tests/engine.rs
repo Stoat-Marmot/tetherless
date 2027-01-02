@@ -6466,12 +6466,6 @@ fn give_addresses(from: &mut Peer, to: &mut Peer) {
     }
 }
 
-fn signed_address(p: &Peer) -> Item {
-    let all = p.engine.addresses_missing_from(&BTreeMap::new()).unwrap();
-    let ours = |item: &Item| matches!(item, Item::Address(a) if a.member() == p.id());
-    all.into_iter().find(ours).unwrap()
-}
-
 /// Only what `to` would try first.
 fn calls(from: &Peer, to: &Peer) -> Option<[u8; 32]> {
     let all = from.engine.to_dial().unwrap();
@@ -6972,71 +6966,16 @@ fn someone_let_in_by_a_demoted_admin_is_told() {
     assert!(!n.engine.is_removed());
     give_steps(&b, &mut n);
     assert!(n.engine.is_removed());
-}
-
-/// The same, but Bob is removed, and deletes the chat at once. Then only what his app said before can
-/// help her.
-#[test]
-fn someone_let_in_by_an_admin_removed_just_then_is_told_by_others() {
-    let [mut a, mut b, mut c, _d] = four();
-    let mut n = Peer::new(5);
-    admit(&mut b, &mut [&mut n]);
-    give_addresses(&mut n, &mut b);
-    a.engine.remove(b.id()).unwrap();
-    give(&a, &mut c);
-    give_steps(&a, &mut b);
-    assert!(b.engine.is_removed());
-    let said = b.engine.addresses_left_out().unwrap();
-    assert_eq!(said.len(), 1);
-    // Before the step that let her in, she could be anyone.
-    a.engine.receive_from(b.id(), said[0].clone()).unwrap();
-    assert!(!a.engine.is_to_be_told(n.id()).unwrap());
-    give_steps(&b, &mut a);
-    a.engine.take_outbox();
-    // Or two people who are out could go on naming each other.
-    a.engine.receive_from(n.id(), said[0].clone()).unwrap();
-    assert!(!a.engine.is_to_be_told(n.id()).unwrap(), "not from him");
-    a.engine.receive_from(b.id(), said[0].clone()).unwrap();
-    assert!(
-        a.engine.take_outbox().is_empty(),
-        "nobody else hears it from us"
-    );
-    b.engine.delete_group().unwrap();
-    assert!(b.engine.addresses_left_out().unwrap().is_empty());
-
-    assert!(a.engine.is_to_be_told(n.id()).unwrap());
-    assert!(
-        !a.engine
-            .to_dial()
-            .unwrap()
-            .iter()
-            .any(|all| all[0].member == n.id())
-    );
-    // Bob has heard.
-    a.engine.was_told(b.id()).unwrap();
-    a.engine.clock_offset = 120;
-    let at = a.engine.next_to_tell().unwrap().unwrap();
-    assert_eq!((at[0].member, at[0].endpoint), (n.id(), [5; 32]));
-    n.engine.clock_offset = 300;
-    n.engine.set_address([7; 32], RELAY.into()).unwrap();
-    let newer = signed_address(&n);
-    give_steps(&a, &mut n);
-    assert!(n.engine.is_removed());
-    a.engine.was_told(n.id()).unwrap();
-    a.engine.receive_from(b.id(), said[0].clone()).unwrap();
-    for item in [said[0].clone(), newer] {
-        a.engine.receive_from(b.id(), item).unwrap();
-    }
-    assert!(!a.engine.is_to_be_told(n.id()).unwrap(), "only once");
-
-    // Someone removed in the usual way is no stranger to those who have all steps.
-    assert!(c.engine.addresses_left_out().unwrap().is_empty());
+    b.engine.was_told(n.id()).unwrap();
+    a.engine.remove(d.id()).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    assert!(!b.engine.is_to_be_told(n.id()).unwrap(), "only once");
 }
 
 /// Bob lets Nina in just as Alice changes something, so she is added once more. Much later, she is removed
 /// like anyone else.
 #[test]
-fn someone_who_was_let_in_after_all_is_not_told_by_others() {
+fn someone_who_was_let_in_after_all_is_told_only_by_whoever_removes_them() {
     let [mut a, mut b, mut c, mut d] = four();
     let mut n = Peer::new(5);
     admit(&mut b, &mut [&mut n]);
@@ -7053,43 +6992,8 @@ fn someone_who_was_let_in_after_all_is_not_told_by_others() {
     assert!(a.engine.is_member(n.id()));
     a.engine.remove(n.id()).unwrap();
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
-    assert!(b.engine.addresses_left_out().unwrap().is_empty());
+    assert!(a.engine.is_to_be_told(n.id()).unwrap());
     assert!(!b.engine.is_to_be_told(n.id()).unwrap());
-    // An altered app could still name her.
-    let said = signed_address(&n);
-    c.engine.receive_from(b.id(), said).unwrap();
-    assert!(!c.engine.is_to_be_told(n.id()).unwrap());
-}
-
-/// Otherwise a bad admin could go on seeing who is online.
-#[test]
-fn only_a_few_people_are_told_for_others() {
-    let [mut a, mut b, _c, _d] = four();
-    let mut others: Vec<_> = (10..15).map(Peer::new).collect();
-    for n in &mut others {
-        admit(&mut b, &mut [n]);
-        give_addresses(n, &mut b);
-    }
-    a.engine.remove(b.id()).unwrap();
-    a.engine.was_told(b.id()).unwrap();
-    give_steps(&b, &mut a);
-    give_steps(&a, &mut b);
-    let said = b.engine.addresses_left_out().unwrap();
-    assert_eq!(said.len(), 5);
-    let mut answered = 0;
-    for hours in 0..40 * 24 {
-        a.engine.clock_offset = hours * 60 * 60;
-        for item in &said {
-            a.engine.receive_from(b.id(), item.clone()).unwrap();
-        }
-        a.engine.expire().unwrap();
-        if let Some(to) = a.engine.next_to_tell().unwrap() {
-            a.engine.reached(to[0].member).unwrap();
-            answered += 1;
-        }
-    }
-    // Three people, three times each.
-    assert_eq!(answered, 9);
 }
 
 /// A copy of Bob's profile runs on a second PC. Each picks its own new address after a removal, and
