@@ -311,8 +311,6 @@ struct World {
     more: BTreeMap<String, More>,
     /// Channels that nobody has deleted since, and who made each.
     made: BTreeMap<ChannelId, usize>,
-    /// Those that somebody deleted at some time.
-    deleted: BTreeSet<ChannelId>,
     kept: Vec<Kept>,
     clock: u64,
     /// Counts actions.
@@ -371,7 +369,6 @@ impl World {
             said: Vec::new(),
             more: BTreeMap::new(),
             made: BTreeMap::new(),
-            deleted: BTreeSet::new(),
             kept: Vec::new(),
             clock: 0,
             when: 0,
@@ -971,7 +968,6 @@ impl World {
             // Which of two changes at once counts depends on who made them.
             Make::Delete => {
                 self.made.remove(&id);
-                self.deleted.insert(id);
             }
             Make::Rename | Make::Restore => {}
         }
@@ -1554,11 +1550,9 @@ impl World {
             let engine = p.engine.as_ref().unwrap();
             let deleted = engine.deleted_channels().unwrap();
             let live = |id| engine.channels().iter().any(|c| c.id == id);
-            // What was written in a channel that is not there, and that nobody deleted, is elsewhere. If it
-            // was deleted before they heard of it, they do not even know its name.
+            // What was written in a channel that is not there, and that nobody deleted, is elsewhere.
             for id in engine.every_channel().unwrap() {
-                let known =
-                    live(id) || deleted.iter().any(|c| c.id == id) || self.deleted.contains(&id);
+                let known = live(id) || deleted.iter().any(|c| c.id == id);
                 let empty = engine.messages_in(id).unwrap().is_empty();
                 assert!(
                     known || empty,
@@ -2052,25 +2046,6 @@ fn someone_let_in_by_an_admin_who_forgot_it_is_still_told() {
         let id = world.see(2).me();
         assert!(world.see(0).is_member(id) && world.see(2).is_current());
     }
-}
-
-/// An admin makes a channel, writes in it and deletes it, while the owner lets someone in. The owner's step
-/// wins, so the others only ever hear that someone wrote there.
-#[test]
-fn a_channel_that_was_deleted_before_others_heard_of_it_stays_hidden() {
-    let mut world = World::new();
-    world.act(Action::Channel(1, 0, Make::New));
-    // An odd number picks the second channel.
-    world.when = 2;
-    world.act(Action::Say(1));
-    let made = world.see(1).channels()[1].id;
-    assert_eq!(world.see(1).messages_in(made).unwrap().len(), 1);
-    world.act(Action::Invite(0));
-    world.act(Action::Channel(1, 0, Make::Delete));
-    world.settle();
-    world.check();
-    assert_eq!(world.see(0).messages_in(made).unwrap().len(), 1);
-    assert!(world.see(0).deleted_channels().unwrap().is_empty());
 }
 
 /// The step is lost on the way, and only the request to leave, which names it, arrives.

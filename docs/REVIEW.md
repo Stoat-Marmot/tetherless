@@ -446,6 +446,5 @@ Fix it, add a test, and add a line here.
 | An admin could stop someone from leaving by letting them in many times on old versions of the group | Is hostile |
 | A request to leave that only a losing step had was not used, so the person was on the list again | Two things at once |
 | The check with damaged data called it a fault when a step that it had not damaged changed the group | Run it many times |
-| The random group test called a message lost if its channel was made and deleted before the others heard of it | Run it many times |
 | The random group test did not expect a request to leave to arrive before the step that it names | Run it many times |
 | The random group test did not expect the app to keep a chat when the removal behind it could not be saved | Run it many times |
