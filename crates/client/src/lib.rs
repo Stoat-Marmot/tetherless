@@ -123,6 +123,11 @@ impl Error {
         matches!(self, Self::Store(tetherless_store::Error::Locked))
     }
 
+    /// True if a change was stopped because the member list and the encryption did not match.
+    pub fn is_wrong_members(&self) -> bool {
+        matches!(self, Self::Crypto(tetherless_crypto::Error::WrongMembers))
+    }
+
     /// True if this device could not read or save, for example because the disk is full. Whatever
     /// was being handled may be fine.
     pub fn is_storage(&self) -> bool {

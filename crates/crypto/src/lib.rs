@@ -25,6 +25,12 @@ pub enum Error {
     Group,
     #[error("the group data is wrong or does not match its signed header")]
     BadGroupData,
+    /// Only a fault in the app can cause this. Nobody else would accept the change.
+    #[error(
+        "the member list and the encryption do not say the same about who is in the group, so \
+         nothing was changed"
+    )]
+    WrongMembers,
     #[error("this was encrypted with a key that had already been used")]
     KeyAlreadyUsed,
     /// Its author has sent more messages than `Group::decrypt` will skip.

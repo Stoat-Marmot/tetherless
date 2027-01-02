@@ -4441,7 +4441,10 @@ fn a_step_may_not_change_the_same_person_twice() {
     let mut group = Group::load(&mls, &id).unwrap().unwrap();
     let newcomer = Newcomer::parse(&mls, &package).unwrap();
     let me = b.engine.identity();
-    let payload = group.commit(&mls, me, tip, &changes, &[newcomer]).unwrap();
+    let members = group.members().unwrap();
+    let payload = group
+        .commit(&mls, me, tip, &changes, &[newcomer], &members)
+        .unwrap();
     let hash = Payload::hash(&payload.encode());
     let header = Header::child(tip, b.id(), changes, hash);
     let step = Item::Step {
@@ -6706,7 +6709,15 @@ fn altered_step(
         .iter()
         .map(|c| c.added_back().map_or(c.clone(), Change::Readd))
         .collect();
-    let payload = group.commit(&mls, me, tip, &done, &newcomers);
+    let mut members = group.members().unwrap();
+    for change in &done {
+        if let Change::Add(id) = change {
+            members.insert(*id);
+        } else if let Some(id) = change.taken_out() {
+            members.remove(&id);
+        }
+    }
+    let payload = group.commit(&mls, me, tip, &done, &newcomers, &members);
     let payload = payload.unwrap().encode();
     db.execute_batch("ROLLBACK").unwrap();
     let header = Header::child(tip, by.id(), changes, Payload::hash(&payload));
@@ -6868,7 +6879,14 @@ fn whoever_is_added_back_gets_the_keys_they_asked_with() {
     let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
     let mut group = Group::load(&mls, &id).unwrap().unwrap();
     let newcomer = Newcomer::parse(&mls, &used).unwrap();
-    let made = group.commit(&mls, a.engine.identity(), tip, &back, &[newcomer]);
+    let made = group.commit(
+        &mls,
+        a.engine.identity(),
+        tip,
+        &back,
+        &[newcomer],
+        &group.members().unwrap(),
+    );
     assert!(matches!(made, Err(tetherless_crypto::Error::BadGroupData)));
 
     let (_, item) = altered_step(&b, tip, back, Some(&used));
@@ -9157,3 +9175,181 @@ fn a_request_to_leave_counts_if_only_a_lost_step_has_it() {
 
 #[path = "engine/moving.rs"]
 mod moving;
+
+impl Peer {
+    /// Changes who has the group's keys without telling the log, as a fault in the app might.
+    fn change_only_the_keys(&self, change: Change, package: Option<&[u8]>) {
+        let db = tetherless_store::open(self.dir.path(), None).unwrap();
+        let mls = Mls::new(tetherless_store::mls_storage(&db)).unwrap();
+        let find = "SELECT value FROM meta WHERE name = 'group'";
+        let id: Vec<u8> = db.query_row(find, [], |r| r.get(0)).unwrap();
+        let mut group = Group::load(&mls, &id).unwrap().unwrap();
+        let newcomers: Vec<_> = package
+            .map(|p| Newcomer::parse(&mls, p).unwrap())
+            .into_iter()
+            .collect();
+        let mut members = group.members().unwrap();
+        match change {
+            Change::Add(id) => members.insert(id),
+            Change::Remove(id) => members.remove(&id),
+            _ => unreachable!(),
+        };
+        let (me, tip) = (self.engine.identity(), self.engine.log_tip().unwrap());
+        let made = group.commit(&mls, me, tip, &[change], &newcomers, &members);
+        made.unwrap();
+    }
+}
+
+fn is_wrong_members<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(e) if e.is_wrong_members())
+}
+
+/// Otherwise the window would say that Dave is gone, or has joined, when he is not. Everyone else
+/// refuses such a step, so we would also be left on our own.
+#[test]
+fn a_change_of_ours_that_leaves_the_wrong_people_with_keys_is_stopped() {
+    for extra in [false, true] {
+        let [mut a, mut b, c, d] = with_one_admin();
+        let stranger = Peer::new(5);
+        match extra {
+            true => {
+                a.change_only_the_keys(Change::Add(stranger.id()), Some(&stranger.package(0, 1, 0)))
+            }
+            false => a.change_only_the_keys(Change::Remove(c.id()), None),
+        }
+        a = a.restart();
+        a.engine.set_address([1; 32], RELAY.into()).unwrap();
+        a.engine.take_outbox();
+        a.engine.take_events();
+        let state = |p: &Peer| {
+            let e = &p.engine;
+            (e.step_ids().unwrap(), e.log_tip(), e.roster().cloned())
+        };
+        let before = state(&a);
+
+        assert!(!a.engine.wrong_members());
+        assert!(is_wrong_members(&a.engine.remove(d.id())));
+        assert!(is_wrong_members(&a.engine.set_admins(vec![])));
+        assert!(is_wrong_members(&a.engine.make_channel("games").map(drop)));
+        assert!(is_wrong_members(&a.engine.remove(c.id())));
+        let invite = a.engine.create_invite().unwrap();
+        let mut new = Peer::new(6);
+        let package = new.engine.start_join(&invite).unwrap();
+        let asked = a.engine.check_join(new.id(), &invite.secret, &package);
+        let asked = asked.unwrap();
+        assert!(is_wrong_members(&a.engine.admit(vec![asked])));
+        let secret = invite.secret.fingerprint();
+        assert!(a.engine.invite_is_valid(&secret).unwrap(), "not used up");
+
+        assert!(a.engine.wrong_members());
+        assert!(a.engine.take_outbox().is_empty(), "nobody hears of it");
+        assert_eq!(a.engine.take_events(), [Event::WrongMembers], "said once");
+        assert!(state(&a) == before);
+        let a = a.restart();
+        assert!(state(&a) == before, "nor is it saved");
+        // The others go on as before.
+        b.say("still here");
+        b.engine.remove(d.id()).unwrap();
+    }
+}
+
+/// Each try costs a little work, and the app would make one every second.
+#[test]
+fn a_repair_that_leaves_the_wrong_people_with_keys_waits_until_it_works() {
+    let [mut a, _b, _c, mut d] = with_one_admin();
+    let stranger = Peer::new(5);
+    let package = stranger.package(0, 1, 0);
+    a.change_only_the_keys(Change::Add(stranger.id()), Some(&package));
+    a = a.restart();
+    d.engine.leave(true).unwrap();
+    give(&d, &mut a);
+    assert!(a.engine.needs_repair().unwrap());
+    assert!(is_wrong_members(&a.engine.repair()));
+    assert!(!a.engine.needs_repair().unwrap());
+    a.engine.clock_offset = 61;
+    assert!(a.engine.needs_repair().unwrap());
+    assert!(is_wrong_members(&a.engine.repair()));
+    a.engine.clock_offset = 61 + 61;
+    assert!(!a.engine.needs_repair().unwrap(), "twice as long");
+
+    a.change_only_the_keys(Change::Remove(stranger.id()), None);
+    // The first one still has the old keys in memory, and then reads them again.
+    assert!(is_wrong_members(&a.engine.make_channel("games").map(drop)));
+    assert!(a.engine.wrong_members());
+    a.engine.make_channel("games").unwrap();
+    assert!(!a.engine.wrong_members(), "the notice goes away");
+    a.engine.repair().unwrap();
+    assert!(!a.engine.is_member(d.id()));
+}
+
+/// The keys of a group, kept aside so that a made-up fault can be undone.
+const KEYS: [&str; 5] = [
+    "openmls_encryption_keys",
+    "openmls_epoch_keys_pairs",
+    "openmls_group_data",
+    "openmls_own_leaf_nodes",
+    "openmls_proposals",
+];
+
+/// Alice's app has just stopped a change because of a fault that is gone again.
+fn after_a_stopped_change() -> [Peer; 4] {
+    let mut all = with_one_admin();
+    let stranger = Peer::new(5);
+    let a = &mut all[0];
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    for table in KEYS {
+        let copy = format!("CREATE TEMP TABLE kept_{table} AS SELECT * FROM main.{table}");
+        db.execute_batch(&copy).unwrap();
+    }
+    let package = stranger.package(0, 1, 0);
+    a.change_only_the_keys(Change::Add(stranger.id()), Some(&package));
+    // Reads the keys from the disk again, as it does after any change that was refused.
+    a.engine.remove(stranger.id()).unwrap_err();
+    assert!(!a.engine.keys_match_members().unwrap());
+    for table in KEYS {
+        let back = format!(
+            "DELETE FROM main.{table}; INSERT INTO main.{table} SELECT * FROM kept_{table}"
+        );
+        db.execute_batch(&back).unwrap();
+    }
+    assert!(is_wrong_members(&a.engine.set_admins(vec![])));
+    assert!(a.engine.wrong_members() && a.engine.keys_match_members().unwrap());
+    all
+}
+
+#[test]
+fn a_change_by_someone_else_clears_the_notice_once_it_is_saved() {
+    let [mut a, mut b, ..] = after_a_stopped_change();
+    b.engine.make_channel("games").unwrap();
+    let steps = b.engine.steps_missing_from(&a.engine.step_ids().unwrap());
+    let step = steps.unwrap().remove(0);
+    let db = tetherless_store::open(a.dir.path(), None).unwrap();
+    let full =
+        "CREATE TRIGGER full BEFORE INSERT ON channels BEGIN SELECT RAISE(ABORT, 'full'); END";
+    db.execute_batch(full).unwrap();
+    assert!(a.engine.receive(step.clone()).is_err());
+    assert!(a.engine.wrong_members(), "nothing has changed yet");
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    a.engine.receive(step).unwrap();
+    assert_eq!(a.engine.channels().len(), 2);
+    assert!(!a.engine.wrong_members());
+}
+
+#[test]
+fn a_new_group_does_not_show_the_notice_of_the_one_before() {
+    let [mut a, b, c, d] = after_a_stopped_change();
+    for p in [&b, &c, &d] {
+        // The first of these works, which also clears it.
+        a.engine.remove(p.id()).unwrap();
+    }
+    let stranger = Peer::new(6);
+    let package = stranger.package(0, 1, 0);
+    a.change_only_the_keys(Change::Add(stranger.id()), Some(&package));
+    a.engine.remove(stranger.id()).unwrap_err();
+    assert!(is_wrong_members(&a.engine.make_channel("games").map(drop)));
+    assert!(a.engine.wrong_members());
+    a.engine.delete_group().unwrap();
+    a.engine.create_community().unwrap();
+    assert!(!a.engine.wrong_members());
+    a.engine.make_channel("games").unwrap();
+}

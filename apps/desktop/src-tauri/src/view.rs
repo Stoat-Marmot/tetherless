@@ -30,6 +30,15 @@ const CANNOT_KEEP: &str = "Messages from your friends cannot be saved on this PC
                            missing here. Is the disk full? Free some space, and they come by \
                            themselves.";
 
+const WRONG_MEMBERS: &str = "A change to the group was stopped, because the member list and the \
+                             encryption did not match. The group is as it was before. This is a \
+                             fault in Tetherless, so please report it.";
+
+const WRONG_KEYS: &str = "The member list and the encryption of this group do not match, so it \
+                          cannot be changed from this PC. Someone who is not on the list may be \
+                          able to read new messages, or someone on it may not. This is a fault in \
+                          Tetherless, so please report it.";
+
 const HEARD_NOBODY: &str = "Nobody in this group has answered for over a week. They may just be \
                             offline, or you may have been removed. If you were, you need a new \
                             invite to come back. You can use one under Settings.";
@@ -640,6 +649,10 @@ pub fn home(node: &Node) -> Result<Home, Error> {
         if e.cannot_keep() {
             notices.push(CANNOT_KEEP.into());
         }
+        if e.wrong_members() && goes_on && belongs {
+            let fits = e.keys_match_members()?;
+            notices.push(if fits { WRONG_MEMBERS } else { WRONG_KEYS }.into());
+        }
         // Nothing about a group they are out of is of use to them, or theirs to see.
         let removed = matches!(group, Group::Removed | Group::Left);
         let outdated = match removed {
@@ -1019,6 +1032,11 @@ pub fn why_not(error: &Error) -> String {
                                       one here. Choose Join a group, and use an invite to that \
                                       group."
             .into(),
+        e if e.is_wrong_members() => {
+            "Nothing was changed. The member list and the encryption did not match, so Tetherless \
+             stopped this. It is a fault in the app, so please report it."
+                .into()
+        }
         e if e.is_storage() => {
             format!("This could not be saved. Is the disk full? The app says: {e}")
         }

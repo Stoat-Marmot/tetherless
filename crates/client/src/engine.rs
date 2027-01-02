@@ -119,6 +119,8 @@ const ASKING: Backoff = Backoff::new(10, 60 * 60);
 const LOOKING_FAR: Backoff = Backoff::new(30, 60 * 60);
 /// How often one person can be added back. Each time is a permanent step in the log.
 const ADDING_BACK: Backoff = Backoff::new(60, 24 * 60 * 60);
+/// How often the app tries to repair the group by itself while `Engine::wrong_members` holds.
+const REPAIRING: Backoff = Backoff::new(60, 60 * 60);
 /// Most repairs in one step. Each may carry a request of almost 7 KB, and a step has a size limit.
 const MAX_REPAIRS: usize = 8;
 
@@ -435,6 +437,9 @@ pub enum Event {
     /// Nothing can be sent, because it could not be recorded on this device first. Reported once,
     /// and it keeps trying.
     CannotSend,
+    /// A change we made was stopped, because the member list and the encryption did not match.
+    /// Reported once. See `Engine::wrong_members`.
+    WrongMembers,
     /// This copy of the profile does nothing more, because another one takes its place. See
     /// `Engine::stopped`.
     Stopped,
@@ -642,6 +647,10 @@ pub struct Engine {
     said_cannot_send: bool,
     /// Something that arrived could not be saved, and nothing has been since.
     cannot_keep: bool,
+    /// Set since a change of ours would have left the encryption with other members than the log.
+    wrong_members: bool,
+    /// When to repair the group again after that.
+    repairing: Backoff,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
     out_of_step: bool,
     /// Set until what an older version kept for us has been read. A full disk can prevent that.
@@ -1644,6 +1653,8 @@ impl Engine {
             reused_keys: BTreeSet::new(),
             said_cannot_send: false,
             cannot_keep: false,
+            wrong_members: false,
+            repairing: REPAIRING,
             out_of_step: false,
             newer_unread: true,
             newer_group: false,
@@ -1754,6 +1765,7 @@ impl Engine {
         let rejoin = self.rejoins.get(&self.me.id()).cloned();
         let waits = (self.asking, self.looking_far);
         let said_stopped = self.said_stopped;
+        let wrong_members = self.wrong_members;
         let address = (self.address.clone(), self.announced);
         self.db.execute_batch("SAVEPOINT together")?;
         let result = work(self);
@@ -1769,6 +1781,7 @@ impl Engine {
             (self.asking, self.looking_far) = waits;
             (self.address, self.announced) = address;
             self.said_stopped = said_stopped;
+            self.wrong_members = wrong_members;
             self.undo()?;
             // Its keys were saved earlier, so it still works.
             self.rejoins.extend(rejoin.map(|r| (r.member(), r)));
@@ -2711,6 +2724,26 @@ impl Engine {
         self.cannot_keep
     }
 
+    /// Whether our last change to the group was stopped, because the encryption would not have had
+    /// exactly the members in the log. Only a fault in the app can cause that.
+    pub fn wrong_members(&self) -> bool {
+        self.wrong_members
+    }
+
+    /// Call once for everything that was changed together, so one part that worked cannot hide that
+    /// another did not.
+    fn note_members(&mut self, result: &Result<(), Error>) {
+        match result {
+            Ok(()) => self.wrong_members = false,
+            Err(e) if e.is_wrong_members() => {
+                if !std::mem::replace(&mut self.wrong_members, true) {
+                    self.events.push(Event::WrongMembers);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
     /// If something could not be saved, tries whether something can be now. Nobody may send anything for
     /// days, and the warning would stay all that time.
     pub fn try_to_keep(&mut self) -> Result<(), Error> {
@@ -2947,7 +2980,12 @@ impl Engine {
                 newcomers.push(newcomer);
             }
         }
-        self.commit_what_works(&changes, &newcomers)
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let result = self.commit_what_works(&changes, &newcomers);
+        self.note_members(&result);
+        result
     }
 
     /// Makes changes in one step, each with the invite it uses up. If they do not work together,
@@ -2964,7 +3002,7 @@ impl Engine {
         let mut commit = |part: &[(Change, Option<[u8; 32]>)]| {
             let changes = part.iter().map(|(change, _)| change.clone()).collect();
             let invites = part.iter().filter_map(|(_, invite)| *invite).collect();
-            self.commit(changes, newcomers, &invites)
+            self.commit_part(changes, newcomers, &invites)
         };
         let mut result = commit(changes);
         if changes.len() > 1 && matches!(&result, Err(e) if !e.is_storage()) {
@@ -2972,7 +3010,7 @@ impl Engine {
             for one in changes.chunks(1) {
                 match commit(one) {
                     Err(e) if e.is_storage() => return Err(e),
-                    one => result = result.and(one),
+                    one => result = both(result, one),
                 }
             }
         }
@@ -3212,6 +3250,18 @@ impl Engine {
         newcomers: &[Newcomer],
         used_invites: &BTreeSet<[u8; 32]>,
     ) -> Result<(), Error> {
+        let result = self.commit_part(changes, newcomers, used_invites);
+        self.note_members(&result);
+        result
+    }
+
+    /// Whoever calls this also calls `note_members`.
+    fn commit_part(
+        &mut self,
+        changes: Vec<Change>,
+        newcomers: &[Newcomer],
+        used_invites: &BTreeSet<[u8; 32]>,
+    ) -> Result<(), Error> {
         self.together(|engine| {
             let result = engine.try_commit(changes, newcomers, used_invites);
             if result.is_err() {
@@ -3262,7 +3312,7 @@ impl Engine {
             }
         }
         // Check permission before touching any keys.
-        roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
+        let after = roster.apply(&Header::child(at, self.me.id(), changes.clone(), [0; 32]))?;
         log.check_requests(at, &changes, &self.check)?;
         if !log.may_add(self.me.id()) {
             return Err(InsertError::Ignored.into());
@@ -3274,7 +3324,14 @@ impl Engine {
         let tx = Nested::begin(&self.db)?;
         count_encryption(&tx)?;
         let payload = group
-            .commit(&mls(&tx)?, &self.me, at, &changes, newcomers)?
+            .commit(
+                &mls(&tx)?,
+                &self.me,
+                at,
+                &changes,
+                newcomers,
+                after.members(),
+            )?
             .encode();
         let header = Header::child(at, self.me.id(), changes.clone(), Payload::hash(&payload));
         let signed = self.me.sign_header(header)?;
@@ -5025,6 +5082,7 @@ impl Engine {
         (self.answering, self.compare_again) = (false, false);
         self.asked_to_join = None;
         self.leaving = Leaving::default();
+        (self.wrong_members, self.repairing) = (false, REPAIRING);
         self.events.push(Event::Deleted);
         Ok(())
     }
@@ -5184,6 +5242,8 @@ impl Engine {
                 continue;
             }
             self.position = Some(next);
+            // It was checked as well.
+            self.wrong_members = false;
             if starts_over {
                 self.sort_out_old_posts()?;
             }
@@ -5999,7 +6059,8 @@ impl Engine {
     }
 
     pub fn needs_repair(&self) -> Result<bool, Error> {
-        Ok(!self.repairs()?.0.is_empty())
+        let waits = self.wrong_members && !self.repairing.ready(self.now());
+        Ok(!waits && !self.repairs()?.0.is_empty())
     }
 
     /// Makes the repairs in one step, or a few if there are many. Admins should wait their turn by rank, so they rarely clash.
@@ -6013,11 +6074,18 @@ impl Engine {
         for part in changes.chunks(MAX_REPAIRS) {
             match self.commit_what_works(part, &newcomers) {
                 Err(e) if e.is_storage() => return Err(e),
-                part => result = result.and(part),
+                part => result = both(result, part),
             }
         }
         // Whoever could not be added has to wait too, or we would try each second.
         let now = self.now();
+        if !changes.is_empty() {
+            self.note_members(&result);
+        }
+        match &result {
+            Err(e) if e.is_wrong_members() => self.repairing.used(now),
+            _ => self.repairing = REPAIRING,
+        }
         for id in newcomers.iter().map(|n| n.id).chain(stay) {
             let wait = self.adding_back.entry(id);
             wait.or_insert(ADDING_BACK).used(now);
@@ -6241,6 +6309,14 @@ fn tell_at(log: &Log, told: &mut Vec<HeaderId>) {
 #[path = "engine/moving.rs"]
 mod moving;
 pub use moving::{Backup, Move, Stopped};
+
+/// The first error, unless the other one says that the app is at fault.
+fn both(first: Result<(), Error>, second: Result<(), Error>) -> Result<(), Error> {
+    match second {
+        Err(e) if e.is_wrong_members() => Err(e),
+        second => first.and(second),
+    }
+}
 
 fn encode_steps(steps: &[HeaderId]) -> Vec<u8> {
     postcard::to_allocvec(steps).expect("steps always encode")

@@ -171,6 +171,11 @@ fn describe(engine: &Engine, event: &Event) -> Option<String> {
              It keeps trying."
                 .into(),
         ),
+        Event::WrongMembers => Some(
+            "A change to the group was stopped, because the member list and the encryption did not \
+             match. This is a fault in Tetherless. The group is as it was before."
+                .into(),
+        ),
     }
 }
 

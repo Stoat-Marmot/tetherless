@@ -269,7 +269,10 @@ impl Group {
         self.0.members().map(|m| member_id(&m)).collect()
     }
 
-    /// Carries out changes that `parent`'s roster already allows, and moves to the new epoch.
+    /// Carries out changes that `parent`'s roster already allows, and moves to the new epoch. `members`
+    /// is who the log says is left afterwards.
+    ///
+    /// After an error, reload the group from storage and discard the transaction.
     pub fn commit<S: StorageProvider<CURRENT_VERSION>>(
         &mut self,
         mls: &Mls<S>,
@@ -277,8 +280,18 @@ impl Group {
         parent: HeaderId,
         changes: &[Change],
         newcomers: &[Newcomer],
+        members: &BTreeSet<MemberId>,
     ) -> Result<Payload, Error> {
         let (adds, removes) = expected(changes);
+        // Whoever is removed must have the keys, and whoever is added must not.
+        let now = self.members()?;
+        if !removes.is_subset(&now)
+            || adds
+                .iter()
+                .any(|id| now.contains(id) && !removes.contains(id))
+        {
+            return Err(Error::WrongMembers);
+        }
         let mut packages = Vec::new();
         for id in &adds {
             let found = newcomers
@@ -329,6 +342,9 @@ impl Group {
             return Err(Error::BadGroupData);
         }
         self.0.merge_pending_commit(mls).map_err(|_| Error::Group)?;
+        if self.members()? != *members {
+            return Err(Error::WrongMembers);
+        }
         self.has_no_copied_keys()?;
         Ok(payload)
     }

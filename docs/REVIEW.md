@@ -495,3 +495,4 @@ Fix it, add a test, and add a line here.
 | Other data could be hidden in or behind a picture | Is hostile |
 | Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |
 | Two builds gave the same name to a style, so once they were put together a warning could not be seen (found before it was merged) | Two things at once |
+| The app checked that other people's changes left exactly the listed members with keys, but not its own. Only the random group test did | Fails quietly |

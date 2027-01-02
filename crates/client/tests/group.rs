@@ -49,10 +49,18 @@ impl Person {
         result
     }
 
-    fn step(&self, parent: HeaderId, changes: &[Change], who: &[Newcomer]) -> (Header, Payload) {
+    /// `after` is who is left.
+    fn step(
+        &self,
+        parent: HeaderId,
+        changes: &[Change],
+        who: &[Newcomer],
+        after: &[MemberId],
+    ) -> (Header, Payload) {
+        let after = after.iter().copied().collect();
         let payload = self
             .load()
-            .commit(&self.mls(), &self.me, parent, changes, who)
+            .commit(&self.mls(), &self.me, parent, changes, who, &after)
             .unwrap();
         let hash = Payload::hash(&payload.encode());
         (
@@ -78,7 +86,12 @@ fn start() -> Start {
     let (group, hash) = Group::create(&alice.mls(), &alice.me).unwrap();
     alice.group = group.id().to_vec();
     let first = Header::first(alice.id(), hash);
-    let (second, welcome) = alice.step(first.id(), &[Change::Add(bob.id())], &[bob.newcomer()]);
+    let (second, welcome) = alice.step(
+        first.id(),
+        &[Change::Add(bob.id())],
+        &[bob.newcomer()],
+        &[alice.id(), bob.id()],
+    );
     let alone = Roster::new(alice.id());
     let both = alone.apply(&second).unwrap();
     Start {
@@ -120,7 +133,12 @@ fn a_step_must_do_exactly_what_its_header_says() {
     let (carol, dave) = (Person::new(), Person::new());
     let add = |who: &Person| Change::Add(who.id());
     let tip = s.second.id();
-    let (real, payload) = s.alice.step(tip, &[add(&carol)], &[carol.newcomer()]);
+    let (real, payload) = s.alice.step(
+        tip,
+        &[add(&carol)],
+        &[carol.newcomer()],
+        &[s.alice.id(), s.bob.id(), carol.id()],
+    );
     let after = s.both.apply(&real).unwrap();
 
     let says = |parent, author, changes| Header::child(parent, author, changes, real.commit);
@@ -151,6 +169,38 @@ fn a_step_must_do_exactly_what_its_header_says() {
     }
     assert_eq!(apply(&real, &s.both), Err(Error::BadGroupData), "the list");
     assert_eq!(apply(&real, &after), Ok(()));
+}
+
+/// Nobody else would accept such a step, so whoever made it would be on their own.
+#[test]
+fn our_own_step_must_leave_exactly_the_members_in_the_log() {
+    let s = start();
+    let (carol, tip) = (Person::new(), s.second.id());
+    let (alice, bob) = (s.alice.id(), s.bob.id());
+    let make = |changes: &[Change], who: &[Newcomer], after: &[MemberId]| {
+        let after = after.iter().copied().collect();
+        s.alice.attempt(|mls| {
+            let mut group = s.alice.load();
+            let made = group.commit(mls, &s.alice.me, tip, changes, who, &after);
+            made.map(drop)
+        })
+    };
+    let wrong = Err(Error::WrongMembers);
+    let out = [Change::Remove(bob)];
+    assert_eq!(make(&out, &[], &[alice, bob]), wrong, "Bob kept the keys");
+    assert_eq!(make(&out, &[], &[alice]), Ok(()));
+    assert_eq!(make(&[], &[], &[alice]), wrong, "someone too many");
+    let all = [alice, bob, carol.id()];
+    assert_eq!(make(&[], &[], &all), wrong, "someone too few");
+    assert_eq!(make(&[], &[], &[alice, bob]), Ok(()));
+    let add = |who: &Person| [Change::Add(who.id())];
+    let (new, old) = ([carol.newcomer()], [s.bob.newcomer()]);
+    assert_eq!(make(&add(&carol), &new, &[alice, bob]), wrong);
+    assert_eq!(make(&add(&carol), &new, &all), Ok(()));
+    // The log and the encryption differ before the change.
+    let gone = [Change::Remove(carol.id())];
+    assert_eq!(make(&gone, &[], &[alice, bob]), wrong, "has no keys");
+    assert_eq!(make(&add(&s.bob), &old, &[alice, bob]), wrong, "has keys");
 }
 
 #[test]

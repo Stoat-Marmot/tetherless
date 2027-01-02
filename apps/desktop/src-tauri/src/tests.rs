@@ -17,8 +17,8 @@ use tetherless_client::{
     Engine, ForMe, Item, Marks, Needs, Node, Profile, picture,
     show::{mention, short},
 };
-use tetherless_core::{ChannelId, Header};
-use tetherless_crypto::{Invite, Payload};
+use tetherless_core::{Change as GroupChange, ChannelId, Header};
+use tetherless_crypto::{Group as Keys, Invite, Mls, Newcomer, Payload, key_package};
 use tetherless_net::{Net, Relays};
 use tokio::{
     sync::Notify,
@@ -3434,4 +3434,47 @@ fn a_backup_gets_a_safe_name() {
         "Tetherless backup 2027-01-02.tetherless"
     );
     assert_eq!(name("..\\..\\x/1"), "Tetherless backup 1.tetherless");
+}
+
+/// Some changes are made by the app itself, so an error alone could be missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn they_are_told_if_a_change_was_stopped_because_the_wrong_people_have_keys() {
+    let (relays, _url, _relay) = run_relay_server().await.unwrap();
+    let dirs = [(); 2].map(|()| TempDir::new().unwrap());
+    let [mut a, stranger] = dirs.each_ref().map(|dir| {
+        let marks = Marks::Folder(dir.path().join("marks"));
+        Engine::open_with(dir.path(), None, marks).unwrap()
+    });
+    a.create_community().unwrap();
+    // As a fault in the app might.
+    let [ours, theirs] = dirs
+        .each_ref()
+        .map(|dir| tetherless_store::open(dir.path(), None).unwrap());
+    let [mls, other] = [&ours, &theirs].map(|db| Mls::new(tetherless_store::mls_storage(db)));
+    let (mls, other) = (mls.unwrap(), other.unwrap());
+    let package = key_package(&other, stranger.identity()).unwrap();
+    let newcomer = Newcomer::parse(&mls, &package).unwrap();
+    let find = "SELECT value FROM meta WHERE name = 'group'";
+    let id: Vec<u8> = ours.query_row(find, [], |r| r.get(0)).unwrap();
+    let mut keys = Keys::load(&mls, &id).unwrap().unwrap();
+    let both = BTreeSet::from([a.me(), stranger.me()]);
+    let change = [GroupChange::Add(stranger.me())];
+    let tip = a.log_tip().unwrap();
+    keys.commit(&mls, a.identity(), tip, &change, &[newcomer], &both)
+        .unwrap();
+    drop(a);
+
+    let node = open(&dirs[0], &relays).await;
+    let stopped = || {
+        let notices = home(&node).unwrap().notices;
+        notices
+            .iter()
+            .any(|n| n.contains("cannot be changed from this PC"))
+    };
+    assert!(!stopped());
+    let refused = node.with(|e| e.make_channel("games")).unwrap_err();
+    assert!(view::why_not(&refused).starts_with("Nothing was changed."));
+    assert!(stopped());
+    assert_eq!(home(&node).unwrap().channels.len(), 1);
+    node.stop().await;
 }
