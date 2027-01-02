@@ -87,10 +87,18 @@ jobs:
           GROWTH: full
         run: cargo test -p tetherless-client --locked --test growth -- --nocapture --test-threads=1
 
-  # By day these do not wait for the disk, which would take most of their time.
+  # By day these do not wait for the disk, which would take most of their time. One machine would need
+  # over two hours, so each of these takes every sixth test.
   real-disk:
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,4 +109,12 @@ jobs:
       - name: Whole groups, waiting for the disk as the real app does
         env:
           DISK: real
-        run: cargo test -p tetherless-client --locked --test engine
+          PART: ${{ matrix.part }}
+        run: |
+          cargo test -p tetherless-client --locked --test engine -- --list --format terse > "$RUNNER_TEMP/all"
+          tr -d '\r' < "$RUNNER_TEMP/all" | sed -n 's/: test$//p' | sort > "$RUNNER_TEMP/names"
+          mapfile -t names < <(awk -v part="$PART" 'NR % 6 == part' "$RUNNER_TEMP/names")
+          echo "${#names[@]} of $(wc -l < "$RUNNER_TEMP/names") tests"
+          # Without any names, it would run them all.
+          [ "${#names[@]}" -gt 0 ]
+          cargo test -p tetherless-client --locked --test engine -- --exact "${names[@]}"

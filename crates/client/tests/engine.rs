@@ -1495,7 +1495,8 @@ fn junk_does_not_cause_a_flood_of_requests() {
             .count();
         d.wait(1);
     }
-    assert!((1..=4).contains(&requests), "made {requests} requests");
+    // Three in these 40 seconds, or a few more if the disk is slow.
+    assert!((1..=6).contains(&requests), "made {requests} requests");
     // The rest are asked for together, once enough time has passed.
     d.wait(2 * 60 * 60);
     d.engine.catch_up().unwrap();
@@ -1634,17 +1635,17 @@ fn a_removed_persons_chat_is_deleted_after_a_week() {
     let [mut a, _b, _c, mut d] = one_removed();
     let until = d.engine.deletes_at().unwrap().unwrap();
     d.engine.delete_when_due(true).unwrap();
-    d.engine.clock_offset += 7 * DAY - 60;
+    d.engine.clock_offset += 7 * DAY - 10 * 60;
     // Restarting does not start the week again.
     let mut d = d.restart();
-    d.engine.clock_offset = 7 * DAY - 60;
+    d.engine.clock_offset = 7 * DAY - 10 * 60;
     assert_eq!(d.engine.deletes_at().unwrap(), Some(until));
     d.engine.delete_when_due(true).unwrap();
     assert_eq!(d.texts(), ["before"]);
     assert!(!is_empty(&d));
 
     d.engine.take_events();
-    d.engine.clock_offset += 120;
+    d.engine.clock_offset += 20 * 60;
     d.engine.delete_when_due(true).unwrap();
     assert_eq!(d.engine.take_events(), [Event::Deleted]);
     assert!(d.texts().is_empty() && is_empty(&d));
@@ -2476,10 +2477,10 @@ fn a_chat_is_not_deleted_before_hearing_from_the_others() {
 #[test]
 fn a_chat_is_deleted_later_if_nobody_is_heard() {
     let [_a, _b, _c, mut d] = one_removed();
-    d.engine.clock_offset += 14 * DAY - 60;
+    d.engine.clock_offset += 14 * DAY - 10 * 60;
     d.engine.delete_when_due(false).unwrap();
     assert_eq!(d.texts(), ["before"]);
-    d.engine.clock_offset += 120;
+    d.engine.clock_offset += 20 * 60;
     d.engine.delete_when_due(false).unwrap();
     assert!(is_empty(&d));
 }
@@ -2620,7 +2621,7 @@ const ALMOST_A_DAY: u64 = DAY - 10 * 60;
 #[test]
 fn invites_survive_a_clock_that_is_put_back() {
     let [mut a, ..] = four();
-    for ahead in [60, 365 * DAY] {
+    for ahead in [20 * 60, 365 * DAY] {
         a.engine.clock_offset = ahead;
         let invite = a.engine.create_invite().unwrap();
         let mark = invite.secret.fingerprint();
@@ -2629,7 +2630,7 @@ fn invites_survive_a_clock_that_is_put_back() {
             assert!(a.engine.invite_is_valid(&mark).unwrap());
             a.engine.expire().unwrap();
         }
-        a.engine.clock_offset = DAY + 30;
+        a.engine.clock_offset = DAY + 10 * 60;
         assert!(a.engine.invite_is_valid(&mark).unwrap(), "not cut short");
         a.engine.clock_offset = 2 * DAY + 60;
         assert!(!a.engine.invite_is_valid(&mark).unwrap(), "two days later");
@@ -3862,12 +3863,19 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
     give_slowly(&a, &mut b);
     give_slowly(&a, &mut d);
     let dave = tetherless_store::open(d.dir.path(), None).unwrap();
-    let state = "SELECT state FROM posts WHERE id = ?1";
-    let state = || -> i64 { dave.query_row(state, [missed.0], |r| r.get(0)).unwrap() };
-    for expected in [6, 3] {
+    // However long this takes, he has sent each request that he wants to by the end of the hour.
+    let requests = |d: &mut Peer| -> i64 {
+        d.engine.clock_offset += 60 * 60;
+        d.engine.catch_up().unwrap();
+        let count = "SELECT count(*) FROM sent
+                     WHERE hex(substr(message, 2, 1)) IN ('02', '04') AND instr(message, ?1)";
+        dave.query_row(count, [missed.0], |r| r.get(0)).unwrap()
+    };
+    for expected in [1, 0] {
         // He has asked.
         let asked = "UPDATE posts SET state = 3 WHERE id = ?1";
         dave.execute(asked, [missed.0]).unwrap();
+        let before = requests(&mut d);
         let db = tetherless_store::open(b.dir.path(), None).unwrap();
         // As if what Bob said before had expired.
         let expire = "UPDATE posts SET body = NULL WHERE id IN (
@@ -3884,7 +3892,7 @@ fn saying_again_what_carried_a_message_does_not_make_us_ask_again() {
         for item in items {
             d.engine.receive(item).unwrap();
         }
-        assert_eq!(state(), expected);
+        assert_eq!(requests(&mut d) - before, expected);
     }
 }
 
@@ -4104,9 +4112,9 @@ fn sending_a_message_again_is_announced() {
     }
     give_slowly(&a, &mut d);
     // Bob is away.
-    for day in 0..=9 {
+    for half_day in 0..=18 {
         for p in [&mut a, &mut b, &mut d] {
-            p.engine.clock_offset = day * DAY;
+            p.engine.clock_offset = half_day * DAY / 2;
             p.engine.expire().unwrap();
         }
         sync(&mut [&mut a, &mut d]);
@@ -6230,7 +6238,7 @@ fn a_deleted_channel_can_come_back_for_a_week() {
         assert!(p.engine.has_something_to_delete());
         let deleted = p.engine.deleted_channels().unwrap();
         assert_eq!((deleted.len(), &*deleted[0].name), (1, "plans"));
-        assert!(deleted[0].until.abs_diff(start + 7 * DAY) < 60);
+        assert!(deleted[0].until.abs_diff(start + 7 * DAY) < 10 * 60);
         let sent = p.engine.send_to(plans, "hello?", Instant::now());
         assert!(matches!(sent, Err(Error::NoChannel)));
     }
@@ -6245,7 +6253,8 @@ fn a_deleted_channel_can_come_back_for_a_week() {
     sync(&mut [&mut a, &mut b, &mut c, &mut d]);
 
     for p in [&mut a, &mut b, &mut c, &mut d] {
-        p.engine.clock_offset = 7 * DAY - 60;
+        // On a slow disk, all this can take minutes.
+        p.engine.clock_offset = 7 * DAY - 10 * 60;
         p.engine.expire().unwrap();
         p.engine.delete_when_due(true).unwrap();
     }
