@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS messages (
     for_me  INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
+-- Which messages went when the person deleted a chat, by their `tag`. If they come back to that group,
+-- someone may send one again for somebody else. Stays when a group is deleted.
+CREATE TABLE IF NOT EXISTS deleted (
+    tag BLOB PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
 CREATE INDEX IF NOT EXISTS messages_by_id ON messages (author, id);
 CREATE INDEX IF NOT EXISTS messages_by_author ON messages (author, at);
 CREATE INDEX IF NOT EXISTS messages_waiting ON messages (author) WHERE held = 0;

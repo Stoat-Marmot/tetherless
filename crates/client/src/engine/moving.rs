@@ -76,12 +76,13 @@ const IN_BACKUP: [&str; 36] = [
 /// The same for those with the ID of a channel behind it.
 const EACH_CHANNEL: [&str; 2] = ["read:", "muted:"];
 /// Everything else in there is about keys, or about invites that only work from one copy.
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 23] = [
     "meta",
     "steps",
     "later_steps",
     "posts",
     "messages",
+    "deleted",
     "follows",
     "answered",
     "sent",

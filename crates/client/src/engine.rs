@@ -1267,6 +1267,15 @@ fn shown_in(db: &Connection, channel: ChannelId) -> Result<ChannelId, Error> {
     Ok(if real { channel } else { ChannelId::GENERAL })
 }
 
+/// Whether we had this message and deleted it with the chat. It can come again once we are back, if
+/// somebody else in the group still needs it.
+fn was_deleted(db: &Connection, author: MemberId, message: &Shown) -> Result<bool, Error> {
+    // The second is for a label from before there were channels. See `take_out_old`.
+    Ok(db
+        .prepare_cached("SELECT 1 FROM deleted WHERE tag IN (?1, ?2)")?
+        .exists([message.tag(author).0, message.text.tag(author).0])?)
+}
+
 /// Adds a message from someone to the chat. Returns it if it is new to us.
 fn show(
     db: &Connection,
@@ -1275,6 +1284,9 @@ fn show(
     message: Shown,
     now: u64,
 ) -> Result<Option<Message>, Error> {
+    if was_deleted(db, author, &message)? {
+        return Ok(None);
+    }
     let channel = shown_in(db, message.channel)?;
     if let Some(arrived) = take_out_old(db, author, &message)? {
         add_message(db, me, author, &message, &channel, arrived)?;
@@ -1921,20 +1933,21 @@ impl Engine {
         Ok(true)
     }
 
-    /// Whether we ever encrypted this text for a group that had this member.
+    /// How often we encrypted this text for a group that had this member.
     #[doc(hidden)]
-    pub fn was_sent_to(&self, wanted: &str, member: MemberId) -> Result<bool, Error> {
+    pub fn times_sent_to(&self, wanted: &str, member: MemberId) -> Result<usize, Error> {
         let rows: Vec<(Vec<u8>, [u8; 32])> = self
             .db
             .prepare("SELECT message, step FROM sent")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok(rows.into_iter().any(|(message, step)| {
-            let content = unpack(&message);
-            let there = self.log.as_ref().and_then(|l| l.roster_at(HeaderId(step)));
+        let for_them = rows.into_iter().filter(|(message, step)| {
+            let content = unpack(message);
+            let there = self.log.as_ref().and_then(|l| l.roster_at(HeaderId(*step)));
             content.is_ok_and(|c| c.text().is_some_and(|t| t.text == wanted))
                 && there.is_some_and(|r| r.members().contains(&member))
-        }))
+        });
+        Ok(for_them.count())
     }
 
     /// Texts we sent again to a group with someone new, though everyone they were for could read a
@@ -1978,8 +1991,11 @@ impl Engine {
                     earlier.any(|(at, carried)| *carried && steps.contains(at))
                 };
                 let me = self.me();
-                let mut others = before.intersection(now).filter(|who| **who != me);
-                if !now.is_subset(&before) && others.all(|who| could_read(&who)) {
+                let others = before.intersection(now).filter(|who| **who != me);
+                let others: Vec<_> = others.collect();
+                // With none of them left, it waits for whoever is there. See `send_waiting`.
+                let needless = !others.is_empty() && others.iter().all(could_read);
+                if !now.is_subset(&before) && needless {
                     found.push(text.clone());
                 }
                 before.extend(now);
@@ -5113,7 +5129,8 @@ impl Engine {
                 return Err(Error::Behind);
             }
             let tx = Nested::begin(&engine.db)?;
-            tetherless_store::empty_all_but(&tx, &["meta"])?;
+            leaving::remember_deleted(&tx)?;
+            tetherless_store::empty_all_but(&tx, &["meta", "deleted"])?;
             let names: Vec<String> = tx
                 .prepare("SELECT name FROM meta")?
                 .query_map([], |r| r.get(0))?

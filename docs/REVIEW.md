@@ -499,3 +499,8 @@ Fix it, add a test, and add a line here.
 | A full disk at the start skipped a check until the next start (found before it was merged) | Stops halfway |
 | Someone was told to make a new group, but the app did not let them (found before it was merged) | Try what a text tells people to do |
 | A notice about one group was still there in the next (found before it was merged) | Is old |
+| Someone who deleted the chat and came back saw a message again that they had deleted, because someone else still needed it | Leave and come back |
+| Someone who had deleted the chat and come back was told, after some days away, that messages were missing, though they had only deleted them (found before it was merged) | Search for everything that looks at what was changed |
+| The random group test called it needless when a message that nobody had confirmed went to someone new, though nobody it was for was left | Run it many times |
+| The random group test did not expect an app to hear, just before it sends, that the person a message names is not in the group | Run it many times |
+| The random group test did not expect a request to leave to come first when what it names arrives in another order | Run it many times |
