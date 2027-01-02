@@ -1,9 +1,10 @@
-import { changeMember, type Left, type MemberChange, type Person } from "./api";
+import { changeMember, type Company, type Left, type MemberChange, type Person } from "./api";
 import { Ask } from "./Ask";
+import { Heard } from "./Heard";
 import { Menu } from "./Menu";
 import { Unclear } from "./Names";
 import { Picture } from "./Picture";
-import { called } from "./words";
+import { called, letIn } from "./words";
 
 const LINKS = {
   off: "Not connected",
@@ -19,11 +20,13 @@ const MENU = {
 
 export type Asked = { id: string; change: MemberChange };
 
-export function Member({ person, ask, name }: {
+export function Member({ person, ask, name, check }: {
   person: Person;
   ask: (change: MemberChange) => void;
   /** They want to give them a nickname. */
   name: () => void;
+  /** They want to see the safety number. */
+  check: () => void;
 }) {
   const about = [person.role, !person.you && !person.checked && "code not checked"].filter(Boolean).join(", ");
   const by = person.invited_by;
@@ -40,9 +43,10 @@ export function Member({ person, ask, name }: {
               label={`Change ${called(person)}`}
               choices={[
                 { key: "nickname" as const, words: person.nicknamed ? "Change nickname" : "Set nickname" },
+                { key: "check" as const, words: person.checked ? "Show safety number" : "Check safety number" },
                 ...person.can.map((key) => ({ key, words: MENU[key] })),
               ]}
-              pick={(key) => (key === "nickname" ? name() : ask(key))}
+              pick={(key) => (key === "nickname" ? name() : key === "check" ? check() : ask(key))}
             />
           )}
         </div>
@@ -131,14 +135,28 @@ function words(person: Person, change: MemberChange) {
 }
 
 /** Nothing happens to anyone before they say yes here. */
-export function MemberPopup({ person, change, done }: { person: Person; change: MemberChange; done: () => void }) {
+export function MemberPopup({ person, change, company, only, say, done }: {
+  person: Person;
+  change: MemberChange;
+  company: Company;
+  /** Nobody else, apart from themselves, can change the group. */
+  only: boolean;
+  /** Something they should know once it worked. */
+  say: (note: string) => void;
+  done: () => void;
+}) {
   const { title, facts, yes } = words(person, change);
   return (
     <Ask
       title={title}
       yes={yes}
       deletes={change === "remove"}
-      go={() => changeMember(person.id, change, person.undoes)}
+      ready={company !== "nobody"}
+      go={async () => {
+        await changeMember(person.id, change, person.undoes);
+        const note = letIn(called(person), person.invited, person.maybe_invited);
+        if (change !== "promote" && note) say(note);
+      }}
       done={done}
     >
       <ul className="facts">
@@ -146,6 +164,7 @@ export function MemberPopup({ person, change, done }: { person: Person; change: 
           <li key={fact}>{fact}</li>
         ))}
       </ul>
+      <Heard company={company} later={!only} />
     </Ask>
   );
 }

@@ -37,6 +37,11 @@ export function Ask({ title, yes, deletes, ready = true, go, done, children }: {
     (dialog?.querySelector<HTMLInputElement>(TYPED) ?? no.current)?.focus();
   }, [error, busy]);
 
+  // The same if it can no longer be done.
+  useEffect(() => {
+    if (!ready && !box.current?.querySelector(":focus")) no.current?.focus();
+  }, [ready]);
+
   async function run() {
     if (working.current) return;
     working.current = true;

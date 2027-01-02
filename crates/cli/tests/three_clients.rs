@@ -53,7 +53,9 @@ impl Client {
     /// Does not wait for a relay, since missed messages can arrive before ours is ready.
     /// Returns our short ID from the greeting.
     async fn open(&mut self) -> String {
-        let engine = Engine::open_with(
+        // All of them share one disk here, which real people do not. If each waited for it, ten who join
+        // at once could take longer than a join may.
+        let engine = Engine::open_without_waiting(
             self.dir.path(),
             None,
             Marks::Folder(self.dir.path().join("marks")),

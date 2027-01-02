@@ -31,9 +31,12 @@ unicode-security = "0.1"
 zune-jpeg = "0.5"
 
 [dev-dependencies]
+iroh = { version = "1.7", default-features = false, features = ["test-utils"] }
 openmls = { version = "0.10", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential.workspace = true
 openmls_traits.workspace = true
 proptest.workspace = true
 tempfile = "3"
 tetherless-client = { path = ".", features = ["test-disk"] }
+tetherless-net = { path = "../net", features = ["test-relay"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }

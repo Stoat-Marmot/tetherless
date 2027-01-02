@@ -188,6 +188,13 @@ Only days on which the app was online for 10 minutes count, so that others have 
 
 A clock that went back is never believed at once. It takes two such days, or seven if most have another time. Nobody's clock is ever set from someone else's, and no internet time service is asked.
 
+The desktop app also warns if clocks are more than 10 minutes apart. This never changes what is dated or deleted.
+
+- If at least two connected members have the same time, more than half of those connected do, and they outnumber us and those who agree with us, it says that our PC's clock looks wrong.
+- Otherwise, if nobody who is connected has our time, it says so, and names them. With one friend there is no telling who is right.
+- If someone who is connected agrees with us, it says nothing, since it is the others who get a warning.
+- Each app says its time only when it connects. So if a friend puts their clock right, our warning about it stays until they next connect. Once our PC has slept, what others said before that no longer counts.
+
 ## How two members sync
 1. The dialler proves who they are, and says which version of the app they have. The listener answers only a past or present member, or someone holding a valid invite, and then proves itself.
 2. They swap lists of steps and send what the other lacks, then do the same for encrypted messages.
@@ -235,6 +242,7 @@ If a later version connects in another way, the two apps cannot talk at all. The
 - A forgotten passphrase cannot be reset. The desktop app can delete the profile instead, after the person types DELETE. The key files go first, then the database. If that is cut off, the next start goes on with it. Wrong tries never delete anything.
 - Only one app can have a profile, or any copy of it, open at a time on the same PC.
 - Group keys and messages change in one transaction, so a crash cannot leave them out of step. Everything one incoming item causes is saved together, and nothing is sent until the keys that encrypted it are saved.
+- If something that arrives cannot be saved, as on a full disk, the connection ends without confirming it, so it is asked for again. The desktop app says so, and tries every few seconds whether it can save again.
 - Deleted rows are overwritten. An SSD may still keep old encrypted copies.
 - 7 to 14 days after an app learns that its person was removed, it deletes the messages, members, contacts and keys of that group. It keeps the identity, the settings, and the counts that stop a key from being used twice. If they are let back in before that, or the removal is undone, nothing is deleted. It waits so that a removal by mistake, or by a bad admin, does not cost anyone their history.
 - The app has to be running for that. It first hears from someone still in the group, in case they were let back in while it was closed or the PC was asleep. If it hears from nobody for 10 minutes, or only a newer version can read what happened, it waits until 14 days have passed. That is usual, since they no longer know where anyone is. Someone who does not open the app every day keeps the chat until the third day on which it was online after that break, since nobody can [confirm their clock](#clocks).
@@ -287,6 +295,28 @@ Each person can choose a picture, which shows beside their name and their messag
 - A picture never proves who someone is, since anyone can copy one. Nobody can take away someone else's.
 - Notifications do not have pictures, since Windows would keep a copy outside the encrypted profile.
 
+### Safety numbers
+- A safety number is 60 digits, made from the identities of two people, so both see the same. If someone were posing as either of them, the digits would differ. They compare them in person or on a call, not in the chat.
+- The number is in the menu beside someone's name. "They match" is saved in the encrypted profile and can be taken back. Nobody is told, so each of the two has to do it.
+- When the app saves that, the page also says which digits it showed. So a check can only count for the person whose number was on the screen.
+- Above the chat, the window says "All codes checked", or how many are left. Clicking that goes to the number, or to a list if several are left.
+- A new identity has a new number, so it starts unchecked. Someone who is invited back with the same profile stays checked.
+
+### Before the group is changed
+If two people change the group without knowing of each other, it splits and has to be repaired ([decision](decisions/0004-community-log.md)). To make that rarer, the desktop app looks at who is there first:
+
+| Since the app was opened or the PC slept | Removing people, choosing admins, changing channels |
+|---|---|
+| No other member is connected now, or none of them has sent their list of steps yet | Not possible |
+| The same, and [nobody has answered for over a week](#new-addresses-after-a-removal) | Possible, after a warning. They may never come back |
+| Members are connected, but neither the owner nor another admin has been there | Possible, after a warning |
+| The owner or another admin has been there | Possible |
+
+- Someone who is alone in the group can always change it.
+- This is only for what a person clicks. Letting in someone with an invite, adding someone back after a split and repairs go on as before. So a friend can join while only the inviter is online.
+- It cannot stop every split. Two people can still change the group at the same moment, or while each is connected to different friends. An altered app, or the command-line client, does not ask.
+- Once someone is removed or is no longer an admin, the window lists whom they had let in, if those are still in the group. If someone was added on two versions of the group, it cannot tell for certain who let them in, and says so. An admin could do that on purpose.
+
 ### Where the window opens
 - The window opens on the monitor, at the place and with the size it was left with, wherever the mouse is. If it was maximised, it opens maximised, and goes back to its earlier size and place afterwards.
 - This is saved in the encrypted profile about a second after the window stops moving, and when the app quits. So each profile has its own place.
@@ -311,7 +341,6 @@ Each person can choose a picture, which shows beside their name and their messag
 
 [Part 1](#desktop-app) describes what the window does today. Still to come:
 
-- Comparing safety numbers in the window. Today that needs the command-line client.
 - For the Linux version, desktops that use Wayland still need work. They do not let an app choose its place, and our window would grow a little each time it opens.
 
 ### Messages nobody has confirmed

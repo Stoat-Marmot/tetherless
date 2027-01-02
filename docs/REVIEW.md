@@ -396,8 +396,17 @@ Fix it, add a test, and add a line here.
 | A clock that went back to a time that was still wrong was believed a day early, and the friends who disagreed were forgotten | Has the wrong time |
 | A clock that jumped after three quiet days said at once that someone may have been removed | Has the wrong time |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
+| A friend whose clock was between two others counted for both, so a right clock was called wrong | Has the wrong time |
+| An admin could add someone on two versions of the group, and was then not named as the one who let them in | Is hostile |
+| After the PC slept, people on dead connections counted as there, so the group could be changed on old knowledge | Is old |
+| The warning about a full disk stayed until somebody sent something | Fails quietly |
+| Someone whose only friend never came back could not change their group | Arrives late |
+| The keyboard was left nowhere when a button was turned off while it had it | Two things at once |
+| Nothing tested that the warning about a full disk reaches the window | Break the code and see if a test fails |
+| A new test failed about once in six runs, because the relay made for it sometimes kept its connections after it was shut down | Two things at once |
+| Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |
+| Eleven test profiles on one slow disk waited for it in turn, so a test with ten people joining at once could run out of time | Compared with a fixed time |
 | A picture that was cut off halfway counted as a whole one (found while building pictures) | Is hostile |
-| A test failed now and then on a busy PC, since its clock jumped by a day and a second, which the app rightly did not believe (found while building pictures) | Compared with a fixed time |
 | Someone who changed their picture or name too often and then took it back was never heard, as long as the others stayed connected | Is hostile |
 | The keyboard was left nowhere after choosing or removing a picture | Fails quietly |
 | A picture that could not be loaded once was not tried again | Fails quietly |
@@ -405,3 +414,4 @@ Fix it, add a test, and add a line here.
 | Enter alone showed a picture to everyone, since the first thing in the question was a slider | Runs twice |
 | Other data could be hidden in or behind a picture | Is hostile |
 | Photos from some phones looked dull, since what they said about their colours was ignored | Is from a newer version |
+| Two builds gave the same name to a style, so once they were put together a warning could not be seen (found before it was merged) | Two things at once |

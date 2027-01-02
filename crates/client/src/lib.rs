@@ -78,6 +78,8 @@ pub enum Error {
     OldCopy,
     #[error("not connected to a relay yet")]
     Offline,
+    #[error("not connected to anyone in the group, so nobody would hear of the change")]
+    Alone,
     #[error("the invite is wrong, used or expired")]
     BadInvite,
     #[error(

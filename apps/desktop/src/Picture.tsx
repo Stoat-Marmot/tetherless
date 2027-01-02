@@ -213,7 +213,7 @@ function PartPopup({ chosen, done }: { chosen: Chosen; done: () => void }) {
           onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
         />
       </div>
-      <p id="part-place" className="heard" role="status">
+      <p id="part-place" className="spoken" role="status">
         {`The middle of the circle is ${percent(place.x)} from the left and ${percent(place.y)} from the top.`}
       </p>
       <label className="zoom">

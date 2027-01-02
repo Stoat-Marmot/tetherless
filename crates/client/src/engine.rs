@@ -629,6 +629,8 @@ pub struct Engine {
     pub reused_keys: BTreeSet<[u8; 32]>,
     /// Set while nothing can be sent, once we have said so.
     said_cannot_send: bool,
+    /// Something that arrived could not be saved, and nothing has been since.
+    cannot_keep: bool,
     /// Set if undoing a failed change failed too, so memory may not match the disk.
     out_of_step: bool,
     /// Set until what an older version kept for us has been read. A full disk can prevent that.
@@ -740,6 +742,8 @@ const CLOCK_DENIED: &str = "clock_denied";
 const CLOCK_WAIT: &str = "clock_wait";
 /// When we were last connected to another member.
 const HEARD: &str = "heard";
+/// Takes up space for a moment, to see if there is any.
+const ROOM: &str = "room";
 /// On how many days since then we could have heard from someone, and when the last of them was.
 const QUIET: &str = "quiet";
 /// How many that has to be.
@@ -1575,6 +1579,7 @@ impl Engine {
             listening: false,
             reused_keys: BTreeSet::new(),
             said_cannot_send: false,
+            cannot_keep: false,
             out_of_step: false,
             newer_unread: true,
             newer_group: false,
@@ -2602,6 +2607,22 @@ impl Engine {
         self.said_cannot_send
     }
 
+    /// Whether what others send cannot be saved now. It is asked for again, so nothing is lost yet.
+    pub fn cannot_keep(&self) -> bool {
+        self.cannot_keep
+    }
+
+    /// If something could not be saved, tries whether something can be now. Nobody may send anything for
+    /// days, and the warning would stay all that time.
+    pub fn try_to_keep(&mut self) -> Result<(), Error> {
+        if self.cannot_keep {
+            self.together(|e| set_meta(&e.db, ROOM, &[0; 64 * 1024]))?;
+            self.together(|e| e.forget_meta(&[ROOM]))?;
+            self.cannot_keep = false;
+        }
+        Ok(())
+    }
+
     pub fn take_events(&mut self) -> Vec<Event> {
         let mut events = std::mem::take(&mut self.events);
         // Nobody can see what someone wrote in a channel that was deleted.
@@ -2742,6 +2763,24 @@ impl Engine {
         let mut who: BTreeMap<_, _> = who.collect();
         who.retain(|id, _| self.is_member(*id) && !lost.contains(id));
         who
+    }
+
+    /// Whom each person may have let in, where `inviters` cannot tell. These were added on two versions of
+    /// the group, which an admin can also do on purpose, to hide that they let someone in.
+    pub fn maybe_invited(&self) -> BTreeMap<MemberId, BTreeSet<MemberId>> {
+        let known = self.inviters();
+        let mut maybe: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for (_, step, _) in self.log.iter().flat_map(|log| log.iter()) {
+            for change in &step.header.changes {
+                if let Change::Add(id) = change
+                    && self.is_member(*id)
+                    && !known.contains_key(id)
+                {
+                    maybe.entry(step.header.author).or_default().insert(*id);
+                }
+            }
+        }
+        maybe
     }
 
     /// Prepares to join. Returns the key package to give the inviter.
@@ -4367,7 +4406,15 @@ impl Engine {
     /// Takes in an item from anyone. New ones are queued to pass on. Returns a post's ID if we
     /// have read it, whether now or earlier.
     pub fn receive(&mut self, item: Item) -> Result<Option<PostId>, Error> {
-        self.together(|engine| engine.take_in(item))
+        let before = self.db.total_changes();
+        let result = self.together(|engine| engine.take_in(item));
+        match &result {
+            Err(e) if e.is_storage() => self.cannot_keep = true,
+            // Something we had already says nothing about the disk.
+            Ok(_) if self.db.total_changes() != before => self.cannot_keep = false,
+            _ => {}
+        }
+        result
     }
 
     fn take_in(&mut self, item: Item) -> Result<Option<PostId>, Error> {

@@ -31,18 +31,20 @@ export function NameField({ label, value, focus, change }: {
 }
 
 /** Asks for a name of something. With `none`, they can also leave it empty. */
-export function NameAsk({ title, label = "Name, up to 32 letters", yes, first = "", none, go, done, children }: {
+export function NameAsk({ title, label = "Name, up to 32 letters", yes, first = "", none, can = true, go, done, children }: {
   title: string;
   label?: string;
   yes: string;
   first?: string;
   none?: boolean;
+  /** False while it cannot be done, whatever they type. */
+  can?: boolean;
   go: (name: string) => Promise<void>;
   done: () => void;
   children: ReactNode;
 }) {
   const [name, setName] = useState(first);
-  const ready = (none || name.trim() !== "") && name.trim() !== first;
+  const ready = can && (none || name.trim() !== "") && name.trim() !== first;
   return (
     <Ask title={title} yes={yes} ready={ready} go={() => go(name.trim())} done={done}>
       <NameField label={label} value={name} change={setName} />
