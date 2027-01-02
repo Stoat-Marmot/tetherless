@@ -849,18 +849,26 @@ fn a_copy_that_has_stopped_does_not_say_that_it_is_here_or_ask_about_others() {
     assert!(a.engine.take_outbox().is_empty());
 }
 
+/// The marks in a profile's folder, without the lock files beside them. Windows lets nobody write to
+/// those while the profile is open.
+fn mark_files(p: &Peer) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(p.dir.path().join("marks")).unwrap();
+    let all = all.map(|f| f.unwrap().path());
+    let marks: Vec<_> = all.filter(|f| f.metadata().unwrap().len() == 8).collect();
+    assert!(!marks.is_empty());
+    marks
+}
+
 /// Opens a backup on the PC it came from, after the profile there was deleted. Its mark stays.
 fn restore_at_home(backup: &std::path::Path, from: Peer, endpoint: u8) -> Peer {
     let dir = tempfile::tempdir().unwrap();
     let profile = Profile::claim(dir.path()).unwrap();
     profile.restore(backup, PHRASE, None).unwrap();
     drop(profile);
-    let old = from.dir.path().join("marks");
     let marks = dir.path().join("marks");
     std::fs::create_dir(&marks).unwrap();
-    for mark in std::fs::read_dir(old).unwrap() {
-        let mark = mark.unwrap();
-        std::fs::copy(mark.path(), marks.join(mark.file_name())).unwrap();
+    for mark in mark_files(&from) {
+        std::fs::copy(&mark, marks.join(mark.file_name().unwrap())).unwrap();
     }
     let mut engine = open(&dir);
     engine.set_address([endpoint; 32], RELAY.into()).unwrap();
@@ -916,8 +924,8 @@ fn someone_who_restored_a_backup_can_be_invited_after_a_removal() {
 }
 
 fn lose_marks(p: &Peer) {
-    for mark in std::fs::read_dir(p.dir.path().join("marks")).unwrap() {
-        std::fs::remove_file(mark.unwrap().path()).unwrap();
+    for mark in mark_files(p) {
+        std::fs::remove_file(mark).unwrap();
     }
 }
 
@@ -1001,8 +1009,8 @@ fn an_old_copy_keeps_the_highest_count_it_knows_if_the_mark_goes_back() {
     let [_a, _b, _c, d] = four();
     let count = number(&d, "encrypted");
     set_number(&d, "old_copy", count + 100);
-    for mark in std::fs::read_dir(d.dir.path().join("marks")).unwrap() {
-        std::fs::write(mark.unwrap().path(), (count + 10).to_le_bytes()).unwrap();
+    for mark in mark_files(&d) {
+        std::fs::write(mark, (count + 10).to_le_bytes()).unwrap();
     }
     let d = d.restart();
     assert_eq!(number(&d, "old_copy"), count + 100);

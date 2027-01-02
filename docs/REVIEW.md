@@ -513,3 +513,4 @@ Fix it, add a test, and add a line here.
 | The text client told an owner with no admin that being added back happens by itself | Fails quietly |
 | If the record outside the profile was lost or went back, an old copy forgot how far the newer one had got. It did not ask to be let in until a restart, or had to be let in twice | Is old |
 | The text client told someone who was removed that being added back happens by itself | Fails quietly |
+| A new test wrote to a lock file, which only Windows refuses, so it failed on GitHub and passed on Linux | Run it on Windows |
