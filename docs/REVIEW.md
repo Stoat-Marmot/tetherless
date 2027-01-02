@@ -404,3 +404,4 @@ Fix it, add a test, and add a line here.
 | The keyboard was left nowhere when a button was turned off while it had it | Two things at once |
 | Nothing tested that the warning about a full disk reaches the window | Break the code and see if a test fails |
 | A new test failed about once in six runs, because the relay made for it sometimes kept its connections after it was shut down | Two things at once |
+| Seven tests moved the clock by exactly the day that it may jump, so they failed if a second passed at the wrong moment | Compared with a fixed time |

@@ -1952,6 +1952,9 @@ fn asking_to_be_added_back_repeatedly_does_not_fill_the_log() {
     assert!(a.engine.needs_repair().unwrap());
 }
 
+/// A clock that jumps by more than a day is not believed at once, and real time passes as well.
+const ALMOST_A_DAY: u64 = DAY - 10 * 60;
+
 /// Windows often corrects the clock a little. An invite made just before must still work, but one
 /// made while the clock was far ahead must not last for longer than two days.
 #[test]
@@ -1961,8 +1964,8 @@ fn invites_survive_a_clock_that_is_put_back() {
         a.engine.clock_offset = ahead;
         let invite = a.engine.create_invite().unwrap();
         let mark = invite.secret.fingerprint();
-        for days in [0, 1] {
-            a.engine.clock_offset = days * DAY;
+        for offset in [0, ALMOST_A_DAY] {
+            a.engine.clock_offset = offset;
             assert!(a.engine.invite_is_valid(&mark).unwrap());
             a.engine.expire().unwrap();
         }
@@ -1979,8 +1982,8 @@ fn a_clock_that_was_ahead_does_not_keep_a_full_share() {
     let [_a, _b, mut c, mut d] = four();
     d.engine.clock_offset = 365 * DAY;
     let mut d = d.restart_with_posts(SHARE, Some(c.id()));
-    for days in [0, 1, 9] {
-        d.engine.clock_offset = days * DAY;
+    for offset in [0, ALMOST_A_DAY, 9 * DAY] {
+        d.engine.clock_offset = offset;
         d.engine.expire().unwrap();
     }
     d.engine.receive(c.write("hello")).unwrap();
@@ -2807,10 +2810,10 @@ fn a_request_with_many_answers_is_split_and_old_answers_are_forgotten() {
     a.engine.expire().unwrap();
     assert_eq!(count("SELECT count(*) FROM answered"), 1500);
     // Each is asked for once more before it is forgotten, which again takes several requests.
-    a.engine.clock_offset = 49 * DAY;
-    a.engine.expire().unwrap();
-    a.engine.clock_offset = 50 * DAY;
-    a.engine.expire().unwrap();
+    for _ in 0..2 {
+        a.engine.clock_offset += ALMOST_A_DAY;
+        a.engine.expire().unwrap();
+    }
     let kept =
         "SELECT count(*) FROM answered WHERE post NOT IN (SELECT id FROM posts WHERE state = 6)";
     assert_eq!(count(kept), 0);
@@ -7197,10 +7200,10 @@ fn what_is_left(a: &mut Peer, d: &mut Peer, plans: ChannelId, late: Item) -> [bo
     ]
 }
 
-/// The app runs for that long.
+/// The app runs for that long. In steps of half a day, for the same reason as `ALMOST_A_DAY`.
 fn days_pass(p: &mut Peer, days: u64) {
-    for _ in 0..days {
-        p.engine.clock_offset += DAY;
+    for _ in 0..2 * days {
+        p.engine.clock_offset += DAY / 2;
         tidy(p);
     }
 }
