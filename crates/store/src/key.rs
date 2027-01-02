@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::Error;
 
 const DOMAIN: &[u8] = b"tetherless/database-key/0";
+const BACKUP_DOMAIN: &[u8] = b"tetherless/backup/0";
 /// 64 MiB, 3 passes: the second recommended option in RFC 9106.
 const MEMORY_KIB: u32 = 64 * 1024;
 const PASSES: u32 = 3;
@@ -21,6 +22,18 @@ const LANES: u32 = 4;
 pub struct DatabaseKey(Zeroizing<[u8; 32]>);
 
 impl DatabaseKey {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self(Zeroizing::new(random()?)))
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// SQLCipher's raw key form, which skips its own password hashing.
     pub fn as_pragma(&self) -> Zeroizing<String> {
         let mut out = Zeroizing::new(String::with_capacity(67));
@@ -58,6 +71,36 @@ fn passphrase_cipher(passphrase: &str, salt: &[u8; 16]) -> Result<XChaCha20Poly1
         .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
         .map_err(|_| Error::BadKey)?;
     XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| Error::BadKey)
+}
+
+/// The salt, the nonce and what they lock.
+type Sealed = ([u8; 16], [u8; 24], Vec<u8>);
+
+/// Locks what opens a backup.
+pub fn seal_backup(secret: &[u8], passphrase: &str) -> Result<Sealed, Error> {
+    let (salt, nonce) = (random()?, random()?);
+    let payload = Payload {
+        msg: secret,
+        aad: BACKUP_DOMAIN,
+    };
+    let sealed = passphrase_cipher(passphrase, &salt)?.encrypt(&nonce.into(), payload);
+    Ok((salt, nonce, sealed.map_err(|_| Error::BadKey)?))
+}
+
+pub fn open_backup(
+    salt: &[u8; 16],
+    nonce: &[u8; 24],
+    sealed: &[u8],
+    passphrase: &str,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let payload = Payload {
+        msg: sealed,
+        aad: BACKUP_DOMAIN,
+    };
+    let opened = passphrase_cipher(passphrase, salt)?.decrypt(&(*nonce).into(), payload);
+    opened
+        .map(Zeroizing::new)
+        .map_err(|_| Error::WrongBackupPassphrase)
 }
 
 pub fn create(passphrase: Option<&str>) -> Result<(DatabaseKey, Vec<u8>), Error> {

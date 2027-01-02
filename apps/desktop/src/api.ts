@@ -60,6 +60,18 @@ export type Home = {
   asks: "choice" | "passphrase" | null;
   /** `on` is whether the open profile has one. `always` is whether it cannot go without. */
   passphrase: { on: boolean; always: boolean };
+  /** This copy of the profile is not used any more: they moved it, or the group lets another one in now. */
+  stopped: "moved" | "replaced" | null;
+  /** The open profile was never in a group, so a backup can take its place. */
+  unused: boolean;
+  /** They can save a backup, or move to another PC. */
+  can_back_up: boolean;
+  /** When they last did, in seconds since 1970. */
+  backed_up: number | null;
+  /** They own the group and it has no admin, so nobody could let them in on another PC. */
+  needs_admin: boolean;
+  /** Those who moved to another PC, until `sawMove`. */
+  moves: Move[];
   /**
    * "removed" means that the chat is hidden, but comes back if they are let in again in time. "left" means
    * that they went themselves, see `parting`.
@@ -116,6 +128,9 @@ export type Look = {
   /** Whether the member list shows. */
   members: boolean;
 };
+
+/** `at` is when our app heard of it, in seconds since 1970. */
+export type Move = { id: string; name: string; number: number; at: number };
 
 export type Channel = {
   id: string;
@@ -222,6 +237,20 @@ export const startAgain = (typed: string) => invoke<void>("start_again", { typed
 /** Null means none. Takes longer the more messages there are. */
 export const changePassphrase = (current: string | null, now: string | null) =>
   invoke<void>("change_passphrase", { current, new: now });
+/** Has them choose where a backup goes, or which one to open. Returns its name, or null if they chose none. */
+export const pickBackup = (isNew: boolean, day = "") => invoke<string | null>("pick_backup", { new: isNew, day });
+/** To the file they chose. With `moves`, this copy then stops. Takes longer the more messages there are. */
+export const saveBackup = (passphrase: string, moves: boolean) => invoke<void>("save_backup", { passphrase, moves });
+/** Whether the file they chose is a backup that this passphrase opens. */
+export const checkBackup = (passphrase: string) => invoke<void>("check_backup", { passphrase });
+/**
+ * Makes the profile from it. `now` is the passphrase it gets on this PC, or null for none. A profile that
+ * was never in a group is deleted for it, but only once the file was found good.
+ */
+export const restore = (passphrase: string, now: string | null) => invoke<void>("restore", { passphrase, new: now });
+/** They go on with this copy of their profile after all. */
+export const goOnHere = () => invoke<void>("use_this_pc");
+export const sawMove = (id: string, number: number) => invoke<void>("saw_move", { id, number });
 /**
  * Reads the messages in a channel around one of them. Without `around`, reads the last ones. They have read
  * everything up to `read`, even if that is not saved yet.

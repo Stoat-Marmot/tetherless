@@ -19,6 +19,7 @@ import {
   readUpTo,
   sawCancelled,
   sawMissed,
+  sawMove,
   send,
   setUnsent,
   setUsing,
@@ -36,10 +37,11 @@ import { NamePopup } from "./Names";
 import { Messages, type View } from "./Messages";
 import { saver } from "./reader";
 import { refresher, watcher } from "./refresh";
+import { type Kind, Moved, SaveBackup } from "./Backup";
 import { ChangePassphrase, Lock, type Way } from "./Lock";
 import { KeepRunning, SettingsPage } from "./Settings";
 import { Start } from "./Start";
-import { cancelledNotice, missedNotice, quietNotice } from "./words";
+import { cancelledNotice, missedNotice, movedNotice, quietNotice } from "./words";
 import { Write } from "./WriteBox";
 import { type Draft, isUnsent, writer } from "./write";
 
@@ -153,9 +155,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   const [entering, setEntering] = useState(false);
   const page = useRef("");
   if (!entering) page.current = again ? "again" : (home?.group ?? "");
-  const away =
+  const out =
     again ||
     entering || !!home?.asks || home?.group === "none" || home?.group === "removed" || (parted && (!reads || moving));
+  /** Another copy of the profile is used now. They can still read what this one has. */
+  const stopped = !!home?.stopped;
+  const [reading, setReading] = useState(false);
+  const away = stopped ? !reading : out;
   const [settings, setSettings] = useState(false);
   /** The chat is out of sight, so nothing in it can be read. */
   const elsewhere = away || settings;
@@ -167,6 +173,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   /** The profile is being opened, and the window has not grown yet. */
   const opening = useRef(false);
   const [changed, setChanged] = useState("");
+  /** They are saving a backup or moving, and what came of it. */
+  const [backing, setBacking] = useState<Kind>();
+  const [saved, setSaved] = useState("");
+  /** They have a backup, so they are asked for that first. */
+  const [restoring, setRestoring] = useState(false);
+  /** They just made a group, and have not said what they think of a backup. */
+  const [suggests, setSuggests] = useState(false);
   const [notes, setNotes] = useState<string[]>([]);
   /** Set while they are told that the group moves to new keys. */
   const [rolling, setRolling] = useState(0);
@@ -379,7 +392,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     // What came of it is said there.
     else setSettings(false);
   }, [parted]);
-  const leaves = going === "leave" && !!home && canLeave(home);
+  const leaves = going === "leave" && !!home && !stopped && canLeave(home);
   const deletes = going === "delete" && reads;
   useEffect(() => {
     if (going && home && !leaves && !deletes) setGoing(undefined);
@@ -405,9 +418,10 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
   // Nothing can be sent to a group they are not in, and the question would be behind that page.
   const isLost = (id: string) => !!kept[id] && isUnsent(kept[id].draft);
   /** The channel with something unsent, first of all the one on the screen. */
-  const lost = away || parted ? undefined : [current, ...channels.map(({ id }) => id)].find(isLost);
+  const ended = parted || (out && !stopped);
+  const lost = ended ? undefined : [current, ...channels.map(({ id }) => id)].find(isLost);
   // In a deleted channel, it is still being sent.
-  const unsent = !away && !parted && Object.keys(kept).some(isLost);
+  const unsent = !ended && Object.keys(kept).some(isLost);
   const latest = useRef({ lost });
   const hadGroup = useRef(false);
   useLayoutEffect(() => {
@@ -422,6 +436,13 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
     latest.current = { lost };
     asking.current = closing && unsent;
   });
+  useLayoutEffect(() => {
+    setReading(false);
+    if (stopped) setSettings(false);
+  }, [stopped]);
+  useEffect(() => {
+    if (home && !home.asks && !home.unused) setRestoring(false);
+  }, [home]);
   useEffect(() => {
     void setUnsent(unsent).catch(() => {});
     if (!unsent) setClosing(false);
@@ -431,6 +452,7 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setClosing(true);
       // Nothing may be in front of the question.
       setSettings(false);
+      setReading(true);
       setKeeping(false);
       setMade(undefined);
       setChosen(undefined);
@@ -440,13 +462,16 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       setGoing(undefined);
       const lost = latest.current.lost;
       if (lost) setPicked(lost);
-      if (!working.current) setChanging(undefined);
+      if (!working.current) {
+        setChanging(undefined);
+        setBacking(undefined);
+      }
     }).catch(() => undefined);
     return () => void stop.then((end) => end?.());
   }, []);
 
   // The buttons for it go away, and the keyboard would be left nowhere.
-  const asksName = home?.group === "in" && home.my_name === null && !unnamed;
+  const asksName = home?.group === "in" && !stopped && home.my_name === null && !unnamed;
   const askedName = useRef(false);
   useEffect(() => {
     if (asksName) askedName.current = true;
@@ -480,18 +505,35 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
       () => load(false),
       (why) => setNotes((notes) => [...notes, `This could not be saved: ${why}`].slice(-3)),
     );
-  const problem = failed || home?.problem;
+  const problem = failed || (stopped ? null : home?.problem);
+  const backs = restoring && !!home?.unused;
   return (
     <>
       <Backdrop look={look} />
-      {home?.asks && <Lock key={home.asks} home={home} failed={failed} opening={opening} done={() => void load(true)} />}
-      {away && home && !home.asks && (
+      {home && (home.asks || backs) && (
+        <Lock
+          // It stays when the empty profile makes way for the backup.
+          key={restoring ? "backup" : home.asks}
+          home={home}
+          failed={failed}
+          backup={restoring}
+          leave={() => setRestoring(false)}
+          opening={opening}
+          done={() => void load(true)}
+        />
+      )}
+      {home?.stopped && !reading && (
+        <Moved key={home.stopped} home={home} failed={failed} read={() => setReading(true)} done={() => void load(true)} />
+      )}
+      {out && home && !home.asks && !stopped && !backs && (
         <Start
           // Hearing that they were removed must not stop what they are doing about it.
           key={page.current}
           home={home}
           failed={failed}
           again={again}
+          made={() => setSuggests(true)}
+          backup={() => setRestoring(true)}
           enters={setEntering}
           done={(joined) => {
             if (again && joined && !heard.current) setNotes((notes) => [...notes, ALREADY_IN]);
@@ -512,6 +554,22 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             // They may have left the settings meanwhile.
             if (inSettings.current) setChanged(note);
             else setNotes((notes) => [...notes, note]);
+            void load(false);
+          }}
+        />
+      )}
+      {backing && (
+        <SaveBackup
+          kind={backing}
+          working={working}
+          home={home}
+          close={(note) => {
+            setBacking(undefined);
+            if (note) {
+              setSuggests(false);
+              if (inSettings.current) setSaved(note);
+              else setNotes((notes) => [...notes, note].slice(-3));
+            }
             void load(false);
           }}
         />
@@ -621,9 +679,9 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               <span className="role">{home?.on_relay ? "Connected to a relay" : "Not connected to a relay"}</span>
             </span>
           </div>
-          <button className="plain open-settings" aria-pressed={settings} onClick={() => setSettings(!settings)}>
+          {!stopped && <button className="plain open-settings" aria-pressed={settings} onClick={() => setSettings(!settings)}>
             Settings
-          </button>
+          </button>}
         </nav>
 
         {settings && <SettingsPage
@@ -633,6 +691,11 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
             unsaved={unstyled}
             leave={() => setGoing("leave")}
             note={changed}
+            saved={saved}
+            backUp={(kind) => {
+              setSaved("");
+              setBacking(kind);
+            }}
             name={() => setNaming({})}
             change={(way) => {
               setChanged("");
@@ -670,6 +733,27 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
               ))}
               <button onClick={() => setNotes([])}>OK</button>
             </div>
+          )}
+          {stopped && (
+            <p className="notice stopped">
+              You can read the messages on this PC, but it gets no new ones.{" "}
+              <button onClick={() => setReading(false)}>Back</button>
+            </p>
+          )}
+          {home?.moves.map((move) => (
+            <p className="notice moved" key={`${move.id} ${move.number}`}>
+              {movedNotice(move)}{" "}
+              <button onClick={() => void sawMove(move.id, move.number).then(() => load(false), setFailed)}>OK</button>
+            </p>
+          ))}
+          {suggests && !stopped && home?.group === "in" && home.backed_up === null && (
+            <p className="notice backup">
+              {home.needs_admin
+                ? "If this PC breaks, your group has no owner. Once a friend has joined, make them an admin and save a backup. You find it in Settings."
+                : "If this PC breaks, you lose your messages and your place in the group. A backup keeps them safe."}{" "}
+              {!home.needs_admin && <button onClick={() => setBacking("save")}>Save a backup</button>}
+              <button onClick={() => setSuggests(false)}>{home.needs_admin ? "OK" : "Not now"}</button>
+            </p>
           )}
           {asksName && (
             <p className="notice unnamed">
@@ -745,6 +829,12 @@ function Group({ first, over }: { first?: Home; over: (home: Home) => void }) {
                 </span>
               )}
             </p>
+          )}
+          {stopped && !!kept[current]?.draft.text.trim() && (
+            <div className="notice left-over">
+              <p>You wrote this here, but it was never sent:</p>
+              <p className="wrote" dir="auto">{kept[current].draft.text}</p>
+            </div>
           )}
           {closing && unsent && (
             <p className="notice closing" role="alert">

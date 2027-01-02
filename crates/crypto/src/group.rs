@@ -576,10 +576,9 @@ pub(crate) fn package_hash(encoded: &[u8]) -> [u8; 32] {
 
 /// Whether everyone who is added back gets the joining keys that they asked with.
 fn are_requested(changes: &[Change], keys: &BTreeSet<(MemberId, [u8; 32])>) -> bool {
-    changes.iter().all(|change| match change {
-        Change::AddBack(request) => keys.contains(&(request.member(), request.keys)),
-        _ => true,
-    })
+    let asked = changes.iter().filter(|c| c.added_back().is_some());
+    let mut asked = asked.filter_map(Change::request);
+    asked.all(|(request, _)| keys.contains(&(request.member(), request.keys)))
 }
 
 /// Who a set of changes adds to and removes from the MLS group. Adding someone back does both.
@@ -589,7 +588,7 @@ fn expected(changes: &[Change]) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
         match change {
             Change::Add(id) => drop(adds.insert(*id)),
             Change::Remove(_) | Change::Depart(_) => removes.extend(change.taken_out()),
-            Change::Readd(_) | Change::AddBack(_) => {
+            Change::Readd(_) | Change::AddBack(_) | Change::Move(..) => {
                 adds.extend(change.added_back());
                 removes.extend(change.added_back());
             }

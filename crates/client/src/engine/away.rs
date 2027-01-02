@@ -26,15 +26,15 @@ const WORTH_SAVING: u64 = 24 * 60 * 60;
 /// go out at once.
 pub(super) const GAVE_UP: &str = "gave_up";
 /// See `Back`.
-const BACK: &str = "back";
+pub(super) const BACK: &str = "back";
 /// On how many days we had company since we were last away.
-const COMPANY: &str = "company";
+pub(super) const COMPANY: &str = "company";
 /// When we last signed our address just to say that we are here.
 const SIGNED: &str = "signed";
 /// Which channels there were when we last had company in the group.
-const CHANNELS: &str = "channels_then";
+pub(super) const CHANNELS: &str = "channels_then";
 /// See `Seen`.
-const SEEN: &str = "seen";
+pub(super) const SEEN: &str = "seen";
 
 /// Every message of ours up to a number that nobody has confirmed, except for these.
 #[derive(Default, Serialize, Deserialize)]
@@ -529,6 +529,9 @@ impl Engine {
 
     /// Members who have not been online for months, for those who could remove them.
     pub fn quiet_members(&self) -> Vec<MemberId> {
+        if self.stopped().is_some() {
+            return Vec::new();
+        }
         let (roster, rank) = (self.roster(), self.my_rank());
         let quiet = self.quiet.iter().copied();
         quiet
@@ -542,6 +545,9 @@ impl Engine {
     /// The person says that someone is still part of the group. They are asked again in a few months.
     pub fn still_here(&mut self, who: MemberId) -> Result<(), Error> {
         self.get_in_step()?;
+        if self.stopped().is_some() {
+            return Err(Error::Stopped);
+        }
         let now = self.trusted_date()?;
         let mut seen: BTreeMap<MemberId, Seen> = load(&self.db, SEEN)?.unwrap_or_default();
         if let Some(seen) = seen.get_mut(&who) {

@@ -65,6 +65,16 @@
     cancelled: 0,
     rolled: 0,
     asks: setup.asks ?? null,
+    stopped: setup.stopped ?? null,
+    unused: setup.group === "none",
+    backed_up: null,
+    needs_admin: setup.needs_admin ?? false,
+    moves: [],
+    /** The name of the file they choose, or null if they choose none. */
+    picks: "my.tetherless",
+    /** What was asked about backups, in order, and the passphrase that the chosen one has. */
+    backups: [],
+    backup_secret: "old horse battery",
     /** How much room it asked for. */
     fits: [],
     /** The passphrase, if there is one. */
@@ -205,11 +215,17 @@
     home: () => ({
       asks: app.asks,
       passphrase: { on: !app.asks && app.secret !== null, always: app.always },
+      stopped: app.asks ? null : app.stopped,
+      unused: !app.asks && app.unused,
+      can_back_up: app.can_write && !app.stopped,
+      backed_up: app.backed_up,
+      needs_admin: app.needs_admin,
+      moves: app.moves,
       problem: { removed: "You are no longer in this group.", left: "You left this group." }[app.group] ?? null,
       notices: [],
       on_relay: true,
       group: app.asks ? "unknown" : app.group,
-      can_write: app.can_write,
+      can_write: app.can_write && !app.stopped,
       can_invite: app.can_invite,
       people: app.people,
       company: app.company,
@@ -230,6 +246,31 @@
     make_profile: ({ passphrase }) => {
       Object.assign(app, { asks: null, secret: passphrase });
       app.fire("changed");
+    },
+    pick_backup: ({ new: isNew, day }) => {
+      app.backups.push([isNew ? "save" : "open", day]);
+      return app.picks;
+    },
+    save_backup: ({ passphrase, moves }) => {
+      app.backups.push(["saved", passphrase, moves]);
+      app.backed_up = START;
+      if (moves) app.stopped = "moved";
+      app.fire("changed");
+    },
+    check_backup: ({ passphrase }) => {
+      if (passphrase !== app.backup_secret) throw "That isn't the passphrase of this backup.";
+    },
+    restore: ({ passphrase, new: now }) => {
+      app.backups.push(["restored", passphrase, now]);
+      Object.assign(app, { asks: null, secret: now, group: "in", can_write: true, unused: false });
+      app.fire("changed");
+    },
+    use_this_pc: () => {
+      app.stopped = null;
+      app.fire("changed");
+    },
+    saw_move: ({ id, number }) => {
+      app.moves = app.moves.filter((one) => one.id !== id || one.number !== number);
     },
     unlock: ({ passphrase }) => {
       if (passphrase !== app.secret) throw "That passphrase isn't right.";

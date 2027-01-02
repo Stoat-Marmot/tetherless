@@ -1,5 +1,6 @@
 //! The encrypted database. Everything a profile saves goes through here.
 
+mod backup;
 mod key;
 mod mark;
 mod profile;
@@ -15,13 +16,14 @@ use std::{
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::{Connection, OpenFlags};
 
+pub use backup::{Copied, copy_for_backup};
 use key::DatabaseKey;
 pub use mark::{Mark, Marks, lock};
 pub use profile::{Held, Needs, Profile};
 pub use rusqlite;
 
 /// Goes up when saved data changes in a way that other versions of the app cannot use.
-const FORMAT: i64 = 7;
+const FORMAT: i64 = 8;
 /// The oldest one we can bring up to date. See `upgrade`.
 const OLDEST: i64 = 2;
 const DATABASE: &str = "profile.db";
@@ -50,6 +52,16 @@ pub enum Error {
     BadKey,
     #[error("the newly locked copy could not be read back, so nothing was changed")]
     BadCopy,
+    #[error("this file is not a Tetherless backup")]
+    NotABackup,
+    #[error("this backup was made by a newer version of the app. Update to open it")]
+    NewerBackup,
+    #[error("that is not the passphrase of this backup")]
+    WrongBackupPassphrase,
+    #[error("this backup is damaged, so nothing was taken from it")]
+    BadBackup,
+    #[error("there is a profile here already")]
+    NotEmpty,
     #[error("an unexpected -wal file is next to the profile, so it may have been tampered with")]
     UnexpectedWal,
     #[error(
@@ -95,16 +107,16 @@ pub fn forget_key_packages(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-/// Empties every table except one. What was in them is overwritten. The database goes on numbering
+/// Empties every table except these. What was in them is overwritten. The database goes on numbering
 /// messages where it was.
-pub fn empty_all_but(db: &Connection, keep: &str) -> Result<(), Error> {
+pub fn empty_all_but(db: &Connection, keep: &[&str]) -> Result<(), Error> {
     let find = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-                AND name != 'openmls_sqlite_storage_migrations' AND name != ?1";
+                AND name != 'openmls_sqlite_storage_migrations'";
     let mut find = db.prepare(find)?;
     let tables: Vec<String> = find
-        .query_map([keep], |r| r.get(0))?
+        .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    for table in tables {
+    for table in tables.iter().filter(|t| !keep.contains(&t.as_str())) {
         db.execute(&format!("DELETE FROM \"{table}\""), [])?;
     }
     Ok(())
@@ -213,8 +225,11 @@ fn open_with(folder: &Path, key: &DatabaseKey, waits: bool) -> Result<Connection
     if (OLDEST..=5).contains(&format) {
         upgrade::from_5(&mut db)?;
     }
-    if (OLDEST..FORMAT).contains(&format) {
+    if (OLDEST..=6).contains(&format) {
         upgrade::from_6(&db)?;
+    }
+    if (OLDEST..FORMAT).contains(&format) {
+        upgrade::from_7(&db)?;
     }
 
     SqliteStorageProvider::<Json, _>::new(&mut db)
@@ -222,5 +237,6 @@ fn open_with(folder: &Path, key: &DatabaseKey, waits: bool) -> Result<Connection
         .map_err(|_| Error::Migration)?;
     db.execute_batch(include_str!("schema.sql"))?;
     profile::forget_unfinished(folder);
+    let _ = profile::remove(folder, backup::COPY);
     Ok(db)
 }

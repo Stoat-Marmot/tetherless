@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod again;
+mod backup;
 mod emoji;
 mod links;
 mod locked;
@@ -92,6 +93,10 @@ struct App {
     joining: Joining,
     notices: Notices,
     places: Places,
+    /// Where the backup goes that they are saving, or the one they are opening.
+    picked: Mutex<Option<PathBuf>>,
+    /// They save one backup at a time.
+    saving: tokio::sync::Mutex<()>,
     /// The profile's folder, if it is ours.
     profile: Option<PathBuf>,
 }
@@ -1107,7 +1112,20 @@ async fn change_passphrase(
 
 /// Opens the profile, now that they said how.
 async fn enter(app: &AppHandle, asks: Asks, passphrase: Option<&str>) -> Result<(), String> {
-    let entered = app.state::<App>().enter(asks, passphrase).await;
+    enter_with(app, asks, passphrase, None).await
+}
+
+/// The same, but a new profile is made from a backup, if there is one. It comes with its passphrase.
+async fn enter_with(
+    app: &AppHandle,
+    asks: Asks,
+    passphrase: Option<&str>,
+    backup: Option<(&Path, &str)>,
+) -> Result<(), String> {
+    let entered = app
+        .state::<App>()
+        .enter_with(asks, passphrase, backup)
+        .await;
     // First, or the chat shows in the small window.
     leave_small(app).await;
     match entered {
@@ -1211,7 +1229,7 @@ const SMALLEST: (f64, f64) = (640.0, 420.0);
 /// About the size for each question. The page says how much it really needs.
 fn small(asks: Asks) -> (f64, f64) {
     match asks {
-        Asks::Choice => (480.0, 311.0),
+        Asks::Choice => (480.0, 362.0),
         Asks::Passphrase => (480.0, 243.0),
     }
 }
@@ -1328,6 +1346,8 @@ async fn follow(app: AppHandle) {
         match &*state.stage.read().await {
             Stage::Starting => continue,
             Stage::Open(node) => save_place(places, node),
+            // A profile that was never used is being replaced with a backup.
+            Stage::Asks(_) => {}
             _ => return,
         }
         places.moved.notified().await;
@@ -1769,6 +1789,8 @@ fn main() {
             joining: Joining::default(),
             notices,
             places: Places::default(),
+            picked: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
             profile: ours.clone(),
         })
         .on_window_event(|window, event| {
@@ -1798,6 +1820,12 @@ fn main() {
             unlock,
             start_again,
             change_passphrase,
+            backup::pick_backup,
+            backup::save_backup,
+            backup::check_backup,
+            backup::restore,
+            backup::use_this_pc,
+            backup::saw_move,
             messages,
             saw_late,
             read_up_to,
