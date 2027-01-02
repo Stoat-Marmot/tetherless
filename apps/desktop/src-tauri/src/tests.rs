@@ -560,7 +560,6 @@ fn the_window_may_do_very_little() {
             "allow-save-backup",
             "allow-check-backup",
             "allow-restore",
-            "allow-start-over",
             "allow-use-this-pc",
             "allow-saw-move",
             "allow-messages",
@@ -1659,6 +1658,7 @@ fn stands_for(access: Option<Access>, stage: crate::Stage) -> crate::App {
         joining: Default::default(),
         notices: Default::default(),
         picked: Default::default(),
+        saving: Default::default(),
     }
 }
 
@@ -2838,9 +2838,9 @@ async fn someone_moves_to_another_pc() {
 
     let c = started(&new, &relays);
     c.pick(file.clone());
-    let why = c.check_backup("wrong horse").unwrap_err();
+    let why = c.check_backup("wrong horse").await.unwrap_err();
     assert!(why.contains("isn't the passphrase"), "{why}");
-    c.check_backup("correct horse").unwrap();
+    c.check_backup("correct horse").await.unwrap();
     let wrong = Some((file.as_path(), "wrong horse"));
     assert!(c.enter_with(Asks::Choice, TWO, wrong).await.is_err());
     assert_eq!(asks(&c).await, Some(Asks::Choice), "nothing was made");
@@ -2879,20 +2879,53 @@ async fn within(what: &str, done: impl AsyncFn() -> bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_profile_that_was_never_used_makes_way_for_a_backup() {
     let (relays, _url, _relay) = run_relay_server().await.unwrap();
-    let dir = TempDir::new().unwrap();
-    let a = started(&dir, &relays);
+    let [at_a, at_b] = [(); 2].map(|()| TempDir::new().unwrap());
+    let who = async |app: &crate::App| app.with(|n| Ok(n.with(|e| e.me()))).await.unwrap();
+    let a = started(&at_a, &relays);
     a.enter(Asks::Choice, ONE).await.unwrap();
-    let before = a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap();
-    a.start_over().await.unwrap();
-    assert_eq!(asks(&a).await, Some(Asks::Choice));
-    assert!(a.start_over().await.is_err(), "nothing is open");
-    a.enter(Asks::Choice, ONE).await.unwrap();
-    assert_ne!(a.with(|n| Ok(n.with(|e| e.me()))).await.unwrap(), before);
     a.with(|n| n.with(|e| e.create_community())).await.unwrap();
-    let why = a.start_over().await.unwrap_err();
+    let file = at_a.path().join("a.tetherless");
+    a.pick(file.clone());
+    a.save_backup("correct horse", false).await.unwrap();
+    assert!(a.with(home).await.unwrap().backed_up.is_some());
+
+    let b = started(&at_b, &relays);
+    b.enter(Asks::Choice, ONE).await.unwrap();
+    let before = who(&b).await;
+    let damaged = at_b.path().join("damaged.tetherless");
+    let mut bytes = std::fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&damaged, bytes).unwrap();
+    // Whatever is wrong with the file, the profile here stays.
+    for (file, passphrase) in [
+        (&file, "wrong horse"),
+        (&damaged, "correct horse"),
+        (&at_b.path().join("gone"), "correct horse"),
+    ] {
+        b.pick(file.clone());
+        assert!(b.check_backup(passphrase).await.is_err());
+        let backup = Some((file.as_path(), passphrase));
+        assert!(b.enter_with(Asks::Choice, TWO, backup).await.is_err());
+        assert_eq!(who(&b).await, before);
+    }
+    b.pick(file.clone());
+    b.check_backup("correct horse").await.unwrap();
+    assert_eq!(who(&b).await, before, "checking changes nothing");
+    let backup = Some((file.as_path(), "correct horse"));
+    b.enter_with(Asks::Choice, TWO, backup).await.unwrap();
+    assert_eq!(who(&b).await, who(&a).await);
+
+    // Not in the place of a profile with a group.
+    let why = b.check_backup("correct horse").await.unwrap_err();
     assert!(why.contains("was kept"), "{why}");
-    assert!(a.with(|n| n.send("still here")).await.is_ok());
-    quit(a).await;
+    let why = b.enter_with(Asks::Choice, TWO, backup).await.unwrap_err();
+    assert!(why.contains("was kept"), "{why}");
+    // Nobody can let an owner in who has no admin, so they are not told to wait for that.
+    let problem = b.with(home).await.unwrap().problem.unwrap();
+    assert!(problem.contains("your group has none"), "{problem}");
+    for app in [a, b] {
+        quit(app).await;
+    }
 }
 
 #[test]

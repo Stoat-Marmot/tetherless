@@ -576,7 +576,8 @@ pub(crate) fn package_hash(encoded: &[u8]) -> [u8; 32] {
 
 /// Whether everyone who is added back gets the joining keys that they asked with.
 fn are_requested(changes: &[Change], keys: &BTreeSet<(MemberId, [u8; 32])>) -> bool {
-    let mut asked = changes.iter().filter_map(Change::request);
+    let asked = changes.iter().filter(|c| c.added_back().is_some());
+    let mut asked = asked.filter_map(Change::request);
     asked.all(|(request, _)| keys.contains(&(request.member(), request.keys)))
 }
 

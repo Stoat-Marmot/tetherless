@@ -108,10 +108,10 @@ Anything else you type is sent as a message.
 
 **Saved formats can still change.** The app brings an older profile up to date when it opens it. Only one from the first test versions, before 28 December 2026, is left unchanged, and you start a new group.
 
-**Save a backup.** If you lose the profile folder or your Windows account, a backup is the only way back to your identity and messages. The Settings have a button for it, and "Move to another PC".
+**Save a backup.** If you lose the profile folder or your Windows account, a backup is the only way back to your identity and messages. The Settings have a button for it, and "Move to another PC". The old PC then stops, and you can still read the old messages there.
 
 - Keep the file somewhere other than this PC. Nobody can reset its passphrase, and anyone with both can be you in the group.
-- It has only what was there when you saved it, so save a new one now and then.
+- It has only what was there when you saved it, so save a new one now and then. What friends write after that usually comes back by itself, but what you write may not.
 - After you use one, you can read everything at once. To write, you wait until an owner or admin is online, whose app lets you in again by itself.
 - If you own the group, choose an admin first. Without one, nobody could let you back in.
 

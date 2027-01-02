@@ -1458,7 +1458,48 @@ describe("the window", { concurrency: 4 }, () => {
 
   page("someone who clicked past it can still use a backup", { group: "none" }, async (p) => {
     await p.press("I have a backup");
-    await p.until(`${TITLE} === "Use a backup" && app.asks === "choice"`);
+    await p.until(`${TITLE} === "Use a backup"`);
+    assert.ok(await p.get(shows("the empty profile on this PC")));
+    await p.press("Back");
+    await p.press("I have a backup");
+    await p.press("Choose file");
+    await p.until(shows("my.tetherless"));
+    await fill(p, "old horse battery");
+    await p.press("Continue");
+    await p.until(`${TITLE} === "Do you want a passphrase?" && app.unused`);
+    // The disk is full, and by then the empty profile may be gone.
+    await p.get(`(app.fail.add("restore"), 0)`);
+    await p.press("Continue");
+    await p.until(`${WHY}?.includes("disk is full")`);
+    await p.get(`(app.asks = "choice", app.fire("changed"))`);
+    await sleep(100);
+    assert.ok(await p.get(`${WHY}?.includes("disk is full")`));
+    await p.get(`(app.fail.clear(), 0)`);
+    await p.press("Continue");
+    await p.until(`!document.querySelector(".start")`);
+    assert.deepEqual(await p.get("app.backups.at(-1)"), ["restored", "old horse battery", null]);
+  });
+
+  page("old messages can be read on a PC that stopped", { stopped: "moved" }, async (p) => {
+    await p.press("Read old messages");
+    await p.until(`!document.querySelector(".start") && ${notice("it gets no new ones")}`);
+    assert.equal(await p.get(`getComputedStyle(document.querySelector("main")).visibility`), "visible");
+    assert.ok(await p.get(`!!document.querySelector("li[data-number]")`));
+    assert.equal(await p.get(`document.querySelector("textarea, .open-settings")`), null);
+    await p.click(`document.querySelector(".notice.stopped button")`);
+    await p.until(`${TITLE} === "Ready to move"`);
+  });
+
+  page("a message that failed is not lost without a word on a PC that stopped", {}, async (p) => {
+    await p.get(`(app.fail.add("send"), 0)`);
+    await p.type("keep this");
+    await p.key("Enter", 13);
+    await p.until("app.unsent === true");
+    await p.get(`(app.stopped = "replaced", app.fire("changed"))`);
+    await p.until(`${TITLE} === "This profile has moved"`);
+    assert.equal(await p.get("app.unsent"), true);
+    await p.get(`app.fire("closing")`);
+    await p.until(`${notice("has not been sent")} && ${notice("keep this")} && !document.querySelector(".start")`);
   });
 
   page("everyone is told who moved until they know, and a new owner hears about backups", { asks: "choice", group: "none" }, async (p) => {

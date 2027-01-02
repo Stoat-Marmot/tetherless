@@ -12,12 +12,12 @@ use tetherless_core::{Denied, InsertError};
 use tetherless_store::rusqlite;
 
 pub use engine::{
-    Answered, Contact, Deleted, Engine, Event, ForMe, Item, Late, Message, Move, News, Page,
-    PostId, Stopped, Unused,
+    Answered, Backup, Contact, Deleted, Engine, Event, ForMe, Item, Late, Message, Move, News,
+    Page, PostId, Stopped, Unused,
 };
 pub use node::Node;
 pub use stats::Stats;
-pub use tetherless_store::{Marks, Needs, Profile, check_backup};
+pub use tetherless_store::{Marks, Needs, Profile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

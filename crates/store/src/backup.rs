@@ -78,11 +78,16 @@ fn open(from: &Path, passphrase: &str) -> Result<Opened, Error> {
     let secret = key::open_backup(&salt, &nonce, &part(SECRET + TAG)?, passphrase)?;
     let (key, rest) = secret.split_first_chunk().ok_or(Error::BadBackup)?;
     let (hash, rest) = rest.split_first_chunk().ok_or(Error::BadBackup)?;
+    let length = u64::from_le_bytes(rest.try_into().map_err(|_| Error::BadBackup)?);
+    // Before anything is copied, since what is behind it could fill the disk.
+    if file.metadata()?.len().checked_sub(file.stream_position()?) != Some(length) {
+        return Err(Error::BadBackup);
+    }
     Ok(Opened {
         file,
         key: DatabaseKey::from_bytes(*key),
         hash: *hash,
-        length: u64::from_le_bytes(rest.try_into().map_err(|_| Error::BadBackup)?),
+        length,
     })
 }
 
@@ -105,7 +110,9 @@ fn pour(from: &mut impl Read, mut to: impl Write) -> Result<([u8; 32], u64), Err
 impl Opened {
     /// Copies the database out of it. Fails if a single byte is not what it was.
     fn pour(&mut self, to: impl Write) -> Result<(), Error> {
-        match pour(&mut self.file, to)? == (self.hash, self.length) {
+        // The file may still grow meanwhile.
+        let mut rest = (&mut self.file).take(self.length.saturating_add(1));
+        match pour(&mut rest, to)? == (self.hash, self.length) {
             true => Ok(()),
             false => Err(Error::BadBackup),
         }
@@ -113,7 +120,7 @@ impl Opened {
 }
 
 /// Whether this passphrase opens it, and it is whole.
-pub fn check_backup(from: &Path, passphrase: &str) -> Result<(), Error> {
+fn check_file(from: &Path, passphrase: &str) -> Result<(), Error> {
     open(from, passphrase)?.pour(std::io::sink())
 }
 
@@ -124,70 +131,98 @@ fn unfinished(to: &Path) -> PathBuf {
     name.into()
 }
 
-/// Saves an open profile to a file. `leave_out` takes away what must not be in there.
-///
-/// The file only gets its name once it was read back and found whole. If this fails, whatever had that
-/// name before is still there.
-pub fn save_backup<E: From<Error>>(
-    db: &Connection,
-    to: &Path,
-    passphrase: &str,
-    leave_out: impl FnOnce(&Connection) -> Result<(), E>,
-) -> Result<(), E> {
-    let folder = db.path().map(Path::new).and_then(Path::parent);
-    let folder = folder.ok_or(Error::BadCopy)?.to_owned();
-    let part = unfinished(to);
-    let saved = (|| {
-        remove(&folder, COPY)?;
-        let key = DatabaseKey::new()?;
-        let mut new = connect(&folder, COPY, &key, true)?;
-        let prepare = |new: &mut Connection| {
-            // If this is cut off, the whole copy is thrown away.
-            new.query_row("PRAGMA journal_mode = OFF", [], |_| Ok(()))?;
-            new.pragma_update(None, "secure_delete", "ON")?;
-            match Backup::new(db, new)?.step(-1)? {
-                StepResult::Done => Ok(()),
-                _ => Err(Error::InUse),
-            }
-        };
-        prepare(&mut new)?;
-        leave_out(&new)?;
-        drop(new);
-        check_whole(&folder, COPY, &key)?;
-        Ok(write(&folder.join(COPY), &key, &part, to, passphrase)?)
-    })();
-    // It is locked with a key that only the backup has, so it does no harm if it stays for now.
-    let _ = remove(&folder, COPY);
-    if saved.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    saved
+/// A copy of an open profile, next to it, that still has to be written to a file.
+pub struct Copied {
+    folder: PathBuf,
+    /// Kept open, so that it stays this copy even if another one is made.
+    file: Option<File>,
+    key: DatabaseKey,
 }
 
-fn write(
-    copy: &Path,
-    key: &DatabaseKey,
-    part: &Path,
-    to: &Path,
-    passphrase: &str,
-) -> Result<(), Error> {
-    let mut copy = File::open(copy)?;
-    let (hash, length) = pour(&mut copy, std::io::sink())?;
-    copy.rewind()?;
-    let mut file = File::create(part)?;
-    file.write_all(&seal(key, hash, length, passphrase)?)?;
-    pour(&mut copy, &mut file)?;
-    file.sync_all()?;
-    drop(file);
-    check_backup(part, passphrase).map_err(|_| Error::BadCopy)?;
-    patiently(|| fs::rename(part, to))?;
-    match to.parent() {
-        Some(folder) if !folder.as_os_str().is_empty() => sync_folder(folder),
-        _ => Ok(()),
+impl Drop for Copied {
+    fn drop(&mut self) {
+        self.file = None;
+        // It is locked with a key that only the backup has, so it does no harm if it stays for now.
+        let _ = remove(&self.folder, COPY);
+    }
+}
+
+/// Copies an open profile for a backup. `leave_out` takes away what must not be in there.
+pub fn copy_for_backup<E: From<Error>>(
+    db: &Connection,
+    leave_out: impl FnOnce(&Connection) -> Result<(), E>,
+) -> Result<Copied, E> {
+    let folder = db.path().map(Path::new).and_then(Path::parent);
+    let folder = folder.ok_or(Error::BadCopy)?.to_owned();
+    remove(&folder, COPY)?;
+    let mut copied = Copied {
+        folder,
+        file: None,
+        key: DatabaseKey::new()?,
+    };
+    let Copied { folder, key, .. } = &copied;
+    let mut new = connect(folder, COPY, key, true)?;
+    let prepare = |new: &mut Connection| {
+        // If this is cut off, the whole copy is thrown away.
+        new.query_row("PRAGMA journal_mode = OFF", [], |_| Ok(()))?;
+        new.pragma_update(None, "secure_delete", "ON")?;
+        match Backup::new(db, new)?.step(-1)? {
+            StepResult::Done => Ok(()),
+            _ => Err(Error::InUse),
+        }
+    };
+    prepare(&mut new)?;
+    leave_out(&new)?;
+    drop(new);
+    check_whole(folder, COPY, key)?;
+    copied.file = Some(File::open(folder.join(COPY)).map_err(Error::from)?);
+    Ok(copied)
+}
+
+impl Copied {
+    /// Writes it to a file that needs only `passphrase`.
+    ///
+    /// The file only gets its name once it was read back and found whole. If this fails, whatever had
+    /// that name before is still there.
+    pub fn save(&mut self, to: &Path, passphrase: &str) -> Result<(), Error> {
+        let part = unfinished(to);
+        let saved = self.write(&part, to, passphrase);
+        if saved.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        saved
+    }
+
+    fn write(&mut self, part: &Path, to: &Path, passphrase: &str) -> Result<(), Error> {
+        let copy = self.file.as_mut().ok_or(Error::BadCopy)?;
+        copy.rewind()?;
+        let (hash, length) = pour(copy, std::io::sink())?;
+        copy.rewind()?;
+        let mut file = File::create(part)?;
+        file.write_all(&seal(&self.key, hash, length, passphrase)?)?;
+        pour(copy, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        check_file(part, passphrase).map_err(|_| Error::BadCopy)?;
+        patiently(|| fs::rename(part, to))?;
+        match to.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => sync_folder(folder),
+            _ => Ok(()),
+        }
     }
 }
 
 impl Profile {
+    /// Whether this passphrase opens it, and this version can use all of it. Changes nothing.
+    pub fn check_backup(&self, from: &Path, passphrase: &str) -> Result<(), Error> {
+        let folder = self.folder();
+        fs::create_dir_all(folder)?;
+        remove(folder, COPY)?;
+        let done = unpack(folder, from, passphrase).map(drop);
+        let _ = remove(folder, COPY);
+        done
+    }
+
     /// Makes this profile from a backup. `new` is the passphrase it has from now on, if any.
     ///
     /// Only works if there is no profile yet. If it fails or is cut off, there still is none.
@@ -208,16 +243,21 @@ impl Profile {
     }
 }
 
-fn take_out(folder: &Path, from: &Path, passphrase: &str, new: Option<&str>) -> Result<(), Error> {
+/// Copies the database out of a backup, and opens that copy.
+fn unpack(folder: &Path, from: &Path, passphrase: &str) -> Result<Connection, Error> {
     let mut backup = open(from, passphrase)?;
     backup.pour(File::create(folder.join(COPY))?)?;
     let db = connect(folder, COPY, &backup.key, false)?;
     let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match format {
-        OLDEST..=FORMAT => {}
-        i64::MIN..OLDEST => return Err(Error::OldFormat),
-        _ => return Err(Error::NewerFormat),
+        OLDEST..=FORMAT => Ok(db),
+        i64::MIN..OLDEST => Err(Error::OldFormat),
+        _ => Err(Error::NewerFormat),
     }
+}
+
+fn take_out(folder: &Path, from: &Path, passphrase: &str, new: Option<&str>) -> Result<(), Error> {
+    let db = unpack(folder, from, passphrase)?;
     // Or someone with the file and its passphrase could also open this profile.
     let (key, sealed) = key::create(new)?;
     copy(folder, &db, &key)?;
@@ -251,6 +291,15 @@ mod tests {
         })
     }
 
+    fn save_backup<E: From<Error>>(
+        db: &Connection,
+        to: &Path,
+        passphrase: &str,
+        leave_out: impl FnOnce(&Connection) -> Result<(), E>,
+    ) -> Result<(), E> {
+        Ok(copy_for_backup(db, leave_out)?.save(to, passphrase)?)
+    }
+
     fn text(folder: &Path, passphrase: &str) -> (String, i64) {
         let db = open_profile(folder, Some(passphrase)).unwrap();
         let read =
@@ -279,9 +328,10 @@ mod tests {
         save(from.path(), &file).unwrap();
         assert_eq!(files(out.path()), ["mine.backup"]);
         assert!(!from.path().join(COPY).exists());
-        check_backup(&file, PASSPHRASE).unwrap();
 
         let profile = Profile::claim(to.path()).unwrap();
+        profile.check_backup(&file, PASSPHRASE).unwrap();
+        assert_eq!(profile.needs().unwrap(), Needs::Choice);
         profile.restore(&file, PASSPHRASE, Some("new one")).unwrap();
         // The power may go before it is opened.
         assert_eq!(profile.needs().unwrap(), Needs::Passphrase);
@@ -329,7 +379,7 @@ mod tests {
         let refused = |bytes: &[u8], passphrase: &str| {
             fs::write(&file, bytes).unwrap();
             let why = profile.restore(&file, passphrase, None).unwrap_err();
-            let check = check_backup(&file, passphrase).unwrap_err();
+            let check = profile.check_backup(&file, passphrase).unwrap_err();
             assert_eq!(why.to_string(), check.to_string());
             assert_eq!(profile.needs().unwrap(), Needs::Choice);
             let left = files(to.path());
@@ -366,6 +416,9 @@ mod tests {
         }
         let longer = [&whole[..], &[0]].concat();
         assert!(matches!(refused(&longer, PASSPHRASE), Error::BadBackup));
+        // Or a file with much behind it could fill the disk before it is refused.
+        fs::write(&file, &longer).unwrap();
+        assert!(matches!(open(&file, PASSPHRASE), Err(Error::BadBackup)));
         assert!(matches!(
             refused(&whole[..whole.len() - 1], PASSPHRASE),
             Error::BadBackup
@@ -384,6 +437,56 @@ mod tests {
             refused(&flipped(START.len() - 1), PASSPHRASE),
             Error::NewerBackup
         ));
+    }
+
+    /// The copy is complete before the file is written, which can take long on a slow drive.
+    #[test]
+    fn what_comes_while_the_file_is_written_is_not_in_it() {
+        let (from, out, to) = (
+            profile("before"),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let file = out.path().join("b");
+        let db = open_profile(from.path(), Some("p")).unwrap();
+        let mut copied = copy_for_backup(&db, |_| Ok::<_, Error>(())).unwrap();
+        db.execute(
+            "UPDATE meta SET value = x'6166746572' WHERE name = 'text'",
+            [],
+        )
+        .unwrap();
+        copied.save(&file, PASSPHRASE).unwrap();
+        drop(copied);
+        assert!(!from.path().join(COPY).exists());
+        let profile = Profile::claim(to.path()).unwrap();
+        profile.restore(&file, PASSPHRASE, Some("new")).unwrap();
+        assert_eq!(text(to.path(), "new").0, "before");
+    }
+
+    #[test]
+    fn a_backup_from_a_newer_version_says_so_before_it_is_used() {
+        let (from, out, to) = (
+            profile("hello"),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let file = out.path().join("b");
+        let db = open_profile(from.path(), Some("p")).unwrap();
+        let profile = Profile::claim(to.path()).unwrap();
+        for (format, newer) in [(FORMAT + 1, true), (OLDEST - 1, false)] {
+            let mut copied = copy_for_backup(&db, |_| Ok::<_, Error>(())).unwrap();
+            let other = connect(from.path(), COPY, &copied.key, false).unwrap();
+            other.pragma_update(None, "user_version", format).unwrap();
+            drop(other);
+            copied.save(&file, PASSPHRASE).unwrap();
+            let checked = profile.check_backup(&file, PASSPHRASE).unwrap_err();
+            let restored = profile.restore(&file, PASSPHRASE, None).unwrap_err();
+            for why in [checked, restored] {
+                assert_eq!(matches!(why, Error::NewerFormat), newer, "{why}");
+                assert_eq!(matches!(why, Error::OldFormat), !newer, "{why}");
+            }
+            assert_eq!(files(to.path()), ["profile.lock"]);
+        }
     }
 
     /// The disk may be full, or the stick was pulled out.
@@ -433,31 +536,5 @@ mod tests {
         drop(open_profile(to.path(), Some("fresh")).unwrap());
         let left = [DATABASE, "profile.db-journal", KEY, "profile.lock"];
         assert_eq!(files(to.path()), left);
-    }
-
-    #[test]
-    fn a_backup_from_a_newer_version_says_so() {
-        let (from, out, to) = (
-            profile("hello"),
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-        );
-        let file = out.path().join("b");
-        let db = open_profile(from.path(), Some("p")).unwrap();
-        for (format, newer) in [(FORMAT + 1, true), (OLDEST - 1, false)] {
-            let key = DatabaseKey::new().unwrap();
-            let (other, part) = (out.path().join(COPY), out.path().join("part"));
-            let _ = fs::remove_file(&other);
-            let mut new = connect(out.path(), COPY, &key, true).unwrap();
-            Backup::new(&db, &mut new).unwrap().step(-1).unwrap();
-            new.pragma_update(None, "user_version", format).unwrap();
-            drop(new);
-            write(&other, &key, &part, &file, PASSPHRASE).unwrap();
-            let profile = Profile::claim(to.path()).unwrap();
-            let why = profile.restore(&file, PASSPHRASE, None).unwrap_err();
-            assert_eq!(matches!(why, Error::NewerFormat), newer, "{why}");
-            assert_eq!(matches!(why, Error::OldFormat), !newer, "{why}");
-            assert_eq!(profile.needs().unwrap(), Needs::Choice);
-        }
     }
 }

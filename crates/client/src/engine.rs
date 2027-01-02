@@ -1716,6 +1716,7 @@ impl Engine {
         let (outbox, events) = (self.outbox.len(), self.events.len());
         let rejoin = self.rejoins.get(&self.me.id()).cloned();
         let waits = (self.asking, self.looking_far);
+        let said_stopped = self.said_stopped;
         let address = (self.address.clone(), self.announced);
         self.db.execute_batch("SAVEPOINT together")?;
         let result = work(self);
@@ -1730,6 +1731,7 @@ impl Engine {
             self.events.truncate(events);
             (self.asking, self.looking_far) = waits;
             (self.address, self.announced) = address;
+            self.said_stopped = said_stopped;
             self.undo()?;
             // Its keys were saved earlier, so it still works.
             self.rejoins.extend(rejoin.map(|r| (r.member(), r)));
@@ -1771,6 +1773,7 @@ impl Engine {
     pub fn recover(&mut self) -> Result<(), Error> {
         self.outbox.clear();
         self.events.clear();
+        self.said_stopped = false;
         self.undo()?;
         // Asks again to be added back, if we need to be.
         self.together(Self::settle)
@@ -4723,9 +4726,11 @@ impl Engine {
         self.note_channels()?;
         self.note_moves()?;
         self.read_posts()?;
+        self.note_right_copy()?;
         if self.note_stopped() {
             return Ok(());
         }
+        self.ask_to_stay()?;
         self.read_far()?;
         self.ask_for_missing()?;
         self.send_again()?;
@@ -5675,7 +5680,9 @@ impl Engine {
         }
         let path = self.log.as_ref().map_or(&[][..], Log::winning_path);
         let place = |r: &Asked| path.iter().position(|id| *id == r.tip());
-        place(request) > place(old)
+        // Whoever goes on with the copy they have wants nothing to do with what another asked for.
+        let stays = |r: &Asked| r.moved.is_some_and(|m| m.stays);
+        (place(request), stays(request)) > (place(old), stays(old))
     }
 
     fn rejoin_is_useful(&self, request: &Asked) -> bool {
@@ -5691,6 +5698,9 @@ impl Engine {
     /// Whether the keys in a request are what they should be, and nobody else asked with the same
     /// ones first. Otherwise a copy could keep the person it was copied from out.
     fn rejoin_is_usable(&self, request: &Asked) -> Result<bool, Error> {
+        if request.moved.is_some_and(|m| m.stays) {
+            return Ok(request.rejoin.key_package.is_empty());
+        }
         let (member, mls) = (request.member(), mls(&self.db)?);
         let asked = Newcomer::parse(&mls, &request.rejoin.key_package)?;
         let others = self.rejoins.iter().filter(|(id, _)| **id != member);
@@ -5728,11 +5738,18 @@ impl Engine {
         for (id, request) in &self.rejoins {
             let wait = self.adding_back.get(id);
             let too_soon = wait.is_some_and(|w| !w.ready(self.now()));
-            if *id == self.me()
+            let stays = request.moved.is_some_and(|m| m.stays);
+            if *id == self.me() && !stays
                 || too_soon
                 || lost.remove.contains(id)
                 || !self.rejoin_still_applies(request)
             {
+                continue;
+            }
+            if stays {
+                if self.is_member(*id) {
+                    changes.push(request.change());
+                }
                 continue;
             }
             let Ok(newcomer) = Newcomer::parse(&mls(&self.db)?, &request.rejoin.key_package) else {
@@ -5758,6 +5775,9 @@ impl Engine {
     /// Makes the repairs in one step, or a few if there are many. Admins should wait their turn by rank, so they rarely clash.
     pub fn repair(&mut self) -> Result<(), Error> {
         let (changes, newcomers) = self.repairs()?;
+        let stay = changes.iter().filter(|c| c.added_back().is_none());
+        let stay = stay.filter_map(|c| Some(c.request()?.0.member()));
+        let stay: Vec<_> = stay.collect();
         let changes: Vec<_> = changes.into_iter().map(|change| (change, None)).collect();
         let mut result = Ok(());
         for part in changes.chunks(MAX_REPAIRS) {
@@ -5768,8 +5788,8 @@ impl Engine {
         }
         // Whoever could not be added has to wait too, or we would try each second.
         let now = self.now();
-        for newcomer in newcomers {
-            let wait = self.adding_back.entry(newcomer.id);
+        for id in newcomers.iter().map(|n| n.id).chain(stay) {
+            let wait = self.adding_back.entry(id);
             wait.or_insert(ADDING_BACK).used(now);
         }
         result
@@ -5987,7 +6007,7 @@ fn tell_at(log: &Log, told: &mut Vec<HeaderId>) {
 
 #[path = "engine/moving.rs"]
 mod moving;
-pub use moving::{Move, Stopped};
+pub use moving::{Backup, Move, Stopped};
 
 fn encode_steps(steps: &[HeaderId]) -> Vec<u8> {
     postcard::to_allocvec(steps).expect("steps always encode")

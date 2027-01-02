@@ -11,7 +11,7 @@ use std::{
 };
 
 use common::Profile;
-use tetherless_client::{Engine, Error, Item, Marks, Needs, Stopped, check_backup};
+use tetherless_client::{Engine, Error, Item, Marks, Needs, Stopped};
 
 const FOLDER: &str = "TETHERLESS_CRASH_TEST";
 
@@ -529,7 +529,9 @@ fn a_move_that_is_cut_off_leaves_one_that_works() {
         }
         // It has its name only once it is whole, and it has that before the old copy stops.
         if b.stopped().is_some() || backup.exists() {
-            check_backup(&backup, "correct horse").unwrap();
+            let new = Profile::new();
+            let profile = tetherless_client::Profile::claim(&new.path()).unwrap();
+            profile.check_backup(&backup, "correct horse").unwrap();
         }
     }
     assert!(cut_off > 0, "none was cut off");

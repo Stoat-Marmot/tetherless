@@ -16,7 +16,7 @@ use std::{
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::{Connection, OpenFlags};
 
-pub use backup::{check_backup, save_backup};
+pub use backup::{Copied, copy_for_backup};
 use key::DatabaseKey;
 pub use mark::{Mark, Marks, lock};
 pub use profile::{Held, Needs, Profile};

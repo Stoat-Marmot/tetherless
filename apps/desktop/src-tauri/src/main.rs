@@ -94,6 +94,8 @@ struct App {
     places: Places,
     /// Where the backup goes that they are saving, or the one they are opening.
     picked: Mutex<Option<PathBuf>>,
+    /// They save one backup at a time.
+    saving: tokio::sync::Mutex<()>,
 }
 
 /// How large the window is.
@@ -1619,6 +1621,7 @@ fn main() {
             notices: Notices::default(),
             places: Places::default(),
             picked: Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Moved(_) | WindowEvent::Resized(_) = event {
@@ -1651,7 +1654,6 @@ fn main() {
             backup::save_backup,
             backup::check_backup,
             backup::restore,
-            backup::start_over,
             backup::use_this_pc,
             backup::saw_move,
             messages,

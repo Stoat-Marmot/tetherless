@@ -53,7 +53,11 @@ fn add_back(n: u8, tip: HeaderId) -> Change {
 
 fn stamp(number: u64, copy: u8) -> Moved {
     let copy = [copy; 16];
-    Moved { number, copy }
+    Moved {
+        number,
+        copy,
+        stays: false,
+    }
 }
 
 fn moved(n: u8, tip: HeaderId, number: u64, copy: u8) -> Change {
@@ -1251,6 +1255,47 @@ fn only_one_copy_of_a_profile_counts() {
     assert_eq!(copy(&w), Some((1, 7)));
     w.by(1, back, vec![moved(3, back, 2, 8)]).unwrap();
     assert_eq!(copy(&w), Some((2, 8)));
+    w.assert_order_does_not_matter();
+}
+
+/// Someone saved their profile to move, and then stayed. Whoever has that file must not be able to use
+/// what it asked for before.
+#[test]
+fn a_copy_that_stays_uses_up_the_number() {
+    let (mut w, base) = World::new();
+    let stays = |n: u8, tip, number, copy| {
+        let moved = Moved {
+            stays: true,
+            ..stamp(number, copy)
+        };
+        Change::Move(request(n, tip, Some(moved)), moved)
+    };
+    let already = Err(InsertError::Ignored);
+    // The owner says so themselves, and an admin does it for someone else.
+    assert_eq!(stays(OWNER, base, 1, 7).added_back(), None);
+    let own = w.by(OWNER, base, vec![stays(OWNER, base, 1, 7)]).unwrap();
+    let theirs = w.by(1, own, vec![stays(3, own, 1, 8)]).unwrap();
+    let copy = |w: &World, n| w.log.roster().moved(id(n)).map(|m| m.copy[0]);
+    assert_eq!((copy(&w, OWNER), copy(&w, 3)), (Some(7), Some(8)));
+    for late in [moved(OWNER, base, 1, 9), moved(3, base, 1, 9)] {
+        assert_eq!(w.by(1, theirs, vec![late]), already);
+    }
+    // It must be the next number here too, and someone with no such power cannot write it.
+    assert_eq!(
+        w.by(OWNER, theirs, vec![stays(OWNER, theirs, 1, 7)]),
+        already
+    );
+    assert!(w.by(3, theirs, vec![stays(3, theirs, 2, 8)]).is_err());
+    // What they asked for cannot be turned into a move that takes their place.
+    let Change::Move(request, moved) = stays(3, theirs, 2, 8) else {
+        unreachable!()
+    };
+    let moved = Moved {
+        stays: false,
+        ..moved
+    };
+    let forged = Change::Move(request, moved);
+    assert_eq!(w.by(1, theirs, vec![forged]), already);
     w.assert_order_does_not_matter();
 }
 

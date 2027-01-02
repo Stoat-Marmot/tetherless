@@ -110,14 +110,18 @@ type Step = "ask" | "make" | "open" | "forgot" | "wipe" | "backup";
 const WIDTH = 480;
 
 /** Before the profile is open: a new user may choose a passphrase, and later has to type it. */
-export function Lock({ home, failed, backup, opening, done }: {
+export function Lock({ home, failed, backup, leave, opening, done }: {
   home: Home;
   failed: string;
   /** They said already that they have a backup. */
   backup: boolean;
+  /** They go back to the profile that is open, which a backup would replace. */
+  leave: () => void;
   opening: RefObject<boolean>;
   done: () => void;
 }) {
+  /** It is in front of an open profile, in the large window. */
+  const [whole] = useState(!home.asks);
   const begin: Step = home.passphrase.always ? "make" : "ask";
   const [step, setStep] = useState<Step>(home.asks === "passphrase" ? "open" : backup ? "backup" : begin);
   /** The name of the backup they chose, and its passphrase once that was right. */
@@ -268,6 +272,7 @@ export function Lock({ home, failed, backup, opening, done }: {
         <p>
           You get your messages and your place in the group back. If you still have the old PC, Tetherless stops there.
         </p>
+        {!home.asks && <p className="soft">It takes the place of the empty profile on this PC.</p>}
         <div className="line">
           <p className="file" dir="auto">{file || "No file chosen."}</p>
           <button
@@ -287,7 +292,11 @@ export function Lock({ home, failed, backup, opening, done }: {
         </div>
         <Field label="Passphrase of the backup" value={text} set={setText} error={error} />
         <Problem text={error} />
-        {buttons(busy ? "Checking…" : "Continue", other(begin, "Back"))}
+        {buttons(busy ? "Checking…" : "Continue", home.asks ? other(begin, "Back") : (
+          <button type="button" className="plain" disabled={busy} onClick={leave}>
+            Back
+          </button>
+        ))}
       </>
     ),
     open: () => (
@@ -328,8 +337,8 @@ export function Lock({ home, failed, backup, opening, done }: {
     ),
   };
   return (
-    <div className="start small">
-      <section className={grown && !error ? "card grown" : "card"} key={step} ref={card}>
+    <div className={whole ? "start" : "start small"}>
+      <section className={["card", whole ? "panel" : grown && !error && "grown"].filter(Boolean).join(" ")} key={step} ref={card}>
         <form onSubmit={submit}>{steps[step]()}</form>
       </section>
     </div>

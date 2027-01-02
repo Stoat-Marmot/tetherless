@@ -81,6 +81,7 @@ fn a_request_to_move_counts_only_for_that_move() {
     let moved = Moved {
         number: 1,
         copy: [5; 16],
+        stays: false,
     };
     let real = alice.sign_move(tip, keys.clone(), moved).unwrap();
     assert!(check.check_rejoin(&real, Some(moved)));
@@ -92,6 +93,11 @@ fn a_request_to_move_counts_only_for_that_move() {
         ..moved
     };
     assert!(!check.check_rejoin(&real, Some(other)), "another copy");
+    let stays = Moved {
+        stays: true,
+        ..moved
+    };
+    assert!(!check.check_rejoin(&real, Some(stays)), "the one it has");
     let plain = alice.sign_rejoin(tip, keys).unwrap();
     assert!(!check.check_rejoin(&plain, Some(moved)), "not a move");
 }

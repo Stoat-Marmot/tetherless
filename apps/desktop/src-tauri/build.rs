@@ -12,7 +12,6 @@ fn main() {
         "save_backup",
         "check_backup",
         "restore",
-        "start_over",
         "use_this_pc",
         "saw_move",
         "messages",

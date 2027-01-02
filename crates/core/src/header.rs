@@ -82,15 +82,16 @@ pub enum Change {
     /// Its messages stay on each device for a while, so `SetChannel` can bring it back. Needs version 2.
     DeleteChannel(ChannelId),
     /// Like `AddBack`, for a profile that was moved to another PC or restored from a backup. Every
-    /// other copy of it then stops. Needs version 3.
+    /// other copy of it then stops. If the copy stays as it is, nobody gets new keys. Needs version 3.
     Move(Request, Moved),
 }
 
 impl Change {
-    /// Whose group keys this changes.
+    /// Whom this is about, if it is about their place in the group or their profile.
     pub fn member(&self) -> Option<MemberId> {
         match self {
             Self::Add(id) | Self::Remove(id) => Some(*id),
+            Self::Move(request, _) => Some(request.member()),
             _ => self.added_back(),
         }
     }
@@ -99,7 +100,8 @@ impl Change {
     pub fn added_back(&self) -> Option<MemberId> {
         match self {
             Self::Readd(id) => Some(*id),
-            Self::AddBack(request) | Self::Move(request, _) => Some(request.member()),
+            Self::AddBack(request) => Some(request.member()),
+            Self::Move(request, moved) if !moved.stays => Some(request.member()),
             _ => None,
         }
     }
@@ -148,6 +150,9 @@ pub struct Moved {
     pub number: u64,
     /// Random, so that two copies made from one backup can be told apart. Says nothing about the PC.
     pub copy: [u8; 16],
+    /// The copy that counted already goes on, with the keys it has. That uses up the number, so that
+    /// what another copy asked for before does not work any more.
+    pub stays: bool,
 }
 
 /// A member's signed wish to be added back with these joining keys. Everyone checks it.
@@ -172,8 +177,13 @@ impl Request {
     pub fn signing_bytes(tip: HeaderId, keys: &[u8; 32], moved: Option<Moved>) -> Vec<u8> {
         match moved {
             None => [REQUEST_DOMAIN, &tip.0, keys].concat(),
-            Some(Moved { number, copy }) => {
-                [MOVE_DOMAIN, &tip.0, keys, &number.to_le_bytes(), &copy].concat()
+            Some(Moved {
+                number,
+                copy,
+                stays,
+            }) => {
+                let number = number.to_le_bytes();
+                [MOVE_DOMAIN, &tip.0, keys, &number, &copy, &[stays.into()]].concat()
             }
         }
     }

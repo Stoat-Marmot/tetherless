@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tetherless_client::Error;
 use tetherless_store::Error as StoreError;
 use tokio::task::block_in_place;
@@ -64,7 +64,7 @@ pub async fn check_backup(
     app: State<'_, App>,
     passphrase: Zeroizing<String>,
 ) -> Result<(), String> {
-    app.check_backup(&passphrase)
+    app.check_backup(&passphrase).await
 }
 
 /// Makes the profile from the backup they chose, and opens it. `new` is the passphrase for this PC.
@@ -79,14 +79,6 @@ pub async fn restore(
     let from = app.state::<App>().picked().ok_or(PICK_FIRST)?;
     let backup = Some((from.as_path(), passphrase.as_str()));
     enter_with(&app, locked::Asks::Choice, new, backup).await
-}
-
-/// They have a backup, and the profile here was never used.
-#[tauri::command]
-pub async fn start_over(app: AppHandle) -> Result<(), String> {
-    let done = app.state::<App>().start_over().await;
-    let _ = app.emit("changed", ());
-    done
 }
 
 /// They go on with this copy of their profile after all.
@@ -136,25 +128,32 @@ impl App {
         name
     }
 
-    pub fn check_backup(&self, passphrase: &str) -> Result<(), String> {
+    pub async fn check_backup(&self, passphrase: &str) -> Result<(), String> {
         let from = self.picked().ok_or(PICK_FIRST)?;
-        let checked = block_in_place(|| tetherless_client::check_backup(&from, passphrase));
-        checked.map_err(|e| why(&e.into()))
+        self.can_open(&from, passphrase).await
     }
 
     pub async fn save_backup(&self, passphrase: &str, moves: bool) -> Result<(), String> {
         locked::long_enough(Some(passphrase))?;
         let to = self.picked().ok_or(PICK_FIRST)?;
-        match &*self.stage.read().await {
-            // It takes a moment, and longer with many messages.
-            Stage::Open(node) => block_in_place(|| {
-                node.with(|e| match moves {
-                    true => e.move_away(&to, passphrase),
-                    false => e.save_backup(&to, passphrase),
-                })
-            })
-            .map_err(|e| why(&e)),
-            _ => Err(locked::NOT_OPEN.into()),
-        }
+        // The copy for it is always in the same place.
+        let _one = self.saving.lock().await;
+        // The profile stays open until this is done.
+        let stage = self.stage.read().await;
+        let Stage::Open(node) = &*stage else {
+            return Err(locked::NOT_OPEN.into());
+        };
+        // It takes a moment, and longer with many messages.
+        let saved = block_in_place(|| {
+            if moves {
+                // Nothing may come in any more once it is copied.
+                return node.with(|e| e.move_away(&to, passphrase));
+            }
+            let mut backup = node.with(|e| e.start_backup())?;
+            // Messages still come in while this writes to a slow drive.
+            backup.save(&to, passphrase)?;
+            node.with(|e| e.note_backup(&backup))
+        });
+        saved.map_err(|e| why(&e))
     }
 }

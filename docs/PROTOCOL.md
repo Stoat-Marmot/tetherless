@@ -253,19 +253,19 @@ A backup is one file. The app writes it where the person chooses, and never send
 
 - It is a copy of the database, encrypted with SQLCipher and a new random key. That key and a hash of the copy are at the start of the file, locked with the passphrase (Argon2id, 64 MiB, and XChaCha20-Poly1305). So it opens on any PC and with no Windows account.
 - It has the identity key, the community log, contacts and who is verified, nicknames, messages, and settings. It has no keys of the group, no unused joining keys, and no invites. What goes in is named in a list, so that what is added later stays out until someone decides.
-- A new file first has `.part` behind its name. It gets its real name only after the app has read it back and found it whole, so a failed backup never damages an earlier one.
-- It is refused if the passphrase is wrong, if anything in it was changed or is missing, or if it is from a newer version of the app. Restoring makes a new profile with a new key, only where there is none yet. If that is cut off, there still is none.
+- A new file first has `.part` behind its name. It gets its real name only after the app has read it back and found it whole, so a failed backup never damages an earlier one. The app makes the copy first and writes the file after that, so messages still arrive while it writes to a slow drive. Only for a move does everything wait.
+- It is refused if the passphrase is wrong, if anything in it was changed or is missing, if anything is behind it, or if it is from a newer version of the app. The app checks all of that before it asks anything else. Restoring makes a new profile with a new key, only where there is none yet. If that is cut off, there still is none. An open profile that was never in a group makes way for a backup, but only after the file was found good.
 - Saving one also saves the count [that notices an old copy](#noticing-an-old-copy), since messages that wait to be sent leave the PC with the file.
 
 **Which copy counts.** Everyone's log says how often each member has moved.
 
-- A restored profile asks an owner or admin to add it back with fresh keys, as [an old copy](#noticing-an-old-copy) does. Its signed request also has a move number, one higher than the log had when the backup was saved, and a random ID for this copy.
+- A restored profile asks an owner or admin to add it back with fresh keys, as [an old copy](#noticing-an-old-copy) does. Its signed request also has a move number, one higher than the log had when the backup was saved, and a random ID for this copy. The backup also names the copies that came before it, so the restored one knows which ones it may take the place of.
 - The step that adds it back says both. Everyone checks that the member signed them and that the number is exactly one higher than before. So of two copies from one backup, the first that is let in counts, and the other stops.
-- A copy that learns that another one counts stops. It disconnects, sends nothing, answers nobody, and says that the profile has moved. It can still be read. "Use this PC instead" asks for the next number, and then the other one stops. It never does that by itself.
-- "Move to another PC" saves a backup, and then stops this copy before the other one exists. "Use this PC again" undoes that.
+- A copy that learns that another one counts stops. It disconnects, sends nothing, answers nobody, and says that the profile has moved. Its messages can still be read on that PC. "Use this PC instead" asks for the next number, and then the other one stops. Using a new invite on that PC means the same. It never does that by itself, also not if a split is repaired.
+- "Move to another PC" saves a backup, and then stops this copy before the other one exists. "Use this PC again" undoes that, and this copy goes on at once. It also has the group note, as a step of its own, that this copy stays. That uses up the next number, so whoever has the file can no longer use what it asked for before. An owner or admin writes that step themselves, and for anyone else an admin's app does. Nobody gets new keys for it, and nobody is told that someone moved.
 - A restored profile has a new address, as the other copy may still answer at the old one.
 - Everyone sees in their window that someone moved, until they click it away. The log says nothing about the PC, and nothing about an IP address. Someone who joins later is not told of earlier moves.
-- An owner who has no admin cannot move, because nobody could let them back in. They can save a backup, with a warning in red.
+- An owner who has no admin cannot move, because nobody could let them back in. They can save a backup, with a warning in red. If they use one all the same, the app says that only an admin can let them in, and that the group has none.
 
 ## Desktop app
 

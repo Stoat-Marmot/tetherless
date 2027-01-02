@@ -18,7 +18,7 @@ An identity exists only on one PC. If that PC is lost, a member has to be invite
 ## Limits
 
 - An admin who is up to date must be online to add the restored person back.
-- Messages sent after the backup was made return only if members still carry them and the usual rules let the person read them.
+- What others sent after the backup was made returns only if members still carry it and the usual rules let the person read it. What the person wrote themselves after it may not return to them.
 - Anyone with both the file and its passphrase can act as that person.
 - This moves an identity to another PC. It does not allow two PCs at once.
 

@@ -443,6 +443,11 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             Some("You are no longer in this group. You need a new invite to come back.")
         } else if stopped.is_some() {
             Some("This profile moved to another PC, so this copy is not used any more.")
+        } else if (e.is_moving() || e.is_old_copy()) && e.nobody_could_add_us_back() {
+            Some(
+                "You can read, but not send. Only an admin can let this PC in, and your group has \
+                 none. If you still have your other PC, make someone an admin there.",
+            )
         } else if e.is_moving() {
             Some(
                 "Your profile is on this PC now. You can read, but not send until the app of an \
@@ -472,7 +477,9 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             None
         };
         let mut notices = Vec::new();
-        if e.cannot_send() {
+        // Nothing about the others can change here.
+        let goes_on = stopped.is_none();
+        if e.cannot_send() && goes_on {
             notices.push(CANNOT_SEND.into());
         }
         if cannot_clean {
@@ -484,10 +491,10 @@ pub fn home(node: &Node) -> Result<Home, Error> {
             true => Vec::new(),
             false => e.needs_update_for()?,
         };
-        if heard_nobody && !removed && belongs {
+        if heard_nobody && !removed && belongs && goes_on {
             notices.push(HEARD_NOBODY.into());
         }
-        for who in cannot_connect.iter().filter(|_| !removed) {
+        for who in cannot_connect.iter().filter(|_| !removed && goes_on) {
             notices.push(format!(
                 "You and {} have versions of Tetherless that cannot connect. One of you needs to \
                  update.",

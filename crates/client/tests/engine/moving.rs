@@ -2,7 +2,7 @@
 
 use super::*;
 use std::path::PathBuf;
-use tetherless_client::{Profile, Stopped, check_backup};
+use tetherless_client::{Profile, Stopped};
 
 const PHRASE: &str = "correct horse";
 
@@ -280,10 +280,10 @@ fn a_backup_has_no_keys_of_the_group() {
     d.say("hello");
     let _invite = d.engine.create_invite();
     let backup = back_up(&mut d);
-    check_backup(&backup, PHRASE).unwrap();
-    assert!(check_backup(&backup, "wrong horse").is_err());
     let dir = tempfile::tempdir().unwrap();
     let profile = Profile::claim(dir.path()).unwrap();
+    profile.check_backup(&backup, PHRASE).unwrap();
+    assert!(profile.check_backup(&backup, "wrong horse").is_err());
     profile.restore(&backup, PHRASE, None).unwrap();
     drop(profile);
     let db = tetherless_store::open(dir.path(), None).unwrap();
@@ -336,6 +336,7 @@ fn every_note_is_known_to_be_in_a_backup_or_not() {
         "place",
         "quiet",
         "retired",
+        "stays",
         "told_at",
     ];
     for name in left {
@@ -380,4 +381,175 @@ fn a_backup_does_not_undo_a_removal() {
     assert_together(&[&a, &b, &c, &new]);
     settle(&mut [&mut a, &mut b, &mut c, &mut d]);
     assert!(new.engine.is_current());
+}
+
+/// Someone gave up on the new PC. What it had asked for must not work later, or a bad admin could use it
+/// to lock the owner out.
+#[test]
+fn a_move_that_was_given_up_cannot_be_used_later() {
+    let [mut a, mut b, mut c] = [1, 2, 3].map(Peer::new);
+    a.engine.create_community().unwrap();
+    admit(&mut a, &mut [&mut b, &mut c]);
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    let to = file(&a);
+    a.engine.move_away(&to, PHRASE).unwrap();
+    let new = restore(&to, 9);
+    let request = new.engine.rejoin_requests();
+    assert_eq!(request.len(), 1);
+    drop(new);
+    a.engine.use_this_copy().unwrap();
+    // Nobody has to let the owner in.
+    a.say("goes on");
+    sync(&mut [&mut a, &mut b, &mut c]);
+    assert_eq!(b.texts(), ["goes on"]);
+    for item in request {
+        b.engine.receive(item).unwrap();
+    }
+    assert!(!b.engine.needs_repair().unwrap());
+    give(&b, &mut a);
+    assert_eq!(a.engine.stopped(), None);
+    assert!(a.engine.is_current());
+    a.engine.set_admins(vec![]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    for p in [&a, &b, &c] {
+        assert!(p.engine.new_moves().unwrap().is_empty(), "nobody moved");
+    }
+    // It can still move after that.
+    a.engine.set_admins(vec![b.id()]).unwrap();
+    sync(&mut [&mut a, &mut b, &mut c]);
+    a.engine.move_away(&to, PHRASE).unwrap();
+    let mut new = restore(&to, 9);
+    settle(&mut [&mut b, &mut c, &mut new]);
+    assert!(new.engine.is_current());
+    assert_eq!(b.engine.new_moves().unwrap().len(), 1);
+}
+
+/// The same for someone who has to ask an admin, and can write meanwhile.
+#[test]
+fn a_member_who_gave_up_a_move_goes_on_at_once() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let to = file(&d);
+    d.engine.move_away(&to, PHRASE).unwrap();
+    let mut new = restore(&to, 9);
+    // Only a friend who cannot let anyone in hears of it.
+    meet(&mut [&mut c, &mut new]);
+    drop(new);
+    d.engine.use_this_copy().unwrap();
+    d.say("still here");
+    settle(&mut [&mut c, &mut d]);
+    assert_eq!(c.texts(), ["still here"]);
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(d.engine.stopped(), None);
+    assert!(d.engine.is_current());
+    d.say("and still");
+    settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_eq!(a.texts(), ["still here", "and still"]);
+    assert!(a.engine.roster().unwrap().moved(d.id()).unwrap().stays);
+    // It does not go on asking.
+    assert!(d.engine.rejoin_requests().is_empty() || !a.engine.needs_repair().unwrap());
+}
+
+/// On the losing side of a split, someone can have moved more often than the group then knows.
+#[test]
+fn an_older_copy_does_not_take_over_after_a_split() {
+    let [mut a, mut b, mut c, mut d] = four();
+    for i in 0..3 {
+        let to = back_up(&mut d);
+        let mut next = restore(&to, 20 + i);
+        next.engine.clock_offset = d.engine.clock_offset;
+        settle(&mut [&mut c, &mut next]);
+        assert!(next.engine.is_current());
+        d = next;
+    }
+    // Meanwhile the owner changes something, which counts.
+    a.engine.set_admins(vec![b.id(), c.id()]).unwrap();
+    for _ in 0..3 {
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+    }
+    assert!(d.engine.is_current());
+    let to = back_up(&mut d);
+    let mut new = restore(&to, 30);
+    new.engine.clock_offset = d.engine.clock_offset;
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    assert!(new.engine.is_current());
+    settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut d]);
+    assert_eq!(new.engine.stopped(), None);
+    assert_eq!(d.engine.stopped(), Some(Stopped::Replaced));
+}
+
+#[test]
+fn it_says_that_it_stopped_once_that_could_be_saved() {
+    let [mut a, mut b, mut c, mut d] = four();
+    let backup = back_up(&mut d);
+    let mut new = restore(&backup, 9);
+    settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+    d.engine.take_events();
+    d.engine.never_wait_for_others().unwrap();
+    // Someone else reads the database at that moment, so nothing can be saved.
+    let other = tetherless_store::open(d.dir.path(), None).unwrap();
+    other.execute_batch("BEGIN").unwrap();
+    let _: i64 = other
+        .query_row("SELECT count(*) FROM meta", [], |r| r.get(0))
+        .unwrap();
+    let have = d.engine.step_ids().unwrap();
+    for item in a.engine.steps_missing_from(&have).unwrap() {
+        let _ = d.engine.receive(item);
+    }
+    assert!(!d.engine.take_events().contains(&Event::Stopped));
+    other.execute_batch("COMMIT").unwrap();
+    drop(other);
+    give(&a, &mut d);
+    assert_eq!(d.engine.stopped(), Some(Stopped::Replaced));
+    assert!(d.engine.take_events().contains(&Event::Stopped));
+}
+
+/// Using an invite on a PC is a choice for that PC.
+#[test]
+fn someone_can_be_invited_back_on_the_old_pc() {
+    for deleted in [false, true] {
+        let [mut a, mut b, mut c, mut d] = four();
+        let backup = back_up(&mut d);
+        let mut new = restore(&backup, 9);
+        settle(&mut [&mut a, &mut b, &mut c, &mut new]);
+        a.engine.remove(d.id()).unwrap();
+        settle(&mut [&mut a, &mut b, &mut c, &mut new, &mut d]);
+        assert!(new.engine.is_removed() && d.engine.is_removed());
+        assert_eq!(d.engine.stopped(), None, "it can take an invite");
+        if deleted {
+            d.engine.delete_group().unwrap();
+        }
+        let invite = a.engine.create_invite().unwrap();
+        let package = d.engine.start_join(&invite).unwrap();
+        let joiner = a.engine.check_join(d.id(), &invite.secret, &package);
+        a.engine.admit(vec![joiner.unwrap()]).unwrap();
+        give(&a, &mut d);
+        assert_eq!(d.engine.stopped(), None, "deleted first: {deleted}");
+        settle(&mut [&mut a, &mut b, &mut c, &mut d]);
+        assert!(d.engine.is_current() && d.engine.is_in());
+        settle(&mut [&mut a, &mut b, &mut c, &mut d, &mut new]);
+        assert_eq!(new.engine.stopped(), Some(Stopped::Replaced));
+        assert!(d.engine.is_current());
+    }
+}
+
+/// The one admin that this PC knew may be gone by now, and it cannot hear of that while it is stopped.
+#[test]
+fn an_owner_can_take_their_profile_back_once_there_is_an_admin() {
+    let [mut a, mut b, ..] = four();
+    let backup = back_up(&mut a);
+    let mut new = restore(&backup, 9);
+    settle(&mut [&mut b, &mut new]);
+    new.engine.set_admins(vec![]).unwrap();
+    meet(&mut [&mut a, &mut b, &mut new]);
+    assert_eq!(a.engine.stopped(), Some(Stopped::Replaced));
+
+    a.engine.use_this_copy().unwrap();
+    settle(&mut [&mut a, &mut b, &mut new]);
+    assert!(a.engine.is_moving() && new.engine.is_current());
+    assert!(a.engine.nobody_could_add_us_back());
+    new.engine.set_admins(vec![b.id()]).unwrap();
+    settle(&mut [&mut b, &mut new, &mut a]);
+    assert!(a.engine.is_current() && a.engine.stopped().is_none());
+    assert_eq!(new.engine.stopped(), Some(Stopped::Replaced));
 }

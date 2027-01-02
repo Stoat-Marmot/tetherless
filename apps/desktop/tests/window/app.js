@@ -206,7 +206,7 @@
       notices: [],
       on_relay: true,
       group: app.asks ? "unknown" : app.group,
-      can_write: app.can_write,
+      can_write: app.can_write && !app.stopped,
       can_invite: app.can_invite,
       people: app.people,
       left: app.left,
@@ -239,10 +239,6 @@
     restore: ({ passphrase, new: now }) => {
       app.backups.push(["restored", passphrase, now]);
       Object.assign(app, { asks: null, secret: now, group: "in", can_write: true, unused: false });
-      app.fire("changed");
-    },
-    start_over: () => {
-      Object.assign(app, { asks: "choice", secret: null });
       app.fire("changed");
     },
     use_this_pc: () => {

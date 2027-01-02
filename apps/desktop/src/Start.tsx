@@ -1,5 +1,5 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { deleteGroup, type Home, join, makeGroup, setMyName, startOver, stopJoining } from "./api";
+import { deleteGroup, type Home, join, makeGroup, setMyName, stopJoining } from "./api";
 import { OwnerWarning } from "./Lock";
 import { NameField } from "./Names";
 import { day } from "./words";
@@ -127,12 +127,7 @@ export function Start({ home, failed, again, made, backup, done }: {
         {home.unused && (
           <button
             className="pick"
-            onClick={() =>
-              void run(async () => {
-                await startOver();
-                backup();
-              })
-            }
+            onClick={backup}
           >
             <b>I have a backup</b>
             <span className="soft">You used Tetherless before, and want your messages and your place in the group back.</span>

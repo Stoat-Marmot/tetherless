@@ -134,7 +134,13 @@ export function BackupSetting({ home, note, open }: { home: Home; note: string; 
 }
 
 /** In the place of everything else, once another copy of the profile is the one that counts. */
-export function Moved({ home, failed, done }: { home: Home; failed: string; done: () => void }) {
+export function Moved({ home, failed, read, done }: {
+  home: Home;
+  failed: string;
+  /** They only want to look at what is here. */
+  read: () => void;
+  done: () => void;
+}) {
   const [sure, setSure] = useState(false);
   const { error, setError, busy, run } = useWork();
   const mine = home.stopped === "moved";
@@ -156,7 +162,10 @@ export function Moved({ home, failed, done }: { home: Home; failed: string; done
           <>
             <h1>Use this PC instead?</h1>
             <p>The other PC stops, and your friends see that you moved again.</p>
-            <p className="soft">What only the other PC has does not come back with this. Your friends' apps send you what you missed, if it is not too old.</p>
+            <p className="soft">
+              What you wrote on the other PC may not show up here. Your friends' apps send you what they wrote meanwhile,
+              if it is not too old.
+            </p>
             {problem}
             <div className="row">
               <button className="main" disabled={busy} onClick={go}>
@@ -180,6 +189,9 @@ export function Moved({ home, failed, done }: { home: Home; failed: string; done
               <button className="plain" disabled={busy} onClick={go}>
                 Use this PC again
               </button>
+              <button className="plain" disabled={busy} onClick={read}>
+                Read old messages
+              </button>
             </div>
           </>
         ) : (
@@ -194,6 +206,9 @@ export function Moved({ home, failed, done }: { home: Home; failed: string; done
             <div className="row">
               <button className="plain" onClick={() => ask(true)}>
                 Use this PC instead
+              </button>
+              <button className="plain" onClick={read}>
+                Read old messages
               </button>
             </div>
           </>

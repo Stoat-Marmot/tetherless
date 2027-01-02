@@ -47,7 +47,7 @@ export type Home = {
   passphrase: { on: boolean; always: boolean };
   /** This copy of the profile is not used any more: they moved it, or the group lets another one in now. */
   stopped: "moved" | "replaced" | null;
-  /** The profile was never in a group, so a backup can take its place. */
+  /** The open profile was never in a group, so a backup can take its place. */
   unused: boolean;
   /** They can save a backup, or move to another PC. */
   can_back_up: boolean;
@@ -190,10 +190,11 @@ export const pickBackup = (isNew: boolean, day = "") => invoke<string | null>("p
 export const saveBackup = (passphrase: string, moves: boolean) => invoke<void>("save_backup", { passphrase, moves });
 /** Whether the file they chose is a backup that this passphrase opens. */
 export const checkBackup = (passphrase: string) => invoke<void>("check_backup", { passphrase });
-/** Makes the profile from it. `now` is the passphrase it gets on this PC, or null for none. */
+/**
+ * Makes the profile from it. `now` is the passphrase it gets on this PC, or null for none. A profile that
+ * was never in a group is deleted for it, but only once the file was found good.
+ */
 export const restore = (passphrase: string, now: string | null) => invoke<void>("restore", { passphrase, new: now });
-/** Deletes a profile that was never in a group, so that they can use a backup. */
-export const startOver = () => invoke<void>("start_over");
 /** They go on with this copy of their profile after all. */
 export const goOnHere = () => invoke<void>("use_this_pc");
 export const sawMove = (id: string, number: number) => invoke<void>("saw_move", { id, number });

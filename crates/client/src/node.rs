@@ -548,17 +548,24 @@ impl Inner {
         let mut engine = lock_engine(&self.engine);
         send_new(&mut engine, &lock(&self.links), from);
         for event in engine.take_events() {
-            if matches!(event, Event::Deleted | Event::Stopped) {
-                // We have nothing to do with these people any more, or another copy of us has.
+            if matches!(event, Event::Deleted) {
+                // We have nothing to do with these people any more.
                 lock(&self.links).clear();
             }
             // Nobody listening is fine. Everything is in the database.
             let _ = self.events.send(event);
         }
+        if engine.stopped().is_some() {
+            // Another copy of us has to do with them now.
+            lock(&self.links).clear();
+        }
     }
 
     fn channel_hello(&self, link: &Link, invite: Option<[u8; 32]>) -> Result<Frame, Error> {
         let engine = lock_engine(&self.engine);
+        if engine.stopped().is_some() {
+            return Err(Error::Stopped);
+        }
         Ok(Frame::Hello {
             community: engine.community().ok_or(Error::NotMember)?,
             proof: engine
@@ -950,7 +957,14 @@ async fn run_link(inner: Arc<Inner>, link: Link, who: Greeted) {
         ..Peer::new(member, queue)
     };
     let id = inner.next.fetch_add(1, Ordering::Relaxed) as u64;
-    add_link(&mut lock(&inner.links), id, peer.clone());
+    {
+        // This copy may have stopped while we said hello.
+        let engine = lock_engine(&inner.engine);
+        if engine.stopped().is_some() {
+            return;
+        }
+        add_link(&mut lock(&inner.links), id, peer.clone());
+    }
     let _registered = Registered {
         inner: inner.clone(),
         id,

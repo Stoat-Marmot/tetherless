@@ -116,6 +116,7 @@ impl Community {
         let moved = Moved {
             number: 1,
             copy: [7; 16],
+            stays: false,
         };
         let tip = member.log_tip().unwrap();
         let moving = me.sign_move(tip, packages[0].clone(), moved).unwrap();

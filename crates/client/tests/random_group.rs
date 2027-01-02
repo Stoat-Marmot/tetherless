@@ -284,6 +284,8 @@ struct Person {
     profile: Profile,
     backed_up: bool,
     has_backup: bool,
+    /// Another copy of their profile took its place, and they have not said that they go on here.
+    replaced: bool,
     /// The number of the last message they read in each channel, now, in the saved profile and in the
     /// backup.
     read: [BTreeMap<ChannelId, i64>; 3],
@@ -429,6 +431,7 @@ impl World {
             has_backup: false,
             read: Default::default(),
             restored: false,
+            replaced: false,
             deleted: Default::default(),
             stale: false,
             may_be_gone: false,
@@ -495,6 +498,7 @@ impl World {
         };
         // They may not know that they were removed, or have been let back in by someone else.
         let thought_so = self.see(who).is_current();
+        self.people[who].replaced = false;
         let package = match self.at(who).start_join(&invite) {
             Ok(package) => package,
             Err(e) => return assert!(matches!(e, Error::AlreadyInCommunity), "{e}"),
@@ -833,6 +837,7 @@ impl World {
                     self.people[p].engine = None;
                     self.people[p].profile.copy("saved", "profile");
                     self.people[p].restored = true;
+                    self.people[p].replaced = false;
                     self.people[p].read[0] = self.people[p].read[1].clone();
                     self.people[p].deleted[0] = self.people[p].deleted[1].clone();
                     self.people[p].stale = true;
@@ -863,6 +868,7 @@ impl World {
                     // That was on the old PC.
                     person.backed_up = false;
                     person.restored = true;
+                    person.replaced = false;
                     person.read[0] = person.read[2].clone();
                     person.deleted[0] = person.deleted[2].clone();
                     person.stale = true;
@@ -1212,6 +1218,20 @@ impl World {
 
     /// Whoever was removed may have an invite from before it. Only an app that is in step with the
     /// group can let anyone in, so only there it matters.
+    /// A copy that was replaced must never ask to take over again, unless its person wants that. The
+    /// group may still go back to it, if the version that let the other one in loses.
+    fn check_replaced(&mut self) {
+        for p in 0..self.people.len() {
+            let engine = self.see(p);
+            let (stopped, moving) = (engine.stopped().is_some(), engine.is_moving());
+            assert!(
+                !self.people[p].replaced || !moving || !engine.is_member(engine.me()),
+                "{p} takes over without being asked"
+            );
+            self.people[p].replaced |= stopped;
+        }
+    }
+
     fn check_kept(&mut self) {
         for n in 0..self.kept.len() {
             let kept = &self.kept[n];
@@ -1233,6 +1253,7 @@ impl World {
     /// Checked after every action.
     fn look(&mut self) {
         self.check_kept();
+        self.check_replaced();
         // What each set of messages looked like to the first person who had exactly those.
         let mut orders = BTreeMap::new();
         for who in 0..self.people.len() {
@@ -1408,6 +1429,7 @@ impl World {
         };
         REPLACED.fetch_add(1, Relaxed);
         self.people[p].stale = true;
+        self.people[p].replaced = false;
         match self.at(p).use_this_copy() {
             Ok(()) => true,
             Err(e) => panic!("{p} is stopped for good: {e}"),
@@ -1425,6 +1447,7 @@ impl World {
         if self.see(p).community().is_some() {
             return false;
         }
+        self.people[p].replaced = false;
         self.at(p).start_join(&invite).unwrap();
         true
     }

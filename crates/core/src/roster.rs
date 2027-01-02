@@ -202,7 +202,8 @@ impl Roster {
             }
             Change::Readd(_) | Change::AddBack(_) | Change::Move(..) => {
                 // Nobody can replace their own state in a commit they write themselves.
-                let id = change.added_back().filter(|id| *id != author);
+                let own = change.added_back() == Some(author);
+                let id = change.member().filter(|_| !own);
                 let id = id.filter(|id| self.members.contains(id));
                 let id = id.ok_or(Denied::Conflict)?;
                 if let Change::Move(_, moved) = change {

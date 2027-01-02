@@ -400,3 +400,15 @@ Fix it, add a test, and add a line here.
 | A profile that was never in a group counted as used, so a backup could not take its place. Only a test of the real app side noticed | Try changes in the real app |
 | Turning notifications on or off by the clock said nothing while the app was stuck | Fails quietly |
 | A speed test failed once while other tests ran, because it measured the small job and the large one at different moments | Run it many times |
+| What a copy asked for before "Use this PC again" could be used later, so a hostile admin could have taken the owner's own app out | Is hostile |
+| "I have a backup" deleted the profile on this PC before the file was checked | Fails quietly |
+| The pages promised that messages written after a backup come back, though one's own may not | Read the words as a new user |
+| After a split, an older copy of a profile took over from a newer one without being asked | Two things at once |
+| If the disk was full at the moment a copy had to stop, it forgot to say so and to disconnect | Fails quietly |
+| A connection made at the moment a copy had to stop stayed open | Two things at once |
+| A PC that had stopped could not show its old messages, though the documents said so | Compare the documents with the app |
+| Someone who was removed and invited back on their old PC was told that their profile had moved or was stolen | Leave and come back |
+| An owner without an admin was told to wait for an admin after using a backup | Read the words as a new user |
+| The whole app waited while a backup was written to a slow USB stick | Is huge |
+| Junk behind a backup file was copied until the disk was full, and only then refused | Is hostile |
+| A message that could not be sent was lost without a question if the app closed after this PC had stopped | Fails quietly |
